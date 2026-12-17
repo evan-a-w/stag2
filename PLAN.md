@@ -1,0 +1,138 @@
+# Stag 2 rewrite plan
+
+## Recommendation
+
+Build a compiler library in Stag, with a thin CLI and a project driver sharing one Sink graph. Use the existing compiler to build every early milestone. Get one small project through edits, checking, interpretation and JS emission before tackling the whole language. Grow that implementation until it compiles itself, Sink and the standard library. Keep the first compiler available as an independent reference through parity.
+
+There are two separate milestones. Self-hosting means a checkout with Node and its checked-in seed can rebuild a working compiler from Stag sources. Replacement means that compiler also preserves the agreed language, tools, targets and coverage. In particular, JS self-hosting alone says little about native memory safety or staging semantics.
+
+Assumptions for planning
+
+- Keep the source language, project layout, CLI behaviour and native target, including runtime compilation where currently supported. Track deliberate changes separately. Drop the VS Code extension. Deliver LSP and formatting after the compiler, preserving their inputs from the beginning.
+- Allow a small host interface for OS operations, JS target support and the existing native runtime/toolchain. Write compiler logic and build policy in Stag. Start with Node as the bootstrap host. A native compiler becomes the normal fast path once verified.
+- Keep Sink a separately tested dependency. Pin actual sources including interfaces in the checkout, with an explicit update command and provenance. A bootstrap must work offline without sibling directories.
+
+## Evidence and dependencies
+
+Local main was 046786da. The inspected candidate was fix/incr-prereqs at e623ab4a, descending from origin/main 7574b2ed with the JS backend. Sink was 6317738 plus ongoing edits. These are investigation snapshots. Pin a clean pair after the Incr work lands and record the stdlib, runtime, flags and tool versions. Re-run probes there. The old compiler alone has roughly 193k lines in lib/*/src/*.ml. A direct port would retain the hardest coupling.
+
+- lib/js/src/compile.mli accepts the checked Treewalk driver directly. JS need not wait for LLVM. docs/syntax.md describes byte I/O, argv and compile-time restrictions. stdlib/core/dune embeds sources using OCaml today. Ship an ordered source manifest covering prelude, Core, interfaces, Sink, compiler and runtime assets. Read bytes at compiler execution time. Compile-time file reads are forbidden.
+- The candidate's lib/js/src/emit.ml uses an eight-byte fallback for unknown layouts. The Incr work is already replacing it with actual JS sizes. Pick that up before pinning. Test budgets against each host's sizes and semantic results across hosts. Never use the compiler host's representation to decide the target's layout.
+- JS runtime operations such as dynamic code execution, some reflection and raw memory operations have traps. Audit the transitive *executed* paths of the compiler, including derived code, before relying on them. Guest operations can be represented as data and evaluated explicitly. Keep C calls and native code generation out of the seed's own requirements.
+- lib/build/src/{pipeline,program,check_cache}.mli already distinguish interface-only checking, stub hits, partial results and untracked C effects. lib/typecheck/src/{typecheck,prelude_units,compile_time}.mli document shared stamps, mutable prelude state, splice rechecking, output and budgets. These are observable constraints on reuse.
+- Use sink/{incr,memo}.stagi and DESIGN.md as the API reference. docs/incr.md describes a proposal. No dependency on Incr_map, SQL, fused code generation or persistent coroutine snapshots.
+
+### Probes on 18/12/2026
+
+Built bin/stag_build/main.exe from e623ab4a in the flake. In an isolated copy of Sink's working sources, stag-build compile --target=js followed by Node printed 1099 for chain, 138 for bind and 804646 for fan, as expected. Compiling chain twice produced identical bytes. These exercise map, map2 and bind. They do not prove arbitrary user-defined nodes work.
+
+**Known regression in the work-in-progress e623ab4a.** The Incr session confirmed the specialisation type-view regression and took the reproducer. Use a16a96c1 for early experiments and verify the eventual fix before pinning. In an empty directory extract only these files from the Sink repository, then use the candidate stag-build binary from that directory.
+
+```sh
+git -C "$HOME/dev/sink" archive 6317738 stag-project sink harness/stag harness/util.stag test/stag test/memo.stag | tar -x
+stag-build test -js -time-limit 15s incr_test
+```
+
+The pinned case fails in sink/runners.stag around Snaps.restart at lines 209–210 and resume. The implicit coroutine's argument and yield types are seen as Sink.Incr.Reader.t and Sink.Incr.req where Sink.Graph.Reader.t and Sink.Graph.Req.t are required. The working Sink copy also failed on the interpreted test path. The binary from the a16a96c1 checkout passed all four pinned tests interpreted with a 90-second per-test limit. This points to the compiler/abstraction boundary, before JS runtime or sizing is involved. Confirm against the eventual merged pair. Reduce to a sealed caller and generic runner, test both accepted and rejected equalities and keep the public abstraction intact. Do not expose Graph internals to make it compile.
+
+The same failure needs no test harness. With just the pinned sink directory and stag-project, put `(executable (name p) (libraries sink))` in p/stag and the following in p/p.stag. Run `stag-build compile --target=js p` then `node p.mjs`. The a16a96c1 binary produced 3. The e623ab4a build failed at typechecking. Use the older binary as a comparison point, not a proposed long-term pin.
+
+```ocaml
+module I = Sink.Incr
+
+let main =
+  let st = I.State.create () in
+  let a = I.Var.create st 1 in
+  let wa = I.Var.watch a in
+  let sum = I.node st (fun (r : I.Reader.t) =>
+    let x = yield_from (I.read wa) r in
+    Int.add x 2)
+  in
+  let o = I.Observer.create sum in
+  I.State.stabilize st;
+  print_endline (Int.to_string (I.Observer.value_exn o))
+```
+
+## Bootstrap contract
+
+1. During development, use pinned Stag 1 and its stag-build compile --target=js to build the single Stag 2 entry point. Keep Stag 2 compiling under Stag 1 until the first fixed point. Inventory syntax, primitives, derives, staging and library dependencies exercised by the compiler itself. Use the full compatible language as needed. Avoid maintaining a second subset compiler.
+2. Once complete enough, check in that generated ESM as seed S, a manifest, digest and refresh instructions. Include any required host modules. A minimal launcher runs Node on S with an explicit root and destination. It must work with an empty build directory, offline, without Nix, Dune, an installed Stag or generated project files. The bootstrap command consumes the same project representation as normal builds. Early on, an explicit ordered file list can supply discovery.
+3. S compiles current sources into A. A compiles the same inputs into B. B repeats to C. Require B and C to be byte-identical and run the compiler tests and sample projects with both. Investigate any A/B difference on identical inputs. S may be older or emitted by a different compiler. Test in different absolute directories, with varied input enumeration and a clean cache. Use deterministic binder numbering, relative source names, stable traversal, explicit target options and deterministic runtime imports.
+4. Everyday builds use the last working Stag 2 to compile changes. Keep the seed out of ordinary diffs. Refresh deliberately from a tested fixed point. For incompatible source changes first ship a compiler accepting both forms, refresh the seed, then migrate sources. Always test the committed seed against HEAD. Retain a reproducible last Stag 1 route for the first transition. A fixed point detects drift, not shared miscompilation.
+
+## Compiler boundaries
+
+[DESIGN.md](DESIGN.md) specifies the proposed library dependencies, module interfaces, ownership rules, staging protocol and extension points.
+
+- Source owns immutable bytes, file identities, line maps, tokens, trivia, recovery nodes and expansion origins. Lower to syntax with stable local anchors. Preserve comments and precise spans. Return diagnostics, partial trees, references and symbol information as data. Keep source mapping separate from semantic identity. Any location observable by reflection or generated code is an explicit input.
+- Split shared data into `names` for binder identities and paths, `types` for frozen schemes and signatures, and `typed` for checked expressions and evidence. Resolution owns namespaces, lexical and companion lookup and alias expansion. Elaborate signatures once relative to Self as in compiled_sig.mli. Instantiate, seal, match and print from this representation. Keep declaration identity, abstract type identity and runtime generativity distinct. Use the same structural resolution for module aliases and functors throughout.
+- Checking owns local mutable inference arenas for types, rows, modes, regions, implicit evidence and obligations. Finish generalisation, sealing, exhaustiveness, initialisation and coroutine frame checks at the appropriate group boundary. Freeze immutable schemes, typed bodies and evidence at export. Never retain a unification variable or mutable mode cell in a shared result. Import by fresh instantiation. Keep diagnostics on their generating obligations and expansion origins.
+- Lower resolved typed bodies to one executable IR shared by the interpreter and both JS and native backends with explicit evaluation order, pattern decisions, control flow, closures, exceptions, suspension points and primitive identities. Validate it independently. Keep type and stage information required for quotes, reflection and specialisation until consumed. Derive backend obligations from one primitive catalogue. Avoid independent analyses of captured values or evaluation order per target.
+- Use one interpreter with explicit continuations and a value model covering sharing, mutable places, closures, coroutine frames, exceptions and code. `Session` coordinates the checker and interpreter through explicit typed requests and responses for splices, binding demands, reflection and `Code.run`. Use the same interpreter for normal execution and tests. An explicit stack supports tail calls, limits and cancellation. Test direct execution against emitted JS as soon as functions work. Avoid building a temporary evaluator that becomes a second semantics.
+- Preserve JS as a direct high-level target. Port the existing AST/printer, runtime conventions, external imports, integer and byte semantics, tail calls, frame copy/free and persisted values. Keep target runtime support in one versioned source. For native, specialise and lower to a verified layout-aware IR, then LLVM. Reuse existing ABI/runtime support during migration. Test roots, unwind paths, aliasing, region lifetimes, C interoperability and dynamic compilation independently. A JS-hosted compiler emitting native code needs a toolchain bridge. A native compiler needs a native implementation of the host interface.
+
+## Incrementality
+
+### Required for correctness
+
+A completed request must agree with a fresh run at the same inputs, including failures, diagnostics, expansions, output order and generated programs. Recomputing extra work is safe. Reusing a result after one of its inputs changed can be unsound.
+
+Use one Sink.Incr.State per workspace. The host snapshots changes into Vars in batches. Observe the requested roots. Keep observers across watch and editor requests and release them on close. The CLI can use a fresh workspace. Use typed Sink.Memo tables with structural Ord keys. Keys identify questions. Read mutable inputs through the graph. A workspace revision guards publication and never forms part of every key.
+
+**Start with conservative invalidation.** A checking unit reads the full results of its dependencies, including implementations behind .stagi files. Recheck all transitive dependants of a changed unit. Do this even when its interface is byte-identical. An interface controls visibility. It does not establish that a body is irrelevant. No tracking of individual splice reads is required.
+
+| Query | First implementation |
+| --- | --- |
+| Project and sources | Track directory membership, missing paths, stanzas, overlays, prelude and options. Resolve the visible set before checking. Include possible providers of unqualified names and implicits, even when lookup previously failed. |
+| Parse(file) | Read the current bytes. Reparse only changed files, retaining trivia, spans and recovery nodes. |
+| Plan(target) | Use declared library dependencies and visible module groups. Include both interface and implementation. Group mutually dependent modules. Widen to the entire visible target closure if dependencies cannot be bounded more tightly. |
+| Check(group, context) | Read the group's parses, full dependency results and relevant configuration. Return diagnostics, partial analysis and, on success, a frozen checked group. A dependency failure invalidates prior success. |
+| Emit(target, backend) | Read a complete successful program, target settings, runtime assets and ABI. Return bytes or diagnostics. Leave linking, execution and publication to the host. |
+
+Keep programs with shared compile-time initialisation, mutable exports or unresolved cross-unit constraints together wherever splitting would change semantics. Initially use one check of the whole affected program for staging. Select that boundary before executing any effects. If uncertain, widen. Reuse file parsing and independent targets even then. See [the code design](DESIGN.md) for ownership and control flow.
+
+### Safe replay is mandatory at every granularity
+
+- Collect graph inputs before creating a solver or interpreter. Sink may resume a copied coroutine or restart it. Keep its suspended state immutable and copyable. Run local mutation between suspension points and return only immutable products. Never rely on copying a handle to clone its referent.
+- Keep language recursion inside the checker. Resolve recursive declarations together, generalise at the language boundary and diagnose illegal staging cycles with their dependency chain. A scheduler cycle cannot implement recursive inference.
+- Treat compile-time output as ordered data. Publish once per completed request, including cache hits where output is expected. Preserve shared fuel, initialisation and generativity across a program. Keep live execution and untracked effects outside replayable queries. Never reissue an external call to discover a dependency.
+- Cancel superseded work, discard stale results and publish only after stabilisation. Scheduler fuel alone cannot interrupt a synchronous solver step. Measure latency, bound idle memo retention and test repeated cancellation. Use cooperative boundaries between completed groups first.
+
+### Optional optimisations
+
+Interface-only cutoffs, dependency tracking per splice, incremental parsing, declaration-level queries and checkpointed solver state are independent optimisations. None gates self-hosting or replacement. Add one only when measurements justify it and cold comparisons demonstrate equivalence. Keep the conservative path as the reference.
+
+For example, skipping ordinary clients after a body edit requires proving the projected view sufficient for those consumers. Include abstract identities, modes, bounds, aliases, implicit visibility and observable locations. Always verify implementation conformance. A staged client can still read the entire dependency. There is no need to solve precise dynamic dependency tracking to optimise ordinary clients.
+
+### First acceptance test
+
+Build a sealed library A, ordinary client B, transitive client C and unrelated target D. Edit only A's body. Recheck A, B and C, reuse D and unchanged parses, and run the changed executable. Break A's conformance and ensure B and C cannot publish a stale success. Repair it. Add a splice client when staging lands and require its expansion to change too. Exercise missing files, shadowing implicits, a cycle and its repair, comment-only edits, cancellation and undo. Compare every completed result with a fresh workspace. Measure work separately from behaviour so a future sound optimisation can change the expected counts.
+
+## Project driver and tests
+
+Implement stag-build as a client of the same workspace API. Start with stag-project, library and executable stanzas, dependency ordering, .stag/.stagi pairing, wrapping and sealing, prelude selection, check, compile to JS, test and explicit promotion. Add discovery, generated interface corrections, execution, native linking, benchmarks, external policies and formatting as their consumers arrive. Test missing and duplicate modules, cycles and standalone files. Keep path discovery, process control, atomic replacement, directory creation and watches in a narrow host layer. Implement missing OS calls as target bindings. Bootstrap should need only explicit inputs and byte I/O.
+
+Keep an in-memory graph first. Persist only versioned immutable artefacts with complete input and tool identities. Check negative lookups and external dependencies on reuse. Publish atomically after success. Test corrupted and incompatible caches with clean fallback. No persistence of interpreter heaps with host resources or scheduler state.
+
+### Equal coverage is a release condition
+
+The candidate contains about 3,678 OCaml test declaration matches, 61 cram files, 26 top-level Stag test files with 229 declaration matches, paired interfaces and six benchmark programs. These are inventory hints. Text searches count embedded examples and miss generated cases. lib/driver/test/test_mode_fuzz.ml alone exercises 1,100 trials. Include module_type_cases, executable docs, platform-specific tests, runtime harnesses and the external Sink suite.
+
+1. Export actual cases and configurations from the pinned baseline. At each release gate require zero unaccounted or deferred cases in its scope. Track formatter and LSP cases until their later gate. Agree any exclusions beyond VS Code explicitly. Track origin, behaviour, fixtures, options, expected diagnostics with spans, output bytes, exit status, host/target and replacement test. Archive generated inputs as well as seeds. Require a disposition for every case, including known failures, deferred tooling and explicit exclusions. Retire implementation-specific tests only after covering their invariant or documenting why it ceased to exist.
+2. Run shared source fixtures against both compilers. Keep readable expect tests, including failures. Compare types, scopes and interfaces structurally up to legitimate renaming. Compare rendered output separately for user-facing contracts. Investigate disagreements against the language spec and regressions. Keep fixed compiler bugs as positive or negative examples.
+3. Replace the second interpreter's testing role with independent properties, reference models, old-compiler results and interpreter/JS/native differential execution on supported intersections. Retain backend-only cases. Cover phase order, aliasing, persistent lifts, generated exceptions, GC stress, region escape, frame copy/free, tail calls, ABI, FFI, resource limits and crashes. Preserve both runtime variants where shipped. See lib/{runtime_eval,llvm}/test/test_*differential.ml.
+4. Run edit sequences against fresh checks and builds, including failed and cancelled ones. Exercise Sink replay and invariants. Check semantic results and recomputation bounds separately. Maintain independent oracle cases for resolution, inference and evaluation since backends share lowering.
+5. For speed, time clean and warm runs and one-test turnaround on identical cases. Record CPU, wall time, peak memory, compiles, links, process starts and query counts. Share frozen prelude and checked fixtures, batch compatible snippets, select by case and cache identical artefacts. Keep mutable execution state isolated and retain separate processes for CLI, failure, native and timeout tests. Shuffle order and compare cold runs. Keep full forced coverage in CI. No performance gain is assumed.
+
+## Delivery order and gates
+
+| Step | Deliverable | Evidence required before advancing |
+| --- | --- | --- |
+| 0 | Pin compiler, Sink, host contract and compatibility inventory | Memo, copyable custom node, cancellation and JS size probes pass. Node reads project files, emits another runnable module and reports errors. Capture baseline cases in parallel. |
+| 1 | Source layer, minimal project reader and typed query layer | Two-module project and edits. Parse recovery, missing imports, stable diagnostics, deletion and clean comparison. Run under Stag 1 and its generated JS. |
+| 2 | Small end-to-end compiler | Functions, data, matching, signatures and errors. Run the same program through the single interpreter and JS. Demonstrate conservative transitive rechecking, unrelated target reuse and conformance failure. |
+| 3 | Language and build closure | Extend in tested slices through modules, modes, implicits, coroutines, staging, reflection and persistence. Include interfaces and negative cases in every slice. Compile Core, Sink and compiler packages progressively. Pass the staged edit example. |
+| 4 | Self-hosting | Node-only clean rebuild, fixed point, reproducible seed refresh, compiler runs its own tests, compares with Stag 1. Switch daily development here. |
+| 5 | Replacement | Native/runtime and remaining build parity, full compatibility matrix and performance report. Start native ABI experiments earlier once typed lowering is stable. Add LSP and formatter on the shared graph after the initial compiler. Verify partial programs, references, formatting idempotence and round trips before closing tooling coverage. |
+
+Review first the boundaries around frozen identities, effects and evaluation order, cancellation and the seed's dependency closure. The highest risk is reusing a result whose hidden inputs changed. File organisation, CLI wrappers and mechanical fixture conversion deserve less review once exercised by the differential suite.
