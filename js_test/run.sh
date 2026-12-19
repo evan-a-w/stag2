@@ -125,7 +125,7 @@ String.sub: invalid substring (position -1, length 1) of a string of length 4
 String.sub: invalid substring (position 0, length -1) of a string of length 4
 String.sub: invalid substring (position 2, length 9223372036854775807) of a string of length 4
 EXPECTED
-printf '42\nexplicit 5\n7\n' > implicits.expected
+printf '42\nexplicit 5\n7\n8\n999\nexplicit 10\n' > implicits.expected
 for name in exceptions places modes integers scalars implicits either wide collections shortlist longlist; do
   node "$compiler" run "$name.stag" > "$name.interpreted"
   cmp "$name.expected" "$name.interpreted"

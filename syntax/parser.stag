@@ -24,7 +24,7 @@ module Cursor = struct
   type t = {
     snapshot : Source.Snapshot.t;
     rest : ptr[list[Token.t]];
-    previous_end : ptr[int];
+    previous : ptr[option[Token.t]];
     errors : ptr[list[D.t]];
   }
 
@@ -37,13 +37,13 @@ module Cursor = struct
     {
       snapshot = snapshot;
       rest = Ptr.make (List.filter keep tokens);
-      previous_end = Ptr.make 0;
+      previous = Ptr.make None;
       errors = Ptr.make [];
     }
 
   let fork (p : t) = {p with
     rest = Ptr.make p.rest.*;
-    previous_end = Ptr.make p.previous_end.*;
+    previous = Ptr.make p.previous.*;
     errors = Ptr.make [];
   }
 
@@ -54,12 +54,19 @@ module Cursor = struct
     match tok.kind with
     | K.Eof -> ()
     | _ ->
-      p.previous_end.* <- Span.stop tok.span;
+      p.previous.* <- Some tok;
       p.rest.* <- List.tl_exn p.rest.*
 
   let peek p = (token p).kind
   let start p = Span.start (token p).span
-  let since (p : t) first = Span.create p.snapshot first p.previous_end.*
+
+  let since (p : t) first =
+    let stop =
+      match p.previous.* with
+      | None -> first
+      | Some tok -> Span.stop tok.span
+    in
+    Span.create p.snapshot first stop
 
   let next (p : t) =
     match List.tl_exn p.rest.* with
@@ -331,9 +338,15 @@ let type_atom p =
     ty p first (Type_expr.Variable var)
   | K.Lparen ->
     advance p;
-    let inner = type_expr p in
+    let desc =
+      match peek p with
+      | K.Module ->
+        advance p;
+        Type_expr.Package (module_type p)
+      | _ -> (type_expr p).desc.*
+    in
     close p;
-    ty p first inner.desc.*
+    ty p first desc
   | K.Lident _ | K.Uident _ | K.Root ->
     (match path p with
      | ref, false ->
@@ -808,6 +821,12 @@ let atom p : Expr.t * list[Expr.t] =
           "Offset literals are not supported yet"
       | None -> ());
      match peek p with
+     | K.Module ->
+       advance p;
+       let body = local_module p in
+       let seal = module_seal p in
+       close p;
+       single (Expr.Pack (body, seal))
      | K.Rparen ->
        advance p;
        single (Expr.Literal Literal.Unit)
@@ -874,7 +893,7 @@ let implicit_argument p =
   | K.Lbrace, (K.Uident _ | K.Root) ->
     (let q = Cursor.fork p in
      advance q;
-     match module_path q false with
+     match module_path q with
      | exception Failed _ -> None
      | arg ->
        match peek q with
@@ -1008,7 +1027,7 @@ let take_exception_pattern (p : Cursor.t) =
     match peek q with
     | K.Arrow ->
       p.rest.* <- q.rest.*;
-      p.previous_end.* <- q.previous_end.*;
+      p.previous.* <- q.previous.*;
       Some lhs
     | _ -> None
 
@@ -1062,7 +1081,7 @@ let expression_parts p seq : Expr.t * list[Expr.t] =
         let n = upper p in
         let seal = module_seal p in
         equal p;
-        let rhs = module_rhs p in
+        let rhs = local_module p in
         fun body -> Expr.Let_module (implicit_, n, seal, rhs, body)
       | _ ->
         let item = binding p binder in
@@ -1183,45 +1202,105 @@ let structure p =
     declarations p false true
   | _ -> fail p "Expected 'struct'"
 
-let module_path p allow_struct : Declaration.module_expr =
+(* Top-level definitions have their own grammar. Only local module
+   bindings and packs accept first-class module expressions. *)
+type module_context = Path_only | Definition | Module_expression
+
+(* The opening parenthesis of F(val x : S) belongs to both the
+   application and the unpack. Only path arguments permit a subsequent
+   dotted selection. *)
+let module_group p argument =
   let first = start p in
-  match path p with
-  | base, uppercase ->
-    (match uppercase with
-     | true -> ()
-     | false -> fail_at base.name.span "Expected a module path");
-    let args rev path_only =
-      match peek p with
-      | K.Lparen ->
-        (advance p;
-         let add arg still_path =
+  advance p;
+  match peek p with
+  | K.Val ->
+    advance p;
+    let value = expression p in
+    let spec = module_seal p in
+    close p;
+    (module_expr p first (Declaration.Unpack (value, spec)), false)
+  | _ ->
+    match module_term p Module_expression with
+    | body, path_only ->
+      let spec = module_seal p in
+      close p;
+      match spec with
+      | Some t ->
+        (module_expr p first (Declaration.Constrained (body, t)), false)
+      | None ->
+        match argument with
+        | true -> (body, path_only)
+        | false -> (module_expr p first body.expr_desc.*, false)
+
+let module_term p context : Declaration.module_expr * bool =
+  let first = start p in
+  let base =
+    match (peek p, context) with
+    | K.Lparen, Module_expression -> module_group p false
+    | K.Struct, (Definition | Module_expression) ->
+      let items = structure p in
+      (module_expr p first (Declaration.Structure items), false)
+    | (K.Uident _ | K.Root), _ ->
+      (match path p with
+       | ref, true -> (module_expr p first (Declaration.Module_path ref), true)
+       | ref, false -> fail_at ref.name.span "Expected a module path")
+    | _, Path_only -> fail p "Expected a module path"
+    | _, Definition -> fail p "Expected a module or 'struct'"
+    | _, Module_expression -> fail p "Expected a module expression"
+  in
+  let args rev path_only =
+    match peek p with
+    | K.Lparen ->
+      (let actual =
+         match context with
+         | Module_expression -> module_group p true
+         | Definition | Path_only ->
+           advance p;
+           let arg =
+             match (peek p, context) with
+             | K.Struct, Definition ->
+               let at = start p in
+               let items = structure p in
+               (module_expr p at (Declaration.Structure items), false)
+             | _ -> (module_path p, true)
+           in
            close p;
-           args (Cons (Box.make (arg, rev))) still_path
-         in
-         match (peek p, allow_struct) with
-         | K.Struct, true ->
-           let at = start p in
-           let items = structure p in
-           add (module_expr p at (Declaration.Structure items)) false
-         | _ -> add (module_path p false) path_only)
-      | _ -> (List.rev rev, path_only)
-    in
-    let suffix base =
-      match args [] true with
+           arg
+       in
+       match actual with
+       | arg, is_path ->
+         args
+           (Cons (Box.make (arg, rev)))
+           (match path_only with
+            | true -> is_path
+            | false -> false))
+    | _ -> (List.rev rev, path_only)
+  in
+  let suffix pair =
+    match pair with
+    | fn, selectable ->
+      match args [] selectable with
       | actuals, path_only ->
         let applied =
           match actuals with
-          | [] -> base
-          | _ -> module_expr p first (Declaration.Apply (base, actuals))
+          | [] -> fn
+          | _ -> module_expr p first (Declaration.Apply (fn, actuals))
         in
         match (peek p, path_only) with
         | K.Dot, true ->
           advance p;
           let n = upper p in
-          suffix (module_expr p first (Declaration.Select (applied, n)))
-        | _ -> applied
-    in
-    suffix (module_expr p first (Declaration.Module_path base))
+          suffix (module_expr p first (Declaration.Select (applied, n)), true)
+        | _ -> (applied, path_only)
+  in
+  match (base, context) with
+  | (body, false), Definition -> (body, false)
+  | _ -> suffix base
+
+let module_path p = match module_term p Path_only with body, _ -> body
+let local_module p = match module_term p Module_expression with body, _ -> body
+
+let module_rhs p = match module_term p Definition with body, _ -> body
 
 let functor_params p : list[Declaration.parameter] =
   let loop rev =
@@ -1258,7 +1337,7 @@ let module_type p : Declaration.module_type =
          advance p;
          let n = upper p in
          equal p;
-         let rhs = module_path p false in
+         let rhs = module_path p in
          constraints (make (Declaration.With_module (base, n, rhs)))
        | _ -> fail p "Expected 'type' or 'module' after 'with'")
     | _ -> base
@@ -1280,7 +1359,7 @@ let module_type p : Declaration.module_type =
     close p;
     constraints (make body.type_desc.*)
   | _ ->
-    let ref = module_path p false in
+    let ref = module_path p in
     constraints (make (Declaration.Named ref))
 
 let module_seal p =
@@ -1295,7 +1374,7 @@ let module_signature p n =
   match peek p with
   | K.Equal ->
     advance p;
-    Declaration.Module (n, None, module_path p false)
+    Declaration.Module (n, None, module_path p)
   | K.Lparen ->
     let params = functor_params p in
     colon p;
@@ -1305,15 +1384,6 @@ let module_signature p n =
   | _ ->
     colon p;
     Declaration.Module_spec (n, module_type p)
-
-let module_rhs p =
-  match peek p with
-  | K.Struct ->
-    let first = start p in
-    let items = structure p in
-    module_expr p first (Declaration.Structure items)
-  | K.Uident _ | K.Root -> module_path p true
-  | _ -> fail p "Expected a module or 'struct'"
 
 let module_binding p n =
   let functor_body first params result =
@@ -1511,9 +1581,16 @@ let recover p first nested =
      | K.Implicit
      | K.Include),
     _ ->
-    (match Int.equal (start p) first with
-     | false -> ()
-     | true ->
+    (* A pack or unpack opener cannot start a new declaration. *)
+    (match (Int.equal (start p) first, p.previous.*, peek p) with
+     | false, Some prev, (K.Module | K.Val) ->
+       (match prev.kind with
+        | K.Lparen ->
+          advance p;
+          recover p first nested
+        | _ -> ())
+     | false, _, _ -> ()
+     | true, _, _ ->
        advance p;
        recover p first nested)
   | _ ->

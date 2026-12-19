@@ -398,6 +398,11 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
     let value = infer env (Some item) rhs in
     make (E.Index_set (array, index, value)) (Solver.make s T.Unit)
   | A.At_offset (_, _) -> unsupported_offset a.span
+  | A.Pack (_, _) ->
+    Solver.fail
+      a.span
+      "unsupported-package"
+      "First-class modules are not supported yet"
   | A.Addr x -> (match place env x with ptr, _ -> ptr)
   | A.Deref x ->
     (let value = expr env x in
@@ -500,27 +505,45 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
   | A.Apply (_, _) | A.Implicit_apply (_, _) ->
     (match application {env with closure = position} expected a with
      | _, build -> build ())
-  | A.Let_module (is_implicit, name, None, source, body) ->
+  | A.Let_module (is_implicit, name, annotation, source, body) ->
     let api = Template.alias env source in
     let priority =
       match is_implicit with
       | true -> S.Implicit
       | false -> S.Ordinary
     in
-    let scope =
-      Scope.define
-        (Scope.child env name)
-        name
-        {S.sharing = S.Alias_of; priority = priority; api = api}
+    let nested = Scope.child env name in
+    let public =
+      match annotation with
+      | None -> {S.sharing = S.Alias_of; priority = priority; api = api}
+      | Some spec ->
+        let required = Template.elaborate nested spec in
+        let defer obligation =
+          obligation (Argument.resolve env spec.type_span)
+        in
+        let view = Seal.prepare s spec.type_span defer api required in
+        {S.sharing = S.View; priority = priority; api = view}
     in
-    infer {scope with closure = Closure.continuation position} expected body
-  | A.Let_module (_, name, _, _, _) ->
-    Solver.fail
-      name.span
-      "unsupported-local-module"
-      "Local module ascriptions are not supported yet"
+    let scope = Scope.define nested name public in
+    Exception_views.check scope.imports scope.parents scope.globals;
+    let result =
+      infer {scope with closure = Closure.continuation position} expected body
+    in
+    (match public.sharing with
+     | S.Alias_of -> ()
+     | S.View -> Boundary.local env name.span public.api result.ty);
+    result
   | A.Fun (ips, params, body) ->
-    function_body env expected ips params None body a.span A.Nonrecursive
+    function_body
+      env
+      (fun _ -> ())
+      expected
+      ips
+      params
+      None
+      body
+      a.span
+      A.Nonrecursive
   | A.Let (b, inner) ->
     let item = binding env b in
     let scope =
@@ -611,6 +634,7 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
 
 let function_body
     (env : Scope.t)
+    publish
     expected
     (ips : list[Syntax.Ast.Declaration.parameter])
     initial
@@ -698,12 +722,27 @@ let function_body
                | Cons *((_, last), _) ->
                  {scope with closure = Closure.returning scope.closure last}
              in
+             let arrow result pair =
+               match pair with
+               | arg, m -> Solver.make s (T.Arrow (Box.make (arg, result), m))
+             in
+             let header result = List.fold_left arrow result types in
+             let finish =
+               match evidence with
+               | [] -> fun _ -> ()
+               | _ ->
+                 let params =
+                   List.map (fun pair -> match pair with p, _ -> p) evidence
+                 in
+                 Evidence.recursive s span params publish header expected_ty
+             in
              let value = infer scope expected_ty body in
              let result_ty =
                match expected_ty with
                | None -> value.ty
                | Some ty -> ty
              in
+             finish result_ty;
              let nonrec mode =
                match (kind, types, mode) with
                | A.Mutable, [], None -> Some (Flow.fresh s)
@@ -726,22 +765,13 @@ let function_body
                 | None -> ()
                 | Some annotation -> Flow.equal s span last.result annotation);
                Flow.result s span last checked;
-               let arrow result pair =
-                 match pair with
-                 | arg, m -> Solver.make s (T.Arrow (Box.make (arg, result), m))
-               in
                let abstract acc pair =
                  match pair with param, _ -> Evidence.abstract param acc
                in
                let unpack acc pair =
                  match pair with param, held -> Evidence.unpack param held acc
                in
-               let ty =
-                 List.fold_left
-                   abstract
-                   (List.fold_left arrow result_ty types)
-                   evidence
-               in
+               let ty = List.fold_left abstract (header result_ty) evidence in
                let nonrec checked = List.fold_left unpack checked evidence in
                let mode = Closure.finish s span scope.closure types in
                Flow.reference s span (E.Fun (List.rev ids, checked)) ty mode)
@@ -842,14 +872,24 @@ let binding (env : Scope.t) (b : A.binding) : E.binding =
   in
   let ty = Solver.fresh env.solver in
   let provisional = Solver.mono env.solver ty in
+  let reference = Ptr.make (fun _ -> ty) in
   let scope =
-    match (id, b.kind) with
-    | Some n, A.Recursive -> Scope.add env S.Immutable n provisional
+    match (id, b.kind, b.implicit_params) with
+    | Some n, A.Recursive, Cons _ ->
+      let demand (v : S.value) =
+        match Names.Binder.equal v.binder n with
+        | false -> env.demand v
+        | true ->
+          Some {v with scheme = {provisional with body = reference.* ()}}
+      in
+      Scope.add {env with demand = demand} S.Immutable n provisional
+    | Some n, A.Recursive, [] -> Scope.add env S.Immutable n provisional
     | _ -> env
   in
   let value =
     function_body
       scope
+      (fun f -> reference.* <- f)
       None
       b.implicit_params
       b.parameters
@@ -873,7 +913,7 @@ let binding (env : Scope.t) (b : A.binding) : E.binding =
     binding_span = b.binding_span;
   }
 
-let toplevel (env : Scope.t) (b : A.binding) =
+let toplevel (env : Scope.t) publish (b : A.binding) =
   let scope =
     match (b.kind, b.parameters) with
     | (A.Nonrecursive | A.Recursive), [] ->
@@ -882,6 +922,7 @@ let toplevel (env : Scope.t) (b : A.binding) =
   in
   function_body
     scope
+    publish
     None
     b.implicit_params
     b.parameters
