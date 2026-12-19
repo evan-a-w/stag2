@@ -57,6 +57,8 @@ printf 'let n = Math.Ops.hidden\n' > ../test/check.stag
 reject 'unbound-value' build
 run_build exec demo > actual
 cmp expected actual
+printf '(executable (name demo) (libraries math) (js_externals host.mjs))\n' > stag
+reject 'js-externals' compile --target=js demo
 printf '(executable (name demo) (libraries absent))\n' > stag
 reject 'unknown-library' exec demo
 echo 'Project discovery, checking, execution and JS compilation passed'
