@@ -55,11 +55,54 @@ let _ = print_endline (Int.to_string (choose (0, 23)))
 let _ = print_endline (Int.to_string (choose (1, 1)))
 STAG
 printf '11\n23\n-1\n' > either.expected
-for name in either wide; do
+cat > collections.stag <<'STAG'
+let example n =
+  let a = [|n|] in
+  let read i = a.[i] in
+  let boxed = Box.make a in
+  let push = Array.push boxed.* in
+  push 9;
+  match a with
+  | [|_|] -> -1
+  | [|x; y; ..|] -> Int.add (Int.add x y) (Int.add (Array.length a) (read 1))
+  | _ -> 0
+let first xs =
+  match xs with
+  | Nil -> 0
+  | Cons *(x, _) -> x
+let pair xs =
+  match xs with
+  | [x; y] -> Int.add x y
+  | _ -> 0
+let _ = print_endline (Int.to_string (example 1))
+let _ = print_endline (Int.to_string (first [5; 3]))
+let _ = print_endline (Int.to_string (first []))
+let _ = print_endline (Int.to_string (pair (Cons (Box.make (7, [4])))))
+let _ = print_endline (Int.to_string (pair [1; 2; 3]))
+STAG
+printf '21\n5\n0\n11\n0\n' > collections.expected
+
+for name in either wide collections; do
   node "$compiler" run "$name.stag" > "$name.interpreted"
   cmp "$name.expected" "$name.interpreted"
   node "$compiler" compile --target=js -o "$name.mjs" "$name.stag"
   node "$name.mjs" > "$name.actual"
   cmp "$name.expected" "$name.actual"
 done
-echo 'JS byte strings, overflow, deep calls and alternative bindings passed'
+for i in -1 1 9223372036854775807; do
+  printf 'let read i = [|7|].[i]\nlet _ = print_int (read (%s))\n' "$i" > bounds.stag
+  node "$compiler" compile --target=js -o bounds.mjs bounds.stag
+  for engine in interpreted compiled; do
+    if [ "$engine" = interpreted ]; then
+      command=(node "$compiler" run bounds.stag)
+    else
+      command=(node bounds.mjs)
+    fi
+    if "${command[@]}" > bounds.out 2> bounds.err; then
+      echo "$engine accepted out-of-bounds index $i" >&2
+      exit 1
+    fi
+    grep -Fq 'index out of bounds' bounds.err
+  done
+done
+echo 'JS byte strings, overflow, deep calls, alternative bindings and collections passed'

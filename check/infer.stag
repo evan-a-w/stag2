@@ -67,6 +67,31 @@ let pattern (env : Scope.t) expected p =
       let entry = {S.binder = id; scheme = Scope.mono expected} in
       names.* <- Cons (Box.make (entry, names.*));
       make (Q.Variable id)
+    | P.Deref x ->
+      let item = Solver.fresh s in
+      Solver.unify s p.span expected (Solver.make s (T.Box item));
+      make (Q.Deref (loop item x names reuse))
+    | P.Array (xs, rest) ->
+      let item = Solver.fresh s in
+      Solver.unify s p.span expected (Solver.make s (T.Array item));
+      make (Q.Array (List.map (fun x -> loop item x names reuse) xs, rest))
+    | P.List xs ->
+      let shape = Scope.list_shape s in
+      Solver.unify s p.span expected shape.spine;
+      let empty = make (Q.Construct (Names.Binder.nil, [])) in
+      let cons tail head =
+        let pair = {
+          Q.desc = Box.make (Q.Tuple [head; tail]);
+          ty = shape.pair;
+          span = p.span;
+        } in
+        let field =
+          {Q.desc = Box.make (Q.Deref pair); ty = shape.payload; span = p.span}
+        in
+        make (Q.Construct (Names.Binder.cons, [field]))
+      in
+      let items = List.map (fun x -> loop shape.item x names reuse) xs in
+      List.fold_left cons empty (List.rev items)
     | P.Tuple xs ->
       let fields = List.map (fun _ -> Solver.fresh s) xs in
       Solver.unify s p.span expected (Solver.make s (T.Tuple fields));
@@ -140,6 +165,45 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
   match a.desc.* with
   | A.Literal v -> make (E.Literal v) (Solver.make s (literal v))
   | A.Var ref -> (match Scope.value env ref with desc, ty -> make desc ty)
+  | A.Addr _ ->
+    Solver.fail
+      a.span
+      "unsupported-address"
+      "Taking an address requires place support"
+  | A.Deref x ->
+    let item = Solver.fresh s in
+    let value = infer env (Some (Solver.make s (T.Box item))) x in
+    make (E.Deref value) item
+  | A.Index (x, i) ->
+    let item = Solver.fresh s in
+    let value = infer env (Some (Solver.make s (T.Array item))) x in
+    let index = infer env (Some (Solver.make s T.Int)) i in
+    make (E.Index (value, index)) item
+  | A.Array xs ->
+    let item = Solver.fresh s in
+    let ty = Solver.make s (T.Array item) in
+    (match expected with
+     | None -> ()
+     | Some t -> Solver.unify s a.span ty t);
+    make (E.Array (List.map (infer env (Some item)) xs)) ty
+  | A.List xs ->
+    let shape = Scope.list_shape s in
+    (match expected with
+     | None -> ()
+     | Some t -> Solver.unify s a.span shape.spine t);
+    let empty = make (E.Construct (Names.Binder.nil, [])) shape.spine in
+    let box =
+      make
+        (E.Primitive Types.Primitive.Box_make)
+        (Solver.arrow s shape.pair shape.payload)
+    in
+    let cons tail head =
+      let pair = make (E.Tuple [head; tail]) shape.pair in
+      let payload = make (E.Apply (box, pair)) shape.payload in
+      make (E.Construct (Names.Binder.cons, [payload])) shape.spine
+    in
+    let items = List.map (infer env (Some shape.item)) xs in
+    List.fold_left cons empty (List.rev items)
   | A.Field (base, path) ->
     let receiver = expr env base in
     let record = Record.resolve env a.span None (Some receiver.ty) [path] in
@@ -282,6 +346,34 @@ let function_body (env : Scope.t) params annot body span : E.t =
   in
   loop env params [] []
 
+let nonexpansive (e : E.t) =
+  match e.desc.* with
+  | E.Literal _ | E.Var _ | E.Primitive _ | E.Fun (_, _) -> true
+  | E.Construct (_, xs) | E.Tuple xs -> List.for_all nonexpansive xs
+  | E.Field (x, _) | E.Deref x -> nonexpansive x
+  | E.Record (base, _, fields) ->
+    (let field pair = match pair with _, x -> nonexpansive x in
+     match base with
+     | None -> List.for_all field fields
+     | Some x ->
+       match nonexpansive x with
+       | true -> List.for_all field fields
+       | false -> false)
+  | E.Apply (fn, arg) ->
+    (match fn.desc.* with
+     | E.Primitive Types.Primitive.Box_make -> nonexpansive arg
+     | _ -> false)
+  | E.Let (b, body) ->
+    (match nonexpansive b.value with
+     | true -> nonexpansive body
+     | false -> false)
+  | E.Array _ | E.Index (_, _) | E.Match (_, _) | E.Seq (_, _) -> false
+
+let scheme s weak (value : E.t) =
+  match nonexpansive value with
+  | true -> Solver.generalise s weak value.ty
+  | false -> Scope.mono (Solver.apply s value.ty)
+
 let binding (env : Scope.t) (b : A.binding) : E.binding =
   let id =
     match b.name with
@@ -302,7 +394,7 @@ let binding (env : Scope.t) (b : A.binding) : E.binding =
    | Some n, true -> Initialisation.check n value
    | _ -> ());
   let weak = List.append env.locals (env.pending ()) in
-  let scheme = Solver.generalise env.solver weak ty in
+  let nonrec scheme = scheme env.solver weak value in
   {
     E.name = id;
     recursive = b.recursive;
