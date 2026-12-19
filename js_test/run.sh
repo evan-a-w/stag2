@@ -3,7 +3,7 @@ set -euo pipefail
 
 compiler=$1
 mkdir "$2"
-for name in places exceptions modes; do
+for name in places exceptions modes integers; do
   cp "$(dirname "$0")/$name.stag.in" "$2/$name.stag"
 done
 cd "$2"
@@ -100,7 +100,8 @@ STAG
 printf '21\n5\n0\n11\n0\n' > collections.expected
 
 printf '42\n' > modes.expected
-for name in exceptions places modes either wide collections shortlist longlist; do
+printf '%b' '-9223372036854775808\n9223372036854775807\n-2\n-9223372036854775808\n-9223372036854775808\n0\n-2\n-1\n-2\n1\n42\n42\n-9223372036854775808\n-1\n-9223372036854775808\n9223372036854775807\n1\n-1\n0\n011000011\n000111100\n101010101\n011001100\n000110011\n0\n' > integers.expected
+for name in exceptions places modes integers either wide collections shortlist longlist; do
   node "$compiler" run "$name.stag" > "$name.interpreted"
   cmp "$name.expected" "$name.interpreted"
   node "$compiler" compile --target=js -o "$name.mjs" "$name.stag"
