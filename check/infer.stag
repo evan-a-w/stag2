@@ -1,0 +1,232 @@
+module T = Types.Ty
+
+module S = Types.Signature
+
+module A = Syntax.Expr
+
+module E = Typed.Expr
+
+module L = Syntax.Literal
+
+module P = Syntax.Pattern
+
+module Q = Typed.Pattern
+
+module List = Core.List
+
+let literal lit =
+  match lit with
+  | L.Int _ -> T.Int
+  | L.String _ -> T.String
+  | L.Char _ -> T.Char
+  | L.Bool _ -> T.Bool
+  | L.Unit -> T.Unit
+
+let annotate env vars item ty =
+  match item with
+  | None -> ()
+  | Some annot ->
+    let expected = Scope.annotation env vars annot in
+    Solver.unify env.solver annot.span ty expected
+
+let arity span =
+  Solver.fail span "constructor-arity" "Wrong number of constructor arguments"
+
+let pattern (env : Scope.t) expected p =
+  let s = env.solver in
+  let loop expected (p : P.t) names reuse =
+    let make desc = {Q.desc = Box.make desc; ty = expected; span = p.span} in
+    let member (n : Syntax.Name.t) (v : S.value) =
+      String.equal n.text v.binder.name
+    in
+    let duplicate n =
+      match List.exists (member n) names.* with
+      | true ->
+        Solver.fail n.span "duplicate-pattern" "Repeated pattern variable"
+      | false -> ()
+    in
+    let children args fields =
+      match List.map2 (fun x ty -> loop ty x names reuse) args fields with
+      | Some items -> items
+      | None -> arity p.span
+    in
+    match p.desc.* with
+    | P.Wildcard -> make Q.Wildcard
+    | P.Literal v ->
+      Solver.unify s p.span expected (literal v);
+      make (Q.Literal v)
+    | P.Variable n ->
+      duplicate n;
+      let id =
+        match List.find (member n) reuse with
+        | None -> Scope.binder env n
+        | Some v ->
+          Solver.unify s p.span expected v.scheme.body;
+          v.binder
+      in
+      let entry = {S.binder = id; scheme = Scope.mono expected} in
+      names.* <- Cons (Box.make (entry, names.*));
+      make (Q.Variable id)
+    | P.Tuple xs ->
+      let fields = List.map (fun _ -> Solver.fresh s) xs in
+      Solver.unify s p.span expected (T.Tuple fields);
+      make (Q.Tuple (children xs fields))
+    | P.Construct (path, xs) ->
+      (match Scope.constructor env path with
+       | tag, fields, result ->
+         Solver.unify s p.span expected result;
+         let args =
+           match (fields, xs) with
+           | [_], Cons *(_, Cons _) ->
+             [{P.desc = Box.make (P.Tuple xs); span = p.span}]
+           | _ -> xs
+         in
+         make (Q.Construct (tag, children args fields)))
+    | P.Or (a, b) ->
+      let before = names.* in
+      let left = loop expected a names reuse in
+      let other = Ptr.make before in
+      let right = loop expected b other (List.append names.* reuse) in
+      let bound (v : S.value) =
+        List.exists
+          (fun (w : S.value) -> Names.Binder.equal w.binder v.binder)
+          other.*
+      in
+      match
+        (List.for_all bound names.*,
+         Int.equal (List.length names.*) (List.length other.*))
+      with
+      | true, true -> make (Q.Or (left, right))
+      | _ ->
+        Solver.fail
+          p.span
+          "or-pattern"
+          "Both alternatives must bind the same variables"
+  in
+  let names = Ptr.make [] in
+  let result = loop expected p names [] in
+  (result, {env with locals = List.append names.* env.locals})
+
+let expr (env : Scope.t) (a : A.t) : E.t =
+  let s = env.solver in
+  let make desc ty = {E.desc = Box.make desc; ty = ty; span = a.span} in
+  match a.desc.* with
+  | A.Literal v -> make (E.Literal v) (literal v)
+  | A.Var ref -> (match Scope.value env ref with desc, ty -> make desc ty)
+  | A.Tuple items ->
+    let xs = List.map (expr env) items in
+    make (E.Tuple xs) (T.Tuple (List.map (fun (e : E.t) -> e.ty) xs))
+  | A.Construct (ref, args) ->
+    (match Scope.constructor env ref with
+     | id, fields, result ->
+       let items =
+         match (fields, args) with
+         | [_], Cons *(_, Cons _) ->
+           [{A.desc = Box.make (A.Tuple args); span = a.span}]
+         | _ -> args
+       in
+       let check arg ty =
+         let e = expr env arg in
+         Solver.unify s e.span e.ty ty;
+         e
+       in
+       match List.map2 check items fields with
+       | Some values -> make (E.Construct (id, values)) result
+       | None -> arity a.span)
+  | A.Apply (f, x) ->
+    let fn = expr env f in
+    let arg = expr env x in
+    let result = Solver.fresh s in
+    Solver.unify s a.span fn.ty (T.arrow arg.ty result);
+    make (E.Apply (fn, arg)) result
+  | A.Fun (params, body) -> function_body env params None body a.span
+  | A.Let (b, inner) ->
+    let item = binding env b in
+    let scope =
+      match item.name with
+      | None -> env
+      | Some id -> Scope.add env id item.scheme
+    in
+    let body = expr scope inner in
+    make (E.Let (item, body)) body.ty
+  | A.Match (x, arms) ->
+    let value = expr env x in
+    let result = Solver.fresh s in
+    let case (arm : A.arm) =
+      match pattern env value.ty arm.pattern with
+      | pat, scope ->
+        let body = expr scope arm.body in
+        Solver.unify s body.span body.ty result;
+        {E.pattern = pat; body = body; arm_span = arm.arm_span}
+    in
+    let cases = List.map case arms in
+    Coverage.check env a.span cases;
+    make (E.Match (value, cases)) result
+  | A.Seq (x, y) ->
+    let first = expr env x in
+    Solver.unify s first.span first.ty T.Unit;
+    let second = expr env y in
+    make (E.Seq (first, second)) second.ty
+  | A.Annotated (x, ty) ->
+    let value = expr env x in
+    annotate env (Ptr.make []) (Some ty) value.ty;
+    {value with span = a.span}
+
+let function_body (env : Scope.t) params annot body span : E.t =
+  let vars = Ptr.make [] in
+  let loop scope (ps : list[Syntax.Parameter.t]) ids types =
+    match ps with
+    | [] ->
+      (let value = expr scope body in
+       annotate env vars annot value.ty;
+       match ids with
+       | [] -> value
+       | _ ->
+         let ty =
+           List.fold_left (fun result arg -> T.arrow arg result) value.ty types
+         in
+         {
+           E.ty = ty;
+           span = span;
+           desc = Box.make (E.Fun (List.rev ids, value));
+         })
+    | Cons *(param, rest) ->
+      let ty = Solver.fresh env.solver in
+      annotate env vars param.annotation ty;
+      let more = Cons (Box.make (ty, types)) in
+      match param.name with
+      | None -> loop scope rest (Cons (Box.make (None, ids))) more
+      | Some name ->
+        let id = Scope.binder env name in
+        let nested = Scope.add scope id (Scope.mono ty) in
+        loop nested rest (Cons (Box.make (Some id, ids))) more
+  in
+  loop env params [] []
+
+let binding (env : Scope.t) (b : A.binding) : E.binding =
+  let id =
+    match b.name with
+    | None -> None
+    | Some name -> Some (Scope.binder env name)
+  in
+  let ty = Solver.fresh env.solver in
+  let scope =
+    match (id, b.recursive) with
+    | Some n, true -> Scope.add env n (Scope.mono ty)
+    | _ -> env
+  in
+  let value =
+    function_body scope b.parameters b.annotation b.value b.binding_span
+  in
+  Solver.unify env.solver b.binding_span ty value.ty;
+  (match (id, b.recursive) with
+   | Some n, true -> Initialisation.check n value
+   | _ -> ());
+  let scheme = Solver.generalise env.solver env.locals ty in
+  {
+    E.name = id;
+    recursive = b.recursive;
+    scheme = scheme;
+    value = value;
+    binding_span = b.binding_span;
+  }

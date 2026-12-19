@@ -1,0 +1,242 @@
+type t = {
+  solver : Solver.t;
+  owner : list[string];
+  next : ptr[int];
+  imports : list[Typed.Body.t];
+  globals : Types.Signature.t;
+  locals : list[Types.Signature.value];
+}
+
+module List = Core.List
+
+module S = Types.Signature
+
+module P = Types.Primitive
+
+module T = Types.Ty
+
+module A = Syntax.Type_expr
+
+module D = Syntax.Declaration
+
+module E = Typed.Expr
+
+let export (env : t) (id : Names.Binder.t) scheme span =
+  match
+    List.exists
+      (fun (v : S.value) -> String.equal v.binder.name id.name)
+      env.globals.values
+  with
+  | true -> Solver.fail span "duplicate-value" "Duplicate value"
+  | false ->
+    let values =
+      Cons (Box.make ({S.binder = id; scheme = scheme}, env.globals.values))
+    in
+    {env with globals = {env.globals with values = values}}
+
+let create owner imports = {
+  solver = Solver.create ();
+  owner = owner;
+  next = Ptr.make 0;
+  imports = imports;
+  globals = {S.values = []; declarations = []};
+  locals = [];
+}
+
+let binder env (name : Syntax.Name.t) =
+  let id = env.next.* in
+  env.next.* <- Core.Int.succ id;
+  {Names.Binder.owner = env.owner; slot = id; name = name.text}
+
+let mono ty = {Types.Scheme.quantified = []; body = ty}
+
+let add env id scheme =
+  let entry = {S.binder = id; scheme = scheme} in
+  {env with locals = Cons (Box.make (entry, env.locals))}
+
+let prefix (path : Syntax.Path.t) =
+  List.map (fun (n : Syntax.Name.t) -> n.text) path.modules
+
+let signature env path =
+  let names = prefix path in
+  match names with
+  | [] -> Some env.globals
+  | _ ->
+    let matches b = List.equal String.equal names (Typed.Body.path b) in
+    match List.find matches env.imports with
+    | Some body -> Some (Typed.Body.exports body)
+    | None -> None
+
+let primitive path =
+  let binary a b = T.arrow a (T.arrow a b) in
+  match (prefix path, path.name.text) with
+  | [], "print_endline" ->
+    (E.Primitive P.Print_endline, T.arrow T.String T.Unit)
+  | [], "print_int" -> (E.Primitive P.Print_int, T.arrow T.Int T.Unit)
+  | ["Int"], "add" -> (E.Primitive P.Int_add, binary T.Int T.Int)
+  | ["Int"], "sub" -> (E.Primitive P.Int_sub, binary T.Int T.Int)
+  | ["Int"], "equal" -> (E.Primitive P.Int_equal, binary T.Int T.Bool)
+  | ["Int"], "to_string" ->
+    (E.Primitive P.Int_to_string, T.arrow T.Int T.String)
+  | ["String"], "append" ->
+    (E.Primitive P.String_append, binary T.String T.String)
+  | _ ->
+    Solver.fail
+      path.span
+      "unbound-value"
+      (String.append "Unbound value " path.name.text)
+
+let value env (path : Syntax.Path.t) =
+  let named (v : S.value) = String.equal path.name.text v.binder.name in
+  let found (v : S.value) =
+    (E.Var v.binder, Solver.instantiate env.solver v.scheme)
+  in
+  let local =
+    match (path.root, path.modules) with
+    | false, [] -> List.find named env.locals
+    | _ -> None
+  in
+  match local with
+  | Some v -> found v
+  | None ->
+    match signature env path with
+    | None -> primitive path
+    | Some api ->
+      match List.find named api.values with
+      | Some v -> found v
+      | None ->
+        match path.modules with
+        | [] -> primitive path
+        | _ ->
+          Solver.fail
+            path.span
+            "unbound-value"
+            (String.append "Unbound value " path.name.text)
+
+let constructor env (path : Syntax.Path.t) =
+  let search (d : S.declaration) =
+    match d.definition with
+    | S.Variant cs ->
+      (match
+         List.find
+           (fun (c : S.constructor) -> String.equal c.tag.name path.name.text)
+           cs
+       with
+       | None -> None
+       | Some c ->
+         let args = List.map (fun _ -> Solver.fresh env.solver) d.parameters in
+         let subst = List.zip_exn d.parameters args in
+         Some
+           ((c.tag,
+             List.map (Solver.substitute subst) c.fields,
+             T.Named (d.id, args))))
+    | _ -> None
+  in
+  let fail (_ : unit) =
+    Solver.fail path.span "unbound-constructor" "Unknown constructor"
+  in
+  match signature env path with
+  | None -> fail ()
+  | Some api ->
+    match List.find_map search api.declarations with
+    | None -> fail ()
+    | Some found -> found
+
+let named_type env (path : Syntax.Path.t) args =
+  let lookup (d : S.declaration) = String.equal d.id.name path.name.text in
+  let found =
+    match signature env path with
+    | None -> None
+    | Some api -> List.find lookup api.declarations
+  in
+  let arity (_ : unit) =
+    Solver.fail path.span "type-arity" "Wrong number of type arguments"
+  in
+  match found with
+  | Some d ->
+    (match List.zip d.parameters args with
+     | None -> arity ()
+     | Some subst ->
+       match d.definition with
+       | S.Alias ty -> Solver.substitute subst ty
+       | _ -> T.Named (d.id, args))
+  | None ->
+    let base ty =
+      match args with
+      | [] -> ty
+      | _ -> arity ()
+    in
+    match (path.modules, path.name.text) with
+    | [], "int" -> base T.Int
+    | [], "unit" -> base T.Unit
+    | [], "bool" -> base T.Bool
+    | [], "string" -> base T.String
+    | [], "char" -> base T.Char
+    | _ ->
+      Solver.fail
+        path.span
+        "unbound-type"
+        (String.append "Unbound type " path.name.text)
+
+let elaborate env vars strict (annotation : A.t) =
+  let recur item = elaborate env vars strict item in
+  match annotation.desc.* with
+  | A.Infer ->
+    (match strict with
+     | true ->
+       Solver.fail annotation.span "missing-type" "Expected a concrete type"
+     | false -> Solver.fresh env.solver)
+  | A.Variable n ->
+    (match List.assoc String.equal n.text vars.* with
+     | Some ty -> ty
+     | None ->
+       match strict with
+       | true -> Solver.fail n.span "unbound-parameter" "Unbound type variable"
+       | false ->
+         let ty = Solver.fresh env.solver in
+         vars.* <- Cons (Box.make ((n.text, ty), vars.*));
+         ty)
+  | A.Arrow (a, b) -> T.arrow (recur a) (recur b)
+  | A.Tuple items -> T.Tuple (List.map recur items)
+  | A.Named (path, args) -> named_type env path (List.map recur args)
+
+let annotation env vars item = elaborate env vars false item
+
+let declare_as env id (name : Syntax.Name.t) parameters definition =
+  let existing (d : S.declaration) = String.equal d.id.name name.text in
+  (match List.exists existing env.globals.declarations with
+   | true -> Solver.fail name.span "duplicate-type" "Duplicate type declaration"
+   | false -> ());
+  let vars = Ptr.make [] in
+  let parameter (n : Syntax.Name.t) =
+    match List.assoc String.equal n.text vars.* with
+    | Some _ ->
+      Solver.fail n.span "duplicate-type-parameter" "Duplicate type parameter"
+    | None ->
+      let key = Solver.fresh_id env.solver in
+      vars.* <- Cons (Box.make ((n.text, T.Var key), vars.*));
+      key
+  in
+  let keys = List.map parameter parameters in
+  let extend def =
+    let d = {S.id = id; parameters = keys; definition = def} in
+    let ds = Cons (Box.make (d, env.globals.declarations)) in
+    {env with globals = {env.globals with declarations = ds}}
+  in
+  match definition with
+  | D.Abstract -> extend S.Abstract
+  | D.Alias ty -> extend (S.Alias (elaborate env vars true ty))
+  | D.Variant cases ->
+    let recursive = extend S.Abstract in
+    let tags = Ptr.make [] in
+    let make (c : D.constructor) =
+      (match List.mem String.equal c.name.text tags.* with
+       | true ->
+         Solver.fail c.name.span "duplicate-constructor" "Duplicate constructor"
+       | false -> tags.* <- Cons (Box.make (c.name.text, tags.*)));
+      let fields = List.map (elaborate recursive vars true) c.arguments in
+      {S.tag = binder env c.name; fields = fields}
+    in
+    extend (S.Variant (List.map make cases))
+
+let declare env name = declare_as env (binder env name) name
