@@ -18,42 +18,95 @@ module Node = struct
   type t = {
     id : option[Names.Binder.t];
     source : A.binding;
+    scope : Scope.t;
+    provisional : Types.Ty.t;
     status : ptr[status];
   }
 end
 
-let find nodes name =
+let find nodes (v : S.value) =
   let member (n : Node.t) =
     match n.id with
     | None -> false
-    | Some id -> String.equal id.name name
+    | Some id -> Names.Binder.equal id v.binder
   in
   List.find member nodes
 
-let prepare (scope : Scope.t) declarations =
-  let loop env rev (items : list[D.t]) =
+(* Collect the value graph before inference. Structure bodies share the
+   file's solver and SCC stack. Module declarations add no runtime nodes. *)
+let prepare defer (scope : Scope.t) declarations =
+  let register (env : Scope.t) (d : D.t) =
+    match d.desc with
+    | D.Let b ->
+      (match b.name with
+       | None -> env
+       | Some name ->
+         let provisional = Scope.mono (Solver.fresh env.solver) in
+         Scope.export env (Scope.binder env name) provisional name.span)
+    | _ -> env
+  in
+  let loop (env : Scope.t) rev (items : list[D.t]) =
     match items with
-    | [] -> (env, List.rev rev)
+    | [] ->
+      let nodes = List.concat_map (fun plan -> plan env) (List.rev rev) in
+      (env.globals, nodes)
     | Cons *(d, rest) ->
       match d.desc with
       | D.Let b ->
-        let id =
+        let plan final =
+          let node id provisional = [
+            {
+              Node.id = id;
+              source = b;
+              scope = final;
+              provisional = provisional;
+              status = Ptr.make Node.New;
+            };
+          ] in
           match b.name with
-          | None -> None
+          | None -> node None (Solver.fresh env.solver)
           | Some name ->
-            match find rev name.text with
-            | Some _ ->
-              Solver.fail name.span "duplicate-value" "Duplicate value"
-            | None -> Some (Scope.binder env name)
+            let named (v : S.value) = String.equal v.binder.name name.text in
+            match List.find named env.globals.values with
+            | Some v -> node (Some v.binder) v.scheme.body
+            | None -> raise (Failure "Missing provisional value")
         in
-        let node = {Node.id = id; source = b; status = Ptr.make Node.New} in
-        loop env (Cons (Box.make (node, rev))) rest
+        loop env (Cons (Box.make (plan, rev))) rest
       | D.Type (name, vars, def) ->
         loop (Scope.declare env name vars def) rev rest
-      | D.Val (_, _) | D.Error ->
-        Solver.fail d.span "invalid-declaration" "Invalid implementation"
+      | D.Module_type (name, spec) ->
+        let api = Template.elaborate (Scope.child env name) spec in
+        loop (Scope.define_type env name api) rev rest
+      | D.Module (name, annot, expr) ->
+        (let result =
+           match expr.expr_desc.* with
+           | D.Structure body ->
+             (match prepare defer (Scope.child env name) body with
+              | api, nodes -> (S.View api, nodes))
+           | _ -> (S.Alias_of (Template.alias env expr), [])
+         in
+         match result with
+         | child, nodes ->
+           let public =
+             match annot with
+             | None -> child
+             | Some spec ->
+               let required = Template.elaborate (Scope.child env name) spec in
+               S.View
+                 (Seal.prepare
+                    env.solver
+                    spec.type_span
+                    defer
+                    (S.view child)
+                    required)
+           in
+           loop
+             (Scope.define env name public)
+             (Cons (Box.make ((fun _ -> nodes), rev)))
+             rest)
+      | _ -> Solver.fail d.span "invalid-declaration" "Invalid implementation"
   in
-  loop scope [] declarations
+  loop (List.fold_left register scope declarations) [] declarations
 
 let entry (n : Node.t) scheme =
   match n.id with
@@ -94,9 +147,16 @@ let check_component solver shared nodes =
   in
   List.iter finish nodes
 
-let check scope declarations =
-  match prepare scope declarations with
-  | env, nodes ->
+let check (env : Scope.t) declarations interface =
+  let deferred = Ptr.make [] in
+  let defer check = deferred.* <- Cons (Box.make (check, deferred.*)) in
+  match prepare defer env declarations with
+  | api, nodes ->
+    let public =
+      match interface with
+      | None -> api
+      | Some declarations -> Seal.check env defer api declarations
+    in
     let shared = Ptr.make [] in
     let stack : ptr[list[Node.t]] = Ptr.make [] in
     let counter = Ptr.make 0 in
@@ -125,39 +185,45 @@ let check scope declarations =
       let index = counter.* in
       counter.* <- Core.Int.succ index;
       let low = Ptr.make index in
-      let ty = Solver.fresh env.solver in
+      let ty = node.provisional in
       let frame = {Frame.index = index; low = low; provisional = ty} in
       node.status.* <- Node.Active (frame, None);
       stack.* <- Cons (Box.make (node, stack.*));
-      let self name =
-        match (node.id, node.source.recursive) with
-        | Some id, false -> String.equal name id.name
-        | _ -> false
-      in
-      let demand name =
-        match (self name, find nodes name) with
-        | true, _ | _, None -> None
-        | false, Some child ->
-          let fresh =
-            match child.status.* with
-            | Node.New ->
-              visit child;
-              true
-            | _ -> false
-          in
-          match child.status.* with
-          | Node.Done item -> entry child item.scheme
-          | Node.Active (target, _) ->
-            let link =
-              match fresh with
-              | true -> target.low.*
-              | false -> target.index
+      let demand (v : S.value) =
+        match find nodes v with
+        | None -> Some v
+        | Some child ->
+          match
+            (Types.Ty.same_node child.provisional node.provisional,
+             node.source.recursive)
+          with
+          | true, false -> None
+          | _ ->
+            let exposed scheme =
+              match Types.Ty.same_node child.provisional v.scheme.body with
+              | true -> Some {v with scheme = scheme}
+              | false -> Some v
             in
-            low.* <- Core.Int.min low.* link;
-            entry child (Scope.mono target.provisional)
-          | Node.New -> raise (Failure "Missing component")
+            let fresh =
+              match child.status.* with
+              | Node.New ->
+                visit child;
+                true
+              | _ -> false
+            in
+            match child.status.* with
+            | Node.Done item -> exposed item.scheme
+            | Node.Active (target, _) ->
+              let link =
+                match fresh with
+                | true -> target.low.*
+                | false -> target.index
+              in
+              low.* <- Core.Int.min low.* link;
+              exposed (Scope.mono target.provisional)
+            | Node.New -> raise (Failure "Missing component")
       in
-      let nested = {env with demand = demand; pending = pending} in
+      let nested = {node.scope with demand = demand; pending = pending} in
       let value = Infer.toplevel nested node.source in
       Solver.unify env.solver node.source.binding_span ty value.ty;
       node.status.* <- Node.Active (frame, Some value);
@@ -173,21 +239,53 @@ let check scope declarations =
       | Node.Done b -> b
       | _ -> raise (Failure "Unfinished binding")
     in
-    (* Later uses can constrain weak variables in an earlier binding. *)
-    let bindings =
-      List.map (Freeze.binding env.solver) (List.map force nodes)
+    let inferred = List.map force nodes in
+    let validate (b : E.binding) =
+      match (b.name, weak b.scheme) with
+      | Some _, true ->
+        Solver.fail
+          b.binding_span
+          "weak-type"
+          "This value has an unresolved monomorphic type"
+      | _ -> ()
     in
-    let export e (b : E.binding) =
-      match b.name with
-      | Some id ->
-        (match weak b.scheme with
-         | true ->
-           Solver.fail
-             b.binding_span
-             "weak-type"
-             "This value has an unresolved monomorphic type"
-         | false -> Scope.export e id b.scheme b.binding_span)
-      | None -> e
+    let resolve (v : S.value) =
+      match find nodes v with
+      | None -> v
+      | Some n ->
+        match Types.Ty.same_node n.provisional v.scheme.body with
+        | false -> v
+        | true ->
+          let scheme = (force n).scheme in
+          {v with
+            scheme = {scheme with body = Solver.apply env.solver scheme.body};
+          }
     in
-    let result = List.fold_left export env bindings in
-    (result.globals, bindings)
+    List.iter (fun check -> check resolve) (List.rev deferred.*);
+    (* Uses and concrete signatures can both refine weak variables. *)
+    let bindings = List.map (Freeze.binding env.solver) inferred in
+    List.iter validate bindings;
+    (* Module types may capture aliases into the same graph as concrete
+       modules. Finalise every edge once, preserving shared target views. *)
+    let seen = Ptr.make [] in
+    let finish (api : S.t) =
+      match List.assoc S.same api.identity seen.* with
+      | Some done_ -> done_
+      | None ->
+        let child pair =
+          match pair with
+          | label, S.View t -> (label, S.View (finish t))
+          | label, S.Alias_of t -> (label, S.Alias_of (finish t))
+        in
+        let result = {api with
+          values = List.map resolve api.values;
+          modules = List.map child api.modules;
+          module_types =
+            List.map
+              (fun pair -> match pair with label, t -> (label, finish t))
+              api.module_types;
+        } in
+        seen.* <- Cons (Box.make ((api.identity, result), seen.*));
+        result
+    in
+    (finish public, bindings)

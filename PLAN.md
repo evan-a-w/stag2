@@ -12,7 +12,11 @@ Assumptions for planning
 - Allow a small host interface for OS operations, JS target support and the existing native runtime/toolchain. Write compiler logic and build policy in Stag. Start with Node as the bootstrap host. A native compiler becomes the normal fast path once verified.
 - Keep Sink a separately tested dependency. Pin actual sources including interfaces in the checkout, with an explicit update command and provenance. A bootstrap must work offline without sibling directories.
 
-## Evidence and dependencies
+## Bootstrap baseline
+
+The exact merged revisions are recorded in [bootstrap/pins](bootstrap/pins). Stag 355ac33a and Sink 5e700384 supersede the investigation builds below. The Incr session confirmed the full Sink suite on the interpreter, LLVM and JS. The regression with the sealed Reader and request types is resolved on this pair. [bootstrap/check.sh](bootstrap/check.sh) builds the probe twice and checks the generated JS for reproducibility, layout consistency, file I/O and the expected result of 3. The Stag 2 sources still require Stag 1 to build.
+
+## Historical evidence and dependencies
 
 Local main was 046786da. The inspected candidate was fix/incr-prereqs at e623ab4a, descending from origin/main 7574b2ed with the JS backend. Sink was 6317738 plus ongoing edits. These are investigation snapshots. Pin a clean pair after the Incr work lands and record the stdlib, runtime, flags and tool versions. Re-run probes there. The old compiler alone has roughly 193k lines in lib/*/src/*.ml. A direct port would retain the hardest coupling.
 

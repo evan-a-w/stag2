@@ -17,6 +17,7 @@ module Cursor = struct
     snapshot : Source.Snapshot.t;
     rest : ptr[list[Token.t]];
     previous_end : ptr[int];
+    errors : ptr[list[D.t]];
   }
 
   let create snapshot tokens =
@@ -29,6 +30,7 @@ module Cursor = struct
       snapshot = snapshot;
       rest = Ptr.make (List.filter keep tokens);
       previous_end = Ptr.make 0;
+      errors = Ptr.make [];
     }
 
   let token (p : t) = List.hd_exn p.rest.*
@@ -58,9 +60,10 @@ let advance p = Cursor.advance p
 let start p = Cursor.start p
 let since p first = Cursor.since p first
 
-let fail p message =
-  let origin = Source.Origin.direct (Cursor.token p).span in
-  raise (Failed (D.error "syntax" origin message))
+let fail_at span message =
+  raise (Failed (D.error "syntax" (Source.Origin.direct span) message))
+
+let fail p message = fail_at (Cursor.token p).span message
 
 let close p =
   match peek p with
@@ -718,8 +721,224 @@ let definition p =
   | K.Uident _, _ -> Declaration.Variant (separated p bar constructor)
   | _ -> Declaration.Alias (type_expr p)
 
+let upper p =
+  match peek p with
+  | K.Uident s -> name p s
+  | _ -> fail p "Expected an uppercase name"
+
+let equal p =
+  match peek p with
+  | K.Equal -> advance p
+  | _ -> fail p "Expected '='"
+
+let colon p =
+  match peek p with
+  | K.Colon -> advance p
+  | _ -> fail p "Expected ':'"
+
+let module_expr p first desc =
+  {Declaration.expr_desc = Box.make desc; expr_span = since p first}
+
+let module_ty p first desc =
+  {Declaration.type_desc = Box.make desc; type_span = since p first}
+
+let structure p =
+  match peek p with
+  | K.Struct ->
+    advance p;
+    declarations p false true
+  | _ -> fail p "Expected 'struct'"
+
+let module_path p allow_struct : Declaration.module_expr =
+  let first = start p in
+  match path p with
+  | base, uppercase ->
+    (match uppercase with
+     | true -> ()
+     | false -> fail_at base.name.span "Expected a module path");
+    let args rev path_only =
+      match peek p with
+      | K.Lparen ->
+        (advance p;
+         let add arg still_path =
+           close p;
+           args (Cons (Box.make (arg, rev))) still_path
+         in
+         match (peek p, allow_struct) with
+         | K.Struct, true ->
+           let at = start p in
+           let items = structure p in
+           add (module_expr p at (Declaration.Structure items)) false
+         | _ -> add (module_path p false) path_only)
+      | _ -> (List.rev rev, path_only)
+    in
+    let suffix base =
+      match args [] true with
+      | actuals, path_only ->
+        let applied =
+          match actuals with
+          | [] -> base
+          | _ -> module_expr p first (Declaration.Apply (base, actuals))
+        in
+        match (peek p, path_only) with
+        | K.Dot, true ->
+          advance p;
+          let n = upper p in
+          suffix (module_expr p first (Declaration.Select (applied, n)))
+        | _ -> applied
+    in
+    suffix (module_expr p first (Declaration.Module_path base))
+
+let functor_params p : list[Declaration.parameter] =
+  let loop rev =
+    match (peek p, rev) with
+    | K.Lparen, _ ->
+      let first = start p in
+      advance p;
+      let n = upper p in
+      colon p;
+      let t = module_type p in
+      close p;
+      let param = {
+        Declaration.parameter_name = n;
+        parameter_type = t;
+        parameter_span = since p first;
+      } in
+      loop (Cons (Box.make (param, rev)))
+    | _, [] -> fail p "Expected a functor parameter"
+    | _ -> List.rev rev
+  in
+  loop []
+
+let module_type p : Declaration.module_type =
+  let first = start p in
+  let make desc = module_ty p first desc in
+  let constraints base =
+    match peek p with
+    | K.With ->
+      (advance p;
+       match peek p with
+       | K.Type ->
+         (advance p;
+          match path p with
+          | target, uppercase ->
+            (match (target.root, uppercase) with
+             | false, false -> ()
+             | _ -> fail p "Expected a type name");
+            let vars = bracket_args p tyvar in
+            equal p;
+            let rhs = type_expr p in
+            constraints
+              (make (Declaration.With_type (base, target, vars, rhs))))
+       | K.Module ->
+         advance p;
+         let n = upper p in
+         equal p;
+         let rhs = module_path p false in
+         constraints (make (Declaration.With_module (base, n, rhs)))
+       | _ -> fail p "Expected 'type' or 'module' after 'with'")
+    | _ -> base
+  in
+  match peek p with
+  | K.Functor ->
+    advance p;
+    let params = functor_params p in
+    arrow p;
+    let result = module_type p in
+    make (Declaration.Functor_type (params, result))
+  | K.Sig ->
+    advance p;
+    let items = declarations p true true in
+    constraints (make (Declaration.Signature items))
+  | K.Lparen ->
+    advance p;
+    let body = module_type p in
+    close p;
+    constraints (make body.type_desc.*)
+  | _ ->
+    let ref = module_path p false in
+    constraints (make (Declaration.Named ref))
+
+let module_seal p =
+  match peek p with
+  | K.Colon ->
+    advance p;
+    Some (module_type p)
+  | _ -> None
+
+let module_signature p n =
+  let first = start p in
+  match peek p with
+  | K.Equal ->
+    advance p;
+    Declaration.Module (n, None, module_path p false)
+  | K.Lparen ->
+    let params = functor_params p in
+    colon p;
+    let result = module_type p in
+    Declaration.Module_spec
+      (n, module_ty p first (Declaration.Functor_type (params, result)))
+  | _ ->
+    colon p;
+    Declaration.Module_spec (n, module_type p)
+
+let module_binding p n =
+  let functor_body first params result =
+    let items = structure p in
+    let rhs =
+      module_expr p first (Declaration.Functor (params, result, items))
+    in
+    Declaration.Module (n, None, rhs)
+  in
+  match peek p with
+  | K.Lparen ->
+    let first = start p in
+    let params = functor_params p in
+    let result = module_seal p in
+    equal p;
+    functor_body first params result
+  | _ ->
+    let seal = module_seal p in
+    equal p;
+    let first = start p in
+    match (peek p, seal) with
+    | K.Functor, None ->
+      let groups rev =
+        advance p;
+        let params = functor_params p in
+        arrow p;
+        let more = List.rev_append params rev in
+        match peek p with
+        | K.Functor -> groups more
+        | _ -> List.rev more
+      in
+      let params = groups [] in
+      functor_body first params None
+    | K.Struct, _ ->
+      let items = structure p in
+      Declaration.Module
+        (n, seal, module_expr p first (Declaration.Structure items))
+    | (K.Uident _ | K.Root), _ ->
+      Declaration.Module (n, seal, module_path p true)
+    | _ -> fail p "Expected a module or 'struct'"
+
+let module_declaration p interface =
+  advance p;
+  match peek p with
+  | K.Type ->
+    advance p;
+    let n = upper p in
+    equal p;
+    Declaration.Module_type (n, module_type p)
+  | _ ->
+    let n = upper p in
+    match interface with
+    | true -> module_signature p n
+    | false -> module_binding p n
+
 let declaration p interface =
   match (peek p, interface) with
+  | K.Module, _ -> module_declaration p interface
   | K.Type, _ ->
     advance p;
     let n = lower p in
@@ -737,51 +956,86 @@ let declaration p interface =
   | K.Val, true ->
     advance p;
     let n = lower p in
-    (match peek p with
-     | K.Colon -> advance p
-     | _ -> fail p "Expected ':'");
+    colon p;
     let sig_ty = type_expr p in
     Declaration.Val (n, sig_ty)
   | _, true -> fail p "Expected a signature item"
   | _, false -> fail p "Expected a declaration"
 
-let recover p first =
-  match peek p with
-  | K.Eof -> ()
-  | K.Let | K.Type | K.Val ->
+let skip_scope p =
+  advance p;
+  let loop _ =
+    match peek p with
+    | K.Eof -> ()
+    | K.End -> advance p
+    | K.Struct | K.Sig ->
+      skip_scope p;
+      loop ()
+    | _ ->
+      advance p;
+      loop ()
+  in
+  loop ()
+
+let recover p first nested =
+  match (peek p, nested) with
+  | K.Eof, _ | K.End, true -> ()
+  | (K.Struct | K.Sig), _ ->
+    skip_scope p;
+    recover p first nested
+  | (K.Let | K.Type | K.Val | K.Module), _ ->
     (match Int.equal (start p) first with
      | false -> ()
      | true ->
        advance p;
-       recover p first)
+       recover p first nested)
   | _ ->
     advance p;
-    recover p first
+    recover p first nested
+
+let report (p : Cursor.t) d = p.errors.* <- Cons (Box.make (d, p.errors.*))
+
+let declarations p interface nested : list[Declaration.t] =
+  let loop rev =
+    match (peek p, nested) with
+    | K.End, true ->
+      advance p;
+      List.rev rev
+    | K.Eof, _ ->
+      (match nested with
+       | false -> ()
+       | true ->
+         report
+           p
+           (D.error
+              "syntax"
+              (Source.Origin.direct (Cursor.token p).span)
+              "Expected 'end'"));
+      List.rev rev
+    | _ ->
+      let first = start p in
+      let add desc =
+        let decl = {Declaration.desc = desc; span = since p first} in
+        loop (Cons (Box.make (decl, rev)))
+      in
+      match declaration p interface with
+      | desc -> add desc
+      | exception Failed d ->
+        report p d;
+        recover p first nested;
+        add Declaration.Error
+  in
+  loop []
 
 let parse_file snapshot interface =
   let scanned = Lexer.lex snapshot in
   let p = Cursor.create snapshot scanned.tokens in
-  let loop rev errors =
-    match peek p with
-    | K.Eof ->
-      {
-        tokens = scanned.tokens;
-        declarations = List.rev rev;
-        diagnostics = List.append scanned.diagnostics (List.rev errors);
-      }
-    | _ ->
-      let first = start p in
-      let add desc ds =
-        let decl = {Declaration.desc = desc; span = since p first} in
-        loop (Cons (Box.make (decl, rev))) ds
-      in
-      match declaration p interface with
-      | desc -> add desc errors
-      | exception Failed d ->
-        recover p first;
-        add Declaration.Error (Cons (Box.make (d, errors)))
-  in
-  loop [] []
+  let items = declarations p interface false in
+  {
+    tokens = scanned.tokens;
+    declarations = items;
+    diagnostics = List.append scanned.diagnostics (List.rev p.errors.*);
+  }
 
 let parse snapshot = parse_file snapshot false
 let parse_interface snapshot = parse_file snapshot true

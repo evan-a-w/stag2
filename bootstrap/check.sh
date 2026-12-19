@@ -85,4 +85,59 @@ diff -u expected interpreted
 node stag2.mjs compile --target=js -o records.mjs records.stag
 node records.mjs > compiled
 diff -u expected compiled
-echo 'Stag 2 sealed imports, initialisation, records, interpretation and JS emission passed'
+cat > library.stag <<'STAG'
+module Cell = struct
+  type t = Cell of int
+  let hidden = 40
+  let make n = Cell (Int.add hidden n)
+  let get x = match x with Cell n -> n
+end
+module Alias = Cell
+STAG
+cat > library.stagi <<'STAG'
+module Cell : sig
+  type t
+  val make : int -> t
+  val get : t -> int
+end
+module Alias = Cell
+STAG
+cat > client.stag <<'STAG'
+module Library = struct let answer = 1 end
+module C = .Library.Cell
+let value = .Library.Alias.make Library.answer
+let _ = print_int (Int.add (C.get value) Library.answer)
+STAG
+printf '42' > expected
+node stag2.mjs run client.stag library.stagi library.stag > interpreted
+diff -u expected interpreted
+node stag2.mjs compile --target=js -o client.mjs client.stag library.stag library.stagi
+node client.mjs > compiled
+diff -u expected compiled
+printf 'let bad = Library.Alias.hidden\n' > hidden.stag
+status=0
+node stag2.mjs check library.stag library.stagi hidden.stag 2>actual || status=$?
+test "$status" = 1
+grep -Fq 'unbound-value' actual
+cat > views.stag <<'STAG'
+module A = struct let x = 20 end
+module type S = sig module B = A end
+module M : sig
+  module A : sig val x : int end
+  module type S = sig module B = A end
+end = struct
+  module A = struct let x = 22 end
+  module type S = sig module B = A end
+end
+STAG
+cat > use.stag <<'STAG'
+module P : Views.S = struct module B = Views.A end
+module Q : Views.M.S = struct module B = Views.M.A end
+let _ = print_int (Int.add P.B.x Q.B.x)
+STAG
+node stag2.mjs run use.stag views.stag > interpreted
+diff -u expected interpreted
+node stag2.mjs compile --target=js -o use.mjs views.stag use.stag
+node use.mjs > compiled
+diff -u expected compiled
+echo 'Stag 2 sealed imports, nested modules, initialisation, records, interpretation and JS emission passed'

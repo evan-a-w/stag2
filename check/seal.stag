@@ -6,65 +6,106 @@ module T = Types.Ty
 
 module D = Syntax.Declaration
 
-(* Expand each sealed abstract type only for this comparison. Imported views
-   and the exported signature retain their nominal paths. *)
-let reveal solver (actual : S.t) ty =
-  let named id args =
-    let matches (d : S.declaration) = Names.Binder.equal id d.id in
-    match List.find matches actual.declarations with
-    | None -> None
-    | Some d ->
-      match d.definition with
-      | S.Alias rhs ->
-        Some (Solver.substitute solver (List.zip_exn d.parameters args) rhs)
-      | _ -> None
-  in
-  Solver.reveal solver named ty
+type obligation = (S.value -> S.value) -> unit
 
-let compare_fields
-    solver
-    actual
-    span
-    (impl : S.declaration)
-    (spec : S.declaration)
-    xs
-    ys =
-  let scheme ids fields =
-    let args = List.map (fun id -> Solver.make solver (T.Var id)) ids in
-    {
-      Types.Scheme.quantified = ids;
-      body = Solver.make solver (T.Tuple (List.append args fields));
-    }
-  in
-  Solver.subsumes
-    solver
-    span
-    (scheme impl.parameters xs)
-    (scheme spec.parameters (List.map (reveal solver actual) ys))
-
-let seal_type env (actual : S.t) (name : Syntax.Name.t) vars def =
-  let matches (d : S.declaration) = String.equal d.id.name name.text in
+(* A seal has two views. For comparison, interpret each required identity
+   using the implementation's public definition. For clients, keep the
+   signature's own identities and only reuse executable binders and tags. *)
+let prepare solver span (defer : obligation -> unit) actual required =
+  let mapping = Ptr.make [] in
+  let sources = Ptr.make [] in
+  let views = Ptr.make [] in
   let wrong (_ : unit) =
     Solver.fail
-      name.span
+      span
       "signature-type"
       "Type declaration does not match signature"
   in
-  match List.find matches actual.declarations with
-  | None -> Solver.fail name.span "missing-type" "Missing signature type"
-  | Some impl ->
-    (match Int.equal (List.length vars) (List.length impl.parameters) with
-     | false -> wrong ()
-     | true -> ());
-    let visible = Scope.declare_as env impl.id name vars def in
-    let ds = visible.globals.declarations in
-    let spec = List.hd_exn ds in
-    let check = compare_fields env.solver actual name.span impl spec in
+  let child (api : S.t) label =
+    match List.assoc String.equal label api.modules with
+    | None -> Solver.fail span "missing-module" "Missing signature module"
+    | Some c -> c
+  in
+  let module_type (api : S.t) label =
+    match List.assoc String.equal label api.module_types with
+    | None ->
+      Solver.fail span "missing-module-type" "Missing signature module type"
+    | Some t -> t
+  in
+  let align (impl : S.t) (spec : S.t) =
+    sources.* <- Cons (Box.make ((spec.identity, impl.identity), sources.*));
+    let declare (d : S.declaration) =
+      let matches (a : S.declaration) = String.equal a.id.name d.id.name in
+      match List.find matches impl.declarations with
+      | None -> Solver.fail span "missing-type" "Missing signature type"
+      | Some a ->
+        match
+          Int.equal (List.length a.parameters) (List.length d.parameters)
+        with
+        | false -> wrong ()
+        | true -> mapping.* <- Cons (Box.make ((d.id, a), mapping.*))
+    in
+    List.iter declare spec.declarations;
+    List.iter
+      (fun pair ->
+         match pair with
+         | label, S.View t -> align (S.view (child impl label)) t
+         | _, S.Alias_of _ -> ())
+      spec.modules;
+    List.iter
+      (fun pair -> match pair with label, t -> align (module_type impl label) t)
+      spec.module_types
+  in
+  align actual required;
+  let find id = List.assoc Names.Binder.equal id mapping.* in
+  let named id args =
+    match find id with
+    | None -> None
+    | Some a ->
+      match a.definition with
+      | S.Alias rhs ->
+        Some (Solver.substitute solver (List.zip_exn a.parameters args) rhs)
+      | _ -> Some (Solver.make solver (T.Named (a.id, args)))
+  in
+  let reveal = Solver.reveal solver named in
+  let declaration exact (spec : S.declaration) =
+    let impl =
+      match find spec.id with
+      | Some d -> d
+      | None -> raise (Failure "Missing type correspondence")
+    in
+    let scheme ids fields =
+      let args = List.map (fun id -> Solver.make solver (T.Var id)) ids in
+      {
+        Types.Scheme.quantified = ids;
+        body = Solver.make solver (T.Tuple (List.append args fields));
+      }
+    in
+    let check xs ys =
+      Solver.subsumes
+        solver
+        span
+        (scheme impl.parameters xs)
+        (scheme spec.parameters (List.map reveal ys))
+    in
     match (impl.definition, spec.definition) with
-    | _, S.Abstract -> visible
+    | S.Abstract, S.Abstract -> spec
+    | _, S.Abstract ->
+      (match exact with
+       | true -> wrong ()
+       | false -> spec)
     | S.Alias x, S.Alias y ->
       check [x] [y];
-      visible
+      spec
+    | _, S.Alias y ->
+      (match exact with
+       | true -> wrong ()
+       | false -> ());
+      let args =
+        List.map (fun id -> Solver.make solver (T.Var id)) impl.parameters
+      in
+      check [Solver.make solver (T.Named (impl.id, args))] [y];
+      spec
     | S.Record fields, S.Record requested ->
       (let pair (x : S.field) (y : S.field) =
          match String.equal x.label y.label with
@@ -73,7 +114,7 @@ let seal_type env (actual : S.t) (name : Syntax.Name.t) vars def =
        in
        match List.iter2 pair fields requested with
        | None -> wrong ()
-       | Some () -> visible)
+       | Some () -> spec)
     | S.Variant cs, S.Variant requested ->
       (let pair (c : S.constructor) (public : S.constructor) =
          match String.equal c.tag.name public.tag.name with
@@ -84,36 +125,89 @@ let seal_type env (actual : S.t) (name : Syntax.Name.t) vars def =
        in
        match List.map2 pair cs requested with
        | None -> wrong ()
-       | Some tags ->
-         let item = {spec with definition = S.Variant tags} in
-         let sealed = Cons (Box.make (item, List.tl_exn ds)) in
-         {visible with globals = {visible.globals with declarations = sealed}})
+       | Some tags -> {spec with definition = S.Variant tags})
     | _ -> wrong ()
-
-let seal env (actual : S.t) (item : D.t) =
-  match item.desc with
-  | D.Val (name, annot) ->
-    (match
-       List.find
-         (fun (v : S.value) -> String.equal v.binder.name name.text)
-         actual.values
-     with
-     | None -> Solver.fail name.span "missing-value" "Missing signature value"
-     | Some v ->
-       let ty = Scope.annotation env (Ptr.make []) annot in
-       let scheme = Solver.generalise env.solver [] ty in
-       Solver.subsumes
-         env.solver
-         name.span
-         v.scheme
-         {scheme with body = reveal env.solver actual scheme.body};
-       Scope.export env v.binder scheme name.span)
-  | D.Type (name, vars, def) -> seal_type env actual name vars def
-  | D.Let _ | D.Error ->
-    Solver.fail item.span "invalid-signature" "Invalid signature"
-
-let check scope actual declarations =
-  let visible =
-    List.fold_left (fun env item -> seal env actual item) scope declarations
   in
-  visible.globals
+  let seal exact (impl : S.t) (spec : S.t) =
+    let size xs ys =
+      match (exact, Int.equal (List.length xs) (List.length ys)) with
+      | true, false ->
+        Solver.fail
+          span
+          "signature-module-type"
+          "Module type does not match signature"
+      | _ -> ()
+    in
+    size impl.declarations spec.declarations;
+    size impl.values spec.values;
+    size impl.modules spec.modules;
+    size impl.module_types spec.module_types;
+    let value (wanted : S.value) =
+      let matches (v : S.value) =
+        String.equal v.binder.name wanted.binder.name
+      in
+      match List.find matches impl.values with
+      | None -> Solver.fail span "missing-value" "Missing signature value"
+      | Some v ->
+        let scheme = {wanted.scheme with body = reveal wanted.scheme.body} in
+        defer
+          (fun resolve ->
+             let offered = (resolve v).scheme in
+             Solver.subsumes solver span offered scheme;
+             match exact with
+             | true -> Solver.subsumes solver span scheme offered
+             | false -> ());
+        {wanted with binder = v.binder}
+    in
+    let nested pair =
+      match pair with
+      | label, wanted ->
+        let offered = child impl label in
+        (match (exact, offered, wanted) with
+         | true, S.View _, S.Alias_of _ | true, S.Alias_of _, S.View _ ->
+           Solver.fail
+             span
+             "signature-alias"
+             "Module alias differs in module type"
+         | _ -> ());
+        let public = S.view offered in
+        match wanted with
+        | S.View t -> (label, S.View (seal exact public t))
+        | S.Alias_of t ->
+          let source =
+            match List.assoc S.same t.identity sources.* with
+            | None -> t.identity
+            | Some id -> id
+          in
+          match S.same source public.identity with
+          | false ->
+            Solver.fail
+              span
+              "signature-alias"
+              "Module does not match signature alias"
+          | true ->
+            match List.assoc S.same t.identity views.* with
+            | None -> (label, S.Alias_of t)
+            | Some public -> (label, S.Alias_of public)
+    in
+    let modules = List.rev (List.map nested (List.rev spec.modules)) in
+    let verify_type pair =
+      match pair with label, t -> (label, seal true (module_type impl label) t)
+    in
+    let module_types = List.map verify_type spec.module_types in
+    let result = {spec with
+      declarations = List.map (declaration exact) spec.declarations;
+      modules = modules;
+      module_types = module_types;
+      values = List.map value spec.values;
+    } in
+    views.* <- Cons (Box.make ((spec.identity, result), views.*));
+    result
+  in
+  seal false actual required
+
+let check (scope : Scope.t) defer actual (declarations : list[D.t]) =
+  let required = Template.signature scope declarations in
+  match declarations with
+  | [] -> required
+  | Cons *(item, _) -> prepare scope.solver item.span defer actual required

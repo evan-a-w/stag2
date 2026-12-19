@@ -1,11 +1,12 @@
 type t = {
   solver : Solver.t;
-  owner : list[string];
+  nested : list[string];
   next : ptr[int];
   imports : list[Typed.Body.t];
   globals : Types.Signature.t;
   locals : list[Types.Signature.value];
-  demand : string -> option[Types.Signature.value];
+  parents : list[Types.Signature.t];
+  demand : Types.Signature.value -> option[Types.Signature.value];
   pending : unit -> list[Types.Signature.value];
 }
 
@@ -36,21 +37,56 @@ let export (env : t) (id : Names.Binder.t) scheme span =
     in
     {env with globals = {env.globals with values = values}}
 
+let empty key = {
+  S.identity = key;
+  values = [];
+  declarations = [];
+  modules = [];
+  module_types = [];
+}
+
+let child env (name : Syntax.Name.t) = {env with
+  nested = List.append env.nested [name.text];
+  globals = empty (S.Module (binder env name));
+  parents = Cons (Box.make (env.globals, env.parents));
+}
+
+let insert (name : Syntax.Name.t) api items =
+  match List.assoc String.equal name.text items with
+  | Some _ ->
+    Solver.fail name.span "duplicate-module" "Duplicate module declaration"
+  | None -> Cons (Box.make ((name.text, api), items))
+
+let define env name api = {env with
+  globals = {env.globals with modules = insert name api env.globals.modules};
+}
+
+let define_type env name api = {env with
+  globals =
+    {env.globals with module_types = insert name api env.globals.module_types};
+}
+
 let create owner imports = {
   solver = Solver.create owner;
-  owner = owner;
+  nested = [];
   next = Ptr.make 0;
   imports = imports;
-  globals = {S.values = []; declarations = []};
+  globals = empty (S.File owner);
+  parents = [];
   locals = [];
-  demand = fun _ -> None;
+  demand = fun v -> Some v;
   pending = fun _ -> [];
 }
 
 let binder env (name : Syntax.Name.t) =
   let id = env.next.* in
   env.next.* <- Core.Int.succ id;
-  {Names.Binder.owner = env.owner; slot = id; name = name.text}
+  {
+    Names.Binder.owner = T.owner (Solver.identity env.solver);
+    nested = env.nested;
+    slot = id;
+    name = name.text;
+  }
 
 let mono ty = {Types.Scheme.quantified = []; body = ty}
 
@@ -61,27 +97,89 @@ let add env id scheme =
 let prefix (path : Syntax.Path.t) =
   List.map (fun (n : Syntax.Name.t) -> n.text) path.modules
 
+let scopes env = Cons (Box.make (env.globals, env.parents))
+
+let lexical env =
+  let merge (inner : S.t) (outer : S.t) = {
+    S.identity = inner.identity;
+    values = List.append inner.values outer.values;
+    declarations = List.append inner.declarations outer.declarations;
+    modules = List.append inner.modules outer.modules;
+    module_types = List.append inner.module_types outer.module_types;
+  } in
+  List.fold_left merge env.globals env.parents
+
+let descend (api : S.t) names =
+  match names with
+  | [] -> Some api
+  | Cons *(name, rest) ->
+    match List.assoc String.equal name api.modules with
+    | None -> None
+    | Some nested -> descend (S.view nested) rest
+
 let signature env (path : Syntax.Path.t) =
-  match path.modules with
-  | [] -> Some env.globals
-  | _ ->
-    Module_lookup.find
-      env.owner
-      path
-      (fun segments ->
-         let matches b = List.equal String.equal segments (Typed.Body.path b) in
-         match List.find matches env.imports with
-         | Some body -> Some (Typed.Body.exports body)
-         | None -> None)
+  let imported (_ : unit) =
+    let lookup segments =
+      List.find
+        (fun b -> List.equal String.equal segments (Typed.Body.path b))
+        env.imports
+    in
+    match
+      Module_lookup.find_prefix
+        (T.owner (Solver.identity env.solver))
+        path
+        lookup
+    with
+    | Some (body, suffix) -> descend (Typed.Body.exports body) suffix
+    | None -> None
+  in
+  match (path.root, prefix path) with
+  | true, [] -> Some (empty env.globals.identity)
+  | false, [] -> Some (lexical env)
+  | true, _ -> imported ()
+  | false, Cons *(name, rest) ->
+    match List.assoc String.equal name (lexical env).modules with
+    | None -> imported ()
+    | Some nested -> descend (S.view nested) rest
+
+let resolve env (path : Syntax.Path.t) =
+  match
+    signature env {path with modules = List.append path.modules [path.name]}
+  with
+  | Some api -> api
+  | None -> Solver.fail path.span "unbound-module" "Unknown module"
+
+let lookup_type env (path : Syntax.Path.t) =
+  let missing (_ : unit) =
+    Solver.fail path.span "unbound-module-type" "Unknown module type"
+  in
+  match signature env path with
+  | None -> missing ()
+  | Some api ->
+    match List.assoc String.equal path.name.text api.module_types with
+    | None -> missing ()
+    | Some found -> found
 
 let declaration env id =
   let signatures =
-    Cons (Box.make (env.globals, List.map Typed.Body.exports env.imports))
+    List.append (scopes env) (List.map Typed.Body.exports env.imports)
   in
-  let lookup (sig_ : S.t) =
-    List.find
-      (fun (d : S.declaration) -> Names.Binder.equal d.id id)
-      sig_.declarations
+  let seen = Ptr.make [] in
+  let lookup (api : S.t) =
+    match List.mem S.same api.identity seen.* with
+    | true -> None
+    | false ->
+      seen.* <- Cons (Box.make (api.identity, seen.*));
+      match
+        List.find
+          (fun (d : S.declaration) -> Names.Binder.equal d.id id)
+          api.declarations
+      with
+      | Some found -> Some found
+      | None ->
+        List.find_map
+          (fun pair -> match pair with _, child -> lookup (S.view child))
+          api.modules
   in
   List.find_map lookup signatures
 
@@ -129,14 +227,16 @@ let value env (path : Syntax.Path.t) =
     match signature env path with
     | None -> primitive env.solver path
     | Some api ->
-      match List.find named api.values with
+      let candidate v =
+        match named v with
+        | true -> env.demand v
+        | false -> None
+      in
+      match List.find_map candidate api.values with
       | Some v -> found v
       | None ->
         match path.modules with
-        | [] ->
-          (match env.demand path.name.text with
-           | Some v -> found v
-           | None -> primitive env.solver path)
+        | [] -> primitive env.solver path
         | _ ->
           Solver.fail
             path.span
@@ -301,17 +401,7 @@ let contains (env : t) target ty =
           match self with
           | true -> true
           | false ->
-            let signatures =
-              Cons
-                (Box.make
-                   (env.globals, List.map Typed.Body.exports env.imports))
-            in
-            let lookup (sig_ : S.t) =
-              List.find
-                (fun (d : S.declaration) -> Names.Binder.equal d.id id)
-                sig_.declarations
-            in
-            match List.find_map lookup signatures with
+            match declaration env id with
             | None -> List.exists recur args
             | Some d ->
               let contributes pair =
