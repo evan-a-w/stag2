@@ -1,0 +1,212 @@
+module L = Core.List
+
+module M = Core.Map
+
+module S = Core.String
+
+module Set = Core.Set
+
+module D = Source.Diagnostic
+
+module Span = Source.Span
+
+module P = Executable.Program
+
+module I = Interpreter.Run
+
+module C = Correction
+
+type correction = {original : Source.Snapshot.t; corrected : string}
+
+type report = {
+  count : int;
+  failed : int;
+  diagnostics : list[D.t];
+  corrections : list[correction];
+}
+
+let empty = {count = 0; failed = 0; diagnostics = []; corrections = []}
+
+let error span code message = D.error code (Source.Origin.direct span) message
+
+let failure span context issue output =
+  let describe code message =
+    let detail =
+      match S.is_empty output with
+      | true -> ""
+      | false -> S.append "\nOutput before the error\n" output
+    in
+    error span code (S.concat "" [context; " "; message; detail])
+  in
+  match issue with
+  | I.Failed message ->
+    describe "test-runtime" (S.append "failed with " message)
+  | I.Exhausted ->
+    describe "fuel-exhausted" "exhausted its instruction allowance"
+
+type site = {
+  marker : Syntax.Expectation.t;
+  outputs : ptr[M.t[string, int, gc]];
+  cases : ptr[Set.t[int]];
+}
+
+type event =
+  | Reached of site
+  | Trailing of P.case * string
+  | Stopped of P.case * I.issue * string
+
+(* Each suite contains one file, so its marker and test indices are byte
+   offsets in exactly one snapshot. Never merge sites between suites. *)
+let run_suite fuel print suite =
+  let events = [||] in
+  let sites = Ptr.make M.empty in
+  let visit = Ptr.make 0 in
+  let lookup (marker : Syntax.Expectation.t) =
+    let key = Span.start marker.payload in
+    match M.find Int.compare sites.* key with
+    | Some site -> site
+    | None ->
+      let site = {
+        marker = marker;
+        outputs = Ptr.make M.empty;
+        cases = Ptr.make (Set.empty ());
+      } in
+      sites.* <- M.add Int.compare sites.* key site;
+      Array.push events (Reached site);
+      site
+  in
+  let index (item : P.case) = Span.start item.name.span in
+  let begin_test (item : P.case) =
+    let chunks = Ptr.make [] in
+    let write text = chunks.* <- Cons (Box.make (text, chunks.*)) in
+    let take (_ : unit) =
+      let output = S.concat "" (L.rev chunks.*) in
+      chunks.* <- [];
+      C.normalize output
+    in
+    let expect marker =
+      visit.* <- Int.add visit.* 1;
+      let site = lookup marker in
+      let actual = take () in
+      site.cases.* <- Set.add site.cases.* (index item);
+      let outputs = site.outputs.* in
+      match M.mem S.compare outputs actual with
+      | true -> ()
+      | false -> site.outputs.* <- M.add S.compare outputs actual visit.*
+    in
+    let finish outcome =
+      let rest = take () in
+      match outcome with
+      | Some issue -> Array.push events (Stopped (item, issue, rest))
+      | None ->
+        match S.is_empty rest with
+        | true -> ()
+        | false -> Array.push events (Trailing (item, rest))
+    in
+    {I.write = write; expect = expect; finish = finish}
+  in
+  let diagnostics = [||] in
+  let edits = Ptr.make [] in
+  let failed : ptr[Set.t[int]] = Ptr.make (Set.empty ()) in
+  let reject cases d =
+    failed.* <- Set.union failed.* cases;
+    Array.push diagnostics d
+  in
+  let record xs = edits.* <- L.rev_append xs edits.* in
+  let inspect event =
+    match event with
+    | Reached site ->
+      (let m = site.marker in
+       let expected = C.normalize m.text in
+       let by_hit x y = match (x, y) with (_, a), (_, b) -> Int.compare a b in
+       let first pair = match pair with text, _ -> text in
+       match L.map first (L.sort by_hit (M.to_list site.outputs.*)) with
+       | [actual] ->
+         (match S.equal actual expected with
+          | true -> ()
+          | false ->
+            reject
+              site.cases.*
+              (error
+                 m.payload
+                 "expect-mismatch"
+                 (S.concat "" ["Expected\n"; expected; "\nGot\n"; actual]));
+            record [C.replace m actual])
+       | outputs ->
+         reject
+           site.cases.*
+           (error
+              m.payload
+              "expect-different"
+              (S.append
+                 "This checkpoint produced different outputs\n"
+                 (S.concat "\n---\n" outputs))))
+    | Trailing (item, actual) ->
+      reject
+        (Set.singleton (index item))
+        (error
+           item.name.span
+           "expect-trailing"
+           (S.append "Uncaptured output\n" actual));
+      record (C.trailing item actual)
+    | Stopped (item, issue, output) ->
+      reject
+        (Set.singleton (index item))
+        (failure item.name.span (S.append "Test " item.name.text) issue output)
+  in
+  let count = L.length (P.cases suite) in
+  match I.tests fuel print suite begin_test with
+  | Some issue -> Error issue
+  | None ->
+    L.iter inspect (Array.to_list events);
+    let corrections =
+      match (edits.*, P.cases suite) with
+      | [], _ -> []
+      | changes, Cons *(first, _) ->
+        let original = Span.snapshot first.name.span in
+        [{original = original; corrected = C.apply original changes}]
+      | _, [] -> raise (Failure "Correction without a test")
+    in
+    Ok
+      {
+        count = count;
+        failed = Set.cardinal failed.*;
+        diagnostics = Array.to_list diagnostics;
+        corrections = corrections;
+      }
+
+let run fuel print program files =
+  match Session.Compiler.tests program files with
+  | Error d -> {empty with diagnostics = [d]}
+  | Ok None -> empty
+  | Ok (Some (first, suites)) ->
+    let total reports get =
+      L.fold_left (fun n r -> Int.add n (get r)) 0 reports
+    in
+    (* Stag 1 forks each file from the initialised program. With only
+       deterministic primitives and output, re-evaluation with a silent
+       sink gives the same state. Before adding input or external effects
+       this must become a snapshot of the initialised heap. *)
+    let loop output pending acc =
+      match pending with
+      | [] ->
+        let reports = L.rev acc in
+        {
+          count = total reports (fun r -> r.count);
+          failed = total reports (fun r -> r.failed);
+          diagnostics = L.concat_map (fun r -> r.diagnostics) reports;
+          corrections = L.concat_map (fun r -> r.corrections) reports;
+        }
+      | Cons *(suite, rest) ->
+        match run_suite fuel output suite with
+        | Error issue ->
+          let count = total suites (fun s -> L.length (P.cases s)) in
+          {
+            count = count;
+            failed = count;
+            diagnostics = [failure first "Initialisation" issue ""];
+            corrections = [];
+          }
+        | Ok report -> loop (fun _ -> ()) rest (Cons (Box.make (report, acc)))
+    in
+    loop print suites []

@@ -53,8 +53,70 @@ node demo.mjs > actual
 cmp expected actual
 reject 'Expected an executable' exec math
 reject 'Unknown executable' exec missing
+reject 'Unknown test or library' test missing
+reject 'is an executable' test demo
+run_build promote
+
+source_file=../test/check.stag
+printf 'exception E let main : unit = raise E\n' > "$source_file"
+reject 'Uncaught exception' test checks
+cat > "$source_file" <<'STAG'
+let main = print_endline "setup"
+let mut n = 0
+let%expect_test "write" = n <- 1
+let%expect_test "later" = print_int n; [%expect "1"]
+STAG
+cat > ../test/second.stag <<'STAG'
+let%expect_test "isolated" = print_int Check.n; [%expect "0"]
+STAG
+run_build test checks > actual
+printf 'setup\n' > setup_expected
+cmp setup_expected actual
+rm ../test/second.stag
+corrected=../_stag/test/check.stag.corrected
+stamp=../_stag/test/check.stag.digest
+cat > original <<'STAG'
+let%expect_test "sum" =
+  print_endline (Int.to_string (Math.Ops.add 40 2));
+  [%expect "wrong"]
+STAG
+cp original "$source_file"
+run_build build
+run_build test math
+reject '1 of 1 test(s) failed' test checks checks
+test "$(grep -Fc 'test(s) failed' err)" = 1
+cmp original "$source_file"
+test -s "$stamp"
+grep -Fq '[%expect {| 42 |}]' "$corrected"
+cp "$corrected" expected_source
+: > "$corrected"
+reject 'has changed since' promote
+cmp original "$source_file"
+cp expected_source "$corrected"
+printf '\n' >> "$source_file"
+cp "$source_file" edited
+reject 'has changed since' promote
+cmp edited "$source_file"
+cp original "$source_file"
+run_build promote
+cmp expected_source "$source_file"
+test ! -e "$corrected"
+test ! -e "$stamp"
+run_build test
+reject 'fuel-exhausted' test -fuel 0 checks
+cp original "$source_file"
+reject 'expect-mismatch' test
+cp expected_source "$source_file"
+run_build test checks
+test ! -e "$corrected"
+test ! -e "$stamp"
+cp original "$source_file"
+reject 'expect-mismatch' test checks
 printf 'let n = Math.Ops.hidden\n' > ../test/check.stag
 reject 'unbound-value' build
+reject 'unbound-value' test
+test ! -e "$corrected"
+test ! -e "$stamp"
 run_build exec demo > actual
 cmp expected actual
 printf '(executable (name demo) (libraries math) (js_externals host.mjs))\n' > stag
