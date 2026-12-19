@@ -399,12 +399,7 @@ let freeze g roots outer =
   walk ();
   {roots = roots; shared = shared.*; locals = locals.*; body = body.*}
 
-let instantiate g scheme =
-  let keep map n =
-    let _ = state g n in
-    M.add Int.compare map n.slot n
-  in
-  let shared = List.fold_left keep M.empty scheme.shared in
+let instantiate_with g scheme shared =
   let copy map n = M.add Int.compare map n.slot (fresh g n.dimension) in
   let nodes = List.fold_left copy shared scheme.locals in
   let rename n =
@@ -424,3 +419,325 @@ let instantiate g scheme =
   match solve g true (List.map clause scheme.body) with
   | Error e -> Error e
   | Ok () -> Ok (List.map rename scheme.roots)
+
+let instantiate g scheme =
+  let keep map n =
+    let _ = state g n in
+    M.add Int.compare map n.slot n
+  in
+  instantiate_with g scheme (List.fold_left keep M.empty scheme.shared)
+
+type polarity = Covariant | Contravariant | Invariant
+type witness = {points : list[Axis.point]; outer : list[fact]}
+type loss = Counterexample of witness | Budget_exceeded
+
+module Projection = struct
+  exception Stop of loss
+
+  type support = {level : A.point; seeds : list[fact]}
+
+  type vertex = {
+    alternatives : ptr[list[support]];
+    singles : ptr[M.t[int, list[support], gc]];
+    incoming : ptr[list[clause]];
+    live : ptr[bool];
+    outgoing : ptr[list[clause]];
+    outputs : ptr[list[node]];
+    boundary : ptr[bool];
+  }
+
+  let vertex (_ : unit) = {
+    alternatives = Ptr.make [];
+    singles = Ptr.make M.empty;
+    incoming = Ptr.make [];
+    live = Ptr.make false;
+    outgoing = Ptr.make [];
+    outputs = Ptr.make [];
+    boundary = Ptr.make false;
+  }
+
+  let includes seeds f =
+    List.exists
+      (fun x ->
+         match same x.node f.node with
+         | false -> false
+         | true -> A.le f.point x.point)
+      seeds
+
+  let merge xs ys =
+    let put seeds f =
+      match includes seeds f with
+      | true -> seeds
+      | false ->
+        let rest =
+          List.filter (fun x -> Core.Bool.not (same x.node f.node)) seeds
+        in
+        Cons (Box.make (f, rest))
+    in
+    List.fold_left put xs ys
+
+  (* Compare in a private solver. Quantified slots are local to each
+     scheme, whereas shared slots have precisely one copy in the model. *)
+  let model ambient actual required =
+    let seen = Ptr.make M.empty in
+    let distinct n =
+      let _ = state ambient n in
+      match M.mem Int.compare seen.* n.slot with
+      | true -> false
+      | false ->
+        seen.* <- M.add Int.compare seen.* n.slot ();
+        true
+    in
+    let shared =
+      List.filter distinct (List.append actual.shared required.shared)
+    in
+    let context = freeze ambient shared [] in
+    let g = create () in
+    let copy scheme outer =
+      match instantiate_with g scheme outer with
+      | Ok nodes -> nodes
+      | Error _ -> raise (Failure "Inconsistent frozen mode constraints")
+    in
+    let parameters = copy context M.empty in
+    let bindings = List.zip_exn shared parameters in
+    let remember map pair =
+      match pair with source, target -> M.add Int.compare map source.slot target
+    in
+    let outer = List.fold_left remember M.empty bindings in
+    let roots = copy required outer in
+    let witness (_ : unit) =
+      let point pair =
+        match pair with
+        | source, target -> {node = source; point = lower g target}
+      in
+      {points = List.map (lower g) roots; outer = List.map point bindings}
+    in
+    (g, roots, outer, witness)
+
+  (* A counterexample is the least required model above the assumptions
+     of an actual derivation, provided it violates that derivation's head. *)
+  let challenge g witness seeds head =
+    let why = {message = "mode implication"; span = None} in
+    let assume f = {needs = []; gives = Some f; why = why} in
+    let inputs = List.map assume seeds in
+    let test =
+      match head with
+      | None -> inputs
+      | Some f ->
+        Cons (Box.make ({needs = [f]; gives = None; why = why}, inputs))
+    in
+    match solve g false test with
+    | Error _ -> ()
+    | Ok () ->
+      match solve g true inputs with
+      | Error _ -> raise (Failure "Mode witness disappeared")
+      | Ok () -> raise (Stop (Counterexample (witness ())))
+
+  let project ambient polarities actual required =
+    let actual_roots =
+      match List.zip actual.roots polarities with
+      | Some pairs -> pairs
+      | None -> raise (Invalid_argument "Mode polarity arity")
+    in
+    match model ambient actual required with
+    | g, roots, outer, witness ->
+      let pairs =
+        match List.zip actual_roots roots with
+        | Some pairs -> pairs
+        | None -> raise (Invalid_argument "Mode scheme arity")
+      in
+      let vertices =
+        List.fold_left
+          (fun map n -> M.add Int.compare map n.slot (vertex ()))
+          M.empty
+          (List.append actual.shared actual.locals)
+      in
+      let at n =
+        match M.find Int.compare vertices n.slot with
+        | None -> raise (Failure "Missing projected variable")
+        | Some v -> v
+      in
+      let todo = [||] in
+      let port source direction target =
+        let v = at source in
+        require g target source.dimension;
+        (match direction with
+         | Invariant -> v.boundary.* <- true
+         | _ -> ());
+        (match direction with
+         | Contravariant -> ()
+         | _ -> v.outputs.* <- Cons (Box.make (target, v.outputs.*)));
+        match direction with
+        | Covariant -> ()
+        | _ ->
+          let seed p =
+            let input = {node = target; point = p} in
+            let f = {node = source; point = p} in
+            Array.push todo (f, [input], true)
+          in
+          List.iter seed (List.tl_exn (A.points source.dimension))
+      in
+      List.iter (fun pair -> match pair with (n, d), t -> port n d t) pairs;
+      List.iter
+        (fun n ->
+           match M.find Int.compare outer n.slot with
+           | Some t -> port n Invariant t
+           | None -> raise (Failure "Missing outer mode"))
+        actual.shared;
+      let emit seeds gives =
+        match gives with
+        | None -> challenge g witness seeds None
+        | Some f -> Array.push todo (f, seeds, false)
+      in
+      let install c =
+        match c.needs with
+        | [] -> emit [] c.gives
+        | needs ->
+          let watch f =
+            let edges = (at f.node).outgoing in
+            edges.* <- Cons (Box.make (c, edges.*))
+          in
+          List.iter watch needs
+      in
+      (* No derivation ending in a purely existential value can refute
+         inclusion. Traverse backwards only from outputs and prohibitions. *)
+      let needed = [||] in
+      let demand v =
+        match v.live.* with
+        | true -> ()
+        | false ->
+          v.live.* <- true;
+          List.iter (fun c -> Array.push needed c) v.incoming.*
+      in
+      let index c =
+        match c.gives with
+        | None -> Array.push needed c
+        | Some f ->
+          let incoming = (at f.node).incoming in
+          incoming.* <- Cons (Box.make (c, incoming.*))
+      in
+      List.iter index actual.body;
+      M.iter
+        (fun _ v ->
+           match v.outputs.* with
+           | [] -> ()
+           | _ -> demand v)
+        vertices;
+      let select (_ : unit) =
+        match Array.pop needed with
+        | None -> ()
+        | Some c ->
+          install c;
+          List.iter (fun f -> demand (at f.node)) c.needs;
+          select ()
+      in
+      select ();
+      (* Hidden meets may have exponentially many minimal supports. Never
+         mistake a resource cutoff for entailment or a counterexample. *)
+      let remaining = Ptr.make 500000 in
+      let spend (_ : unit) =
+        match Int.equal remaining.* 0 with
+        | true -> raise (Stop Budget_exceeded)
+        | false -> remaining.* <- Int.sub remaining.* 1
+      in
+      let dominates a b =
+        match A.le b.level a.level with
+        | false -> false
+        | true -> List.for_all (includes b.seeds) a.seeds
+      in
+      (* Unary paths keep at most one chain's worth of supports per
+         input slot. A hidden join with many inputs needs no pairwise scan. *)
+      let bucket v f =
+        match M.find Int.compare v.singles.* f.node.slot with
+        | None -> []
+        | Some xs -> xs
+      in
+      let insert v next =
+        let weaker old = dominates old next in
+        let prune xs =
+          List.filter (fun old -> Core.Bool.not (dominates next old)) xs
+        in
+        let redundant old =
+          spend ();
+          weaker old
+        in
+        match List.exists redundant v.alternatives.* with
+        | true -> false
+        | false ->
+          match next.seeds with
+          | [f] ->
+            (let xs = bucket v f in
+             match List.exists weaker xs with
+             | true -> false
+             | false ->
+               v.singles.* <-
+                 M.add
+                   Int.compare
+                   v.singles.*
+                   f.node.slot
+                   (Cons (Box.make (next, prune xs)));
+               true)
+          | xs ->
+            match List.exists (fun f -> List.exists weaker (bucket v f)) xs with
+            | true -> false
+            | false ->
+              v.alternatives.* <-
+                Cons (Box.make (next, prune v.alternatives.*));
+              true
+      in
+      let propagate f seeds c =
+        let combine inputs needed =
+          match needed with
+          | [] -> emit inputs c.gives
+          | Cons *(x, rest) ->
+            match same x.node f.node with
+            | true ->
+              (match A.le x.point f.point with
+               | true -> combine inputs rest
+               | false -> ())
+            | false ->
+              let use s =
+                spend ();
+                match A.le x.point s.level with
+                | true -> combine (merge inputs s.seeds) rest
+                | false -> ()
+              in
+              let v = at x.node in
+              List.iter use v.alternatives.*;
+              M.iter (fun _ xs -> List.iter use xs) v.singles.*
+        in
+        combine seeds c.needs
+      in
+      let derive f seeds input =
+        let v = at f.node in
+        let check target =
+          let head = {node = target; point = f.point} in
+          match includes seeds head with
+          | true -> ()
+          | false -> challenge g witness seeds (Some head)
+        in
+        List.iter check v.outputs.*;
+        (* Stop at a universal node. Its own assumption already propagates
+           onwards; a derived bound there need only be entailed. *)
+        match (v.boundary.*, input) with
+        | true, false -> ()
+        | _ ->
+          let next = {level = f.point; seeds = seeds} in
+          match insert v next with
+          | false -> ()
+          | true -> List.iter (propagate f seeds) v.outgoing.*
+      in
+      let loop (_ : unit) =
+        match Array.pop todo with
+        | None -> ()
+        | Some (f, seeds, input) ->
+          derive f seeds input;
+          loop ()
+      in
+      loop ()
+end
+
+let subsumes ambient polarities actual required =
+  match Projection.project ambient polarities actual required with
+  | () -> Ok ()
+  | exception Projection.Stop loss -> Error loss
