@@ -11,25 +11,28 @@ module List = Core.List
 type position = Declaration | Signature | Binding
 type t = ptr[list[string * V.t]]
 
-type context = {
-  solver : Solver.t;
-  position : position;
+type bindings = {
   modes : t;
   types : ptr[list[string * Types.Ty.t]];
   rows : ptr[list[string * Types.Ty.t]];
   presences : ptr[list[string * Types.Ty.t]];
+  own : list[string * Types.Ty.t];
+  providers : list[string * Types.Ty.t];
+}
+
+type context = {
+  solver : Solver.t;
+  position : position;
+  bindings : bindings;
 }
 
 let create _ = Ptr.make []
 let child (vars : t) = Ptr.make vars.*
 
-let context solver position modes types rows presences = {
+let context solver position bindings = {
   solver = solver;
   position = position;
-  modes = modes;
-  types = types;
-  rows = rows;
-  presences = presences;
+  bindings = bindings;
 }
 
 let invalid span = Solver.fail span "invalid-mode"
@@ -42,45 +45,79 @@ let check_name modes (n : Syntax.Name.t) =
   | None -> ()
   | Some _ -> kind n
 
+let is_formal_name c var =
+  match var with
+  | M.Anonymous -> false
+  | M.Named n ->
+    match List.assoc String.equal n.text c.bindings.own with
+    | Some ty ->
+      (match Types.Ty.view ty with
+       | Types.Ty.Mode_argument _ -> true
+       | _ -> false)
+    | None -> false
+
+let is_formal_node c node =
+  let matches pair =
+    match pair with
+    | _, ty ->
+      match Types.Ty.view ty with
+      | Types.Ty.Mode_argument held ->
+        (match G.same node held.stage with
+         | true -> true
+         | false -> G.same node held.provenance)
+      | _ -> false
+  in
+  List.exists matches c.bindings.own
+
+let has_formal_mode c mode =
+  List.exists (is_formal_node c) (V.nodes mode)
+
+let declared_mode c span (held : Types.Ty.cell) =
+  let graph = Solver.graph c.solver in
+  let local = G.fresh graph A.Locality in
+  let access = G.fresh graph A.Access in
+  Flow.require
+    c.solver
+    span
+    "A declared mode supplies stage and provenance"
+    [G.Upper (local, A.Global); G.Upper (access, A.Writable)];
+  V.of_nodes graph [held.stage; held.provenance; local; access]
+
 let variable c span var =
-  match c.position with
-  | Declaration ->
-    (let missing _ = invalid span "A declaration requires a fixed mode" in
-     match var with
-     | M.Anonymous -> missing ()
-     | M.Named n ->
-       match List.assoc String.equal n.text c.types.* with
-       | None -> missing ()
-       | Some ty ->
-         match Types.Ty.view ty with
-         | Types.Ty.Mode_argument held ->
-           let graph = Solver.graph c.solver in
-           let local = G.fresh graph A.Locality in
-           let access = G.fresh graph A.Access in
-           Flow.require
-             c.solver
-             span
-             "A declared mode supplies stage and provenance"
-             [G.Upper (local, A.Global); G.Upper (access, A.Writable)];
-           V.of_nodes graph [held.stage; held.provenance; local; access]
-         | _ -> kind n)
-  | _ ->
-    match var with
-    | M.Anonymous -> V.fresh (Solver.graph c.solver)
-    | M.Named n ->
-      match List.assoc String.equal n.text c.modes.* with
-      | Some v -> v
-      | None ->
-        match
-          (List.assoc String.equal n.text c.types.*,
-           List.assoc String.equal n.text c.rows.*,
-           List.assoc String.equal n.text c.presences.*)
-        with
-        | Some _, _, _ | _, Some _, _ | _, _, Some _ -> kind n
-        | None, None, None ->
-          let v = V.fresh (Solver.graph c.solver) in
-          c.modes.* <- Cons (Box.make ((n.text, v), c.modes.*));
-          v
+  let b = c.bindings in
+  match var with
+  | M.Anonymous ->
+    (match c.position with
+     | Declaration -> invalid span "A declaration requires a fixed mode"
+     | _ -> V.fresh (Solver.graph c.solver))
+  | M.Named n ->
+    match List.assoc String.equal n.text b.own with
+    | Some ty ->
+      (match Types.Ty.view ty with
+       | Types.Ty.Mode_argument held -> declared_mode c span held
+       | _ -> kind n)
+    | None ->
+      match c.position with
+      | Declaration ->
+        (match List.assoc String.equal n.text b.providers with
+         | Some _ -> kind n
+         | None -> invalid span "A declaration requires a fixed mode")
+      | _ ->
+        match List.assoc String.equal n.text b.modes.* with
+        | Some v -> v
+        | None ->
+          match
+            (List.assoc String.equal n.text b.types.*,
+             List.assoc String.equal n.text b.rows.*,
+             List.assoc String.equal n.text b.presences.*,
+             List.assoc String.equal n.text b.providers)
+          with
+          | Some _, _, _, _ | _, Some _, _, _ | _, _, Some _, _ | _, _, _, Some _ ->
+            kind n
+          | None, None, None, None ->
+            let v = V.fresh (Solver.graph c.solver) in
+            b.modes.* <- Cons (Box.make ((n.text, v), b.modes.*));
+            v
 
 let add c = Flow.require c.solver
 
@@ -153,6 +190,10 @@ let bound c span v held item =
   in
   let constrain upper target =
     let relate a name =
+      (match is_formal_name c (M.Named name) with
+       | true ->
+         invalid span "A declaration cannot bound a mode parameter inline"
+       | false -> ());
       let x = V.component v a in
       let y = V.component (variable c span (M.Named name)) a in
       match upper with
@@ -186,7 +227,7 @@ module Type_expr = Syntax.Ast.Type_expr
 
 let relation c item =
   let find (n : Syntax.Name.t) =
-    match List.assoc String.equal n.text c.modes.* with
+    match List.assoc String.equal n.text c.bindings.modes.* with
     | Some v -> v
     | None -> invalid n.span "Unbound mode in signature constraint"
   in
@@ -210,8 +251,8 @@ let relation c item =
   | Type_expr.Release (src, dst) -> connect A.Locality A.Release src dst
 
 let named c span held name bounds =
-  (match (c.position, bounds) with
-   | Declaration, Cons _ ->
+  (match (c.position, is_formal_name c name, bounds) with
+   | Declaration, _, Cons _ | _, true, Cons _ ->
      invalid span "A declaration cannot bound a mode parameter inline"
    | _ -> ());
   let v = variable c span name in
@@ -304,8 +345,8 @@ let content implicit_mode c span (written : option[M.t]) =
          | false -> fixed c m.span (declared m.span default atoms))
       | M.Var (name, bounds) -> named c m.span true name bounds
       | M.Meet (a, b) ->
-        (match c.position with
-         | Declaration ->
+        (match (c.position, is_formal_name c a, is_formal_name c b) with
+         | Declaration, _, _ | _, true, _ | _, _, true ->
            invalid m.span "A declaration cannot use a computed mode argument"
          | _ -> ());
         let x = variable c m.span a in
@@ -338,6 +379,10 @@ let offset c = content (override default A.External) c
 let inline c defaults (m : M.t) =
   let relation rules = add c m.span "Inconsistent inline mode" rules in
   let transform f v =
+    (match has_formal_mode c v with
+     | true ->
+       invalid m.span "A declaration cannot transform a mode parameter"
+     | false -> ());
     let out = V.fresh (Solver.graph c.solver) in
     let link a = f a (V.component v a) (V.component out a) in
     relation (List.concat_map link axes);
@@ -458,8 +503,8 @@ let explicit c spine (written : M.t) =
   (mode, {spine with known = List.map replace spine.known})
 
 let partial c spine span =
-  match c.position with
-  | Declaration -> fixed c span spine.known
+  match (c.position, List.exists (has_formal_mode c) spine.held) with
+  | Declaration, _ | _, true -> fixed c span spine.known
   | _ ->
     let result = V.fresh (Solver.graph c.solver) in
     let hold p =

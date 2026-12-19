@@ -114,3 +114,472 @@ let%expect_test "freshening and sealing correspond nested evidence by binder" =
     ok
     type-mismatch
   |}]
+
+let%expect_test "val signatures preserve signature mode and curried arrows in implicit with type" =
+  check
+    "module type Sig = sig type t val apply : t -> unit end module M : sig val f : {S : Sig with type t = 'a -> 'b} -> ('a -> 'b) -> unit end = struct let f {S : Sig with type t = 'a -> 'b} (g : 'a -> 'b) = S.apply g end";
+  check
+    "module type Sig = sig type t end module type T = sig val f : {S : Sig with type t = int -> @(local) int -> int} -> unit end";
+  check
+    "module type Sig = sig type t end let f {S : Sig with type t = int -> @(local) int -> int} = ()";
+  let signature_text =
+    "module type Sig = sig type t end val f : {S : Sig with type t = 'a -> 'b} -> ('a -> 'b) -> unit"
+  in
+  let parsed = Syntax.Parser.parse_interface (Fixture.snapshot signature_text) in
+  let scope = Check.Scope.create ["Main"] [] in
+  let api = Check.Template.signature scope parsed.declarations in
+  let scheme = (L.hd_exn api.values).scheme in
+  let ty = Check.Solver.instantiate scope.solver scheme in
+  let probe rules =
+    let mark rule =
+      {Mode.Graph.rule = rule; reason = {Mode.Graph.span = None; message = "test"}}
+    in
+    match Mode.Graph.probe (Check.Solver.graph scope.solver) (L.map mark rules) with
+    | Ok () -> print_endline "possible"
+    | Error _ -> print_endline "impossible"
+  in
+  (match T.view ty with
+   | T.Arrow (pair, _) ->
+     (match pair.* with
+      | domain, _ ->
+        match T.view domain with
+        | T.Evidence (_, [fn_ty]) ->
+          (match T.view fn_ty with
+           | T.Arrow (_, m) ->
+             let loc = Mode.Value.component m.curry Mode.Axis.Locality in
+             probe [Mode.Graph.Lower (loc, Mode.Axis.Local)];
+             probe [Mode.Graph.Upper (loc, Mode.Axis.Global)];
+             probe [Mode.Graph.Upper (loc, Mode.Axis.Regional); Mode.Graph.Lower (loc, Mode.Axis.Regional)]
+           | _ -> raise (Failure "Expected arrow in evidence"))
+        | _ -> raise (Failure "Expected evidence"))
+   | _ -> raise (Failure "Expected arrow"));
+  [%expect {|
+    ok
+    ok
+    invalid-mode
+    impossible
+    impossible
+    possible
+  |}]
+
+let%expect_test "multi-parameter with type shares variables across implicit and value parameters" =
+  Fixture.run
+    "module type Sig = sig type t val v : t end let f {A : Sig with type t = 'a} {B : Sig with type t = 'a * 'b} (x : 'a) (y : 'b) = (A.v, B.v, x, y)";
+  Fixture.run
+    "module type Sig = sig type t val v : t end let bad {A : Sig with type t = 'a} (x : 'a) = let _ = (A.v : int) in (A.v : bool)";
+  let text =
+    "module type Sig = sig type t end val f : {A : Sig with type t = 'a -> 'b} -> {B : Sig with type t = 'b -> 'c} -> 'a -> 'c"
+  in
+  let parsed = Syntax.Parser.parse_interface (Fixture.snapshot text) in
+  let api =
+    Check.Template.signature
+      (Check.Scope.create ["Main"] [])
+      parsed.declarations
+  in
+  print_endline (Fixture.ty (L.hd_exn api.values).scheme.body);
+  [%expect {|
+    f : (evidence Sig['0] -> (evidence Sig[('0 * '1)] -> ('0 -> ('1 -> ('0 * ('0 * '1) * '0 * '1)))))
+    type-mismatch: These types do not agree
+    (evidence Sig[('0 -> '1)] -> (evidence Sig[('1 -> '2)] -> ('0 -> '2)))
+  |}]
+
+let%expect_test "parameter constraints shadow formal type and mode parameters without leaking" =
+  let parse_mty text =
+    let parsed = Syntax.Parser.parse_interface (Fixture.snapshot text) in
+    (match parsed.diagnostics with
+     | [] -> ()
+     | Cons *(d, _) -> raise (Failure (Source.Diagnostic.message d)));
+    match L.rev parsed.declarations with
+    | Cons *(last, _) ->
+      (match last.desc with
+       | Syntax.Ast.Declaration.Module_type (_, spec) -> spec
+       | _ -> raise (Failure "Expected module type"))
+    | [] -> raise (Failure "Empty")
+  in
+  let parse_ty text =
+    let parsed = Syntax.Parser.parse_interface (Fixture.snapshot text) in
+    (match parsed.diagnostics with
+     | [] -> ()
+     | Cons *(d, _) -> raise (Failure (Source.Diagnostic.message d)));
+    match L.rev parsed.declarations with
+    | Cons *(last, _) ->
+      (match last.desc with
+       | Syntax.Ast.Declaration.Val (_, ty) -> ty
+       | _ -> raise (Failure "Expected val"))
+    | [] -> raise (Failure "Empty")
+  in
+  let base_source =
+    "module type Type_param = sig type t['a] val v : t[int] end module type Mode_param = sig type t['m : mode] val v : t[gc] end module type Plain = sig type t end"
+  in
+  let parsed_base = Syntax.Parser.parse_interface (Fixture.snapshot base_source) in
+  let make_scope _ =
+    let root = Check.Scope.create ["Main"] [] in
+    let api = Check.Template.signature root parsed_base.declarations in
+    {root with globals = api}
+  in
+  let check_type_param seed_text use_signature =
+    let scope = make_scope () in
+    let vars = Check.Annotation.create () in
+    let _ = Check.Scope.annotation scope vars (parse_ty seed_text) in
+    let enclosing =
+      match use_signature with
+      | true -> Check.Annotation.for_signature vars
+      | false -> Check.Annotation.for_binding vars
+    in
+    let spec = parse_mty "module type R = Type_param with type t['a] = 'a * 'b" in
+    let api = Check.Template.elaborate_parameter scope enclosing spec in
+    let b_ty =
+      match Check.Scope.annotation scope vars (parse_ty "val x : 'b") with
+      | ty, _ -> ty
+    in
+    let v_ty = (L.hd_exn api.values).scheme.body in
+    Check.Solver.unify
+      scope.solver
+      spec.type_span
+      v_ty
+      (Check.Solver.make scope.solver (T.Tuple [Check.Solver.make scope.solver T.Int; b_ty]));
+    print_endline (Fixture.ty (Check.Solver.apply scope.solver v_ty))
+  in
+  (* Outer 'a as mode, row, and presence variables are cleanly shadowed by formal t['a]. *)
+  check_type_param "val x : int @ 'a -> unit" false;
+  check_type_param "val x : {`x : int; ..'a}" false;
+  check_type_param "val x : <int>{n?'a : int}" false;
+  check_type_param "val x : int @ 'a -> unit" true;
+  (* Formal mode parameter t['m : mode] resolves in both Binding and Signature and shadows outer 'm. *)
+  let check_mode_param seed_text use_signature =
+    let scope = make_scope () in
+    let vars = Check.Annotation.create () in
+    let _ = Check.Scope.annotation scope vars (parse_ty seed_text) in
+    let enclosing =
+      match use_signature with
+      | true -> Check.Annotation.for_signature vars
+      | false -> Check.Annotation.for_binding vars
+    in
+    let spec = parse_mty "module type R = Mode_param with type t['m] = ptr[int @@ 'm]" in
+    let api = Check.Template.elaborate_parameter scope enclosing spec in
+    let v_ty = (L.hd_exn api.values).scheme.body in
+    print_endline (Fixture.ty v_ty)
+  in
+  check_mode_param "val x : 'm" false;
+  check_mode_param "val x : int @ 'm -> unit" false;
+  check_mode_param "val x : 'm" true;
+  check_mode_param "val x : int @ 'm -> unit" true;
+  (* Provider parameter 'p does not leak into vars.types when referenced in with type. *)
+  let scope = make_scope () in
+  let p_name = {Syntax.Name.text = "p"; span = Source.Span.create (Fixture.snapshot "p") 0 1} in
+  let p_ids = Check.Scope.provider_parameters scope p_name [p_name] in
+  let inside = Check.Scope.with_parameters scope p_ids in
+  let vars = Check.Annotation.create () in
+  let spec = parse_mty "module type R = Plain with type t = 'p * 'b" in
+  let _ = Check.Template.elaborate_parameter inside (Check.Annotation.for_binding vars) spec in
+  let outside_p =
+    match Check.Scope.annotation scope vars (parse_ty "val x : 'p") with
+    | ty, _ -> ty
+  in
+  (match T.view outside_p with
+   | T.Var _ -> print_endline "provider param did not leak"
+   | _ -> print_endline "LEAKED");
+  [%expect {|
+    (int * '0)
+    (int * '0)
+    (int * '0)
+    (int * '0)
+    ptr[int]
+    ptr[int]
+    ptr[int]
+    ptr[int]
+    provider param did not leak
+  |}]
+
+let%expect_test "unbound variables remain rejected in standalone and nested signatures" =
+  check "module type S = sig type t end module type T = S with type t = 'p";
+  check "module type S = sig type t end let f {M : sig type t module type U = S with type t = 'p end with type t = 'a} (x : 'a) = x";
+  check "module type S = sig type t end let f {M : sig include S with type t = 'p end} = ()";
+  check "module type S = sig type t end let f {M : sig module N : S with type t = 'p end} = ()";
+  check "module type S = sig type t end module type T = sig val f : {M : functor (X : S with type t = 'p) -> S} -> unit end";
+  check "module type S = sig type t end module type T = sig val f : {M : sig type t module type U = S with type t = 'p end with type t = 'a} -> 'a -> unit end";
+  [%expect {|
+    unbound-parameter
+    unbound-parameter
+    unbound-parameter
+    unbound-parameter
+    unbound-parameter
+    unbound-parameter
+  |}]
+
+let%expect_test "formal mode parameters reject inline bounds, meets, transforms, and keep partial conservative" =
+  let parse_mty text =
+    let parsed = Syntax.Parser.parse_interface (Fixture.snapshot text) in
+    (match parsed.diagnostics with
+     | [] -> ()
+     | Cons *(d, _) -> raise (Failure (Source.Diagnostic.message d)));
+    match L.rev parsed.declarations with
+    | Cons *(last, _) ->
+      (match last.desc with
+       | Syntax.Ast.Declaration.Module_type (_, spec) -> spec
+       | _ -> raise (Failure "Expected module type"))
+    | [] -> raise (Failure "Empty")
+  in
+  let base_source =
+    "module type Mode_param = sig type t['m : mode] val f : t[nonportable] end"
+  in
+  let parsed_base = Syntax.Parser.parse_interface (Fixture.snapshot base_source) in
+  let make_scope _ =
+    let root = Check.Scope.create ["Main"] [] in
+    let api = Check.Template.signature root parsed_base.declarations in
+    {root with globals = api}
+  in
+  let try_rhs rhs use_signature =
+    let scope = make_scope () in
+    let vars = Check.Annotation.create () in
+    let enclosing =
+      match use_signature with
+      | true -> Check.Annotation.for_signature vars
+      | false -> Check.Annotation.for_binding vars
+    in
+    let spec = parse_mty (String.append "module type R = Mode_param with type t['m] = " rhs) in
+    match Check.Template.elaborate_parameter scope enclosing spec with
+    | exception Check.Solver.Failed d -> print_endline (Source.Diagnostic.code d)
+    | _ -> print_endline "ok"
+  in
+  let reject rhs =
+    try_rhs rhs false;
+    try_rhs rhs true
+  in
+  reject "ptr[int @@ 'm[<= portable]]";
+  reject "ptr[int @@ 'n[<= 'm]]";
+  reject "ptr[int @@ meet('m, 'n)]";
+  reject "int @ exclave('m) -> unit";
+  reject "int @ ('m <= portable) -> unit";
+  (* Multi-arg partial application capturing formal 'm must stay conservative (Nonportable). *)
+  let check_partial use_signature =
+    let scope = make_scope () in
+    let vars = Check.Annotation.create () in
+    let enclosing =
+      match use_signature with
+      | true -> Check.Annotation.for_signature vars
+      | false -> Check.Annotation.for_binding vars
+    in
+    let spec = parse_mty "module type R = Mode_param with type t['m] = int @ 'm -> int -> int" in
+    let api = Check.Template.elaborate_parameter scope enclosing spec in
+    let ty = Check.Solver.instantiate scope.solver (L.hd_exn api.values).scheme in
+    let probe rules =
+      let mark rule =
+        {Mode.Graph.rule = rule; reason = {Mode.Graph.span = None; message = "test"}}
+      in
+      match Mode.Graph.probe (Check.Solver.graph scope.solver) (L.map mark rules) with
+      | Ok () -> print_endline "possible"
+      | Error _ -> print_endline "impossible"
+    in
+    match T.view ty with
+    | T.Arrow (_, m) ->
+      let stage = Mode.Value.component m.result Mode.Axis.Stage in
+      probe [Mode.Graph.Upper (stage, Mode.Axis.Portable)];
+      probe [Mode.Graph.Lower (stage, Mode.Axis.Nonportable)]
+    | _ -> raise (Failure "Expected arrow")
+  in
+  check_partial false;
+  check_partial true;
+  [%expect {|
+    invalid-mode
+    invalid-mode
+    invalid-mode
+    invalid-mode
+    invalid-mode
+    invalid-mode
+    invalid-mode
+    invalid-mode
+    invalid-mode
+    invalid-mode
+    impossible
+    possible
+    impossible
+    possible
+  |}]
+
+let%expect_test "mode variables share between implicit with type and signature mode relations" =
+  let text =
+    "module type Sig = sig type t end val f : {S : Sig with type t = ptr[int @@ 'm]} -> int @ 'm -> unit with 'm <= portable"
+  in
+  let parsed = Syntax.Parser.parse_interface (Fixture.snapshot text) in
+  (match parsed.diagnostics with
+   | [] -> ()
+   | Cons *(d, _) -> raise (Failure (Source.Diagnostic.message d)));
+  let scope = Check.Scope.create ["Main"] [] in
+  let api = Check.Template.signature scope parsed.declarations in
+  let ty = Check.Solver.instantiate scope.solver (L.hd_exn api.values).scheme in
+  let probe rules =
+    let mark rule =
+      {Mode.Graph.rule = rule; reason = {Mode.Graph.span = None; message = "test"}}
+    in
+    match Mode.Graph.probe (Check.Solver.graph scope.solver) (L.map mark rules) with
+    | Ok () -> print_endline "possible"
+    | Error _ -> print_endline "impossible"
+  in
+  (match T.view ty with
+   | T.Arrow (p1, _) ->
+     (match p1.* with
+      | domain, rest ->
+        let ptr_stage =
+          match T.view domain with
+          | T.Evidence (_, [ptr_ty]) ->
+            (match T.view ptr_ty with
+             | T.Ptr (_, cell) -> cell.stage
+             | _ -> raise (Failure "Expected ptr"))
+          | _ -> raise (Failure "Expected evidence")
+        in
+        let arg_stage =
+          match T.view rest with
+          | T.Arrow (_, m) -> Mode.Value.component m.domain Mode.Axis.Stage
+          | _ -> raise (Failure "Expected inner arrow")
+        in
+        probe [Mode.Graph.Lower (ptr_stage, Mode.Axis.Nonportable)];
+        probe [Mode.Graph.Lower (arg_stage, Mode.Axis.Nonportable)];
+        probe [Mode.Graph.Upper (ptr_stage, Mode.Axis.Portable)];
+        probe [Mode.Graph.Lower (arg_stage, Mode.Axis.Portable); Mode.Graph.Upper (ptr_stage, Mode.Axis.Const)])
+   | _ -> raise (Failure "Expected arrow"));
+  (* Formal mode parameter t['m] must NOT leak into outer vars.modes (so outer 'm is free as a type variable). *)
+  let parse_decl text =
+    let parsed = Syntax.Parser.parse_interface (Fixture.snapshot text) in
+    match L.rev parsed.declarations with
+    | Cons *(last, _) -> last.desc
+    | [] -> raise (Failure "Empty")
+  in
+  let root2 = Check.Scope.create ["Main"] [] in
+  let base2 =
+    Check.Template.signature
+      root2
+      (Syntax.Parser.parse_interface
+         (Fixture.snapshot "module type Mode_param = sig type t['m : mode] end")).declarations
+  in
+  let scope2 = {root2 with globals = base2} in
+  let vars2 = Check.Annotation.create () in
+  let spec2 =
+    match parse_decl "module type R = Mode_param with type t['m] = ptr[int @@ 'm]" with
+    | Syntax.Ast.Declaration.Module_type (_, spec) -> spec
+    | _ -> raise (Failure "Expected module type")
+  in
+  let _ = Check.Template.elaborate_parameter scope2 (Check.Annotation.for_signature vars2) spec2 in
+  let ty2 =
+    match parse_decl "val x : 'm" with
+    | Syntax.Ast.Declaration.Val (_, t) -> t
+    | _ -> raise (Failure "Expected val")
+  in
+  let outer_m =
+    match Check.Scope.annotation scope2 vars2 ty2 with
+    | t, _ -> t
+  in
+  (match T.view outer_m with
+   | T.Var _ -> print_endline "formal mode did not leak"
+   | _ -> print_endline "LEAKED");
+  [%expect {|
+    impossible
+    impossible
+    possible
+    impossible
+    formal mode did not leak
+  |}]
+
+let%expect_test "chained with type and with module constraints preserve enclosing variables" =
+  Fixture.run
+    "module type Pair_sig = sig type t type u val pair : t -> u end let f {S : Pair_sig with type t = 'a with type u = 'a * 'b} (x : 'a) (y : 'b) = (S.pair x, y)";
+  let sig_text =
+    "module type Pair_sig = sig type t type u val pair : t -> u end val f : {S : Pair_sig with type t = 'a with type u = 'a * 'b} -> 'a -> 'b -> S.u"
+  in
+  let sig_api =
+    Check.Template.signature
+      (Check.Scope.create ["Main"] [])
+      (Syntax.Parser.parse_interface (Fixture.snapshot sig_text)).declarations
+  in
+  print_endline (Fixture.ty (L.hd_exn sig_api.values).scheme.body);
+  (* Chained with type ... with module ... threads enclosing through D.With_module. *)
+  let root = Check.Scope.create ["Main"] [] in
+  let base_decls =
+    (Syntax.Parser.parse_interface
+       (Fixture.snapshot
+          "module type S = sig type t module M : sig type u end val v : t * M.u end module N : sig type u = int end")).declarations
+  in
+  let scope = {root with globals = Check.Template.signature root base_decls} in
+  let vars = Check.Annotation.create () in
+  let mty =
+    match
+      L.rev
+        (Syntax.Parser.parse_interface
+           (Fixture.snapshot "module type R = S with type t = 'a with module M = N")).declarations
+    with
+    | Cons *(last, _) ->
+      (match last.desc with
+       | Syntax.Ast.Declaration.Module_type (_, spec) -> spec
+       | _ -> raise (Failure "Expected module type"))
+    | [] -> raise (Failure "Empty")
+  in
+  let refined = Check.Template.elaborate_parameter scope (Check.Annotation.for_binding vars) mty in
+  let a_ty =
+    match
+      L.rev (Syntax.Parser.parse_interface (Fixture.snapshot "val x : 'a")).declarations
+    with
+    | Cons *(last, _) ->
+      (match last.desc with
+       | Syntax.Ast.Declaration.Val (_, t) ->
+         (match Check.Scope.annotation scope vars t with ty, _ -> ty)
+       | _ -> raise (Failure "Expected val"))
+    | [] -> raise (Failure "Empty")
+  in
+  Check.Solver.unify scope.solver mty.type_span a_ty (Check.Solver.make scope.solver T.Bool);
+  print_endline (Fixture.ty (Check.Solver.apply scope.solver (L.hd_exn refined.values).scheme.body));
+  [%expect {|
+    f : (evidence Pair_sig['0, ('0 * '1)] -> ('0 -> ('1 -> (('0 * '1) * '1))))
+    (evidence Pair_sig['0, ('0 * '1)] -> ('0 -> ('1 -> ('0 * '1))))
+    (bool * int)
+  |}]
+
+let%expect_test "Refine.apply keeps polymorphic signature values quantified while sharing enclosing vars" =
+  let root = Check.Scope.create ["Main"] [] in
+  let base_decls =
+    (Syntax.Parser.parse_interface
+       (Fixture.snapshot "module type Poly = sig type t['a] val id : 'x -> t['x] end")).declarations
+  in
+  let scope = {root with globals = Check.Template.signature root base_decls} in
+  let vars = Check.Annotation.create () in
+  let spec =
+    match
+      L.rev
+        (Syntax.Parser.parse_interface
+           (Fixture.snapshot "module type R = Poly with type t['a] = 'a * 'b")).declarations
+    with
+    | Cons *(last, _) ->
+      (match last.desc with
+       | Syntax.Ast.Declaration.Module_type (_, s) -> s
+       | _ -> raise (Failure "Expected module type"))
+    | [] -> raise (Failure "Empty")
+  in
+  let refined = Check.Template.elaborate_parameter scope (Check.Annotation.for_binding vars) spec in
+  let scheme = (L.hd_exn refined.values).scheme in
+  let use1 = Check.Solver.instantiate scope.solver scheme in
+  let use2 = Check.Solver.instantiate scope.solver scheme in
+  let s = scope.solver in
+  let b_ty =
+    match
+      L.rev (Syntax.Parser.parse_interface (Fixture.snapshot "val x : 'b")).declarations
+    with
+    | Cons *(last, _) ->
+      (match last.desc with
+       | Syntax.Ast.Declaration.Val (_, t) ->
+         (match Check.Scope.annotation scope vars t with ty, _ -> ty)
+       | _ -> raise (Failure "Expected val"))
+    | [] -> raise (Failure "Empty")
+  in
+  let arrow_arg ty =
+    match T.view ty with
+    | T.Arrow (pair, _) -> (match pair.* with a, _ -> a)
+    | _ -> raise (Failure "Expected arrow")
+  in
+  Check.Solver.unify s spec.type_span (arrow_arg use1) (Check.Solver.make s T.Int);
+  Check.Solver.unify s spec.type_span (arrow_arg use2) (Check.Solver.make s T.Bool);
+  Check.Solver.unify s spec.type_span b_ty (Check.Solver.make s T.String);
+  print_endline (Fixture.ty (Check.Solver.apply s use1));
+  print_endline (Fixture.ty (Check.Solver.apply s use2));
+  [%expect {|
+    (int -> (int * string))
+    (bool -> (bool * string))
+  |}]
