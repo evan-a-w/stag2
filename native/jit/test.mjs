@@ -1,5 +1,5 @@
-// Until the Stag 2 native emitter is available, use the pinned compiler as
-// the producer of verified modules. IR generation is outside both timings.
+// Exercise the pinned ABI separately from the Stag 2 emitter tests.
+// IR generation is outside both timings.
 import { mkdtempSync, readdirSync, copyFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'

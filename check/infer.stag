@@ -65,7 +65,7 @@ let pattern (env : Scope.t) expected source p =
     | P.Deref x ->
       let item = Solver.fresh s in
       let container =
-        match T.view (Solver.apply s expected) with
+        match Solver.view s expected with
         | T.Box _ -> T.Box item
         | _ -> T.Ptr (item, Solver.fresh_cell s)
       in
@@ -96,6 +96,27 @@ let pattern (env : Scope.t) expected source p =
       let fields = List.map (fun _ -> Solver.fresh s) xs in
       Solver.unify s p.span expected (Solver.make s (T.Tuple fields));
       make (Q.Tuple (children xs fields))
+    | P.Poly_record (entries, rest) ->
+      let labels = Poly_record.labels entries in
+      let fields = Poly_record.fresh s labels in
+      let tail =
+        match rest with
+        | P.Closed -> None
+        | _ -> Some (Solver.fresh s)
+      in
+      Solver.unify s p.span expected (Poly_record.make s fields tail);
+      let child pair =
+        match pair with (_, x), (label, ty) -> (label, loop ty x names reuse)
+      in
+      let items = List.map child (List.zip_exn entries fields) in
+      let remainder =
+        match rest with
+        | P.Closed | P.Open -> None
+        | P.Bind n ->
+          let x = {P.desc = Box.make (P.Variable n); span = n.span} in
+          Some (loop (Poly_record.make s [] tail) x names reuse)
+      in
+      make (Q.Poly_record (items, remainder))
     | P.Record entries ->
       let paths =
         List.map (fun pair -> match pair with name, _ -> name) entries
@@ -111,14 +132,28 @@ let pattern (env : Scope.t) expected source p =
         in
         match List.find_map find entries with
         | None -> {Q.desc = Box.make Q.Wildcard; ty = field.ty; span = p.span}
-        | Some x -> loop field.ty x names reuse
+        | Some x ->
+          let child = loop field.ty x names reuse in
+          match field.modality with
+          | [] -> child
+          | modality ->
+            {child with desc = Box.make (Q.Member (modality, child))}
       in
       make (Q.Tuple (List.map child record.fields))
-    | P.Poly_variant (_, _) ->
-      Solver.fail
-        p.span
-        "unsupported-poly-variant"
-        "Polymorphic variants are not supported yet"
+    | P.Poly_variant (label, arg) ->
+      let item = Solver.fresh s in
+      let row =
+        Solver.make s (T.Variant ([(label.text, item)], Some (Solver.fresh s)))
+      in
+      Solver.unify s p.span expected row;
+      let child =
+        match arg with
+        | Some pat -> loop item pat names reuse
+        | None ->
+          Solver.unify s p.span item (Solver.make s T.Unit);
+          {Q.desc = Box.make (Q.Literal L.Unit); ty = item; span = p.span}
+      in
+      make (Q.Poly_variant (label.text, child))
     | P.Exception _ ->
       Solver.fail
         p.span
@@ -167,14 +202,19 @@ let access kind =
   | A.Mutable -> S.Mutable
   | _ -> S.Immutable
 
+let declarations (env : Scope.t) span body =
+  match env.evaluator with
+  | None -> Solver.fail span "unsupported-staging" "Staging is not supported yet"
+  | Some evaluate -> Staging.declarations evaluate infer env span body
+
 let expr env a = infer env None a
 
 let implicit_domain s ty =
-  match T.view (Solver.apply s ty) with
+  match Solver.view s ty with
   | T.Arrow (pair, _) ->
     (match pair.* with
      | domain, result ->
-       match T.view (Solver.apply s domain) with
+       match Solver.view s domain with
        | T.Evidence (_, _) -> Some (domain, result)
        | _ -> None)
   | _ -> None
@@ -200,7 +240,7 @@ let supply (env : Scope.t) span position chained ty build =
     | _, call ->
       let next _ =
         let fn = build () in
-        let arg = Argument.pass env span domain None in
+        let arg = Argument.prepare env span domain None () in
         Closure.apply s span call fn arg result
       in
       supply env span position true result next
@@ -224,7 +264,7 @@ let application (env : Scope.t) expected (a : A.t) =
            match supply local f.span position (curried f) ty build with
            | fn, ready ->
              let parts =
-               match T.view (Solver.apply s fn) with
+               match Solver.view s fn with
                | T.Arrow (pair, _) -> pair.*
                | _ ->
                  let arg = Solver.fresh s in
@@ -237,9 +277,11 @@ let application (env : Scope.t) expected (a : A.t) =
                (match expected with
                 | None -> ()
                 | Some wanted -> Solver.use s a.span result wanted);
-               let arg = infer local (Some domain) x in
+               (* A later argument may determine the dictionary of an
+                  earlier argument, as in add (empty ()) key. *)
+               let arg = pending local (Some domain) x in
                (result,
-                fun _ -> Closure.apply s a.span call (ready ()) arg result))
+                fun _ -> Closure.apply s a.span call (ready ()) (arg ()) result))
   | A.Implicit_apply (f, path) ->
     (match Closure.call env.closure (curried f) with
      | callee, call ->
@@ -253,33 +295,41 @@ let application (env : Scope.t) expected (a : A.t) =
              "This function does not take an implicit argument"
          | Some (domain, result) ->
            let arg =
-             Argument.pass
+             Argument.prepare
                env
                path.expr_span
                domain
                (Some (Template.alias env path))
            in
-           (result, fun _ -> Closure.apply s a.span call (build ()) arg result))
+           (result, fun _ -> Closure.apply s a.span call (build ()) (arg ()) result))
   | _ ->
     let fn = infer_node env None a in
     (fn.ty, fun _ -> fn)
 
-let infer (env : Scope.t) expected (a : A.t) : E.t =
-  let value = infer_node env expected a in
-  let pending =
-    match a.desc.* with
-    | A.Var _ -> supply env a.span env.closure false value.ty (fun _ -> value)
-    | _ -> (value.ty, fun _ -> value)
-  in
-  match pending with
-  | result, build ->
+let pending (env : Scope.t) expected (a : A.t) =
+  let checked result build =
     (match expected with
      | None -> ()
      | Some ty -> Solver.use env.solver a.span result ty);
-    build ()
+    build
+  in
+  match a.desc.* with
+  | A.Apply (_, _) | A.Implicit_apply (_, _) ->
+    (match application env expected a with
+     | result, build ->
+       checked result (fun _ -> Closure.application_result env.solver env.closure (build ())))
+  | A.Var _ ->
+    (let value = infer_node env expected a in
+     match supply env a.span env.closure false value.ty (fun _ -> value) with
+     | result, build -> checked result build)
+  | _ ->
+    let value = infer_node env expected a in
+    checked value.ty (fun _ -> value)
+
+let infer env expected a : E.t = pending env expected a ()
 
 let dereference s (value : E.t) =
-  match T.view (Solver.apply s value.ty) with
+  match Solver.view s value.ty with
   | T.Box item -> (T.Box item, item)
   | _ ->
     let item = Solver.fresh s in
@@ -313,7 +363,7 @@ let place (env : Scope.t) (a : A.t) =
                 (E.Var id)
                 item
                 held
-                (Closure.captured env.closure (E.Var id)),
+                (Closure.read_path env.closure (E.Var id)),
               item)
            | S.Immutable ->
              (Closure.immutable_address s env.closure a.span id item held,
@@ -333,26 +383,36 @@ let place (env : Scope.t) (a : A.t) =
     let index = infer env (Some (Solver.make s T.Int)) i in
     Scope.require_pointer_free env a.span item;
     cell (E.Array_cell (array, index)) item
-  | A.Field (x, path) ->
+  | A.Field (x, _) | A.Poly_field (x, _) ->
     (match place env x with
      | base, ty ->
-       let record = Record.resolve env a.span None (Some ty) [path] in
-       let field = Record.field record path in
-       let desc = E.Field_cell (base, field.index) in
-       match T.view (Solver.apply s base.ty) with
-       | T.Box _ ->
-         ({
-            E.desc = Box.make desc;
-            projection = E.Whole;
-            mode = base.mode;
-            ty = Solver.make s (T.Box field.ty);
-            span = a.span;
-          },
-          field.ty)
-       | T.Ptr (_, held) ->
-         (Flow.expr s a.span desc (Solver.make s (T.Ptr (field.ty, held))),
-          field.ty)
-       | _ -> raise (Failure "Expected an addressable record"))
+       let member =
+         match a.desc.* with
+         | A.Field (_, path) ->
+           let record = Record.resolve env a.span None (Some ty) [path] in
+           let field = Record.field record path in
+           (Types.Step.Index field.index, field.ty, field.modality)
+         | A.Poly_field (_, label) ->
+           (Types.Step.Label label.text, Poly_record.project s ty label, [])
+         | _ -> raise (Failure "Expected a record field")
+       in
+       match member with
+       | step, item, modality ->
+         let desc = E.Field_cell (base, step) in
+         match Solver.view s base.ty with
+         | T.Box _ ->
+           ({
+              E.desc = Box.make desc;
+              projection = E.Whole;
+              mode = base.mode;
+              ty = Solver.make s (T.Box item);
+              span = a.span;
+            },
+            item)
+         | T.Ptr (_, held) ->
+           let nonrec held = Offset.field s a.span held modality in
+           (Flow.expr s a.span desc (Solver.make s (T.Ptr (item, held))), item)
+         | _ -> raise (Failure "Expected an addressable record"))
   | A.At_offset (inner, offset) ->
     (match place env inner with
      | base, _ ->
@@ -363,33 +423,35 @@ let offset_literal (env : Scope.t) span expected steps =
   let s = env.solver in
   let source = Solver.fresh s in
   let target = Solver.fresh s in
-  let ty = Solver.make s (T.Offset (source, target, Offset.identity s span)) in
+  let ty = Solver.make s (T.Offset (source, target, Solver.fresh_cell s)) in
   (match expected with
    | Some wanted -> Solver.use s span ty wanted
    | None -> ());
   let step state field =
     match state with
-    | input, rev ->
+    | input, rev, held ->
       match field with
       | Syntax.Ast.Offset_step.Poly_field n ->
-        Solver.fail
-          n.span
-          "unsupported-poly-field"
-          "Structural record offsets are not supported yet"
+        (Poly_record.project s input n,
+         Cons (Box.make (Types.Step.Label n.text, rev)),
+         held)
       | Syntax.Ast.Offset_step.Field path ->
         let record = Record.resolve env path.span None (Some input) [path] in
         let member = Record.field record path in
-        (member.ty, Cons (Box.make (member.index, rev)))
+        (member.ty,
+         Cons (Box.make (Types.Step.Index member.index, rev)),
+         Offset.field s path.span held member.modality)
   in
-  match List.fold_left step (source, []) steps with
-  | output, rev ->
-    Solver.unify s span target output;
+  match List.fold_left step (source, [], Offset.identity s span) steps with
+  | output, rev, held ->
+    Solver.unify s span ty (Solver.make s (T.Offset (source, output, held)));
     Flow.expr s span (E.Offset (List.rev rev)) ty
 
 let infer_node (env : Scope.t) expected (a : A.t) : E.t =
   let s = env.solver in
   let position = env.closure in
   let nonrec env = {env with closure = Closure.nontail position} in
+  let part = {env with closure = Closure.part position} in
   let make = Flow.expr s a.span in
   let store ptr item rhs =
     let value = infer env (Some item) rhs in
@@ -398,13 +460,115 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
   match a.desc.* with
   | A.Apply_macro (m, _) ->
     Solver.fail m.span "unexpanded-macro" "Macro expansion is not supported yet"
-  | A.Quote _ | A.Splice _ ->
-    Solver.fail a.span "unsupported-staging" "Staging is not supported yet"
-  | A.Poly_field (_, label) ->
+  | A.Stack body ->
+    Closure.stack
+      position
+      a.span
+      (fun ctx -> infer {env with closure = ctx} expected body)
+  | A.Region body ->
+    let target = Flow.fresh s in
+    let locals = List.append env.module_locals env.locals in
+    let closure = Closure.region position locals target in
+    let value =
+      infer
+        {env with closure = closure; components = Components.empty ()}
+        expected
+        body
+    in
+    Flow.end_region s a.span target value;
+    {value with mode = target; span = a.span; projection = E.Whole}
+  | A.Exclave body ->
+    (match
+       Closure.exclave
+         position
+         a.span
+         (List.append env.module_locals env.locals)
+     with
+     | closure, target ->
+       let value =
+         infer
+           {env with closure = closure; components = Components.empty ()}
+           expected
+           body
+       in
+       Flow.forward s a.span target value)
+  | A.Implicit_fallback _ ->
     Solver.fail
-      label.span
-      "unsupported-field"
-      "Polymorphic fields are not supported yet"
+      a.span
+      "unsupported-fallback"
+      "Expression fallback attributes are not supported yet"
+  | A.Nontail body -> infer env expected body
+  | A.Poly_record entries
+  | A.Poly_extend (entries, _)
+  | A.Poly_update (_, entries) ->
+    (let labels = Poly_record.labels entries in
+     let base =
+       match a.desc.* with
+       | A.Poly_extend (_, x) | A.Poly_update (x, _) -> Some (expr part x)
+       | _ -> None
+     in
+     let structure =
+       match (a.desc.*, base) with
+       | _, None -> ([], None)
+       | A.Poly_extend (_, _), Some x ->
+         let tail = Some (Solver.fresh s) in
+         Solver.unify s x.span x.ty (Poly_record.make s [] tail);
+         ([], tail)
+       | _, Some x ->
+         match Poly_record.split s a.span x.ty labels with
+         | _, tail -> (labels, tail)
+     in
+     match structure with
+     | removed, tail ->
+       let fields = Poly_record.fresh s labels in
+       let ty = Poly_record.make s fields tail in
+       (match expected with
+        | None -> ()
+        | Some t -> Solver.use s a.span ty t);
+       let check pair =
+         match pair with
+         | (_, value), (label, item) ->
+           (Types.Step.Label label, infer part (Some item) value)
+       in
+       let patch = List.map check (List.zip_exn entries fields) in
+       make (E.Record (base, E.Structural removed, patch)) ty)
+  | A.Poly_restrict (body, label) ->
+    (let receiver = expr part body in
+     match Poly_record.split s a.span receiver.ty [label.text] with
+     | _, tail ->
+       make
+         (E.Record (Some receiver, E.Structural [label.text], []))
+         (Poly_record.make s [] tail))
+  | A.Quote body ->
+    (match env.quote with
+    | Some template -> template env body
+    | None -> Code_context.quote infer env expected a.span body)
+  | A.Splice (body, substitutions) ->
+    let expand (scope : Scope.t) =
+      match scope.hole, scope.evaluator with
+      | Some hole, _ -> hole scope a.span body
+      | None, None -> Solver.fail a.span "unsupported-staging" "Staging is not supported yet"
+      | None, Some evaluate -> Staging.splice evaluate infer scope a.span body
+    in
+    let destination = {env with closure = position} in
+    (match substitutions, env.free_names with
+     | None, _ | _, Some _ -> expand destination
+     | Some xs, None -> Staging.substitute infer destination xs expand)
+  | A.Forget (names, body) ->
+    infer (Code_context.forget_names {env with closure = position} names) expected body
+  | A.Quote_structure _ ->
+    Solver.fail a.span "unsupported-staging" "Staging is not supported yet"
+  | A.Poly_field (body, label) ->
+    let receiver = expr env body in
+    let item = Poly_record.project s receiver.ty label in
+    Components.field
+      s
+      env.components
+      a.span
+      receiver
+      (Types.Step.Label label.text)
+      item
+      []
   | A.Expect marker ->
     (match env.in_expect_test with
      | true -> make (E.Expect marker) (Solver.make s T.Unit)
@@ -417,9 +581,9 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
   | A.Var ref ->
     (match Scope.value env ref with
      | desc, ty, S.Immutable, mode ->
-       Closure.reference s position a.span desc ty mode
+       Argument.reference env position a.span desc ty mode
      | desc, ty, _, held ->
-       Flow.read s a.span desc ty held (Closure.captured position desc))
+       Flow.read s a.span desc ty held (Closure.read_path position desc))
   | A.Assign (ref, rhs) ->
     (match Scope.value env ref with
      | desc, item, S.Mutable, held ->
@@ -430,7 +594,7 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
          desc
          item
          held
-         (Closure.captured position desc)
+         (Closure.write_path s position desc value)
          value
      | _ -> Solver.fail ref.span "read-only" "Expected a writable place")
   | A.Store (target, rhs) ->
@@ -448,14 +612,21 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
   | A.At_offset (_, _) ->
     (match place env a with
      | addr, item ->
-       match T.view (Solver.apply s addr.ty) with
+       match Solver.view s addr.ty with
        | T.Box _ -> make (E.Deref addr) item
        | _ -> make (E.Load addr) item)
-  | A.Poly_variant (_, _) ->
-    Solver.fail
-      a.span
-      "unsupported-poly-variant"
-      "Polymorphic variants are not supported yet"
+  | A.Poly_variant (label, arg) ->
+    let value =
+      match arg with
+      | None -> make (E.Literal L.Unit) (Solver.make s T.Unit)
+      | Some payload -> expr part payload
+    in
+    let ty =
+      Solver.make
+        s
+        (T.Variant ([(label.text, value.ty)], Some (Solver.fresh s)))
+    in
+    make (E.Poly_variant (label.text, value)) ty
   | A.Type_witness _ ->
     Solver.fail
       a.span
@@ -488,7 +659,10 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
     (match expected with
      | None -> ()
      | Some t -> Solver.unify s a.span ty t);
-    make (E.Array (List.map (infer env (Some item)) xs)) ty
+    Closure.allocated
+      s
+      position
+      (make (E.Array (List.map (infer env (Some item)) xs)) ty)
   | A.List xs ->
     let shape = Scope.list_shape s in
     (match expected with
@@ -502,7 +676,9 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
     in
     let cons tail head =
       let pair = make (E.Tuple [head; tail]) shape.pair in
-      let payload = make (E.Apply (box, pair)) shape.payload in
+      let payload =
+        Closure.allocated s position (make (E.Apply (box, pair)) shape.payload)
+      in
       make (E.Construct (Names.Binder.cons, [payload])) shape.spine
     in
     let items = List.map (infer env (Some shape.item)) xs in
@@ -511,7 +687,14 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
     let receiver = expr env base in
     let record = Record.resolve env a.span None (Some receiver.ty) [path] in
     let field = Record.field record path in
-    Components.field s env.components a.span receiver field.index field.ty
+    Components.field
+      s
+      env.components
+      a.span
+      receiver
+      (Types.Step.Index field.index)
+      field.ty
+      field.modality
   | A.Record (base, entries) ->
     let paths =
       List.map (fun pair -> match pair with name, _ -> name) entries
@@ -534,22 +717,26 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
       match pair with
       | path, value ->
         let field = Record.field record path in
-        (field.index, infer env (Some field.ty) value)
+        let item = infer part (Some field.ty) value in
+        Flow.fit s field.modality item;
+        (Types.Step.Index field.index, item)
     in
     let fields = List.map check entries in
-    make (E.Record (previous, List.length record.fields, fields)) record.result
+    make
+      (E.Record (previous, E.Nominal (List.length record.fields), fields))
+      record.result
   | A.Tuple items ->
     let xs =
       match expected with
-      | None -> List.map (expr env) items
+      | None -> List.map (expr part) items
       | Some ty ->
-        match T.view (Solver.apply s ty) with
+        match Solver.view s ty with
         | T.Tuple fields ->
-          (match List.map2 (fun e t -> infer env (Some t) e) items fields with
+          (match List.map2 (fun e t -> infer part (Some t) e) items fields with
            | Some xs -> xs
            | None ->
              Solver.fail a.span "tuple-arity" "Wrong number of tuple elements")
-        | _ -> List.map (expr env) items
+        | _ -> List.map (expr part) items
     in
     make
       (E.Tuple xs)
@@ -566,13 +753,12 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
            [{A.desc = Box.make (A.Tuple args); span = a.span}]
          | _ -> args
        in
-       let check arg ty = infer env (Some ty) arg in
+       let check arg ty = infer part (Some ty) arg in
        match List.map2 check items fields with
        | Some values -> make (E.Construct (id, values)) result
        | None -> arity a.span)
   | A.Apply (_, _) | A.Implicit_apply (_, _) ->
-    (match application {env with closure = position} expected a with
-     | _, build -> build ())
+    raise (Failure "Application outside inference spine")
   | A.Let_module (is_implicit, name, annotation, source, body) ->
     let priority =
       match is_implicit with
@@ -594,16 +780,19 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
       result
       local.bindings
   | A.Fun (ips, params, body) ->
-    function_body
-      env
-      (fun _ -> ())
-      expected
-      ips
-      params
-      None
-      body
-      a.span
-      A.Nonrecursive
+    Closure.allocated
+      s
+      position
+      (function_body
+         env
+         (fun _ -> ())
+         expected
+         ips
+         params
+         None
+         body
+         a.span
+         A.Nonrecursive)
   | A.Let (b, inner) ->
     (match bind env b with
      | item, scope, _ ->
@@ -656,7 +845,11 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
       | Cons *(arm, rest) ->
         match P.branch arm.pattern with
         | P.Value lhs ->
-          let item = case arm value.ty parts lhs in
+          let input = match lhs.desc.* with
+            | P.Variable _ -> Coverage.residual env value.ty cases
+            | _ -> value.ty
+          in
+          let item = case arm input parts lhs in
           split (Cons (Box.make (item, cases))) handlers rest
         | P.Raised lhs ->
           split cases (Cons (Box.make ((arm, lhs), handlers))) rest
@@ -664,7 +857,6 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
     split [] [] arms
   | A.Seq (x, y) ->
     let first = expr env x in
-    Solver.unify s first.span first.ty (Solver.make s T.Unit);
     let second =
       infer {env with closure = Closure.continuation position} expected y
     in
@@ -720,11 +912,6 @@ let function_body
   | params, body ->
     let vars = Annotation.create () in
     let s = env.solver in
-    let enter =
-      match (ips, params) with
-      | [], [] -> env
-      | _ -> enter_function env
-    in
     let parameters
         (local : Scope.t)
         (pending : list[Syntax.Ast.Declaration.parameter])
@@ -750,8 +937,15 @@ let function_body
           (Cons (Box.make ((domain, arrow), types)))
           (Cons (Box.make ((param, mode), evidence)))
     in
-    match parameters enter ips [] [] [] with
-    | locals, initial_ids, initial_types, evidence ->
+    match parameters env ips [] [] [] with
+    | outer, initial_ids, initial_types, evidence ->
+      (* A method used from an implicit module contributes its declared
+         capabilities to the closure. Unused methods impose no bound. *)
+      let locals =
+        match (ips, params) with
+        | [], [] -> outer
+        | _ -> enter_function outer
+      in
       let loop
           (scope : Scope.t)
           wanted
@@ -833,7 +1027,7 @@ let function_body
             match wanted with
             | None -> None
             | Some t ->
-              match T.view (Solver.apply s t) with
+              match Solver.view s t with
               | T.Arrow (pair, _) -> Some pair.*
               | _ -> None
           in
@@ -866,7 +1060,8 @@ let function_body
             let nested =
               Scope.add scope S.Immutable id (Solver.mono_at mode domain)
             in
-            loop nested result rest (Cons (Box.make (Some id, ids))) more
+            let closure = Closure.parameter nested.closure domain modes.domain in
+            loop {nested with closure = closure} result rest (Cons (Box.make (Some id, ids))) more
       in
       let wanted =
         match ips with
@@ -877,7 +1072,16 @@ let function_body
 
 let nonexpansive (e : E.t) =
   match e.desc.* with
-  | E.Offset _ | E.Literal _ | E.Var _ | E.Primitive _ | E.Fun (_, _) -> true
+  | E.Template q -> List.for_all nonexpansive (Typed.Template.inputs q)
+  | E.Hole _
+  | E.Foreign _
+  | E.Offset _
+  | E.Literal _
+  | E.Var _
+  | E.Primitive _
+  | E.Fun (_, _) ->
+    true
+  | E.Poly_variant (_, value) -> nonexpansive value
   | E.Construct (_, xs) | E.Tuple xs -> List.for_all nonexpansive xs
   | E.Field (x, _) | E.Deref x -> nonexpansive x
   | E.Record (base, _, fields) ->
@@ -905,12 +1109,11 @@ let nonexpansive (e : E.t) =
   | E.Field_cell (_, _)
   | E.Index_set (_, _, _) ->
     false
-  | E.Array _
-  | E.Index (_, _)
-  | E.Match (_, _)
-  | E.Handle (_, _, _)
-  | E.Seq (_, _) ->
-    false
+  | E.Match (subject, arms) ->
+    (match nonexpansive subject with
+     | false -> false
+     | true -> List.for_all (fun (arm : E.arm) -> nonexpansive arm.body) arms)
+  | E.Array _ | E.Index (_, _) | E.Handle (_, _, _) | E.Seq (_, _) -> false
 
 let scheme s weak kind (value : E.t) =
   match (kind, nonexpansive value) with
@@ -964,7 +1167,14 @@ let binding (env : Scope.t) (b : A.binding) : E.binding =
   let weak =
     List.append env.module_locals (List.append env.locals (env.pending ()))
   in
-  let nonrec scheme = scheme env.solver weak b.kind value in
+  (* A local value without type or nested mode parameters is shared.
+     Copying its constraint graph at each use expands joins exponentially. *)
+  let body = Solver.apply env.solver value.ty in
+  let nonrec scheme =
+    match (T.variables body, T.mode_nodes body) with
+    | [], [] -> Solver.mono_at value.mode body
+    | _ -> scheme env.solver weak b.kind value
+  in
   {
     E.name = id;
     kind = b.kind;
@@ -975,7 +1185,12 @@ let binding (env : Scope.t) (b : A.binding) : E.binding =
 
 let bind env b =
   let item = binding env b in
-  let scope = {env with components = Components.bind env.components item} in
+  let stage_locals =
+    match env.quote with
+    | None -> env.stage_locals
+    | Some _ -> Cons (Box.make (item, env.stage_locals))
+  in
+  let scope = {env with stage_locals = stage_locals; components = Components.bind env.components item} in
   match item.name with
   | None -> (item, scope, None)
   | Some id ->

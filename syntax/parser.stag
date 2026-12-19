@@ -258,6 +258,14 @@ let is_bound p =
   | (K.Less | K.Greater), K.Equal -> true
   | _ -> false
 
+let mode_axis p s =
+  match s with
+  | "stage" -> Mode.Stage
+  | "provenance" -> Mode.Provenance
+  | "locality" -> Mode.Locality
+  | "access" -> Mode.Access
+  | _ -> fail p "Unknown mode axis"
+
 let mode_bound p inline =
   let at_most =
     match (peek p, Cursor.next p) with
@@ -271,14 +279,7 @@ let mode_bound p inline =
     match (inline, peek p, Cursor.next p) with
     | true, K.Tyvar _, _ -> Mode.Variable (tyvar p)
     | true, K.Lident s, K.Lparen ->
-      let axis =
-        match s with
-        | "stage" -> Mode.Stage
-        | "provenance" -> Mode.Provenance
-        | "locality" -> Mode.Locality
-        | "access" -> Mode.Access
-        | _ -> fail p "Unknown mode axis"
-      in
+      let axis = mode_axis p s in
       advance p;
       advance p;
       let vars = separated p comma tyvar in
@@ -422,7 +423,7 @@ let tag p =
   | K.Label label -> name p label
   | _ -> fail p "Expected a polymorphic variant tag"
 
-let closed_variant p =
+let variant_type p =
   let leading_bar =
     match peek p with
     | K.Lbracket_bar ->
@@ -449,14 +450,83 @@ let closed_variant p =
   in
   let items =
     match (leading_bar, peek p) with
-    | false, K.Rbracket -> []
+    | false, (K.Rbracket | K.Dotdot) -> []
     | _ -> separated p bar entry
+  in
+  let tail =
+    match (items, peek p) with
+    | [], K.Dotdot ->
+      advance p;
+      Some (tyvar p)
+    | Cons _, K.Semi ->
+      (advance p;
+       match peek p with
+       | K.Dotdot ->
+         advance p;
+         Some (tyvar p)
+       | _ -> fail p "Expected '..' before the row variable")
+    | _ -> None
   in
   (match peek p with
    | K.Rbracket -> advance p
-   | K.Semi -> fail p "Open variant rows are not supported yet"
    | _ -> fail p "Expected ']' after variant tags");
-  Type_expr.Closed_variant items
+  Type_expr.Poly_variant (items, tail)
+
+let row p context =
+  (match peek p with
+   | K.Lbrace -> advance p
+   | _ -> fail p "Expected '{' to start a row");
+  let finish fields tail =
+    match peek p with
+    | K.Rbrace ->
+      advance p;
+      {Type_expr.fields = List.rev fields; tail = tail}
+    | _ -> fail p "Expected '}'"
+  in
+  let loop fields =
+    match peek p with
+    | K.Rbrace -> finish fields None
+    | K.Dotdot ->
+      advance p;
+      finish fields (Some (tyvar p))
+    | _ ->
+      let key =
+        match context with
+        | true -> lower p
+        | false -> tag p
+      in
+      colon p;
+      let value =
+        match context with
+        | true -> moded_type p
+        | false -> type_expr p
+      in
+      let next = Cons (Box.make ((key, value), fields)) in
+      match peek p with
+      | K.Semi ->
+        advance p;
+        loop next
+      | _ -> finish next None
+  in
+  loop []
+
+let type_argument p =
+  (* A single name or variable may also be a type. Its parameter's
+     declared kind disambiguates it during elaboration. *)
+  let written _ =
+    let first = start p in
+    let m = mode p in
+    ty p first (Type_expr.Mode_argument m)
+  in
+  match (peek p, Cursor.next p) with
+  | K.External, _
+  | K.Lident "meet", K.Lparen
+  | (K.Tyvar _ | K.Underscore), K.Lbracket -> written ()
+  | K.Lident atom, (K.External | K.Lident _) ->
+    (match Mode.atom atom with
+     | Some _ -> written ()
+     | None -> modality p type_expr)
+  | _ -> modality p type_expr
 
 let type_atom p =
   let first = start p in
@@ -479,15 +549,40 @@ let type_atom p =
     close p;
     let body = framed p desc in
     ty p first body
+  | K.Lbrace ->
+    let fields = row p false in
+    ty p first (Type_expr.Poly_record fields)
+  | K.Splice ->
+    advance p;
+    let body = match postfix p with e, _ -> e in
+    ty p first (Type_expr.Splice body)
+  | K.Less ->
+    advance p;
+    let inner = moded_type p in
+    (match peek p with
+     | K.Greater -> advance p
+     | _ -> fail p "Expected '>'");
+    let context = row p true in
+    ty p first (Type_expr.Code (inner, context))
   | K.Lbracket | K.Lbracket_bar ->
-    let desc = closed_variant p in
+    let desc = variant_type p in
     ty p first desc
   | K.Lident _ | K.Uident _ | K.Root | K.Yield ->
     (match type_path p with
      | ref, false ->
-       let args = bracket_args p (fun q -> modality q type_expr) in
+       let args = bracket_args p type_argument in
        ty p first (Type_expr.Named (ref, args))
-     | _, true -> fail p "Expected a lowercase type name")
+     | ref, true ->
+       let base = module_expr p first (Declaration.Module_path ref) in
+       match module_suffix p Path_only first (base, true) with
+       | applied, _ ->
+         match peek p with
+         | K.Dot ->
+           advance p;
+           let label = type_name p in
+           let args = bracket_args p type_argument in
+           ty p first (Type_expr.Applied (applied, label, args))
+         | _ -> fail p "Expected a lowercase type name")
   | _ -> fail p "Expected a type"
 
 let type_expr p : Type_expr.t =
@@ -799,6 +894,37 @@ let starts_atom k =
 
 let pat p first desc = {Pattern.desc = Box.make desc; span = since p first}
 
+let poly_pattern p =
+  let finish fields rest =
+    match peek p with
+    | K.Rbrace ->
+      advance p;
+      Pattern.Poly_record (List.rev fields, rest)
+    | _ -> fail p "Expected '}' after record pattern"
+  in
+  let loop fields =
+    match peek p with
+    | K.Rbrace -> finish fields Pattern.Closed
+    | K.Dotdot ->
+      advance p;
+      let rest =
+        match peek p with
+        | K.Lident _ -> Pattern.Bind (lower p)
+        | _ -> Pattern.Open
+      in
+      finish fields rest
+    | _ ->
+      let key = tag p in
+      equal p;
+      let next = Cons (Box.make ((key, pattern p), fields)) in
+      match peek p with
+      | K.Semi ->
+        advance p;
+        loop next
+      | _ -> finish next Pattern.Closed
+  in
+  loop []
+
 let pattern_atom p : Pattern.t =
   let first = start p in
   match peek p with
@@ -828,24 +954,27 @@ let pattern_atom p : Pattern.t =
     (match collection p pattern true with
      | items, open_ -> pat p first (Pattern.Array (items, open_)))
   | K.Lbrace ->
-    advance p;
-    let item q =
-      match peek q with
-      | K.Underscore ->
-        advance q;
-        (match (peek q, Cursor.next q) with
-         | K.Rbrace, _ | K.Semi, K.Rbrace -> ()
-         | _ -> fail q "Expected '}' after '_'");
-        None
-      | _ ->
-        let key = field_assignment q in
-        Some (key, pattern q)
-    in
-    (match peek p with
-     | K.Underscore -> fail p "Expected a record field"
-     | _ -> ());
-    let fields = record_fields p item in
-    pat p first (Pattern.Record (List.filter_map (fun x -> x) fields))
+    (advance p;
+     match peek p with
+     | K.Rbrace | K.Dotdot | K.Label _ -> pat p first (poly_pattern p)
+     | _ ->
+       let item q =
+         match peek q with
+         | K.Underscore ->
+           advance q;
+           (match (peek q, Cursor.next q) with
+            | K.Rbrace, _ | K.Semi, K.Rbrace -> ()
+            | _ -> fail q "Expected '}' after '_'");
+           None
+         | _ ->
+           let key = field_assignment q in
+           Some (key, pattern q)
+       in
+       (match peek p with
+        | K.Underscore -> fail p "Expected a record field"
+        | _ -> ());
+       let fields = record_fields p item in
+       pat p first (Pattern.Record (List.filter_map (fun x -> x) fields)))
   | K.Underscore ->
     advance p;
     pat p first Pattern.Wildcard
@@ -998,6 +1127,37 @@ let expectation (p : Cursor.t) =
       span = since p (Span.start opener);
     }
 
+let poly_item p =
+  let key = tag p in
+  equal p;
+  (key, expression_mode p false)
+
+let poly_record p =
+  let finish fields base =
+    match peek p with
+    | K.Rbrace ->
+      (advance p;
+       match base with
+       | None -> Expr.Poly_record (List.rev fields)
+       | Some value -> Expr.Poly_extend (List.rev fields, value))
+    | _ -> fail p "Expected '}'"
+  in
+  let loop rev =
+    match peek p with
+    | K.Rbrace -> finish rev None
+    | _ ->
+      let fields = Cons (Box.make (poly_item p, rev)) in
+      match peek p with
+      | K.Semi ->
+        advance p;
+        loop fields
+      | K.Bar ->
+        advance p;
+        finish fields (Some (expression_mode p false))
+      | _ -> finish fields None
+  in
+  loop []
+
 let atom p : Expr.t * list[Expr.t] =
   let first = start p in
   let single desc = (expr p first desc, []) in
@@ -1005,11 +1165,17 @@ let atom p : Expr.t * list[Expr.t] =
   | K.Label _ -> single (Expr.Poly_variant (tag p, None))
   | K.Quote_open ->
     advance p;
-    let body = expression p in
+    let body =
+      match peek p with
+      | K.Struct ->
+        advance p;
+        Expr.Quote_structure (declarations p false true)
+      | _ -> Expr.Quote (expression p)
+    in
     (match peek p with
      | K.Quote_close -> advance p
      | _ -> fail p "Expected '>.'");
-    single (Expr.Quote body)
+    single body
   | K.Expect_open -> single (Expr.Expect (expectation p))
   | K.Lbracket | K.Lbracket_bar ->
     (let opener = peek p in
@@ -1023,24 +1189,32 @@ let atom p : Expr.t * list[Expr.t] =
     let value = literal p in
     single (Expr.Literal value)
   | K.Lbrace ->
-    advance p;
-    let base =
-      match nominal_ahead p with
-      | true -> None
-      | false ->
-        let original = match application p with e, _ -> e in
-        match peek p with
-        | K.With ->
-          advance p;
-          Some original
-        | _ -> fail p "Expected 'with' or a record field"
-    in
-    let item q =
-      let key = field_assignment q in
-      (key, expression_mode q false)
-    in
-    let items = record_fields p item in
-    single (Expr.Record (base, items))
+    (advance p;
+     match peek p with
+     | K.Label _ | K.Rbrace -> single (poly_record p)
+     | _ ->
+       let base =
+         match nominal_ahead p with
+         | true -> None
+         | false ->
+           let original = match application p with e, _ -> e in
+           match peek p with
+           | K.With ->
+             advance p;
+             Some original
+           | _ -> fail p "Expected 'with' or a record field"
+       in
+       let item q =
+         let key = field_assignment q in
+         (key, expression_mode q false)
+       in
+       match (base, peek p) with
+       | Some original, K.Label _ ->
+         let items = record_fields p poly_item in
+         single (Expr.Poly_update (original, items))
+       | _ ->
+         let items = record_fields p item in
+         single (Expr.Record (base, items)))
   | K.Lident _ | K.Uident _ | K.Root ->
     (match path p with
      | ref, false -> single (Expr.Var ref)
@@ -1074,6 +1248,10 @@ let postfix p : Expr.t * list[Expr.t] =
   let first = start p in
   let loop value items =
     match peek p with
+    | K.Backslash ->
+      advance p;
+      let label = tag p in
+      loop (expr p first (Expr.Poly_restrict (value, label))) []
     | K.Dot_at ->
       (advance p;
        match atom p with
@@ -1103,6 +1281,10 @@ let postfix p : Expr.t * list[Expr.t] =
 
 let starts_expression_atom p =
   match peek p with
+  | K.Lbracket ->
+    (match Cursor.next p with
+     | K.At -> false
+     | _ -> true)
   | K.Amp | K.Expect_open | K.Quote_open | K.Splice -> true
   | k ->
     match default_apply p with
@@ -1117,7 +1299,29 @@ let splice p =
     | K.Splice -> splice p
     | _ -> match postfix p with e, _ -> e
   in
-  expr p first (Expr.Splice body)
+  let substitutions =
+    match peek p with
+    | K.Dot_lbrace ->
+      (advance p;
+       let item q =
+         let key = lower q in
+         let value =
+           match peek q with
+           | K.Equal ->
+             advance q;
+             Some (expression_mode q false)
+           | _ -> None
+         in
+         (key, value)
+       in
+       match peek p with
+       | K.Rbrace ->
+         advance p;
+         Some []
+       | _ -> Some (record_fields p item))
+    | _ -> None
+  in
+  expr p first (Expr.Splice (body, substitutions))
 
 let prefix p : Expr.t * list[Expr.t] =
   let first = start p in
@@ -1156,7 +1360,30 @@ let application p : Expr.t * list[Expr.t] =
     | Some arg -> loop (expr p first (Expr.Implicit_apply (fn, arg))) []
     | None ->
       match starts_expression_atom p with
-      | false -> (fn, items)
+      | false ->
+        (match (peek p, Cursor.next p) with
+         | K.Lbracket, K.At ->
+           advance p;
+           advance p;
+           let desc =
+             match peek p with
+             | K.Lident "nontail" ->
+               (match fn.desc.* with
+                | Expr.Apply (_, _) | Expr.Implicit_apply (_, _) -> advance p
+                | _ -> fail p "Expected an application before '[@nontail]'");
+               Expr.Nontail fn
+             | K.Implicit ->
+               implicit_fallback
+                 p
+                 (fun _ -> fail p "Expected '[@implicit.fallback]'");
+               Expr.Implicit_fallback fn
+             | _ -> fail p "Unknown expression attribute"
+           in
+           (match peek p with
+            | K.Rbracket -> advance p
+            | _ -> fail p "Expected ']'");
+           (expr p first desc, [])
+         | _ -> (fn, items))
       | true ->
         match prefix p with
         | arg, _ -> loop (expr p first (Expr.Apply (fn, arg))) []
@@ -1199,6 +1426,25 @@ let tuple p seq =
       advance q;
       let witness = type_atom q in
       expr q at (Expr.Type_witness witness)
+    | K.Stack_ | K.Exclave_ | K.Region_ ->
+      let keyword = peek q in
+      advance q;
+      let body = item q in
+      let desc =
+        match keyword with
+        | K.Stack_ -> Expr.Stack body
+        | K.Exclave_ -> Expr.Exclave body
+        | _ -> Expr.Region body
+      in
+      expr q at desc
+    | K.Forget ->
+      advance q;
+      let names = separated q comma lower in
+      (match peek q with
+       | K.In -> advance q
+       | _ -> fail q "Expected 'in'");
+      let body = expression_mode q seq in
+      expr q at (Expr.Forget (names, body))
     | K.Yield ->
       advance q;
       let value = item q in
@@ -1228,14 +1474,18 @@ let assignment p seq : Expr.t * list[Expr.t] =
       let under_deref (x : Expr.t) =
         match x.desc.* with
         | Expr.Deref _ | Expr.At_offset (_, _) -> ()
-        | Expr.Field (inner, _) -> under_deref inner
+        | Expr.Field (inner, _) | Expr.Poly_field (inner, _) ->
+          under_deref inner
         | _ -> fail_at target.span "Only a field of a dereference is mutable"
       in
       let store =
         match target.desc.* with
         | Expr.Var path -> fun value -> Expr.Assign (path, value)
         | Expr.Index (a, i) -> fun value -> Expr.Index_set (a, i, value)
-        | Expr.Deref _ | Expr.At_offset (_, _) | Expr.Field (_, _) ->
+        | Expr.Deref _
+        | Expr.At_offset (_, _)
+        | Expr.Field (_, _)
+        | Expr.Poly_field (_, _) ->
           under_deref target;
           fun value -> Expr.Store (target, value)
         | _ -> fail_at target.span "Expected an assignable target"
@@ -1593,7 +1843,7 @@ let definition p =
      match peek p with
      | K.Uident _ -> Declaration.Variant (separated p bar (constructor false))
      | _ -> Declaration.Variant [])
-  | K.Uident _, K.Dot -> Declaration.Alias (type_expr p)
+  | K.Uident _, (K.Dot | K.Lparen) -> Declaration.Alias (type_expr p)
   | K.Uident _, _ -> Declaration.Variant (separated p bar (constructor false))
   | _ -> Declaration.Alias (type_expr p)
 
@@ -1671,6 +1921,9 @@ let module_term p context : Declaration.module_expr * bool =
     | _, Definition -> fail p "Expected a module or 'struct'"
     | _, Module_expression -> fail p "Expected a module expression"
   in
+  module_suffix p context first base
+
+let module_suffix p context first base =
   let args rev path_only =
     match peek p with
     | K.Lparen ->
@@ -1709,8 +1962,8 @@ let module_term p context : Declaration.module_expr * bool =
           | [] -> fn
           | _ -> module_expr p first (Declaration.Apply (fn, actuals))
         in
-        match (peek p, path_only) with
-        | K.Dot, true ->
+        match (peek p, Cursor.next p, path_only) with
+        | K.Dot, K.Uident _, true ->
           advance p;
           let n = upper p in
           suffix (module_expr p first (Declaration.Select (applied, n)), true)
@@ -1853,21 +2106,24 @@ let module_keyword p =
   | K.Module -> advance p
   | _ -> fail p "Expected 'module'"
 
+let implicit_fallback p expected =
+  (match peek p with
+   | K.Implicit -> advance p
+   | _ -> expected ());
+  (match peek p with
+   | K.Dot | K.Root -> advance p
+   | _ -> expected ());
+  match peek p with
+  | K.Lident "fallback" -> advance p
+  | _ -> expected ()
+
 let fallback p =
   match (peek p, Cursor.next p) with
   | K.Lbracket, K.At_at ->
     let expected _ = fail p "Expected '[@@implicit.fallback]'" in
     advance p;
     advance p;
-    (match peek p with
-     | K.Implicit -> advance p
-     | _ -> expected ());
-    (match peek p with
-     | K.Dot | K.Root -> advance p
-     | _ -> expected ());
-    (match peek p with
-     | K.Lident "fallback" -> advance p
-     | _ -> expected ());
+    implicit_fallback p expected;
     (match peek p with
      | K.Rbracket -> advance p
      | _ -> expected ());
@@ -1941,7 +2197,20 @@ let type_declaration p interface =
     | _ -> Declaration.Recursive
   in
   let n = type_name p in
-  let vars = bracket_args p tyvar in
+  let parameter p =
+    let parameter = tyvar p in
+    let is_mode =
+      match peek p with
+      | K.Colon ->
+        advance p;
+        (match peek p with
+         | K.Lident "mode" -> advance p; true
+         | _ -> fail p "Expected 'mode'")
+      | _ -> false
+    in
+    {Declaration.parameter = parameter; is_mode = is_mode}
+  in
+  let vars = bracket_args p parameter in
   let def =
     match (peek p, interface) with
     | K.Equal, _ ->
@@ -1997,6 +2266,52 @@ let expect_declaration p =
   equal p;
   Declaration.Expect_test (name, expression p)
 
+let mode_relation p =
+  let component _ =
+    let axis =
+      match peek p with
+      | K.Lident s -> mode_axis p s
+      | _ -> fail p "Expected a mode axis"
+    in
+    advance p;
+    (match peek p with
+     | K.Lparen -> advance p
+     | _ -> fail p "Expected '('");
+    let n = tyvar p in
+    close p;
+    (axis, n)
+  in
+  match peek p with
+  | K.Tyvar _ ->
+    let v = tyvar p in
+    Type_expr.Whole (v, mode_bound p true)
+  | _ ->
+    let release =
+      match (peek p, Cursor.next p) with
+      | K.Lident "release", K.Lparen ->
+        advance p;
+        advance p;
+        true
+      | _ -> false
+    in
+    match component () with
+    | axis, source ->
+      (match release with
+       | true -> close p
+       | false -> ());
+      match mode_bound p true with
+      | Mode.At_most (Mode.Projection (target, [dest])) ->
+        (match (axis, target, release) with
+         | Mode.Locality, Mode.Locality, true ->
+           Type_expr.Release (source, dest)
+         | Mode.Locality, Mode.Locality, false
+         | Mode.Access, Mode.Access, false
+         | Mode.Provenance, Mode.Provenance, false
+         | Mode.Stage, Mode.Stage, false ->
+           Type_expr.Component (axis, source, dest)
+         | _ -> fail p "Incompatible mode projections")
+      | _ -> fail p "Expected an upper bound on a projected mode"
+
 let value_spec p =
   let mutable_ =
     match peek p with
@@ -2007,10 +2322,40 @@ let value_spec p =
   in
   let n = lower p in
   colon p;
-  let sig_ty = modality p type_expr in
+  let first = start p in
+  let body = modality p type_expr in
+  let sig_ty =
+    match peek p with
+    | K.With ->
+      advance p;
+      let separator k =
+        match k with
+        | K.Lident "and" -> true
+        | _ -> false
+      in
+      let relations = separated p separator mode_relation in
+      ty p first (Type_expr.Relations (body, relations))
+    | _ -> body
+  in
   match mutable_ with
   | true -> Declaration.Val_mut (n, sig_ty)
   | false -> Declaration.Val (n, sig_ty)
+
+let expansion p interface =
+  let loop acc =
+    match (peek p, interface) with
+    | K.Rbracket, true | K.End_inline, false ->
+      advance p;
+      List.rev acc
+    | K.Eof, true -> fail p "Expected ']' after generated items"
+    | K.Eof, false -> fail p "Expected 'end%inline'"
+    | _ ->
+      let first = start p in
+      let desc = declaration p interface in
+      let item = {Declaration.desc = desc; span = since p first} in
+      loop (Cons (Box.make (item, acc)))
+  in
+  loop []
 
 let declaration p interface =
   let first = start p in
@@ -2043,6 +2388,16 @@ let declaration p interface =
        Declaration.Default_apply (macro_target p)
      | false -> expected ())
   | K.Percent_percent_apply, _ -> Declaration.Apply_rest (macro_target p)
+  | K.Include_inline, false ->
+    advance p;
+    annotated
+      (fun _ ->
+         (match peek p with
+          | K.Splice -> advance p
+          | _ -> fail p "Expected a declaration splice after 'include%inline'");
+         let body = match postfix p with e, _ -> e in
+         let items = expansion p false in
+         Declaration.Include_inline (body, items))
   | K.Include, _ ->
     (advance p;
      let macros = reversed_macros p in
@@ -2169,7 +2524,20 @@ let declarations p interface nested : list[Declaration.t] =
         let decl = {Declaration.desc = desc; span = since p first} in
         loop (Cons (Box.make (decl, rev)))
       in
-      match declaration p interface with
+      let parse _ =
+        match (peek p, interface, nested) with
+        | K.Generated_open, true, false ->
+          advance p;
+          let label =
+            match peek p with
+            | K.Uident _ -> Some (upper p)
+            | K.Lident _ | K.Yield -> Some (type_name p)
+            | _ -> None
+          in
+          Declaration.Generated (label, expansion p true)
+        | _ -> declaration p interface
+      in
+      match parse () with
       | desc -> add desc
       | exception Failed d ->
         report p d;

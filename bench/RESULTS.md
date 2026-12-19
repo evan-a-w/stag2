@@ -25,6 +25,31 @@ The native interpreter host took longer than the JS host on all eight cases. The
 
 Each cell uses three warm-up batches followed by five timed batches. All batch results matched, and each timed batch took at least 5 ms. Two interpreter measurements for `concat_ints/100` were rerun after the reference driver was rebuilt. Compilation, startup and result verification are excluded. These were separate runs on a shared Linux x86-64 host with concurrent builds, Node 24.22.2, Clang 19.1.7 for AOT and LLVM 21.1.8 for ORC. Small differences and optimisation-level rankings need a repeat on an idle machine.
 
+## Stag 2 LLVM emission
+
+Both experimental backends passed the quick correctness check on 18 of 21 workloads. The other three require polymorphic variants, staging or runtime code generation. These runs used the Stag 2 emitter with the earlier frontend at `4f33e49` and an isolated CLI adapter while the parser was changing. The ORC worker and Clang compiled the same IR format. Both executables called libc and used the [private Stag 2 representation](../native_emit_test/README.md).
+
+Median milliseconds per operation on x86-64 Linux, with one warm-up batch and three measured batches. These runs shared the host with other builds. They used fewer samples and a different runtime than the earlier comparison, so small differences need another run.
+
+| Workload | ORC O0 (jit2) | Clang O2 (llvm2) |
+| --- | ---: | ---: |
+| fib/20 | 3.18 | 3.06 |
+| simplify | 0.0256 | 0.0355 |
+| sort 1000 | 5.84 | 5.43 |
+| concat_ints/100 | 0.0433 | 0.0397 |
+| count_char | 0.911 | 0.909 |
+| field updates | 0.239 | 0.212 |
+| array growth | 0.250 | 0.222 |
+| local counter | 0.186 | 0.162 |
+
+To repeat on the current frontend after building the worker, run
+
+```sh
+nix develop "$STAG_ROOT" -c env BENCH_KB=8000000 bash bench/run.sh \
+  --jit "$PWD/_build/stag-jit" --backend jit2 --backend llvm2 \
+  --samples 3 --warmups 1 > warm-native2.jsonl
+```
+
 ## Test turnaround
 
 With IR already available, one worker ran 14 fixture invocations in 866 ms with the C runtime. Compiling, linking and running each separately took 5,077 ms. With the Stag runtime the corresponding totals were 642 ms and 4,585 ms. The 5.9× and 7.1× speedups apply to this part of the test run. They include avoiding repeated linking and process launches. They do not predict how long an incremental compiler rebuild will take.

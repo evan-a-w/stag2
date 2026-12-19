@@ -69,6 +69,7 @@ type demand = Dependency | Namespace
 
 type visitor = {
   reference : demand * Path.t -> bindings;
+  structure_scope : Name.t -> list[bindings] -> list[D.t] -> bindings;
   scope : list[bindings] -> list[D.t] -> bindings;
 }
 
@@ -172,6 +173,11 @@ let children visit v locals items =
     visit v locals item;
     children visit v locals rest
 
+let row v locals (fields : T.row) =
+  L.iter
+    (fun pair -> match pair with _, value -> ty v locals value)
+    fields.fields
+
 let ty v locals (t : T.t) =
   match t.desc.* with
   | T.Coroutine (arg, yielded, result, frame) ->
@@ -183,7 +189,13 @@ let ty v locals (t : T.t) =
     ty v locals arg;
     ty v locals result;
     frame_type v locals frame
-  | T.Closed_variant tags ->
+  | T.Mode_argument _ -> ()
+  | T.Splice e -> expr v locals e
+  | T.Code (inner, fields) ->
+    ty v locals inner;
+    row v locals fields
+  | T.Poly_record fields -> row v locals fields
+  | T.Poly_variant (tags, _) ->
     L.iter
       (fun pair -> match pair with _, payload -> annotation v locals payload)
       tags
@@ -191,6 +203,10 @@ let ty v locals (t : T.t) =
     let _ = signature v locals spec in
     ()
   | T.Infer | T.Variable _ -> ()
+  | T.Relations (body, _) -> ty v locals body
+  | T.Applied (base, _, args) ->
+    let _ = module_expr v locals base in
+    children ty v locals args
   | T.Named (p, args) ->
     path v locals p;
     children ty v locals args
@@ -226,6 +242,10 @@ let pattern v locals (p : P.t) =
     children pattern v locals args
   | P.Poly_variant (_, None) -> ()
   | P.Poly_variant (_, Some payload) -> pattern v locals payload
+  | P.Poly_record (fields, _) ->
+    L.iter
+      (fun pair -> match pair with _, value -> pattern v locals value)
+      fields
   | P.Record fields ->
     L.iter
       (fun pair ->
@@ -252,6 +272,9 @@ let macro v locals (m : Ast.Macro.t) =
   | Ast.Macro.Path ref -> path v locals ref
   | Ast.Macro.Expr e -> expr v locals e
 
+let poly_fields v locals fields =
+  L.iter (fun pair -> match pair with _, value -> expr v locals value) fields
+
 let expr v locals (e : E.t) =
   match e.desc.* with
   | E.Poly_variant (_, None) -> ()
@@ -260,7 +283,39 @@ let expr v locals (e : E.t) =
   | E.Apply_macro (m, body) ->
     macro v locals m;
     expr v locals body
-  | E.Poly_field (body, _) | E.Quote body | E.Splice body | E.Yield body ->
+  | E.Splice (body, substitutions) ->
+    (expr v locals body;
+     match substitutions with
+     | None -> ()
+     | Some items ->
+       L.iter
+         (fun pair ->
+            match pair with
+            | _, value ->
+              match value with
+              | None -> ()
+              | Some e -> expr v locals e)
+         items)
+  | E.Quote_structure items ->
+    let _ = v.scope locals items in
+    ()
+  | E.Implicit_fallback body -> expr v locals body
+  | E.Poly_record fields -> poly_fields v locals fields
+  | E.Poly_extend (fields, base) ->
+    poly_fields v locals fields;
+    expr v locals base
+  | E.Poly_update (base, fields) ->
+    expr v locals base;
+    poly_fields v locals fields
+  | E.Forget (_, body)
+  | E.Stack body
+  | E.Exclave body
+  | E.Region body
+  | E.Nontail body
+  | E.Poly_restrict (body, _)
+  | E.Poly_field (body, _)
+  | E.Quote body
+  | E.Yield body ->
     expr v locals body
   | E.Yield_from (co, arg) ->
     expr v locals co;
@@ -340,8 +395,13 @@ let expr v locals (e : E.t) =
     ty v locals t
 
 let declaration v locals (d : D.t) =
-  let definition names n annot rhs =
-    module_ n (seal v names annot (fun _ -> module_expr v names rhs))
+  let definition names n annot (rhs : D.module_expr) =
+    let body _ =
+      match rhs.expr_desc.* with
+      | D.Structure items -> v.structure_scope n names items
+      | _ -> module_expr v names rhs
+    in
+    module_ n (seal v names annot body)
   in
   match d.desc with
   | D.Module (n, annot, rhs) -> definition locals n annot rhs
@@ -354,6 +414,10 @@ let declaration v locals (d : D.t) =
     empty
   | D.Include_apply (m, items) ->
     macro v locals m;
+    v.scope locals items
+  | D.Generated (_, items) -> v.scope locals items
+  | D.Include_inline (e, items) ->
+    expr v locals e;
     v.scope locals items
   | D.Include_splice e ->
     expr v locals e;
@@ -399,14 +463,36 @@ let declaration v locals (d : D.t) =
          constructors);
     empty
 
-let collect reference declarations =
-  let scope inherited items =
-    let v = {reference = reference; scope = scope} in
+let interface_items declarations =
+  let expand (d : D.t) =
+    match d.desc with
+    | D.Generated (_, items) -> items
+    | _ -> [d]
+  in
+  L.concat_map expand declarations
+
+let collect_with_root reference declarations =
+  let scope view inherited items =
+    let visitor own =
+      let resolve pair =
+        match pair with demand, p -> reference (view own, demand, p)
+      in
+      let nested n outer body =
+        let project child = view (merge (module_ n child) own) in
+        scope project outer body
+      in
+      {
+        reference = resolve;
+        scope = fun outer body -> scope (fun _ -> view own) outer body;
+        structure_scope = nested;
+      }
+    in
     (* Value groups and val specifications can refer forward. Aliases
        and nested scopes inherit only preceding modules. *)
     let later = [||] in
     let pending = Values.create () in
     let step own (d : D.t) =
+      let v = visitor own in
       match d.desc with
       | D.Apply_macro (m, inner) ->
         macro v (enter own inherited) m;
@@ -423,6 +509,7 @@ let collect reference declarations =
         merge introduced own
     in
     let own = L.fold_left step empty items in
+    let v = visitor own in
     let all = enter own inherited in
     let visit d =
       let _ = declaration v all d in
@@ -438,13 +525,22 @@ let collect reference declarations =
     in
     {own with values = L.map value (Values.visible pending)}
   in
-  scope [] declarations
+  scope (fun names -> names) [] (interface_items declarations)
+
+let collect reference declarations =
+  collect_with_root
+    (fun triple -> match triple with _, demand, p -> reference (demand, p))
+    declarations
 
 let iter_scopes visit item =
   let scope _ items =
     visit items;
     empty
   in
-  let v = {reference = fun _ -> empty; scope = scope} in
+  let v = {
+    reference = fun _ -> empty;
+    scope = scope;
+    structure_scope = fun _ outer body -> scope outer body;
+  } in
   let _ = declaration v [] item in
   ()

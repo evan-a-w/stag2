@@ -30,14 +30,28 @@ echo 'JS node, layout, reproducible emission, arguments and file I/O passed'
 "$exe" compile --target=js stag2 -o "$out/stag2.mjs"
 "$exe" compile --target=js stag2_build -o "$out/stag2_build.mjs"
 bash build_app/test.sh "$out/stag2_build.mjs" "$out/build-project"
+python3 -B bootstrap/update-stdlib.py --check
+bash bootstrap/test-stdlib.sh "$out/stag2.mjs" "$out/stdlib"
 bash js_test/run.sh "$out/stag2.mjs" "$out/js_test"
+if [[ -n ${STAG2_JIT:-} ]]; then
+  export STAG2_JIT="$(cd "$(dirname "$STAG2_JIT")" && pwd)/$(basename "$STAG2_JIT")"
+  "$exe" compile --target=js native_ir_probe -o "$out/ir.mjs"
+  node "$out/ir.mjs" > "$out/cycle.ll"
+  for runtime in c_runtime/libstag_rt.a stag_runtime/libstag_rt_stag.a; do
+    export STAG2_RUNTIME="$root/_build/default/$runtime"
+    name=$(basename "$runtime")
+    bash native_emit_test/run.sh "$out/stag2.mjs" "$STAG2_JIT" "$STAG2_RUNTIME" "$out/native-$name"
+    bash native_emit_test/project.sh "$out/stag2_build.mjs" "$out/project-$name"
+    bash native_emit_test/ir.sh "$out/cycle.ll" "$out/native-$name"
+  done
+fi
 (
   cd "$out/js_test"
   mkdir reference
   cd reference
   touch stag-project
   printf '(executable (name main))\n' > stag
-  for name in places exceptions modes integers scalars implicits offsets; do
+  for name in places exceptions modes integers scalars implicits offsets variants records arrays; do
     cp "../$name.stag" main.stag
     "$exe" compile --target=js main -o "$PWD/main.mjs"
     node main.mjs > reference.out

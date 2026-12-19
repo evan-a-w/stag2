@@ -8,10 +8,23 @@ module L = Core.List
 
 module Registers = struct
   type slots = Core.Map.t[Names.Binder.t, int, gc]
-  type t = {next : ptr[int]; ids : ptr[slots]; globals : slots}
+  type global = Slot of int | External of Types.Foreign.t[Names.Binder.t]
 
-  let create globals =
-    {next = Ptr.make 0; ids = Ptr.make Core.Map.empty; globals = globals}
+  type t = {
+    staging : bool;
+    next : ptr[int];
+    labels : ptr[Core.Map.t[string, int, gc]];
+    ids : ptr[slots];
+    globals : Core.Map.t[Names.Binder.t, global, gc];
+  }
+
+  let create staging globals = {
+    staging = staging;
+    next = Ptr.make 0;
+    labels = Ptr.make Core.Map.empty;
+    ids = Ptr.make Core.Map.empty;
+    globals = globals;
+  }
 
   let fresh (t : t) =
     let id = t.next.* in
@@ -29,6 +42,14 @@ module Registers = struct
     | None ->
       let slot = fresh t in
       bind t name slot;
+      slot
+
+  let poly_tag t label =
+    match Core.Map.find String.compare t.labels.* label with
+    | Some slot -> slot
+    | None ->
+      let slot = fresh t in
+      t.labels.* <- Core.Map.add String.compare t.labels.* label slot;
       slot
 
   let tag t (name : Names.Binder.t) =
@@ -66,15 +87,35 @@ let pattern regs (p : P.t) : list[B.test] =
     | [] -> []
     | tests -> [B.Field (i, tests)]
   in
-  let fields children = L.concat (L.mapi field children) in
+  let fields children =
+    L.concat (L.mapi (fun i x -> field (Types.Step.Index i) x) children)
+  in
   match p.desc.* with
   | P.Wildcard -> []
   | P.Variable name -> [B.Bind (Registers.resolve regs name)]
   | P.Literal l -> [B.Check (B.Equals l)]
+  | P.Member (_, sub) -> pattern regs sub
   | P.Deref sub -> [B.Deref (pattern regs sub)]
   | P.Array (ps, open_tail) ->
     Cons (Box.make (B.Check (B.Length (L.length ps, open_tail)), fields ps))
   | P.Tuple ps -> fields ps
+  | P.Poly_record (items, rest) ->
+    (let child pair =
+       match pair with name, x -> field (Types.Step.Label name) x
+     in
+     let tests = L.concat_map child items in
+     match rest with
+     | None -> tests
+     | Some x ->
+       let labels = L.map (fun pair -> match pair with k, _ -> k) items in
+       match x.desc.* with
+       | P.Variable id ->
+         L.append tests [B.Rest (labels, Registers.resolve regs id)]
+       | _ -> raise (Failure "Invalid record remainder"))
+  | P.Poly_variant (label, child) ->
+    Cons
+      (Box.make
+         (B.Check (B.Tag (Registers.poly_tag regs label)), fields [child]))
   | P.Construct (name, ps) ->
     Cons (Box.make (B.Check (B.Tag (Registers.tag regs name)), fields ps))
   | P.Or (a, b) -> [B.Either (pattern regs a, pattern regs b)]
@@ -95,8 +136,15 @@ let expr (b : Builder.t) (e : E.t) =
   match e.desc.* with
   | E.Var name ->
     (match Registers.find regs.globals name with
-     | Some index -> emit (B.Global index)
+     | Some (Registers.Slot index) -> emit (B.Global index)
+     | Some (Registers.External item) ->
+       emit (B.Foreign (Types.Foreign.relocate (Registers.tag regs) item))
      | None -> Registers.resolve regs name)
+  | E.Template q ->
+    (match q.slot, regs.staging, q.thunk with
+     | Typed.Template.Published _, false, Some fn -> sub fn
+     | _ -> emit (B.Template (Typed.Template.map sub q)))
+  | E.Hole _ -> raise (Failure "Unfilled splice hole")
   | E.Expect marker -> emit (B.Expect marker)
   | E.Offset path -> emit (B.Offset path)
   | E.Readonly_cell id ->
@@ -104,6 +152,8 @@ let expr (b : Builder.t) (e : E.t) =
     let box = emit (B.Primitive Types.Primitive.Box_make) in
     emit (B.Call (box, base))
   | E.Literal l -> emit (B.Literal l)
+  | E.Foreign item ->
+    emit (B.Foreign (Types.Foreign.relocate (Registers.tag regs) item))
   | E.Primitive p -> emit (B.Primitive p)
   | E.Deref value | E.Load value -> emit (B.Load (sub value))
   | E.Store (pointer, value) ->
@@ -129,7 +179,26 @@ let expr (b : Builder.t) (e : E.t) =
     let offset = sub index in
     emit (B.Index (base, offset))
   | E.Field (record, index) -> emit (B.Project (sub record, index))
-  | E.Record (base, count, fields) ->
+  | E.Record (base, E.Structural removed, fields) ->
+    (let original _ =
+       match base with
+       | None -> None
+       | Some x -> Some (sub x)
+     in
+     let field pair =
+       match pair with
+       | Types.Step.Label key, x -> (key, sub x)
+       | _ -> raise (Failure "Expected a structural field")
+     in
+     (* Extension evaluates its fields before the base. Updates evaluate the base first. *)
+     match removed with
+     | [] ->
+       let patch = L.map field fields in
+       emit (B.Poly_record (original (), patch, []))
+     | Cons _ ->
+       let root = original () in
+       emit (B.Poly_record (root, L.map field fields, removed)))
+  | E.Record (base, E.Nominal count, fields) ->
     let original =
       match base with
       | None -> None
@@ -138,16 +207,20 @@ let expr (b : Builder.t) (e : E.t) =
     let slots = Array.init count (fun _ -> None) in
     L.iter
       (fun pair ->
-         match pair with index, field -> slots.[index] <- Some (sub field))
+         match pair with
+         | Types.Step.Index index, field -> slots.[index] <- Some (sub field)
+         | _ -> raise (Failure "Expected a nominal field"))
       fields;
     let field i =
       match (slots.[i], original) with
       | Some r, _ -> r
-      | None, Some r -> emit (B.Project (r, i))
+      | None, Some r -> emit (B.Project (r, Types.Step.Index i))
       | None, None -> raise (Failure "incomplete typed record")
     in
     emit (B.Tuple (L.init count field))
   | E.Tuple args -> emit (B.Tuple (L.map sub args))
+  | E.Poly_variant (label, value) ->
+    emit (B.Construct (Registers.poly_tag regs label, None, [sub value]))
   | E.Construct (name, args) ->
     let label =
       match Types.Ty.view e.ty with
@@ -210,17 +283,26 @@ let lower_binding (b : Builder.t) (binding : E.binding) =
   | None -> ()
   | Some name -> Registers.bind b.regs name result
 
-let prepare bodies =
-  let bindings = L.concat_map Typed.Body.bindings bodies in
+let prepare_bindings staging bindings =
   let slots = Ptr.make Core.Map.empty in
-  L.iteri
-    (fun i (binding : E.binding) ->
-       match binding.name with
+  let next = Ptr.make 0 in
+  let bind name slot =
+    slots.* <- Core.Map.add Names.Binder.compare slots.* name slot
+  in
+  let register (binding : E.binding) =
+    match (binding.name, binding.value.desc.*) with
+    | Some name, E.Foreign item ->
+      bind name (Registers.External item);
+      false
+    | name, _ ->
+      (match name with
        | None -> ()
-       | Some name ->
-         slots.* <- Core.Map.add Names.Binder.compare slots.* name i)
-    bindings;
-  let regs = Registers.create slots.* in
+       | Some id -> bind id (Registers.Slot next.*));
+      next.* <- Core.Int.succ next.*;
+      true
+  in
+  let nonrec bindings = L.filter register bindings in
+  let regs = Registers.create staging slots.* in
   let lower (binding : E.binding) =
     let init = Builder.create regs in
     let output = initialise init binding in
@@ -231,6 +313,16 @@ let prepare bodies =
   L.iteri (fun i _ -> let _ = Builder.emit b (B.Global i) in ()) globals;
   let result = Builder.emit b (B.Literal Syntax.Literal.Unit) in
   (regs, Program.verify_with_globals globals (Builder.finish b result))
+
+let prepare bodies = prepare_bindings false (Typed.Body.linked_bindings bodies)
+
+let fragment bindings count body =
+  match prepare_bindings true bindings with
+  | _, Error message -> Error message
+  | regs, Ok setup ->
+    let b = Builder.create regs in
+    let output = expr b body in
+    Program.verify_fragment setup count (Builder.finish b output)
 
 let program bodies = match prepare bodies with _, result -> result
 

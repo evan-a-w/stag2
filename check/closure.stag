@@ -12,12 +12,17 @@ module E = Typed.Expr
 
 module L = Core.List
 
-type frame = {outside : list[S.value]; allocation : V.t}
-type position = Nontail | Returns of V.t | Applied
+type boundary = Function of V.t | Region | Exclave
+type frame = {outside : list[S.value]; boundary : boundary}
+type position = Nontail | Returns of V.t | Ends of V.t | Applied
 type use = Value | Alias | Callee
 
 type t = {
   frames : list[frame];
+  parameters : list[T.t * V.t];
+  quoted : list[S.value];
+  embeddings : ptr[list[Source.Span.t * T.t * V.t * list[G.fact]]];
+  stack : option[Source.Span.t * ptr[bool]];
   defining : list[Names.Binder.t];
   position : position;
   use : use;
@@ -26,6 +31,10 @@ type t = {
 
 let create imports = {
   frames = [];
+  parameters = [];
+  quoted = [];
+  embeddings = Ptr.make [];
+  stack = None;
   defining = [];
   position = Nontail;
   use = Value;
@@ -38,14 +47,15 @@ let alias ctx = {ctx with use = Alias}
 
 (* A branch or continuation retains tail position, but its value is not
    itself a bare primitive reference at the original application site. *)
-let continuation ctx = {ctx with use = Value}
-let nontail ctx = {ctx with position = Nontail; use = Value}
+let continuation ctx = {ctx with use = Value; stack = None}
+let part ctx = {ctx with position = Nontail; use = Value}
+let nontail ctx = {ctx with position = Nontail; use = Value; stack = None}
 
 let reference s ctx span desc ty mode =
   let value = Flow.reference s span desc ty mode in
   (match (ctx.use, Intrinsic.resolve ctx.aliases desc) with
    | Value, Some op ->
-     (match T.view (Solver.apply s ty) with
+     (match Solver.view s ty with
       | T.Arrow (pair, arrow) ->
         (match pair.* with
          | _, result ->
@@ -62,11 +72,16 @@ let returning ctx (arrow : T.arrow) = {ctx with position = Returns arrow.result}
    gives to the caller separately, without restricting sibling branches. *)
 let annotated s span ctx ty annotation =
   match (ctx.position, annotation) with
-  | Returns target, Some bound ->
+  | (Returns target | Ends target), Some bound ->
     let given = Flow.fresh s in
     Flow.move s span V.Same ty given bound;
     Flow.move s span V.Same ty given target;
-    {ctx with position = Returns given}
+    let position =
+      match ctx.position with
+      | Ends _ -> Ends given
+      | _ -> Returns given
+    in
+    {ctx with position = position}
   | _ -> ctx
 
 type call = {site : position; curried : bool; primitives : Intrinsic.t}
@@ -82,13 +97,64 @@ let call ctx curried =
   ({callee with use = Callee},
    {site = ctx.position; curried = curried; primitives = ctx.aliases})
 
-let enter s ctx locals =
-  let frame = {outside = locals; allocation = Flow.fresh s} in
+let push ctx locals boundary position =
+  let frame = {outside = locals; boundary = boundary} in
   {ctx with
     frames = Cons (Box.make (frame, ctx.frames));
-    position = Nontail;
+    stack = None;
+    position = position;
     use = Value;
   }
+
+let enter s ctx locals = push ctx locals (Function (Flow.fresh s)) Nontail
+
+let parameter ctx ty domain =
+  {ctx with parameters = Cons (Box.make ((ty, domain), ctx.parameters))}
+
+let quote ctx locals = {ctx with quoted = locals; embeddings = Ptr.make []}
+
+let validate_quote s ctx =
+  let graph = Solver.graph s in
+  let validate item =
+    match item with
+    | span, ty, mode, bounds ->
+      let portable =
+        match (Solver.crossing s ty).physical with
+        | V.Always -> true
+        | V.While_pointer_free guard ->
+          A.same (G.upper graph guard) A.Pointer_free
+        | V.Never -> false
+      in
+      match portable with
+      | true -> ()
+      | false ->
+        let nonrec bounds =
+          match (Solver.crossing s ty).physical with
+          | V.While_pointer_free guard ->
+            Cons (Box.make ({G.node = guard; point = A.Has_pointers}, bounds))
+          | _ -> bounds
+        in
+        let stage = G.lower_assuming graph bounds (V.component mode A.Stage) in
+        match A.le stage A.Portable with
+        | false ->
+          Solver.fail
+            span
+            "nonportable-capture"
+            "A quote can only embed portable values"
+        | true -> ()
+  in
+  L.iter validate ctx.embeddings.*
+
+let region ctx locals dst = push ctx locals Region (Ends dst)
+
+let exclave ctx span locals =
+  match ctx.position with
+  | Returns dst | Ends dst -> (push ctx locals Exclave Nontail, dst)
+  | Applied | Nontail ->
+    Solver.fail
+      span
+      "exclave-position"
+      "An exclave must end a function or region"
 
 let lower x p = G.Lower (V.component x (A.axis p), p)
 let upper x p = G.Upper (V.component x (A.axis p), p)
@@ -99,10 +165,37 @@ let relate x y axis map = G.Le (V.component x axis, map, V.component y axis)
 let outside id frame =
   L.exists (fun (v : S.value) -> Names.Binder.equal v.binder id) frame.outside
 
-let captured ctx desc =
-  match (ctx.frames, desc) with
-  | Cons *(frame, _), E.Var id -> outside id frame
-  | _ -> false
+let crossed ctx desc =
+  match desc with
+  | E.Var id ->
+    let loop acc frames =
+      match frames with
+      | [] -> acc
+      | Cons *(frame, rest) ->
+        match outside id frame with
+        | false -> acc
+        | true -> loop (Cons (Box.make (frame.boundary, acc))) rest
+    in
+    loop [] ctx.frames
+  | _ -> []
+
+let direction boundary =
+  match boundary with
+  | Function _ | Region -> V.Enter
+  | Exclave -> V.Exit
+
+let read_path ctx desc = L.map direction (crossed ctx desc)
+
+let write_path s ctx desc (value : E.t) =
+  let step acc boundary =
+    match boundary with
+    | Function _ ->
+      Flow.global s value.span value.ty value.mode;
+      Cons (Box.make (V.Exit, acc))
+    | Region -> Cons (Box.make (V.Exit, acc))
+    | Exclave -> Cons (Box.make (V.Enter, acc))
+  in
+  L.fold_left step [] (crossed ctx desc)
 
 (* Capturing the address owns a reference into the enclosing region
    even when the value itself can cross a region boundary. *)
@@ -114,57 +207,111 @@ let immutable_address s ctx span id item held =
        span
        "recursive-address"
        "A binding has no address in its own definition");
-  let capture frame =
-    match outside id frame with
-    | false -> ()
-    | true ->
-      Flow.require
-        s
-        span
-        "This closure captures a local address"
-        [
-          lower frame.allocation A.Nonportable;
-          lower frame.allocation A.Local;
-          lower frame.allocation A.Gc;
-        ]
+  let ptr = Flow.immutable_address s span id item held in
+  let boundaries = crossed ctx (E.Var id) in
+  let capture mode boundary =
+    (match boundary with
+     | Region | Exclave -> ()
+     | Function allocation ->
+       Flow.require
+         s
+         span
+         "This closure captures a local address"
+         [
+           lower allocation A.Nonportable;
+           lower allocation A.Gc;
+           relate mode allocation A.Locality A.Identity;
+         ]);
+    Flow.transfer s span ptr.ty mode (direction boundary)
   in
-  L.iter capture ctx.frames;
-  Flow.immutable_address s span id item held (captured ctx (E.Var id))
+  {ptr with mode = L.fold_left capture ptr.mode boundaries}
 
 let lookup s ctx span entry =
   match entry with
   | E.Var id, ty, access, mode ->
-    (let capture crossed frames =
-       match frames with
-       | [] -> crossed
-       | Cons *(frame, rest) ->
-         match outside id frame with
-         | false -> crossed
-         | true ->
-           Flow.move s span V.Same ty mode frame.allocation;
-           (match access with
-            | S.Immutable -> ()
-            | _ ->
-              Flow.require
-                s
-                span
-                "A closure captures a mutable cell"
-                [lower frame.allocation A.Nonportable]);
-           capture true rest
+    (let captured (v : S.value) = Names.Binder.equal id v.binder in
+     (match L.exists captured ctx.quoted with
+      | false -> ()
+      | true ->
+        match access with
+        | S.Immutable ->
+          let graph = Solver.graph s in
+          let maxima pair =
+            match pair with
+            | ty, domain ->
+              let stage n =
+                match A.equal (G.axis n) A.Stage with
+                | false -> None
+                | true -> Some {G.node = n; point = G.upper graph n}
+              in
+              L.filter_map stage (Modes.roots domain (Solver.apply s ty))
+          in
+          let bounds = L.concat_map maxima ctx.parameters in
+          ctx.embeddings.* <-
+            Cons (Box.make ((span, ty, mode, bounds), ctx.embeddings.*));
+          Flow.global s span ty mode
+        | _ ->
+          Solver.fail
+            span
+            "stage-mismatch"
+            "A quoted expression cannot capture a mutable binding");
+     let capture source boundary =
+       (match boundary with
+        | Region | Exclave -> ()
+        | Function allocation ->
+          Flow.move s span V.Same ty source allocation;
+          match access with
+          | S.Immutable -> ()
+          | _ ->
+            Flow.require
+              s
+              span
+              "A closure captures a mutable cell"
+              [lower allocation A.Nonportable]);
+       Flow.transfer s span ty source (direction boundary)
      in
-     match capture false ctx.frames with
-     | false -> entry
-     | true ->
-       match access with
-       | S.Immutable ->
-         let inside = Flow.fresh s in
-         Flow.move s span V.Enter ty mode inside;
-         (E.Var id, ty, access, inside)
-       | _ -> entry)
+     let inside = L.fold_left capture mode (crossed ctx (E.Var id)) in
+     match access with
+     | S.Immutable -> (E.Var id, ty, access, inside)
+     | _ -> entry)
   | _ -> entry
 
+let stack ctx span infer =
+  let found = Ptr.make false in
+  let body : E.t = infer {ctx with stack = Some (span, found)} in
+  match found.* with
+  | true -> {body with span = span}
+  | false ->
+    Solver.fail span "stack-allocation" "Expected an allocation after stack_"
+
+let allocated s ctx (value : E.t) =
+  (match ctx.stack with
+   | None -> ()
+   | Some (span, found) ->
+     Flow.stack s span value;
+     found.* <- true);
+  value
+
+let application_result s ctx (value : E.t) =
+  match (ctx.stack, value.desc.*) with
+  | Some _, E.Apply (fn, _) ->
+    (match Intrinsic.resolve ctx.aliases fn.desc.* with
+     | Some op ->
+       (match
+          (Intrinsic.allocates op,
+           Intrinsic.partial op (Solver.apply s value.ty))
+        with
+        | true, _ | _, true -> allocated s ctx value
+        | _ -> value)
+     | None -> value)
+  | _ -> value
+
 let finish s span ctx (reversed : list[T.t * T.arrow]) =
-  let closure = (L.hd_exn ctx.frames).allocation in
+  let closure =
+    match (L.hd_exn ctx.frames).boundary with
+    | Function allocation -> allocation
+    | _ -> raise (Failure "Expected a function frame")
+  in
   let require = Flow.require s span in
   (* Each prefix extends the preceding allocation before its locality
      is released to the caller. The final arrow returns a genuine value. *)
@@ -173,8 +320,8 @@ let finish s span ctx (reversed : list[T.t * T.arrow]) =
     | [] -> ()
     | [(_, last)] ->
       require "This function returns a value" [upper last.curry A.Regional]
-    | Cons *((_, arrow), rest) ->
-      let alloc = Flow.partial s span [previous; arrow.domain] arrow.result in
+    | Cons *((domain, arrow), rest) ->
+      let alloc = Flow.partial s span [previous] domain arrow.domain arrow.result in
       loop alloc rest
   in
   loop closure (L.rev reversed);
@@ -189,7 +336,7 @@ let apply s span ctx (fn : E.t) (arg : E.t) ty =
   let primitive =
     match ctx.site with
     | Returns _ -> root fn
-    | Applied | Nontail -> Intrinsic.resolve ctx.primitives fn.desc.*
+    | Applied | Nontail | Ends _ -> Intrinsic.resolve ctx.primitives fn.desc.*
   in
   let allocator =
     match primitive with
@@ -210,7 +357,7 @@ let apply s span ctx (fn : E.t) (arg : E.t) ty =
   in
   let tail =
     match ctx.site with
-    | Nontail -> None
+    | Nontail | Ends _ -> None
     | Returns _ | Applied ->
       (match allocator with
        | true -> ()
@@ -221,7 +368,7 @@ let apply s span ctx (fn : E.t) (arg : E.t) ty =
          survives arg);
       match ctx.site with
       | Applied ->
-        (match T.view (Solver.apply s fn.ty) with
+        (match Solver.view s fn.ty with
          | T.Arrow (_, m) ->
            Flow.require
              s
@@ -234,6 +381,6 @@ let apply s span ctx (fn : E.t) (arg : E.t) ty =
         (match allocator with
          | true -> None
          | false -> Some dst)
-      | Nontail -> None
+      | Nontail | Ends _ -> None
   in
   Flow.application s span fn arg ty tail

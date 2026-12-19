@@ -25,6 +25,8 @@ SCALE = dict(
     llvm=100,
     llvm0=100,
     jit=100,
+    jit2=1,
+    llvm2=1,
     native2=1,
     interp2=0.04,
     js2=1,
@@ -130,18 +132,23 @@ def measure_batch(args, backend, case, path, multiplier):
     elif interpreter:
         command = [args.host, backend, source.name]
     else:
+        emitted = backend in ("jit2", "llvm2")
         compiler = (
             ["node", args.compiler]
-            if backend == "js2"
+            if emitted or backend == "js2"
             else [args.root / "_build/default/bin/stag/main.exe"]
         )
         native = backend in ("llvm", "llvm0", "jit")
         target = (
             ["-O", "2" if backend == "llvm" else "0"] if native else ["--target=js"]
         )
+        if emitted:
+            target = ["--target=llvm"]
         if native and build_code:
             target.append("-runtime-codegen")
         output = "main.exe" if native else "main.mjs"
+        if emitted:
+            output = "program.ll"
         start = time.perf_counter()
         compile_command = (
             [args.host, "ir", source.name]
@@ -157,7 +164,21 @@ def measure_batch(args, backend, case, path, multiplier):
             raise ValueError(
                 "compile: " + (stderr + stdout)[:500].decode(errors="replace")
             )
-        if backend == "jit":
+        if backend == "llvm2":
+            with child(
+                ["clang", "-O2", output, "-o", "main.exe"],
+                path,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            ) as result:
+                stdout, stderr = result.communicate(timeout=args.limit)
+            compile_s = time.perf_counter() - start
+            if result.returncode:
+                raise ValueError(
+                    "clang: " + (stderr + stdout)[:500].decode(errors="replace")
+                )
+            command = [path / "main.exe"]
+        elif backend in ("jit", "jit2"):
             command = [
                 args.jit,
                 args.root / "_build/default/c_runtime/libstag_rt.a",
@@ -167,7 +188,7 @@ def measure_batch(args, backend, case, path, multiplier):
             command = [path / output] if native else ["node", output]
     stamps, stderr = timed(command, path, args.limit)
     metrics = {}
-    if backend == "jit":
+    if backend in ("jit", "jit2"):
         record = re.search(
             r"^case 0 compile_us (\d+) run_us (\d+) status 0$", stderr, re.M
         )
@@ -222,7 +243,7 @@ def main():
     parser.add_argument("--warmups", type=int, default=3)
     parser.add_argument("--limit", type=float, default=180)
     parser.add_argument(
-        "--backend", choices=BACKENDS + ("jit", "native2"), action="append"
+        "--backend", choices=BACKENDS + ("jit", "native2", "jit2", "llvm2"), action="append"
     )
     parser.add_argument("--case", action="append")
     args = parser.parse_args()
@@ -235,7 +256,10 @@ def main():
         enabled.append("jit")
     if args.native:
         enabled.append("native2")
-    if args.backend and set(args.backend) - set(enabled):
+    optional = {"llvm2"}
+    if args.jit:
+        optional.add("jit2")
+    if args.backend and set(args.backend) - set(enabled) - optional:
         parser.error("supply --jit or --native for optional backends")
     if (
         (args.samples is not None and args.samples < 1)

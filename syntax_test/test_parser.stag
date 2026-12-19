@@ -57,17 +57,39 @@ let tagged render label payload =
   in
   node (String.append "`" (name label)) args
 
+let labelled show items =
+  List.map
+    (fun pair -> match pair with key, value -> node (name key) [show value])
+    items
+
+let row (r : T.row) =
+  let fields = labelled ty r.fields in
+  match r.tail with
+  | None -> node "row" fields
+  | Some n -> node "open-row" (List.append fields [name n])
+
 let ty (t : T.t) =
   match t.desc.* with
   | T.Coroutine (a, y, r, f) -> node "coroutine" [ty a; ty y; ty r; frame f]
   | T.Unboxed_arrow (a, r, f) -> node "unboxed" [ty a; ty r; frame f]
-  | T.Closed_variant tags ->
-    node
-      "variants"
-      (List.map (fun pair -> match pair with n, arg -> tagged ty n arg) tags)
+  | T.Code (t, context) -> node "code" [ty t; row context]
+  | T.Splice e -> node "type-splice" [expr e]
+  | T.Mode_argument m -> node "mode-argument" [S.text m.span]
+  | T.Poly_record r -> row r
+  | T.Poly_variant (tags, tail) ->
+    (let items =
+       List.map (fun pair -> match pair with n, arg -> tagged ty n arg) tags
+     in
+     match tail with
+     | None -> node "variants" items
+     | Some n -> node "open-variants" (List.append items [name n]))
   | T.Package spec -> node "package" [mty spec]
   | T.Infer -> "_"
   | T.Variable n -> String.append "'" n.text
+  | T.Relations (body, relations) ->
+    node "relations" [ty body; Int.to_string (List.length relations)]
+  | T.Applied (base, n, args) ->
+    node "type" (List.append [rhs base; n.text] (List.map ty args))
   | T.Named (n, []) -> path n
   | T.Named (n, args) -> node (path n) (List.map ty args)
   | T.Tuple xs -> node "*" (List.map ty xs)
@@ -91,6 +113,14 @@ let pat (p : P.t) =
   | P.Variable n -> n.text
   | P.Literal v -> lit v
   | P.Construct (n, args) -> node (path n) (List.map pat args)
+  | P.Poly_record (items, rest) ->
+    let suffix =
+      match rest with
+      | P.Closed -> "closed"
+      | P.Open -> "open"
+      | P.Bind n -> name n
+    in
+    node "poly-pattern" [node "fields" (labelled pat items); suffix]
   | P.Record items -> node "record" (fields pat items)
   | P.List xs -> node "list" (List.map pat xs)
   | P.Array (xs, open_) ->
@@ -169,7 +199,28 @@ let expr (e : E.t) =
         expr c.coroutine_body;
       ]
   | E.Quote body -> node "quote" [expr body]
-  | E.Splice body -> node "splice" [expr body]
+  | E.Splice (body, None) -> node "splice" [expr body]
+  | E.Splice (body, Some subs) ->
+    let value item =
+      match item with
+      | None -> "-"
+      | Some e -> expr e
+    in
+    node "splice" [expr body; node "with" (labelled value subs)]
+  | E.Forget (names, body) ->
+    node "forget" [node "names" (List.map name names); expr body]
+  | E.Stack body -> node "stack" [expr body]
+  | E.Exclave body -> node "exclave" [expr body]
+  | E.Region body -> node "region" [expr body]
+  | E.Quote_structure items -> node "quote-struct" (List.map declaration items)
+  | E.Implicit_fallback body -> node "fallback" [expr body]
+  | E.Nontail body -> node "nontail" [expr body]
+  | E.Poly_record fields -> node "poly-record" (labelled expr fields)
+  | E.Poly_extend (fields, base) ->
+    node "extend" [node "fields" (labelled expr fields); expr base]
+  | E.Poly_update (base, fields) ->
+    node "update" [expr base; node "fields" (labelled expr fields)]
+  | E.Poly_restrict (body, key) -> node "restrict" [expr body; name key]
   | E.Apply_macro (m, body) -> node "apply" [macro m; expr body]
   | E.Poly_field (base, label) -> node "poly-field" [expr base; label.text]
   | E.Expect m -> node "expect" [m.text]
@@ -298,7 +349,12 @@ let declaration (d : D.t) : string =
       | D.Recursive -> "type"
       | D.Nonrecursive -> "type-nonrec"
     in
-    node tag [node n.text (List.map name vars); desc]
+    let parameter (p : D.type_parameter) =
+      match p.is_mode with
+      | false -> name p.parameter
+      | true -> node "mode" [name p.parameter]
+    in
+    node tag [node n.text (List.map parameter vars); desc]
   | D.Implicit_module (h, seal, m, fallback) ->
     let tag =
       match fallback with
@@ -317,6 +373,15 @@ let declaration (d : D.t) : string =
   | D.Apply_rest m -> node "rest" [macro m]
   | D.Include_apply (m, items) ->
     node "block" [macro m; node "items" (List.map declaration items)]
+  | D.Include_inline (e, items) ->
+    node "inline" [expr e; node "items" (List.map declaration items)]
+  | D.Generated (label, items) ->
+    let key =
+      match label with
+      | Some n -> name n
+      | None -> "-"
+    in
+    node "generated" [key; node "items" (List.map declaration items)]
   | D.Include_splice e -> node "include-splice" [expr e]
   | D.Error -> node "error" [S.text d.span]
 
@@ -340,6 +405,55 @@ let show parse s =
 
 let program s = show Syntax.Parser.parse s
 let interface s = show Syntax.Parser.parse_interface s
+
+let%expect_test "type parameters distinguish modes from ordinary variables" =
+  program "type t['a, 'p : mode] = {x : 'a @@ 'p}";
+  interface "val v : t[int, nonportable external]";
+  interface "val f : t[int, meet('a, 'b)]";
+  [%expect {|
+    (type (t a (mode p)) (record (x (@@ 'a 'p))))
+    (val v (local.t local.int (mode-argument nonportable external)))
+    (val f (local.t local.int (mode-argument meet('a, 'b))))
+  |}]
+
+let%expect_test "record rows, extension, update and restriction" =
+  program
+    "let r = {`x = 1; `y = 2} let s = {`z = 3 | r} let t = {s with `x = 4}";
+  program "let remove (s : {`x : int; ..'r}) = s \\ `x";
+  program "let f v = match v with {`a = x; ..rest} -> rest";
+  program "let empty = {} let broken = {`x = }";
+  [%expect {|
+    (let r (params) (poly-record (x 1) (y 2)))
+    (let s (params) (extend (fields (z 3)) local.r))
+    (let t (params) (update local.s (fields (x 4))))
+    (let remove (params (: s (open-row (x local.int) r))) (restrict local.s x))
+    (let f (params v) (match local.v (arm (poly-pattern (fields (a x)) rest) local.rest)))
+    (let empty (params) (poly-record))
+    (error let broken = {`x = })
+    34: Expected an expression
+    |}]
+
+let%expect_test "regions and staged expressions preserve precedence" =
+  program
+    "let f x = region_ let p = stack_ Box.make x in exclave_ copy p [@nontail]";
+  program "let x = stack_ a, b let y = region_ a; b";
+  program "let f (x : <int>{n : int}) = forget n, m in .< .~x.{n; m = A.m} >.";
+  program "type t = .~(make ()) type u = M.t[int, external]";
+  program "include%inline .~(mk ()) let x = 1 end%inline";
+  program "let code = .< struct let x = f x [@implicit.fallback] end >.";
+  interface "[%%generated M val x : int] [%%generated type t]";
+  [%expect {|
+    (let f (params x) (region (in (let p (params) (stack (app local.Box.make local.x))) (exclave (nontail (app local.copy local.p))))))
+    (let x (params) (, (stack local.a) local.b))
+    (let y (params) (; (region local.a) local.b))
+    (let f (params (: x (code local.int (row (n local.int))))) (forget (names n m) (quote (splice local.x (with (n -) (m local.A.m))))))
+    (type (t) (type-splice (app local.make ())))
+    (type (u) (local.M.t local.int (mode-argument external)))
+    (inline (app local.mk ()) (items (let x (params) 1)))
+    (let code (params) (quote-struct (let x (params) (fallback (app local.f local.x)))))
+    (generated M (items (val x local.int)))
+    (generated - (items (type (t) abstract)))
+    |}]
 
 let%expect_test "macros preserve order, target kinds and lexical scope" =
   program "%%apply.Wrap.file type%apply.D.a%apply.D.b t = int";
@@ -1385,6 +1499,14 @@ let%expect_test "coroutine and witness paths" =
     H.arg
     I.Tag
     J.t
+    |}]
+
+let%expect_test "open variants share a named tail with records" =
+  program "let f (r : {..'r}) (v : [..'r]) = v";
+  interface "val read : [`A | `B of int; ..'r] -> int";
+  [%expect {|
+    (let f (params (: r (open-row r)) (: v (open-variants r))) local.v)
+    (val read (-> (open-variants (`A) (`B local.int) r) local.int))
     |}]
 
 let%expect_test "closed variant rows, patterns, applications and tuple payloads" =

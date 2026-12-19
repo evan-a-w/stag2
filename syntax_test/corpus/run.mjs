@@ -1,7 +1,8 @@
 // Run from the repository root with the path to the compiled syntax_corpus executable.
 import { existsSync, readdirSync } from 'node:fs'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { sharedFixtures } from '../../compatibility/fixtures.mjs'
 
 // In an archive there is no index. Use the project's source directories
 // and stop at nested projects, including temporary build fixtures.
@@ -15,9 +16,17 @@ function archiveSources(directory) {
   })
 }
 
-const [compiler] = process.argv.slice(2)
+const [compiler, option] = process.argv.slice(2)
+if (option && option !== '--shared') throw Error('Expected --shared')
+if (option && !process.env.STAG_ROOT) throw Error('Set STAG_ROOT to the pinned checkout')
+const cwd = option ? resolve(process.env.STAG_ROOT) : process.cwd()
+function sharedSources() {
+  const { tracked, stag } = sharedFixtures(cwd)
+  execFileSync('git', ['diff', '--quiet', stag, '--', 'tests'], { cwd, timeout: 10000 })
+  return tracked
+}
 if (!compiler) throw new Error('Expected path to syntax_corpus.mjs')
-const paths = (existsSync('.git')
+const paths = option ? sharedSources() : (existsSync('.git')
   ? execFileSync('git', ['ls-files', '-z', '--', '*.stag', '*.stagi'], { encoding: 'utf8' })
       .split('\0').filter(Boolean)
   : archiveSources('.')).sort()
@@ -26,7 +35,7 @@ const items = {}
 const diagnostics = {}
 for (let i = 0; i < paths.length; i += 32) {
   const batch = paths.slice(i, i + 32)
-  const run = spawnSync(process.execPath, [compiler, ...batch], { encoding: 'utf8', timeout: 60000 })
+  const run = spawnSync(process.execPath, [resolve(compiler), ...batch], { cwd, encoding: 'utf8', timeout: 60000 })
   if (run.error) throw run.error
   if (run.status !== 0) throw new Error(run.stderr)
   let current

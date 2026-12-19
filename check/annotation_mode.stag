@@ -16,12 +16,18 @@ type context = {
   position : position;
   modes : t;
   types : ptr[list[string * Types.Ty.t]];
+  rows : ptr[list[string * Types.Ty.t]];
 }
 
 let create _ = Ptr.make []
 
-let context solver position modes types =
-  {solver = solver; position = position; modes = modes; types = types}
+let context solver position modes types rows = {
+  solver = solver;
+  position = position;
+  modes = modes;
+  types = types;
+  rows = rows;
+}
 
 let invalid span = Solver.fail span "invalid-mode"
 
@@ -35,7 +41,23 @@ let check_name modes (n : Syntax.Name.t) =
 
 let variable c span var =
   match c.position with
-  | Declaration -> invalid span "A declaration requires a fixed mode"
+  | Declaration ->
+    (let missing _ = invalid span "A declaration requires a fixed mode" in
+     match var with
+     | M.Anonymous -> missing ()
+     | M.Named n ->
+       match List.assoc String.equal n.text c.types.* with
+       | None -> missing ()
+       | Some ty ->
+         match Types.Ty.view ty with
+         | Types.Ty.Mode_argument held ->
+           let graph = Solver.graph c.solver in
+           let local = G.fresh graph A.Locality in
+           let access = G.fresh graph A.Access in
+           Flow.require c.solver span "A declared mode supplies stage and provenance"
+             [G.Upper (local, A.Global); G.Upper (access, A.Writable)];
+           V.of_nodes graph [held.stage; held.provenance; local; access]
+         | _ -> kind n)
   | _ ->
     match var with
     | M.Anonymous -> V.fresh (Solver.graph c.solver)
@@ -43,9 +65,12 @@ let variable c span var =
       match List.assoc String.equal n.text c.modes.* with
       | Some v -> v
       | None ->
-        match List.assoc String.equal n.text c.types.* with
-        | Some _ -> kind n
-        | None ->
+        match
+          (List.assoc String.equal n.text c.types.*,
+           List.assoc String.equal n.text c.rows.*)
+        with
+        | Some _, _ | _, Some _ -> kind n
+        | None, None ->
           let v = V.fresh (Solver.graph c.solver) in
           c.modes.* <- Cons (Box.make ((n.text, v), c.modes.*));
           v
@@ -150,7 +175,37 @@ let bound c span v held item =
   in
   add c span "Incompatible mode variable bounds" rules
 
+module Type_expr = Syntax.Ast.Type_expr
+
+let relation c item =
+  let find (n : Syntax.Name.t) =
+    match List.assoc String.equal n.text c.modes.* with
+    | Some v -> v
+    | None -> invalid n.span "Unbound mode in signature constraint"
+  in
+  let connect axis transform (src : Syntax.Name.t) dst =
+    let get n = V.component (find n) axis in
+    add
+      c
+      src.span
+      "Incompatible mode relation"
+      [G.Le (get src, transform, get dst)]
+  in
+  match item with
+  | Type_expr.Whole (n, constraint_) ->
+    (match constraint_ with
+     | M.At_most (M.Variable target) | M.At_least (M.Variable target) ->
+       let _ = find target in
+       ()
+     | _ -> ());
+    bound c n.span (find n) false constraint_
+  | Type_expr.Component (a, src, dst) -> connect (axis a) A.Identity src dst
+  | Type_expr.Release (src, dst) -> connect A.Locality A.Release src dst
+
 let named c span held name bounds =
+  (match (c.position, bounds) with
+   | Declaration, Cons _ -> invalid span "A declaration cannot bound a mode parameter inline"
+   | _ -> ());
   let v = variable c span name in
   let only_held =
     match name with
@@ -163,13 +218,9 @@ let named c span held name bounds =
 let at c span atom name =
   let mode = variable c span name in
   let local = fixed c span [point atom] in
-  let same a = G.Equal (V.component local a, V.component mode a) in
-  add
-    c
-    span
-    "A locality overrides only the locality axis"
-    (List.map same [A.Stage; A.Provenance; A.Access]);
-  local
+  V.of_nodes (Solver.graph c.solver)
+    [V.component mode A.Stage; V.component mode A.Provenance;
+     V.component local A.Locality; V.component mode A.Access]
 
 let binding c (m : M.t) =
   match m.desc.* with
@@ -188,6 +239,36 @@ let signature c span (written : option[M.t]) =
       | _ -> invalid m.span "A signature value modality must be constant"
   in
   fixed c span ps
+
+let member parameters (item : Syntax.Ast.Type_expr.t) =
+  match item.desc.* with
+  | Syntax.Ast.Type_expr.Modality (ty, m) ->
+    (match m.desc.* with
+     | M.Atoms atoms ->
+       let check atom =
+         match atom with
+         | M.Local | M.Regional ->
+           invalid m.span "A field cannot have a relative locality"
+         | M.Writable -> invalid m.span "A field cannot grant writable access"
+         | _ -> ()
+       in
+       List.iter check atoms;
+       let maximum = [A.Nonportable; A.External; A.Local; A.Read_only] in
+       let changes p = Core.Bool.not (List.mem A.same p maximum) in
+       (ty, Types.Signature.Fixed (List.filter changes (declared m.span maximum atoms)))
+     | M.Var (M.Named n, []) ->
+       let find i (ps : list[Syntax.Ast.Declaration.type_parameter]) =
+         match ps with
+         | [] -> invalid n.span "Unknown mode parameter"
+         | Cons *(p, rest) ->
+           match (String.equal n.text p.parameter.text, p.is_mode) with
+           | true, true -> (ty, Types.Signature.Parameter i)
+           | true, false -> kind n
+           | false, _ -> find (Core.Int.succ i) rest
+       in
+       find 0 parameters
+     | _ -> invalid m.span "A field requires a fixed modality")
+  | _ -> (item, Types.Signature.Fixed [])
 
 let content implicit_mode c span (written : option[M.t]) =
   let mode =
@@ -208,6 +289,9 @@ let content implicit_mode c span (written : option[M.t]) =
          | false -> fixed c m.span (declared m.span default atoms))
       | M.Var (name, bounds) -> named c m.span true name bounds
       | M.Meet (a, b) ->
+        (match c.position with
+         | Declaration -> invalid m.span "A declaration cannot use a computed mode argument"
+         | _ -> ());
         let x = variable c m.span a in
         let y = variable c m.span b in
         let z = V.fresh (Solver.graph c.solver) in

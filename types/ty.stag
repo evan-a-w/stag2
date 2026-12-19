@@ -26,13 +26,20 @@ type desc =
   | Bool
   | Exn
   | Var of int
+  | Mode_argument of cell
+  | Self
+  | Fix of t * t
   | Named of Names.Binder.t * list[t]
   | Evidence of Names.Binder.t * list[t]
   | List of t
   | Array of t
   | Ptr of t * cell
   | Offset of t * t * cell
+  | Code of t
   | Box of t
+  | Row of list[string * t] * option[t]
+  | Poly_record of list[string * t] * option[t]
+  | Variant of list[string * t] * option[t]
   | Tuple of list[t]
   | Arrow of box[t * t] * arrow
 
@@ -65,7 +72,39 @@ let same_node a b =
   | false -> false
   | true -> same_identity a.unit_identity b.unit_identity
 
+let row_types fields tail =
+  let items = List.map (fun pair -> match pair with _, ty -> ty) fields in
+  match tail with
+  | None -> items
+  | Some t -> Cons (Box.make (t, items))
+
+let row_like desc fields tail =
+  match desc with
+  | Row (_, _) -> Row (fields, tail)
+  | Variant (_, _) -> Variant (fields, tail)
+  | Poly_record (_, _) -> Poly_record (fields, tail)
+  | _ -> raise (Failure "Expected a structural row")
+
+(* Both structural type constructors admit the same kind of row tail. *)
+let row desc fields tail =
+  let compare a b = match (a, b) with (x, _), (y, _) -> String.compare x y in
+  let finish fields tail = row_like desc (List.sort compare fields) tail in
+  match tail with
+  | Some rest ->
+    (match view rest with
+     | Row (more, next) -> finish (List.append fields more) next
+     | _ -> finish fields tail)
+  | None -> finish fields None
+
 let make arena desc =
+  let nonrec desc =
+    match desc with
+    | Row (fields, tail)
+    | Poly_record (fields, tail)
+    | Variant (fields, tail) ->
+      row desc fields tail
+    | _ -> desc
+  in
   let index = arena.next.* in
   arena.next.* <- Core.Int.succ index;
   let merge acc child =
@@ -79,7 +118,14 @@ let make arena desc =
   let vars =
     match desc with
     | Var i -> [i]
-    | List x | Array x | Box x | Ptr (x, _) -> x.variables
+    | Mode_argument _ -> []
+    | Self -> []
+    | Fix (_, body) -> body.variables
+    | Code x | List x | Array x | Box x | Ptr (x, _) -> x.variables
+    | Row (fields, tail)
+    | Poly_record (fields, tail)
+    | Variant (fields, tail) ->
+      List.rev (List.fold_left merge [] (row_types fields tail))
     | Tuple xs | Named (_, xs) | Evidence (_, xs) ->
       List.rev (List.fold_left merge [] xs)
     | Offset (a, b, _) -> List.rev (merge (merge [] a) b)
@@ -121,7 +167,7 @@ let memoise compute =
 
 (* Transform each node once and preserve unmodified subgraphs even across
    separate instantiations. Variable replacements are simultaneous. *)
-let transform arena resolve variable named contract modes ty =
+let transform arena resolve variable named contract modes unfolding ty =
   let compute visit node =
     match resolve node with
     | Some replacement -> visit replacement
@@ -133,6 +179,21 @@ let transform arena resolve variable named contract modes ty =
         | false -> make arena (ctor y)
       in
       match view node with
+      | Self ->
+        (match unfolding with
+         | None -> node
+         | Some (binder, value) ->
+           match same_node binder node with
+           | true -> value
+           | false -> node)
+      | Fix (binder, body) ->
+        (let descend _ = unary (fun x -> Fix (binder, x)) body in
+         match unfolding with
+         | None -> descend ()
+         | Some (target, _) ->
+           match same_node target binder with
+           | true -> node
+           | false -> descend ())
       | List x -> unary (fun y -> List y) x
       | Offset (a, b, cell) ->
         (let x = visit a in
@@ -142,10 +203,15 @@ let transform arena resolve variable named contract modes ty =
          | None, _, _ -> make arena (Offset (x, y, cell))
          | Some (_, map_cell), _, _ ->
            make arena (Offset (x, y, map_cell cell)))
+      | Mode_argument c ->
+        (match modes with
+         | None -> node
+         | Some (_, map_cell) -> make arena (Mode_argument (map_cell c)))
       | Ptr (x, cell) ->
         (match modes with
          | None -> unary (fun y -> Ptr (y, cell)) x
          | Some (_, map_cell) -> make arena (Ptr (visit x, map_cell cell)))
+      | Code x -> unary (fun y -> Code y) x
       | Box x -> unary (fun y -> Box y) x
       | Array x -> unary (fun y -> Array y) x
       | Int | String | Char | Unit | Bool | Exn -> node
@@ -153,6 +219,21 @@ let transform arena resolve variable named contract modes ty =
         (match variable i with
          | Some replacement -> replacement
          | None -> node)
+      | Row (fields, tail)
+      | Poly_record (fields, tail)
+      | Variant (fields, tail) ->
+        (let field pair = match pair with key, value -> (key, visit value) in
+         let mapped = List.map field fields in
+         let rest =
+           match tail with
+           | None -> None
+           | Some x -> Some (visit x)
+         in
+         match
+           List.equal same_node (row_types fields tail) (row_types mapped rest)
+         with
+         | true -> node
+         | false -> make arena (row_like (view node) mapped rest))
       | Tuple xs ->
         (let ys = List.map visit xs in
          match List.equal same_node xs ys with
@@ -186,7 +267,23 @@ let transform arena resolve variable named contract modes ty =
   memoise compute ty
 
 let rewrite arena resolve variable named ty =
-  transform arena resolve variable named (fun id -> id) None ty
+  transform arena resolve variable named (fun id -> id) None None ty
+
+(* Recursive types remain finite DAGs. The binder is a generative leaf,
+   shared by references in this body and hidden by a nested copy. *)
+let unfold arena ty =
+  match view ty with
+  | Fix (binder, body) ->
+    transform
+      arena
+      (fun _ -> None)
+      (fun _ -> None)
+      (fun _ _ -> None)
+      (fun id -> id)
+      None
+      (Some (binder, ty))
+      body
+  | _ -> ty
 
 let rename_evidence arena contract ty =
   transform
@@ -195,6 +292,7 @@ let rename_evidence arena contract ty =
     (fun _ -> None)
     (fun _ _ -> None)
     contract
+    None
     None
     ty
 
@@ -206,17 +304,23 @@ let remap arena arrow cell ty =
     (fun _ _ -> None)
     (fun id -> id)
     (Some (arrow, cell))
+    None
     ty
 
 let iter f =
   let collect visit t =
     f t;
     match view t with
-    | Int | String | Char | Bool | Unit | Exn | Var _ -> ()
-    | List x | Array x | Box x | Ptr (x, _) -> visit x
+    | Int | String | Char | Bool | Unit | Exn | Mode_argument _ | Var _ | Self -> ()
+    | Fix (_, body) -> visit body
+    | Code x | List x | Array x | Box x | Ptr (x, _) -> visit x
     | Offset (a, b, _) ->
       visit a;
       visit b
+    | Row (fields, tail)
+    | Poly_record (fields, tail)
+    | Variant (fields, tail) ->
+      List.iter visit (row_types fields tail)
     | Tuple xs | Named (_, xs) | Evidence (_, xs) -> List.iter visit xs
     | Arrow (pair, _) ->
       match pair.* with
@@ -231,7 +335,7 @@ let mode_nodes ty =
   let add xs = nodes.* <- List.rev_append xs nodes.* in
   let collect t =
     match view t with
-    | Ptr (_, c) | Offset (_, _, c) -> add [c.stage; c.provenance]
+    | Mode_argument c | Ptr (_, c) | Offset (_, _, c) -> add [c.stage; c.provenance]
     | Arrow (_, m) ->
       List.iter
         (fun v -> add (Mode.Value.nodes v))

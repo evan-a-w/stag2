@@ -1,5 +1,9 @@
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
+import { spawnSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
+import { chmodSync, closeSync, openSync, readFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
   realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, relative, resolve } from 'node:path'
+import { isUtf8 } from 'node:buffer'
 import { createHash } from 'node:crypto'
 
 const bytes = path => Buffer.from(path, 'latin1')
@@ -16,9 +20,7 @@ function attempt(action) {
 export function directoryNames(path) {
   return attempt(() => {
     const entries = readdirSync(bytes(path), { encoding: 'buffer' })
-    return entries.reduceRight((tail, name) => ({
-      $tag: 'Cons', _0: { $box: [text(name), tail] }
-    }), { $tag: 'Nil' })
+    return list(entries.map(text))
   })
 }
 
@@ -77,4 +79,86 @@ export function pathKind(path) {
 
 export function monotonicNs() {
   return process.hrtime.bigint()
+}
+
+export function jsImport(base, output, spec) {
+  return attempt(() => {
+    if (/^(node|file|http|https|data):/.test(spec)) return spec
+    if (spec.startsWith('pkg:')) return spec.slice(4)
+    function decode(path) {
+      const raw = bytes(path)
+      if (!isUtf8(raw)) throw Error('ES modules require a UTF-8 path')
+      return raw.toString()
+    }
+    const file = resolve(decode(base), decode(spec))
+    const info = statSync(file, { throwIfNoEntry: false })
+    if (!info && !/^(\/|\.\.?\/)|\.(mjs|js|cjs)$/.test(spec)) return spec
+    if (!info?.isFile()) throw Error('Expected an external module file')
+    const dir = realpathSync.native(dirname(resolve(decode(output))))
+    const rel = relative(dir, realpathSync.native(file)).split('/').map(encodeURIComponent).join('/')
+    return rel.startsWith('../') ? rel : './' + rel
+  })
+}
+
+function list(items) {
+  return items.reduceRight((tail, head) => ({
+    $tag: 'Cons', _0: { $box: [head, tail] }
+  }), { $tag: 'Nil' })
+}
+
+export function runJit(modules) {
+  return attempt(() => {
+    const {STAG2_JIT: worker, STAG2_RUNTIME: runtime} = process.env
+    if (!worker || !runtime) throw Error('Set STAG2_JIT and STAG2_RUNTIME to the worker and runtime archive')
+    const dir = mkdtempSync(resolve(tmpdir(), 'stag2-jit-'))
+    try {
+      const files = []
+      while (modules.$tag === 'Cons') {
+        const [ir, next] = modules._0.$box
+        const file = resolve(dir, files.length + '.ll')
+        writeFileSync(file, bytes(ir))
+        files.push(file)
+        modules = next
+      }
+      if (!files.length) return list([])
+      const output = resolve(dir, 'output')
+      const fd = openSync(output, 'wx')
+      let job
+      try {
+        job = spawnSync(worker, ['--offsets', runtime, ...files], {
+          stdio: ['ignore', fd, 'pipe'], timeout: 120000, maxBuffer: 64 * 1024 * 1024
+        })
+      } finally {
+        closeSync(fd)
+      }
+      if (job.error) throw job.error
+      const log = job.stderr.toString()
+      if (job.status !== 0) throw Error('LLVM JIT failed: ' + (job.signal ?? log.slice(-2000)))
+      if (statSync(output).size > 64 * 1024 * 1024) throw Error('JIT output exceeds 64 MiB')
+      const data = readFileSync(output)
+      let at = 0
+      const suites = []
+      let events = []
+      for (const line of log.trimEnd().split('\n')) {
+        const hit = /^checkpoint (-?\d+) (\d+)$/.exec(line)
+        if (hit) {
+          const end = Number(hit[2])
+          if (end < at || end > data.length) throw Error('Invalid JIT checkpoint')
+          events.push([BigInt(hit[1]), text(data.subarray(at, end))])
+          at = end
+          continue
+        }
+        const done = /^case (\d+) compile_us \d+ run_us \d+ status 0 stdout_end (\d+)$/.exec(line)
+        if (!done || Number(done[1]) !== suites.length || Number(done[2]) !== at)
+          throw Error('Unexpected JIT response: ' + line)
+        suites.push(list(events))
+        events = []
+      }
+      if (suites.length !== files.length || events.length || at !== data.length)
+        throw Error('Incomplete JIT response')
+      return list(suites)
+    } finally {
+      rmSync(dir, {recursive: true, force: true})
+    }
+  })
 }

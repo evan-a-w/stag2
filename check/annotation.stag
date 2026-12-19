@@ -6,16 +6,24 @@ module T = Types.Ty
 
 module List = Core.List
 
-type t = {types : ptr[list[string * T.t]]; modes : M.t}
+type t = {
+  types : ptr[list[string * T.t]];
+  rows : ptr[list[string * T.t]];
+  modes : M.t;
+}
+
+type reference =
+  | Path of Syntax.Path.t
+  | Applied of Syntax.Ast.Declaration.module_expr * Syntax.Name.t
 
 type named =
   Annotation_mode.context ->
-  Syntax.Path.t ->
-  list[Types.Ty.t] ->
+  reference ->
+  list[bool -> Types.Ty.t] ->
   option[Syntax.Mode.t] ->
   Types.Ty.t
 
-let create _ = {types = Ptr.make []; modes = M.create ()}
+let create _ = {types = Ptr.make []; rows = Ptr.make []; modes = M.create ()}
 
 let seed s ids vars =
   let add (id : Names.Binder.t) =
@@ -37,22 +45,50 @@ let modality (item : A.t) =
   | _ -> (item, None)
 
 let elaborate s (named : named) vars position =
-  let modes = M.context s position vars.modes vars.types in
-  let variable (n : Syntax.Name.t) =
+  let modes = M.context s position vars.modes vars.types vars.rows in
+  let variable table other (n : Syntax.Name.t) =
+    (match List.assoc String.equal n.text other.* with
+     | None -> ()
+     | Some _ ->
+       Solver.fail
+         n.span
+         "kind-mismatch"
+         "Cannot use a row variable as a type");
     M.check_name vars.modes n;
-    match List.assoc String.equal n.text vars.types.* with
-    | Some ty -> ty
+    match List.assoc String.equal n.text table.* with
+    | Some ty ->
+      (match T.view ty with
+       | T.Mode_argument _ -> misplaced n.span
+       | _ -> ty)
     | None ->
       match position with
       | M.Declaration ->
         Solver.fail n.span "unbound-parameter" "Unbound type variable"
       | _ ->
         let ty = Solver.fresh s in
-        vars.types.* <- Cons (Box.make ((n.text, ty), vars.types.*));
+        table.* <- Cons (Box.make ((n.text, ty), table.*));
         ty
   in
   let walk spine prefix (item : A.t) =
     let recur x = walk M.empty [] x in
+    let argument (a : A.t) is_mode =
+      match is_mode with
+      | false -> recur a
+      | true ->
+        let mode desc = {Syntax.Mode.desc = Box.make desc; span = a.span} in
+        let written =
+          match a.desc.* with
+          | A.Mode_argument m -> m
+          | A.Infer -> mode (Syntax.Mode.Var (Syntax.Mode.Anonymous, []))
+          | A.Variable name -> mode (Syntax.Mode.Var (Syntax.Mode.Named name, []))
+          | A.Named (path, []) ->
+            (match (path.root, path.modules, Syntax.Mode.atom path.name.text) with
+             | false, [], Some p -> mode (Syntax.Mode.Atoms [p])
+             | _ -> misplaced a.span)
+          | _ -> misplaced a.span
+        in
+        Solver.make s (T.Mode_argument (M.cell modes a.span (Some written)))
+    in
     let side (a : A.t) =
       match a.desc.* with
       | A.Moded (Some inner, m) -> (recur inner, M.side modes m.span (Some m))
@@ -99,11 +135,67 @@ let elaborate s (named : named) vars position =
           item.span
           "unsupported-unboxed"
           "Unboxed function types are not supported yet"
-      | A.Closed_variant _ ->
+      | A.Poly_record row ->
+        let names = Poly_record.labels row.fields in
+        let fields =
+          List.map (fun pair -> match pair with _, x -> recur x) row.fields
+        in
+        let tail =
+          match row.tail with
+          | None -> None
+          | Some name -> Some (variable vars.rows vars.types name)
+        in
+        Poly_record.make s (List.zip_exn names fields) tail
+      | A.Code (body, row) ->
+        (match side body with
+         | result, held ->
+           let names = Poly_record.labels row.fields in
+           let fields = List.map (fun pair -> match pair with _, x -> recur x) row.fields in
+           let tail = match row.tail with
+             | None -> None
+             | Some name -> Some (variable vars.rows vars.types name)
+           in
+           let context = Poly_record.make s (List.zip_exn names fields) tail in
+           let arrow =
+             M.arrow modes item.span false (M.side modes item.span None) held
+           in
+           let fn = Solver.make s (T.Arrow (Box.make (context, result), arrow)) in
+           Solver.make s (T.Code fn))
+      | A.Splice _ ->
         Solver.fail
           item.span
-          "unsupported-poly-variant"
-          "Polymorphic variants are not supported yet"
+          "unsupported-staging"
+          "Staging is not supported yet"
+      | A.Mode_argument _ ->
+        Solver.fail
+          item.span
+          "unsupported-mode-argument"
+          "Mode arguments are not supported yet"
+      | A.Poly_variant (tags, tail) ->
+        let field acc pair =
+          match pair with
+          | n, payload ->
+            let nonrec n : Syntax.Name.t = n in
+            match List.assoc String.equal n.text acc with
+            | Some _ ->
+              Solver.fail
+                n.span
+                "duplicate-tag"
+                "Duplicate polymorphic variant tag"
+            | None ->
+              let t =
+                match payload with
+                | None -> Solver.make s T.Unit
+                | Some x -> recur x
+              in
+              Cons (Box.make ((n.text, t), acc))
+        in
+        let rest =
+          match tail with
+          | None -> None
+          | Some name -> Some (variable vars.rows vars.types name)
+        in
+        Solver.make s (T.Variant (List.fold_left field [] tags, rest))
       | A.Package _ ->
         Solver.fail
           item.span
@@ -114,7 +206,7 @@ let elaborate s (named : named) vars position =
          | M.Declaration ->
            Solver.fail item.span "missing-type" "Expected a concrete type"
          | _ -> Solver.fresh s)
-      | A.Variable n -> variable n
+      | A.Variable n -> variable vars.types vars.rows n
       | A.Implicit_arrow (p, _) ->
         Solver.fail
           p.parameter_span
@@ -130,14 +222,18 @@ let elaborate s (named : named) vars position =
              "invalid-mode"
              "A curried mode requires a signature")
       | A.Tuple items -> Solver.make s (T.Tuple (List.map recur items))
-      | A.Named (path, args) ->
+      | A.Relations (_, _) -> misplaced item.span
+      | A.Applied (base, name, args) ->
+        named modes (Applied (base, name)) (List.map argument args) None
+      | A.Named (ref, args) ->
+        let path = Path ref in
         match args with
         | [arg] ->
-          (match modality arg with ty, held -> named modes path [recur ty] held)
+          (match modality arg with ty, held -> named modes path [argument ty] held)
         | [a; b] ->
           (match modality b with
-           | body, held -> named modes path [recur a; recur body] held)
-        | _ -> named modes path (List.map recur args) None
+           | body, held -> named modes path [argument a; argument body] held)
+        | _ -> named modes path (List.map argument args) None
   in
   (modes, walk M.empty)
 
@@ -146,7 +242,7 @@ let declaration s ids named types item =
     elaborate
       s
       named
-      (seed s ids {types = types; modes = M.create ()})
+      (seed s ids {types = types; rows = Ptr.make []; modes = M.create ()})
       M.Declaration
   with
   | _, walk -> walk [] item
@@ -164,10 +260,20 @@ let signature s ids named bind env item =
       match elaborate s (named scope) (seed s ids (create ())) M.Signature with
       | modes, walk -> (walk (List.rev rev) ty, modes)
   in
-  match modality item with
-  | body, written ->
-    match leading env [] body with
-    | ty, modes -> (ty, M.signature modes item.span written)
+  let parts =
+    match item.A.desc.* with
+    | A.Relations (body, relations) -> (body, relations)
+    | _ -> (item, [])
+  in
+  match parts with
+  | annotation, constraints ->
+    match modality annotation with
+    | body, written ->
+      match leading env [] body with
+      | ty, modes ->
+        let value = M.signature modes item.span written in
+        List.iter (M.relation modes) constraints;
+        (ty, value)
 
 let binding s ids named vars (item : A.t) =
   match elaborate s named (seed s ids vars) M.Binding with

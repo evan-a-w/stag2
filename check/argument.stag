@@ -13,46 +13,213 @@ let resolve (env : Scope.t) span v =
   | Some ready -> ready
   | None -> Solver.fail span "unbound-value" "Unavailable module member"
 
-let pass (env : Scope.t) span ty explicit =
+let furnish (env : Scope.t) span ty actual children =
   let s = env.solver in
-  match T.view (Solver.apply s ty) with
+  match Solver.view s ty with
   | T.Evidence (key, args) ->
     let formal = Instances.contract env span key in
     Evidence.flat span formal;
-    let actual =
-      match explicit with
-      | Some api -> Provider_view.fresh s api
-      | None -> Instances.select env span key args
-    in
     let given = Instances.arguments s span formal actual in
     L.iter
       (fun pair -> match pair with x, y -> Solver.unify s span x y)
       (L.zip_exn args given);
     let nonrec resolve = resolve env span in
     let defer check = check resolve in
-    let view = Seal.prepare s span defer actual formal in
-    let member (v : S.value) =
-      let named (item : S.value) = B.equal item.binder v.binder in
-      match L.find named actual.values with
-      | None -> raise (Failure "Missing checked implicit member")
-      | Some value ->
-        let ready = resolve value in
-        match Solver.instance s ready.scheme with
-        | item, mode ->
-          match
-            Closure.lookup
-              s
-              env.closure
-              span
-              (E.Var v.binder, item, ready.access, mode)
-          with
-          | desc, t, S.Immutable, held ->
-            Closure.reference s (Closure.nontail env.closure) span desc t held
-          | _ -> Evidence.unsupported span
+    let view =
+      Seal.prepare s span defer {actual with prerequisites = []} formal
     in
-    Flow.expr s span (E.Tuple (L.map member (Evidence.fields span view))) ty
+    (* An explicit module constrains the result immediately. Subsequent
+       arguments may still determine the provider's own prerequisites. *)
+    fun _ ->
+      let build member =
+        let field (v : S.value) = member v.binder None in
+        Flow.expr s span (E.Tuple (L.map field (Evidence.fields span view))) ty
+      in
+      construct env span actual (children ()) build
   | _ ->
     Solver.fail
       span
       "unexpected-implicit"
       "This function does not take an implicit argument"
+
+let construct (env : Scope.t) span (actual : S.t) children build =
+  let s = env.solver in
+  let arguments =
+    let argument (pair : T.t * Provider_view.proof) =
+      match pair with
+      | domain, proof ->
+        let value =
+          furnish env span domain proof.provider (fun _ -> proof.children) ()
+        in
+        let binder =
+          Scope.binder env {Syntax.Name.text = "dictionary"; span = span}
+        in
+        let binding = {
+          E.name = Some binder;
+          kind = Syntax.Ast.Expr.Nonrecursive;
+          value = value;
+          scheme = Solver.mono_at value.mode domain;
+          binding_span = span;
+        } in
+        (binding, Flow.reference s span (E.Var binder) domain value.mode)
+    in
+    L.map argument (L.zip_exn actual.prerequisites children)
+  in
+  let member id selected =
+    let named (item : S.value) = B.equal item.binder id in
+    match L.find named actual.values with
+    | None -> raise (Failure "Missing checked implicit member")
+    | Some value ->
+      let ready = resolve env span value in
+      let instance =
+        match selected with
+        | None -> Solver.instance s ready.scheme
+        | Some pair -> pair
+      in
+      match instance with
+      | item, mode ->
+        match
+          Closure.lookup
+            s
+            env.closure
+            span
+            (E.Var id,
+             Provider_view.lift s actual.prerequisites item,
+             ready.access,
+             mode)
+        with
+        | desc, t, S.Immutable, held ->
+          let fn =
+            reference env (Closure.nontail env.closure) span desc t held
+          in
+          let supply (fn : E.t) pair =
+            match (T.view fn.ty, pair) with
+            | T.Arrow (types, _), (_, arg) ->
+              (match types.* with
+               | _, result -> Flow.application s span fn arg result None)
+            | _ -> raise (Failure "Missing prerequisite arrow")
+          in
+          L.fold_left supply fn arguments
+        | _ -> Evidence.unsupported span
+  in
+  let result = build member in
+  let bind (inner : E.t) pair =
+    match pair with b, _ -> Flow.expr s span (E.Let (b, inner)) inner.ty
+  in
+  L.fold_left bind result (L.rev arguments)
+
+let prepare (env : Scope.t) span ty (explicit : option[S.t]) =
+  let select = Instances.select env span in
+  match explicit with
+  | None ->
+    let proof = select ty in
+    furnish env span ty proof.provider (fun _ -> proof.children)
+  | Some api ->
+    let actual = Provider_view.fresh env.solver api in
+    furnish env span ty actual (fun _ -> L.map select actual.prerequisites)
+
+(* Seals can change the module identity. The executable binder survives
+   both sealing and aliasing, and identifies exactly which application
+   supplies the method. The client keeps its own view of the method type. *)
+let reference (env : Scope.t) position span desc ty mode =
+  let entry =
+    match desc with
+    | E.Var id -> L.assoc B.equal id env.supplied
+    | _ -> None
+  in
+  match entry with
+  | None -> Closure.reference env.solver position span desc ty mode
+  | Some slot ->
+    let proof = slot.proof in
+    construct
+      env
+      span
+      proof.provider
+      proof.children
+      (fun member -> member slot.original (Some (ty, mode)))
+
+(* An applied provider can capture local dictionaries. Keep its proof
+   with the lexical arguments and expose only manifest aliases and
+   ordinary method signatures through module lookup. *)
+let bind
+    (env : Scope.t)
+    defer
+    name
+    (expr : Syntax.Ast.Declaration.module_expr) =
+  let module_error span =
+    Solver.fail span "unsupported-implicit" "Expected a provider application"
+  in
+  let s = env.solver in
+  let apply (source : Syntax.Ast.Declaration.module_expr) =
+    let span = source.expr_span in
+    match source.expr_desc.* with
+    | Syntax.Ast.Declaration.Module_path path ->
+      (let api = Scope.resolve env path in
+       match S.parameterised api with
+       | true -> module_error span
+       | false -> {Provider_view.provider = api; children = []})
+    | Syntax.Ast.Declaration.Apply (fn, args) ->
+      (let api = Template.alias env fn in
+       match api.prerequisites with
+       | [] -> module_error span
+       | domains ->
+         (match Int.equal (L.length domains) (L.length args) with
+          | false ->
+            Solver.fail
+              span
+              "provider-arity"
+              "Wrong number of provider arguments"
+          | true -> ());
+         let children = L.map apply args in
+         let argument (pair : T.t * Provider_view.proof) =
+           match pair with
+           | domain, proof ->
+             match T.view domain with
+             | T.Evidence (key, _) ->
+               let formal = Instances.contract env span key in
+               let actual = {proof.provider with prerequisites = []} in
+               let types = Instances.arguments s span formal actual in
+               let _ = Seal.prepare s span defer actual formal in
+               Solver.make s (T.Evidence (key, types))
+             | _ -> raise (Failure "Expected a provider domain")
+         in
+         let given = L.map argument (L.zip_exn domains children) in
+         let tuple ts = Solver.make s (T.Tuple ts) in
+         match
+           Solver.match_provider
+             s
+             span
+             (S.variables api)
+             (tuple given)
+             (tuple domains)
+         with
+         | None ->
+           Solver.fail
+             span
+             "provider-argument"
+             "Provider argument types do not match"
+         | Some bindings ->
+           let provider = Provider_view.apply s api bindings in
+           Solver.unify s span (tuple given) (tuple provider.prerequisites);
+           {Provider_view.provider = provider; children = children})
+    | _ -> module_error span
+  in
+  let proof = apply expr in
+  let id = S.Module (Scope.binder env name) in
+  let supplied = Ptr.make env.supplied in
+  let expose (v : S.value) =
+    let fresh =
+      Scope.binder env {Syntax.Name.text = v.binder.name; span = expr.expr_span}
+    in
+    let slot = {Provider_view.proof = proof; original = v.binder} in
+    supplied.* <- Cons (Box.make ((fresh, slot), supplied.*));
+    {v with binder = fresh}
+  in
+  let api = {proof.provider with
+    identity = id;
+    prerequisites = [];
+    values = L.map expose proof.provider.values;
+  } in
+  let child = {S.api = api; priority = S.Ordinary; sharing = S.View} in
+  let local = Scope.define env name child in
+  {local with supplied = supplied.*}

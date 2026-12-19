@@ -10,6 +10,7 @@ module L = Core.List
 
 type t = {
   outer : Scope.t;
+  signature : S.t;
   scope : Scope.t;
   binder : B.t;
   domain : T.t;
@@ -21,6 +22,9 @@ type t = {
 let scope t = t.scope
 let binder t = t.binder
 let domain t = t.domain
+
+let parameters t =
+  L.map (fun pair -> match pair with id, _ -> id) t.substitutions
 
 let unsupported span =
   Solver.fail
@@ -70,6 +74,7 @@ let bind (env : Scope.t) (p : Syntax.Ast.Declaration.parameter) (api : S.t) =
   let values = fields span api in
   {
     outer = env;
+    signature = api;
     scope = {nested with module_locals = L.append values env.module_locals};
     binder = Scope.binder env p.parameter_name;
     span = span;
@@ -77,6 +82,94 @@ let bind (env : Scope.t) (p : Syntax.Ast.Declaration.parameter) (api : S.t) =
     substitutions = substitutions;
     fields = values;
   }
+
+(* A same-contract prerequisite must consume structure. An adapter between
+   distinct contracts can pass a parameter through, but cannot grow it. *)
+let decreasing variables (result : S.t) p =
+  let solver = p.outer.solver in
+  let contains strict needle root =
+    let found = Ptr.make false in
+    let test ty =
+      match (found.*, strict, T.same_node ty root) with
+      | true, _, _ | _, true, true -> ()
+      | _ ->
+        match Solver.match_provider solver p.span [] ty needle with
+        | Some _ -> found.* <- true
+        | None -> ()
+    in
+    T.iter test root;
+    found.*
+  in
+  let threaded needle =
+    let found = Ptr.make false in
+    let test ty =
+      match T.view ty with
+      | T.Named (id, _) ->
+        (match L.mem B.equal id variables with
+         | true -> found.* <- true
+         | false -> ())
+      | T.Var _ -> found.* <- true
+      | _ -> ()
+    in
+    T.iter test needle;
+    found.*
+  in
+  let overlaps =
+    L.exists
+      (fun key -> L.mem S.same key (S.contracts result))
+      (S.contracts p.signature)
+  in
+  let manifest (d : S.declaration) =
+    match d.definition with
+    | S.Alias ty -> Some (d.id.name, ty)
+    | _ -> None
+  in
+  let members = L.filter_map manifest result.declarations in
+  let witness = Ptr.make false in
+  let fail _ =
+    Solver.fail
+      p.span
+      "implicit-cycle"
+      "A provider prerequisite does not decrease"
+  in
+  let target (d : S.declaration) =
+    let check constrained ty =
+      let shared = L.assoc String.equal d.id.name members in
+      (match (shared, overlaps, constrained) with
+       | Some rhs, true, true ->
+         (match contains false ty rhs with
+          | true -> ()
+          | false -> fail ())
+       | Some rhs, false, _ ->
+         (match contains true rhs ty with
+          | false -> ()
+          | true -> fail ())
+       | _ -> ());
+      let subterm =
+        match shared with
+        | Some rhs -> contains overlaps ty rhs
+        | None ->
+          L.exists
+            (fun pair -> match pair with _, rhs -> contains overlaps ty rhs)
+            members
+      in
+      match (subterm, overlaps) with
+      | true, true -> witness.* <- true
+      | true, false ->
+        (match threaded ty with
+         | true -> witness.* <- true
+         | false -> ())
+      | _ -> ()
+    in
+    match (d.parameters, d.definition) with
+    | [], S.Abstract -> check false (Solver.make solver (T.Named (d.id, [])))
+    | [], S.Alias rhs -> check true rhs
+    | _ -> ()
+  in
+  L.iter target p.signature.declarations;
+  match witness.* with
+  | true -> ()
+  | false -> fail ()
 
 let abstract t ty =
   let replace id _ = L.assoc B.equal id t.substitutions in
@@ -125,7 +218,9 @@ let unpack t mode body =
   let dictionary = Flow.reference s t.span (E.Var t.binder) t.domain mode in
   let field index (v : S.value) =
     let local = Solver.instantiate s v.scheme in
-    let get = Flow.expr s t.span (E.Field (dictionary, index)) local in
+    let get =
+      Flow.expr s t.span (E.Field (dictionary, Types.Step.Index index)) local
+    in
     {
       E.name = Some v.binder;
       kind = Syntax.Ast.Expr.Nonrecursive;
@@ -138,3 +233,29 @@ let unpack t mode body =
     Flow.expr s t.span (E.Let (item, inner)) inner.ty
   in
   L.fold_left bind body (L.rev (L.mapi field t.fields))
+
+(* The exposed method has the type declared by its signature. At runtime
+   each method takes the prerequisite dictionaries before that value. *)
+let provide params (b : E.binding) =
+  match params with
+  | [] -> b
+  | Cons *(first, _) ->
+    let solver = first.scope.solver in
+    let span = b.binding_span in
+    let closure = Closure.enter solver first.outer.closure [] in
+    let wrap inner pair =
+      match pair with
+      | p, (ty, arrow) ->
+        let held = Flow.parameter solver p.span ty arrow None in
+        unpack p held inner
+    in
+    match Provider_view.prefix solver (L.map domain params) b.value.ty with
+    | ty, arrows ->
+      let inner = L.fold_left wrap b.value (L.zip_exn (L.rev params) arrows) in
+      (match L.hd_exn arrows with
+       | _, last -> Flow.result solver span last inner);
+      let mode = Closure.finish solver span closure arrows in
+      let ids = L.map (fun p -> Some p.binder) params in
+      let value = Flow.reference solver span (E.Fun (ids, inner)) ty mode in
+      let scheme = Solver.generalise_at solver [] value.mode value.ty in
+      {b with value = value; scheme = scheme}

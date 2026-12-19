@@ -1,11 +1,14 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import sys
 import signal
 
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from run import CoalescedMarkers, batches, child, measure
+from cases import Case, Plan
+from run import CoalescedMarkers, batches, child, measure, measure_batch
 
 
 class BatchTests(unittest.TestCase):
@@ -72,6 +75,40 @@ class BatchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "wrong result"):
             measure(SimpleNamespace(quick=False), "js2", None, None)
         run.assert_called_once()
+
+    @patch("run.timed")
+    @patch("run.child")
+    def test_emitted_native_backends(self, child_mock, timed_mock):
+        args = SimpleNamespace(
+            root=Path("."), jit="worker", compiler="stag2.mjs", limit=10,
+            quick=True, samples=1,
+        )
+        compiler = child_mock.return_value.__enter__.return_value
+        compiler.returncode = 0
+        compiler.communicate.return_value = b"", b""
+        events = [("start", 1), ("stop", 2), ("42", 3)]
+        timed_mock.return_value = events, "case 0 compile_us 10 run_us 21 status 0\n"
+        case = Case("answer", "", "42", Plan(42, None))
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            jit = measure_batch(args, "jit2", case, path, 1)
+            self.assertEqual(jit["jit_run_us"], 21)
+            self.assertEqual(timed_mock.call_args.args[0][-1], "program.ll")
+            aot = measure_batch(args, "llvm2", case, path, 1)
+            self.assertEqual(timed_mock.call_args.args[0], [path / "main.exe"])
+            self.assertEqual(jit["result"], aot["result"])
+            commands = [c.args[0] for c in child_mock.call_args_list]
+            self.assertEqual(commands[0], [
+                "node", "stag2.mjs", "compile", "--target=llvm", "-o", "program.ll", "main.stag",
+            ])
+            self.assertEqual(commands[0], commands[1])
+            self.assertEqual(commands[2], ["clang", "-O2", "program.ll", "-o", "main.exe"])
+            timed_mock.return_value = events, ""
+            with self.assertRaisesRegex(ValueError, "missing JIT timings"):
+                measure_batch(args, "jit2", case, path, 1)
+            timed_mock.return_value = [*events[:2], ("43", 3)], ""
+            with self.assertRaisesRegex(ValueError, "expected 42"):
+                measure_batch(args, "llvm2", case, path, 1)
 
     def test_truncated_output(self):
         with self.assertRaisesRegex(ValueError, "unexpected output"):

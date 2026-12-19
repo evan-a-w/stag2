@@ -1,0 +1,165 @@
+module D = Syntax.Ast.Declaration
+
+module S = Types.Signature
+
+module L = Core.List
+
+type namespace = Value | Type | Exception | Module | Module_type
+type item = {space : namespace; name : string}
+
+let equal a b =
+  match (a.space, b.space) with
+  | Value, Value
+  | Type, Type
+  | Exception, Exception
+  | Module, Module
+  | Module_type, Module_type ->
+    String.equal a.name b.name
+  | _ -> false
+
+let declared (d : D.t) =
+  let key space (n : Syntax.Name.t) = Some {space = space; name = n.text} in
+  match d.desc with
+  | D.Let b ->
+    (match b.name with
+     | None -> None
+     | Some n -> key Value n)
+  | D.External x -> key Value x.external_name
+  | D.Implicit_module (h, _, _, _) -> key Module h.module_name
+  | D.Val (n, _) | D.Val_mut (n, _) -> key Value n
+  | D.Type (_, n, _, _) -> key Type n
+  | D.Exception c -> key Exception c.name
+  | D.Module (n, _, _) | D.Module_spec (n, _) -> key Module n
+  | D.Implicit_spec (h, _, _) -> key Module h.module_name
+  | D.Module_type (n, _) -> key Module_type n
+  | D.Apply_macro (_, inner) -> declared inner.*
+  | _ -> None
+
+let exported (api : S.t) =
+  let key space name = {space = space; name = name} in
+  let label space pair = match pair with name, _ -> key space name in
+  L.concat
+    [
+      L.map (fun (v : S.value) -> key Value v.binder.name) api.values;
+      L.map (fun (d : S.declaration) -> key Type d.id.name) api.declarations;
+      L.map
+        (fun (c : S.constructor) -> key Exception c.tag.name)
+        api.exceptions;
+      L.map (label Module) api.modules;
+      L.map (label Module_type) api.module_types;
+    ]
+
+(* A named block claims all remaining namespaces of the same label.
+   The unnamed block gets the complement, regardless of block order. *)
+let check solver load source declarations =
+  let block (d : D.t) =
+    match d.desc with
+    | D.Generated (label, items) -> Some (d.span, label, items)
+    | _ -> None
+  in
+  match L.filter_map block declarations with
+  | [] -> ()
+  | blocks ->
+    let api = load () in
+    let names = Ptr.make [] in
+    let unnamed = Ptr.make false in
+    let invalid span message = Solver.fail span "generated-block" message in
+    let reserve part =
+      match part with
+      | span, None, _ ->
+        (match unnamed.* with
+         | true ->
+           invalid span "An interface can have only one unnamed generated block"
+         | false -> unnamed.* <- true)
+      | span, Some label, _ ->
+        match L.mem String.equal label.Syntax.Name.text names.* with
+        | true -> invalid span "Repeated name for generated block"
+        | false -> names.* <- Cons (Box.make (label.text, names.*))
+    in
+    L.iter reserve blocks;
+    let written = L.filter_map declared declarations in
+    let available =
+      L.filter
+        (fun item -> Core.Bool.not (L.mem equal item written))
+        (exported api)
+    in
+    let validate part =
+      match part with
+      | span, label, _ ->
+        let belongs item =
+          match label with
+          | None -> Core.Bool.not (L.mem String.equal item.name names.*)
+          | Some n -> String.equal item.name n.Syntax.Name.text
+        in
+        let expected = L.filter belongs available in
+        (match (label, expected) with
+         | Some _, [] ->
+           invalid span "No undeclared implementation item matches this block"
+         | _ -> ());
+        let emit d =
+          match declared d with
+          | Some key ->
+            (match L.mem equal key expected with
+             | true -> Interface_format.item solver api d
+             | false -> [])
+          | None -> []
+        in
+        let lines = L.concat_map emit source in
+        let prefix =
+          match label with
+          | None -> "[%%generated"
+          | Some n -> String.append "[%%generated " n.text
+        in
+        let content =
+          match lines with
+          | [] -> String.append prefix "]"
+          | _ ->
+            let indent line = String.append "  " line in
+            String.concat "\n" (L.concat [[prefix]; L.map indent lines; ["]"]])
+        in
+        let original = Source.Span.text span in
+        let normalized =
+          String.concat "\n" (Core.String.split_on_string "\r\n" original)
+        in
+        match String.equal content normalized with
+        | true -> None
+        | false -> Some (span, content)
+    in
+    let changes = L.filter_map validate blocks in
+    match changes with
+    | [] -> ()
+    | Cons *((first, _), _) ->
+      let original = Source.Snapshot.contents (Source.Span.snapshot first) in
+      let crlf =
+        match Core.String.split_on_string "\r\n" original with
+        | [_] -> false
+        | _ -> true
+      in
+      let piece a b = String.sub original a (Int.sub b a) in
+      let append state pair =
+        match (state, pair) with
+        | (start, rev), (span, content) ->
+          let text =
+            match crlf with
+            | true ->
+              String.concat "\r\n" (Core.String.split_on_char '\n' content)
+            | false -> content
+          in
+          (Source.Span.stop span,
+           L.append [text; piece start (Source.Span.start span)] rev)
+      in
+      match L.fold_left append (0, []) changes with
+      | last, rev ->
+        let rest = piece last (String.length original) in
+        let corrected =
+          String.concat "" (L.rev (Cons (Box.make (rest, rev))))
+        in
+        let diagnostic =
+          Source.Diagnostic.error
+            "stale-generated"
+            (Source.Origin.direct first)
+            "Generated interface items are out of date"
+        in
+        raise
+          (Solver.Failed
+             (Source.Diagnostic.with_correction diagnostic corrected))

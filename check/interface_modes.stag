@@ -1,0 +1,179 @@
+module V = Mode.Value
+
+module G = Mode.Graph
+
+module A = Mode.Axis
+
+module L = Core.List
+
+module S = Core.String
+
+let point p =
+  match p with
+  | A.Const -> "const"
+  | A.Portable -> "portable"
+  | A.Nonportable -> "nonportable"
+  | A.Static -> "static"
+  | A.Gc -> "gc"
+  | A.External -> "external"
+  | A.Global -> "global"
+  | A.Regional -> "regional"
+  | A.Local -> "local"
+  | A.Writable -> "writable"
+  | A.Read_only -> "read_only"
+  | A.Pointer_free | A.Has_pointers -> raise (Failure "Not a value mode")
+
+let axes = [A.Stage; A.Locality; A.Provenance; A.Access]
+
+let modality graph access mode =
+  let get axis = G.lower graph (V.component mode axis) in
+  let atom axis =
+    let p = get axis in
+    match (p, access, get A.Stage) with
+    | A.Nonportable, _, _
+    | A.Gc, _, _
+    | A.Global, _, _
+    | A.Writable, _, _
+    | A.Static, _, A.Const
+    | A.Portable, Types.Signature.Mutable, _ ->
+      None
+    | _ -> Some (point p)
+  in
+  match L.filter_map atom axes with
+  | [] -> ""
+  | atoms -> S.append " @@ " (S.concat " " atoms)
+
+let axis_name a =
+  match a with
+  | A.Stage -> "stage"
+  | A.Provenance -> "provenance"
+  | A.Locality -> "locality"
+  | A.Access -> "access"
+  | A.Layout -> raise (Failure "Not a value axis")
+
+let bound text xs =
+  match xs with
+  | [] -> []
+  | _ -> [S.append text (S.concat " " (L.map point xs))]
+
+let bounded name bounds =
+  match bounds with
+  | [] -> name
+  | _ -> S.concat "" [name; "["; S.concat ", " bounds; "]"]
+
+let cell graph (c : Types.Ty.cell) =
+  let low node = G.lower graph node in
+  let high node = G.upper graph node in
+  let fixed node = A.same (low node) (high node) in
+  match (fixed c.stage, fixed c.provenance) with
+  | true, true ->
+    (match (low c.stage, low c.provenance) with
+     | A.Const, A.Static -> "const"
+     | stage, provenance -> S.concat " " [point stage; point provenance])
+  | _ ->
+    let nodes = [c.stage; c.provenance] in
+    let restrict f extreme node =
+      let p = f node in
+      match A.same p (extreme (G.axis node)) with
+      | true -> None
+      | false -> Some p
+    in
+    let top a = L.last_exn (A.points a) in
+    let mins = L.filter_map (restrict low A.bottom) nodes in
+    let maxs = L.filter_map (restrict high top) nodes in
+    bounded "_" (L.append (bound "<= " maxs) (bound ">= " mins))
+
+let default_cell graph (c : Types.Ty.cell) provenance =
+  let exact node p =
+    match A.same p (G.lower graph node) with
+    | true -> A.same p (G.upper graph node)
+    | false -> false
+  in
+  match exact c.stage A.Nonportable with
+  | true -> exact c.provenance provenance
+  | false -> false
+
+(* Project the scheme at its externally visible ports. A quantified
+   parameter must admit the pointer-bearing instantiation too. *)
+let arrow graph params domains result =
+  let guard (p : Types.Scheme.parameter) =
+    match (p.pointer_free, p.guards) with
+    | false, Some g ->
+      [
+        {G.node = g.physical; point = A.Has_pointers};
+        {G.node = g.permission; point = A.Has_pointers};
+      ]
+    | _ -> []
+  in
+  let assumptions = L.concat_map guard params in
+  let lower n = G.lower_assuming graph assumptions n in
+  let bounds returning mode =
+    let min axis =
+      let p = lower (V.component mode axis) in
+      match (returning, p, A.same p (A.bottom axis)) with
+      | true, A.Portable, _ | _, _, true -> None
+      | _ -> Some p
+    in
+    let max axis =
+      let p = G.upper graph (V.component mode axis) in
+      match A.same p (L.last_exn (A.points axis)) with
+      | true -> None
+      | false -> Some p
+    in
+    L.append
+      (bound "<= " (L.filter_map max axes))
+      (bound ">= " (L.filter_map min axes))
+  in
+  let ordinary positive mode =
+    let fixed p =
+      let n = V.component mode (A.axis p) in
+      match (A.same p (lower n), positive) with
+      | true, true -> true
+      | true, false -> A.same p (G.upper graph n)
+      | false, _ -> false
+    in
+    L.for_all fixed [A.Nonportable; A.Gc; A.Global; A.Writable]
+  in
+  let named = Ptr.make [] in
+  let argument input =
+    let influences axis =
+      let src = V.component input axis in
+      let dst = V.component result axis in
+      let fact = {G.node = src; point = G.upper graph src} in
+      let induced =
+        G.lower_assuming graph (Cons (Box.make (fact, assumptions))) dst
+      in
+      Core.Bool.not (A.same induced (lower dst))
+    in
+    let constraints = bounds false input in
+    match L.filter influences axes with
+    | [] ->
+      (match ordinary false input with
+       | true -> ""
+       | false -> bounded "_" constraints)
+    | affected ->
+      let name = S.append "'m" (Int.to_string (L.length named.*)) in
+      named.* <- Cons (Box.make ((name, affected), named.*));
+      bounded name constraints
+  in
+  let inputs = L.map argument domains in
+  let constraints = bounds true result in
+  let output =
+    match named.* with
+    | [(name, affected)] ->
+      (match
+         (L.mem A.equal A.Locality affected,
+          L.mem A.equal A.Provenance affected)
+       with
+       | true, true -> bounded (S.concat "" ["exclave("; name; ")"]) constraints
+       | _ ->
+         let project a = S.concat "" [">= "; axis_name a; "("; name; ")"] in
+         bounded "_" (L.append constraints (L.map project affected)))
+    | _ ->
+      let above pair = match pair with name, _ -> S.append ">= " name in
+      bounded "_" (L.append constraints (L.map above (L.rev named.*)))
+  in
+  (inputs,
+   match (ordinary true result, named.*) with
+   | true, [] -> ""
+   | _ -> output)

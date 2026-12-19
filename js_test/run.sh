@@ -3,10 +3,18 @@ set -euo pipefail
 
 compiler=$1
 mkdir "$2"
-for name in places exceptions modes integers scalars implicits offsets; do
+for name in places exceptions modes integers scalars implicits offsets variants records arrays; do
   cp "$(dirname "$0")/$name.stag.in" "$2/$name.stag"
 done
+for name in record_shadow code; do
+  cp "$(dirname "$0")/stag2/$name.stag.in" "$2/$name.stag"
+done
 cd "$2"
+printf '8\n125\n43\n10\n0\n1\n2\n10\nyes\n7\n42\nraised\n' > code.expected
+printf '4\n4\n8\nempty\n24\nArray.make\nArray.make\n' > arrays.expected
+printf '1500\n42\n0\n12\n' > variants.expected
+printf '274\n1234\nhello\n22\n' > records.expected
+printf 'hello\n22\n' > record_shadow.expected
 printf "4\n9\n4\n15\n4\n31\n12\n71\n55\n" > offsets.expected
 printf '8\n8\n11\n21\n31\n41\n5\n42\n51\n52\n' > exceptions.expected
 printf '42\n1\n9\n4\n3\n7\n0\n8\n8\n2\n1\n3\n3\n9\n9\n8\n5\n2\n' > places.expected
@@ -108,6 +116,17 @@ printf '21\n5\n0\n11\n0\n' > collections.expected
 
 printf '42\n' > modes.expected
 printf '%b' '-9223372036854775808\n9223372036854775807\n-2\n-9223372036854775808\n-9223372036854775808\n0\n-2\n-1\n-2\n1\n42\n42\n-9223372036854775808\n-1\n-9223372036854775808\n9223372036854775807\n1\n-1\n0\n011000011\n000111100\n101010101\n011001100\n000110011\n0\n' > integers.expected
+cat >> integers.expected <<'EXPECTED'
+9223372036854775807
+1
+-9223372036854775808
+-1
+-9223372036854775808
+9223372036854775807
+9223372036854775807
+-2
+-1
+EXPECTED
 printf '\000\177\200\377\n' > scalars.expected
 cat >> scalars.expected <<'EXPECTED'
 4
@@ -126,8 +145,8 @@ String.sub: invalid substring (position -1, length 1) of a string of length 4
 String.sub: invalid substring (position 0, length -1) of a string of length 4
 String.sub: invalid substring (position 2, length 9223372036854775807) of a string of length 4
 EXPECTED
-printf '42\nexplicit 5\n7\n8\n999\nexplicit 10\ncopied\n17\ncustom 19\n11\n22\n14\n' > implicits.expected
-for name in exceptions places modes integers scalars implicits offsets either wide collections shortlist longlist; do
+printf 'explicit 122explicit 12\n42\nexplicit 5\n7\n8\n999\nexplicit 10\ncopied\n17\ncustom 19\n11\n22\n14\n' > implicits.expected
+for name in exceptions places modes integers scalars implicits offsets variants records record_shadow arrays code either wide collections shortlist longlist; do
   node "$compiler" run "$name.stag" > "$name.interpreted"
   cmp "$name.expected" "$name.interpreted"
   node "$compiler" compile --target=js -o "$name.mjs" "$name.stag"
@@ -171,4 +190,17 @@ for i in -1 1 9223372036854775807; do
     grep -Fq 'index out of bounds' bounds.err
   done
 done
+check_integer_fault() {
+  local expression=$1 message=$2
+  printf 'let _ = match %s with _ -> () | exception _ -> ()\n' "$expression" > invalid.stag
+  node "$compiler" compile --target=js -o invalid.mjs invalid.stag
+  if node invalid.mjs > invalid.out 2>invalid.err; then
+    echo "JS accepted $expression" >&2
+    exit 1
+  fi
+  grep -Fq "$message" invalid.err
+}
+check_integer_fault 'Unsafe.Int.lsr (-1) 64' 'Unsafe.Int.lsr: shift amount out of range 0..63'
+check_integer_fault 'Unsafe.Int.udiv 1 0' 'Unsafe.Int.udiv: division by zero'
+check_integer_fault 'Unsafe.Int.srem (-9223372036854775808) (-1)' 'Unsafe.Int.srem: signed remainder overflow'
 echo 'JS byte strings, overflow, deep calls, alternative bindings and collections passed'

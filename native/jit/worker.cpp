@@ -14,6 +14,12 @@ using namespace llvm;
 using namespace llvm::orc;
 using Clock = std::chrono::steady_clock;
 
+static void checkpoint(int64_t marker) {
+  // Position includes buffered writes. Only metadata goes to stderr.
+  const auto offset = ftello(stdout);
+  errs() << "checkpoint " << marker << " " << offset << "\n";
+}
+
 static auto micros(Clock::time_point start) {
   return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
 }
@@ -47,6 +53,16 @@ static int run(LLJIT &jit, const char *archive, char *path, unsigned index, bool
     return 1;
   }
   auto &scope = check(jit.createJITDylib("case-" + std::to_string(index)));
+  if (module->getFunction("stag2_checkpoint")) {
+    if (!offsets) {
+      errs() << "expect tests require --offsets\n";
+      return 1;
+    }
+    SymbolMap host;
+    host[jit.mangleAndIntern("stag2_checkpoint")] =
+        ExecutorSymbolDef(ExecutorAddr::fromPtr(&checkpoint), JITSymbolFlags::Exported);
+    check(scope.define(absoluteSymbols(std::move(host))));
+  }
   scope.addGenerator(check(StaticLibraryDefinitionGenerator::Load(jit.getObjLinkingLayer(), archive)));
   check(jit.addIRModule(scope, ThreadSafeModule(std::move(module), std::move(context))));
   auto mainFn = check(jit.lookup(scope, "main")).toPtr<int(int, char **)>();

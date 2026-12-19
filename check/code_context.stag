@@ -1,0 +1,156 @@
+module T = Types.Ty
+
+module E = Typed.Expr
+
+module A = Syntax.Ast.Expr
+
+module L = Core.List
+
+module S = Types.Signature
+
+type infer = Scope.t -> option[T.t] -> A.t -> E.t
+
+let hide (env : Scope.t) names =
+  let visible (v : S.value) =
+    Core.Bool.not (L.mem String.equal v.binder.name names)
+  in
+  {env with
+    locals = L.filter visible env.locals;
+    forgotten = L.append names env.forgotten;
+  }
+
+let forget_names env names =
+  hide env (L.map (fun (n : Syntax.Name.t) -> n.text) names)
+
+let fresh s =
+  let domain = Poly_record.make s [] (Some (Solver.fresh s)) in
+  Solver.make s (T.Code (Solver.arrow s domain (Solver.fresh s)))
+
+(* A code value is a thunk taking a structural record. Known names are
+   supplied from the splice site and the rest of the context is forwarded
+   unchanged through polymorphic generators. *)
+let invoke (infer : infer) (scope : Scope.t) span (value : E.t) incoming =
+  let s = scope.solver in
+  let fn =
+    match Solver.view s value.ty with
+    | T.Code fn -> fn
+    | _ -> Solver.fail span "splice-type" "Expected code"
+  in
+  let signature =
+    match Solver.view s fn with
+    | T.Arrow (pair, _) -> pair.*
+    | _ -> raise (Failure "Expected a code thunk")
+  in
+  match signature with
+  | domain, result ->
+    let field pair =
+      match pair with
+      | label, ty ->
+        let name = {Syntax.Name.text = label; span = span} in
+        let path =
+          {Syntax.Path.name = name; modules = []; root = false; span = span}
+        in
+        let source = {A.desc = Box.make (A.Var path); span = span} in
+        (Types.Step.Label label,
+         infer
+           {scope with closure = Closure.nontail scope.closure}
+           (Some ty)
+           source)
+    in
+    match Solver.view s domain with
+    | T.Poly_record (fields, tail) ->
+      let base =
+        match (incoming, tail) with
+        | _, None -> None
+        | None, Some r ->
+          Solver.unify s span r (Solver.make s (T.Row ([], None)));
+          None
+        | Some (row, context), Some r ->
+          Solver.unify s span r row;
+          Some (Scope.context scope span context)
+      in
+      let argument =
+        Flow.expr
+          s
+          span
+          (E.Record (base, E.Structural [], L.map field fields))
+          domain
+      in
+      Flow.application s span {value with ty = fn} argument result None
+    | _ -> raise (Failure "Expected a code context")
+
+let apply infer env span value = invoke infer env span value None
+
+let quote (infer : infer) (env : Scope.t) expected span body =
+  let s = env.solver in
+  let result = Solver.fresh s in
+  let modes = Solver.fresh_arrow s in
+  let domain = Solver.fresh s in
+  let thunk = Solver.make s (T.Arrow (Box.make (domain, result), modes)) in
+  let code = Solver.make s (T.Code thunk) in
+  (match expected with
+   | None -> ()
+   | Some t -> Solver.use s span code t);
+  let outside = L.append env.module_locals env.locals in
+  let boundary = Closure.quote (Closure.enter s env.closure outside) outside in
+  let dictionary = Scope.binder env {Syntax.Name.text = ""; span = span} in
+  let held = Flow.parameter s span domain modes None in
+  let context = {S.binder = dictionary; access = S.Immutable; scheme = Solver.mono_at held domain} in
+  let tail = Solver.fresh s in
+  let captures = Ptr.make [] in
+  let names = Ptr.make [] in
+  let hole (here : Scope.t) at_ nested =
+    let introduced (v : S.value) =
+      let same (old : S.value) = Names.Binder.equal v.binder old.binder in
+      match L.exists same env.locals with
+      | true -> None
+      | false -> Some v.binder.name
+    in
+    let generator = hide env (L.filter_map introduced here.locals) in
+    let param = fresh s in
+    let value = infer generator (Some param) nested in
+    let id = Scope.binder env {Syntax.Name.text = ""; span = at_} in
+    let binding = {
+      E.name = Some id;
+      kind = A.Nonrecursive;
+      scheme = Solver.mono_at value.mode param;
+      value = value;
+      binding_span = at_;
+    } in
+    captures.* <- Cons (Box.make (binding, captures.*));
+    let argument = Flow.reference s at_ (E.Var id) param value.mode in
+    invoke infer here at_ argument (Some (tail, context))
+  in
+  let quoted = {env with
+    components = Components.empty ();
+    in_expect_test = false;
+    hole = Some hole;
+    free_names = Some names;
+    code_parameter = Some context;
+    module_locals = Cons (Box.make (context, env.module_locals));
+    closure = Closure.returning boundary modes;
+  } in
+  let checked = infer quoted (Some result) body in
+  let field pair = match pair with label, (_, ty) -> (label, ty) in
+  let row = Poly_record.make s (L.map field names.*) (Some tail) in
+  Solver.unify s span domain row;
+  Closure.validate_quote s boundary;
+  Flow.result s span modes checked;
+  let mode = Closure.finish s span boundary [(domain, modes)] in
+  let fn =
+    Flow.reference s span (E.Fun ([Some dictionary], checked)) code mode
+  in
+  let capture inner (binding : E.binding) =
+    Flow.move
+      s
+      binding.binding_span
+      Mode.Value.Same
+      binding.value.ty
+      binding.value.mode
+      mode;
+    Flow.expr s span (E.Let (binding, inner)) code
+  in
+  let code_value = {fn with desc = Box.make (E.Template {
+    slot = Typed.Template.Published body; children = []; captures = []; thunk = Some fn
+  })} in
+  L.fold_left capture code_value captures.*

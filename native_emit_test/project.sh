@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+tool=$1
+mkdir "$2"
+cd "$2"
+touch stag-project
+mkdir bin
+echo '(executable (name hello))' > bin/stag
+printf '%s\n' 'let main = print_string "A\000B\255"' > bin/main.stag
+node "$tool" exec hello > reference
+node "$tool" exec --jit hello > native
+cmp reference native
+echo '(test (name demo))' > stag
+cat > state.stag <<'EOF'
+let mut n = 0
+let init = print_endline "setup"
+let bump _ = n <- Int.add n 1; print_int n
+EOF
+cat > a.stag <<'EOF'
+let%expect_test "first" =
+  State.bump (); [%expect {| 1 |}];
+  print_int 42; [%expect {| 42 |}]
+let%expect_test "second" = State.bump (); [%expect {| 2 |}]
+EOF
+cat > b.stag <<'EOF'
+let%expect_test "isolated" = State.bump (); [%expect {| 1 |}]
+EOF
+echo setup > expected
+run_tests() {
+  node "$tool" test --jit demo demo > actual
+  cmp expected actual
+}
+run_tests
+cat >> b.stag <<'EOF'
+let%expect_test "correct" = print_int 123; [%expect {| 9 |}]
+EOF
+reject() {
+  local status=0
+  node "$tool" test --jit demo > actual 2>err || status=$?
+  test "$status" = 1
+  grep -F "$1" err
+}
+reject expect-mismatch
+grep -F 123 _stag/b.stag.corrected
+node "$tool" promote
+run_tests
+cat >> a.stag <<'EOF'
+exception E
+let%expect_test "raises" = raise E
+let%expect_test "after" = State.bump (); [%expect {| 3 |}]
+EOF
+reject 'Uncaught exception A.E'
+grep -F '1 of 6 test(s) failed' err
+test ! -e _stag/a.stag.corrected
+echo '(test (name demo) (compiled_only))' > stag
+node "$tool" test demo | grep -F 'tests skipped'
+reject 'Uncaught exception A.E'
+cat > a.stag <<'EOF'
+let%expect_test "invalid shift bypasses handlers" =
+  match Unsafe.Int.lsl 1 64 with
+  | _ -> ()
+  | exception _ -> ()
+let%expect_test "zero divisor" = print_int (Unsafe.Int.urem 1 0)
+let%expect_test "signed overflow" =
+  print_int (Unsafe.Int.sdiv (-9223372036854775808) (-1))
+let%expect_test "after" = print_int (Unsafe.Int.lsl 1 3); [%expect {| 8 |}]
+EOF
+reject 'Unsafe.Int.lsl: shift amount out of range 0..63'
+grep -Fq 'Unsafe.Int.urem: division by zero' err
+grep -Fq 'Unsafe.Int.sdiv: signed division overflow' err
+grep -Fq '3 of 6 test(s) failed' err
+echo 'exception Init let main : unit = raise Init' > a.stag
+reject 'Initialisation failed with Uncaught exception'
+echo 'JIT setup, isolation, checkpoints, promotion and exception recovery passed'

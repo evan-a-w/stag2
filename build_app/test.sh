@@ -57,6 +57,33 @@ reject 'Unknown test or library' test missing
 reject 'is an executable' test demo
 run_build promote
 
+# A stale generated interface follows the same guarded promotion as tests.
+cat > ../test/check.stag <<'STAG'
+let a = 1
+include .~[Stag.Toplevel.let_ "b" [] (Stag.Code.erase .< 2 >.)]
+module M = struct
+  include .~[Stag.Toplevel.let_ "answer" [] (Stag.Code.erase .< 42 >.)]
+end
+let c = 3
+STAG
+printf '[%%%%generated]\n' > ../test/check.stagi
+reject 'stale-generated' test checks
+cat > expected_api <<'STAG'
+[%%generated
+  val a : int @@ const
+  val b : int @@ const
+  module M : sig
+    val answer : int @@ const
+  end
+  val c : int @@ const
+]
+STAG
+cmp expected_api ../_stag/test/check.stagi.corrected
+run_build promote
+cmp expected_api ../test/check.stagi
+run_build test checks
+rm ../test/check.stagi
+
 source_file=../test/check.stag
 cat > "$source_file" <<'STAG'
 let mut count = 0
@@ -169,8 +196,63 @@ test ! -e "$corrected"
 test ! -e "$stamp"
 run_build exec demo > actual
 cmp expected actual
+run_build compile --target llvm -o demo.ll demo
+grep -Fq 'define i32 @main(' demo.ll
 printf '(executable (name demo) (libraries math) (js_externals host.mjs))\n' > stag
 reject 'js-externals' compile --target=js demo
+cat > host.mjs <<'JS'
+export const answer = 40n
+export const add = (x, y) => x + y
+export function start() {
+  if (arguments.length !== 0) throw Error("expected no arguments")
+  return 1n
+}
+export const twice = (f, x) => f(f(x))
+export const wrap = x => ({$tag: 'Got', _0: x})
+export let live = 10n
+export const bump = n => { live += n }
+export const getPoly = () => x => x + 1n
+export const id = x => x
+export const unused = undefined
+export const mutate = a => { a.$buf[0] += BigInt(a.$len) }
+export const option = n => ({$tag: 'Some', _0: {$tag: 'Some', _0: n}})
+JS
+cat > main.stag <<'STAG'
+type item = Got of int | Absent
+external answer : int = "answer" [@@js]
+external add : int -> int -> int = "add" [@@js]
+external start : unit -> int = "start" [@@js]
+external twice : (int -> int) -> int -> int = "twice" [@@js]
+external wrap : int -> item = "wrap" [@@js]
+let inc = add (start ())
+let x = match wrap (twice inc answer) with Got n -> n | Absent -> 0
+let main = print_endline (Int.to_string x)
+STAG
+run_build compile --target=js -o '../with spaces.mjs' demo
+node '../with spaces.mjs' > actual
+cmp expected actual
+reject 'JavaScript external requires JS execution' exec demo
+cat > main.stag <<'STAG'
+external live : int = "live" [@@js]
+external bump : int -> unit = "bump" [@@js]
+external get_poly : unit -> 'a = "getPoly" [@@js]
+external id : 'a -> 'a = "id" [@@js]
+external unused : int = "missing" [@@js]
+external mutate : array[int] -> unit = "mutate" [@@js]
+external option : int -> option[option[int]] = "option" [@@js]
+let loop n = match Int.equal n 0 with true -> live | false -> id loop (Int.sub n 1)
+let a = [|40; 0|]
+let start = live
+let main =
+  print_int start; bump 5; print_int (loop 30000);
+  print_int (get_poly () 41);
+  mutate a;
+  match option a.[0] with Some (Some n) -> print_int n | _ -> ()
+STAG
+run_build compile --target=js demo
+node demo.mjs > actual
+printf '10154242' > wanted
+cmp wanted actual
 printf '(executable (name demo) (libraries absent))\n' > stag
 reject 'unknown-library' exec demo
 echo 'Project discovery, checking, execution and JS compilation passed'

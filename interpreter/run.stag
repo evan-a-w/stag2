@@ -56,7 +56,7 @@ let element value key =
   match (value, key) with
   | V.Array a, V.Literal (L.Int i) ->
     (let items = a.*.items in
-     match (Int.lt i 0, Int.ge i (Array.length items)) with
+     match (Int.lt i 0, Int.ge i a.*.used) with
      | false, false -> Some (items, i)
      | _ -> None)
   | _ -> raise (Runtime_error "Invalid array index")
@@ -66,29 +66,50 @@ let pointer value =
   | V.Pointer p -> p
   | _ -> raise (Runtime_error "Invalid pointer")
 
-let field value index =
+let record value =
   match value with
-  | V.Tuple fields ->
-    (match V.project value index with
-     | Some child -> (fields, child)
-     | None -> raise (Runtime_error "Invalid field projection"))
+  | V.Poly_record fields -> fields
+  | _ -> raise (Runtime_error "Invalid structural record")
+
+let push_field fields name value =
+  let rest =
+    match M.find String.compare fields name with
+    | None -> []
+    | Some xs -> xs
+  in
+  M.add String.compare fields name (Cons (Box.make (value, rest)))
+
+let pop fields name =
+  match M.find String.compare fields name with
+  | Some (Cons *(_, [])) -> M.remove String.compare fields name
+  | Some (Cons *(_, rest)) -> M.add String.compare fields name rest
+  | _ -> raise (Runtime_error "Missing record field")
+
+let restrict fields removed = Core.List.fold_left pop fields removed
+
+let field value index =
+  match (value, V.project value index) with
+  | (V.Tuple _ | V.Poly_record _), Some child -> child
   | _ -> raise (Runtime_error "Invalid field projection")
 
 let load value =
-  let read parent index = match field parent index with _, child -> child in
   let p = pointer value in
-  Core.List.fold_left read p.storage.[p.index] (Core.List.rev p.path)
+  Core.List.fold_left field p.storage.[p.index] (Core.List.rev p.path)
 
 let store value replacement =
   let update parent path =
     match path with
     | [] -> replacement
-    | Cons *(index, rest) ->
-      match field parent index with
-      | fields, child ->
+    | Cons *(step, rest) ->
+      let child = update (field parent step) rest in
+      match (parent, step) with
+      | V.Tuple fields, Types.Step.Index index ->
         let copy = Array.copy fields in
-        copy.[index] <- update child rest;
+        copy.[index] <- child;
         V.Tuple copy
+      | V.Poly_record fields, Types.Step.Label label ->
+        V.Poly_record (push_field (pop fields label) label child)
+      | _ -> raise (Runtime_error "Invalid field projection")
   in
   let p = pointer value in
   match p.writable with
@@ -106,6 +127,33 @@ let unary op x =
   | P.Neg -> Int.neg x
   | P.Bnot -> Int.bnot x
 
+module U = Types.Unsafe_int
+
+let unsafe_int op x y =
+  let check condition =
+    let valid =
+      match condition with
+      | U.Shift -> Int.ult y 64
+      | U.Nonzero -> Core.Bool.not (Int.equal y 0)
+      | U.Representable ->
+        match (x, y) with
+        | -9223372036854775808, -1 -> false
+        | _ -> true
+    in
+    match valid with
+    | true -> ()
+    | false -> raise (Runtime_error (U.message op condition))
+  in
+  Core.List.iter check (U.conditions op);
+  match op with
+  | U.Lsl -> Unsafe.Int.lsl x y
+  | U.Lsr -> Unsafe.Int.lsr x y
+  | U.Asr -> Unsafe.Int.asr x y
+  | U.Udiv -> Unsafe.Int.udiv x y
+  | U.Urem -> Unsafe.Int.urem x y
+  | U.Sdiv -> Unsafe.Int.sdiv x y
+  | U.Srem -> Unsafe.Int.srem x y
+
 let binary op x y =
   match op with
   | P.Add -> Int.add x y
@@ -117,6 +165,7 @@ let binary op x y =
   | P.Band -> Int.band x y
   | P.Bor -> Int.bor x y
   | P.Bxor -> Int.bxor x y
+  | P.Unsafe op -> unsafe_int op x y
 
 let predicate op x y =
   match op with
@@ -171,21 +220,38 @@ let primitive output fn arg =
     V.Offset (Core.List.append prefix suffix)
   | V.Primitive P.Ptr_make, x -> cell x
   | V.Primitive P.Box_make, x -> address [|x|] 0 false
-  | V.Primitive P.Array_length, V.Array a ->
-    V.Literal (L.Int (Array.length a.*.items))
+  | V.Primitive P.Array_length, V.Array a -> V.Literal (L.Int a.*.used)
+  | V.Primitive P.Array_capacity, V.Array a -> V.Literal (L.Int a.*.capacity)
+  | V.Primitive P.Array_clear, V.Array a ->
+    a.* <- {a.* with used = 0};
+    V.Literal L.Unit
+  | V.Primitive P.Array_drop, V.Array a ->
+    (match a.*.used with
+     | 0 -> ()
+     | n -> a.* <- {a.* with used = Int.sub n 1});
+    V.Literal L.Unit
+  | V.Partial (P.Array_make, L.Int n), item ->
+    (match (Int.lt n 0, Int.gt n Executable.Array_growth.maximum) with
+     | false, false ->
+       V.Array (Ptr.make {V.items = Array.make n item; capacity = n; used = n})
+     | _ -> invalid "Array.make")
   | V.Primitive P.Array_push, V.Array a -> V.Push a
   | V.Push a, item ->
     let buffer = a.* in
-    (match Int.equal (Array.length buffer.items) buffer.capacity with
+    (match Int.equal buffer.used buffer.capacity with
      | false -> ()
      | true ->
        let capacity =
-         match Int.equal buffer.capacity 0 with
-         | true -> Executable.Array_growth.initial
-         | false -> Int.mul buffer.capacity Executable.Array_growth.factor
+         match Executable.Array_growth.next buffer.capacity with
+         | None -> invalid "Array.push"
+         | Some capacity -> capacity
        in
-       a.* <- {V.items = Array.copy buffer.items; capacity = capacity});
-    Array.push a.*.items item;
+       a.* <-
+         {buffer with items = Array.copy buffer.items; capacity = capacity});
+    (match Int.lt buffer.used (Array.length a.*.items) with
+     | true -> a.*.items.[buffer.used] <- item
+     | false -> Array.push a.*.items item);
+    a.* <- {a.* with used = Core.Int.succ buffer.used};
     V.Literal L.Unit
   | V.Primitive P.Print_string, V.Literal (L.String s) -> emit s
   | V.Primitive P.Print_char, V.Literal (L.Char c) ->
@@ -211,6 +277,7 @@ let primitive output fn arg =
     V.Literal (L.Int (unary op x))
   | V.Primitive p, V.Literal x ->
     (match (p, x) with
+     | P.Array_make, L.Int _
      | P.Int_binary _, L.Int _
      | P.Int_predicate _, L.Int _
      | P.Scalar_equal P.Char, L.Char _
@@ -270,6 +337,9 @@ let select value env arms =
         (match V.matches value condition with
          | true -> check value registers rest
          | false -> None)
+      | B.Rest (labels, id) ->
+        let remaining = V.Poly_record (restrict (record value) labels) in
+        check value (Registers.bind registers id remaining) rest
       | B.Bind id -> check value (Registers.bind registers id value) rest
       | B.Deref nested -> continue (check (load value) registers nested)
       | B.Field (index, nested) ->
@@ -392,11 +462,30 @@ let evaluate_in fuel output expect globals initial body =
              initialising = Some index;
            } in
            step M.empty code (Cons (Box.make (Frame.Resume frame, stack))))
+      | B.Template q ->
+        let child r =
+          match get r with
+          | V.Template (tree, _) -> tree
+          | _ -> raise (Runtime_error "Expected a quote in nested splice")
+        in
+        let capture r =
+          match get r with
+          | V.Literal lit -> lit
+          | _ -> raise (Runtime_error "Expected a persistent literal")
+        in
+        let tree = {Typed.Splice.slot = q.slot; children = Core.List.map child q.children; captures = Core.List.map capture q.captures} in
+        resume (V.Template (tree, Core.Option.map (fun r -> Box.make (get r)) q.thunk))
       | B.Expect marker ->
         expect marker;
         resume (V.Literal L.Unit)
       | B.Offset fields -> resume (V.Offset fields)
       | B.Literal x -> resume (V.Literal x)
+      | B.Foreign item ->
+        raise
+          (Runtime_error
+             (String.append
+                "JavaScript external requires JS execution: "
+                item.symbol))
       | B.Primitive p -> resume (V.Primitive p)
       | B.Project (record, index) ->
         (match V.project (get record) index with
@@ -405,7 +494,13 @@ let evaluate_in fuel output expect globals initial body =
       | B.Array fields ->
         let items = Array.of_list (Core.List.map get fields) in
         resume
-          (V.Array (Ptr.make {V.items = items; capacity = Array.length items}))
+          (V.Array
+             (Ptr.make
+                {
+                  V.items = items;
+                  capacity = Array.length items;
+                  used = Array.length items;
+                }))
       | B.Index (id, key) -> indexed id key (fun items i -> items.[i])
       | B.Cell x -> resume (cell (get x))
       | B.Array_cell (id, key) ->
@@ -417,6 +512,18 @@ let evaluate_in fuel output expect globals initial body =
       | B.Store (id, x) ->
         store (get id) (get x);
         resume (V.Literal L.Unit)
+      | B.Poly_record (base, fields, removed) ->
+        let original =
+          match base with
+          | None -> M.empty
+          | Some r -> record (get r)
+        in
+        let put acc pair =
+          match pair with label, id -> push_field acc label (get id)
+        in
+        resume
+          (V.Poly_record
+             (Core.List.fold_left put (restrict original removed) fields))
       | B.Tuple fields ->
         resume (V.Tuple (Array.of_list (Core.List.map get fields)))
       | B.Construct (tag, label, fields) ->
@@ -436,24 +543,36 @@ let evaluate_in fuel output expect globals initial body =
         let handler = Frame.Handler (env, values, raised) in
         step env subject.* (Cons (Box.make (handler, push env id next stack)))
       | B.Call (fn, arg) ->
-        let callee = get fn in
-        let value = get arg in
-        match callee with
-        | V.Primitive P.Raise -> unwind globals value stack
-        | V.Closure (self, parameter, captured, code) ->
-          let scope =
-            match self with
-            | None -> captured
-            | Some k -> Registers.bind captured k callee
-          in
-          step
-            (Registers.bind scope parameter value)
-            code.*
-            (push env id next stack)
-        | _ ->
-          match primitive output callee value with
-          | exception Guest raised -> unwind globals raised stack
-          | result -> resume result
+        let target =
+          match get fn with
+          | V.Primitive P.Code_run ->
+            let fn = match get arg with
+              | V.Template (_, Some thunk) -> thunk.*
+              | V.Template (_, None) -> raise (Runtime_error "Cannot run an open template")
+              | closed -> closed
+            in
+            (fn, V.Poly_record M.empty)
+          | V.Template (_, Some thunk) -> (thunk.*, get arg)
+          | callee -> (callee, get arg)
+        in
+        match target with
+        | callee, value ->
+          match callee with
+          | V.Primitive P.Raise -> unwind globals value stack
+          | V.Closure (self, parameter, captured, code) ->
+            let scope =
+              match self with
+              | None -> captured
+              | Some k -> Registers.bind captured k callee
+            in
+            step
+              (Registers.bind scope parameter value)
+              code.*
+              (push env id next stack)
+          | _ ->
+            match primitive output callee value with
+            | exception Guest raised -> unwind globals raised stack
+            | result -> resume result
   in
   drive advance (step initial body [])
 
@@ -464,6 +583,54 @@ let evaluate fuel output expect globals body =
 type report = {output : string; error : option[string]}
 
 let unexpected _ = raise (Failure "Checkpoint in verified application")
+
+let list_values convert first =
+  let loop rev value =
+    match value with
+    | V.Construct (tag, _, [||]) ->
+      (match Int.equal tag Names.Binder.nil.slot with
+       | true -> Core.List.rev rev
+       | false -> raise (Runtime_error "Expected a list"))
+    | V.Construct (tag, _, [|cell|]) ->
+      (match Int.equal tag Names.Binder.cons.slot, load cell with
+       | true, V.Tuple [|head; tail|] ->
+         loop (Cons (Box.make (convert head, rev))) tail
+       | _ -> raise (Runtime_error "Expected a list"))
+    | _ -> raise (Runtime_error "Expected a list")
+  in
+  loop [] first
+
+let stage_output value =
+  let name x =
+    match x with
+    | V.Literal (L.String text) -> text
+    | _ -> raise (Runtime_error "Expected a parameter name")
+  in
+  let declaration x =
+    match x with
+    | V.Tuple [|n; ps; V.Template (body, _)|] -> (name n, list_values name ps, body)
+    | _ -> raise (Runtime_error "Expected a generated binding")
+  in
+  match value with
+  | V.Template (i, _) -> Typed.Splice.Expression i
+  | _ -> Typed.Splice.Declarations (list_values declaration value)
+
+let splice fuel p =
+  let output _ =
+    raise (Runtime_error "Compile-time output requires an output sink")
+  in
+  match
+    stage_output (evaluate_in
+      (Some fuel)
+      output
+      unexpected
+      (initialise (Program.environment p))
+      M.empty
+      (Program.entry p))
+  with
+  | result -> Ok result
+  | exception Runtime_error message -> Error message
+  | exception Limit -> Error "Splice instruction limit exceeded"
 
 let stream output p =
   match evaluate None output unexpected (initialise p) (Program.body p) with

@@ -15,7 +15,7 @@ class Plan:
     llvm_batch: int | None = None
 
     def unsupported(self, backend):
-        if backend in ("interp2", "native2", "js2"):
+        if backend in ("interp2", "native2", "js2", "llvm2", "jit2"):
             return self.requires
         if self.requires == "runtime codegen" and backend in ("jit", "js1"):
             return "Stag.Code.run requires a linked executable"
@@ -115,7 +115,7 @@ def cases(root):
             "mix (tree_digest 0 x) (eval env x)",
         ),
         "eval": Plan(96, 60),
-        "classify 1000": Plan(1500, 5, requires="polymorphic variants"),
+        "classify 1000": Plan(1500, 5),
         "power 16": Plan(43046721, 500, native_factor=20),
         "staged power 16": Plan(43046721, 5000, requires="staging"),
         "spower 16": Plan(43046721, 50, "Stag.Code.run x", requires="runtime codegen"),
@@ -177,9 +177,6 @@ let digest l h =
                 label = f"{name}/{arg}" if arg else name
                 body = f"let {var} = {arg} in {expr}" if arg else expr
                 prefix = defs
-                # Keep independent cases runnable without polymorphic variants or staging.
-                if label in ("eval", "simplify"):
-                    prefix = defs[: defs.index("let classify ")]
                 if label == "simplify":
                     prefix += STRING_DIGEST + TREE_DIGEST
                 if name == "concat_ints":

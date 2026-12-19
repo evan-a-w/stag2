@@ -1,0 +1,224 @@
+module List = Core.List
+
+module S = Types.Signature
+
+module E = Typed.Expr
+
+module A = Syntax.Ast.Expr
+
+module Frame = struct
+  type t = {
+    index : int;
+    low : ptr[int];
+    provisional : Types.Scheme.t;
+    reference : ptr[unit -> Types.Ty.t];
+  }
+end
+
+module Node = struct
+  type status = New | Active of Frame.t * option[E.t] | Done of E.binding
+
+  type state = ptr[status]
+
+  type t = {
+    id : option[Names.Binder.t];
+    source : A.binding;
+    prototype : bool;
+    evidence : list[Evidence.t];
+    scope : Scope.t;
+    provisional : Types.Scheme.t;
+    status : state;
+  }
+end
+
+let find nodes (v : S.value) =
+  let member (n : Node.t) =
+    match n.id with
+    | None -> false
+    | Some id -> Names.Binder.equal id v.binder
+  in
+  List.find member nodes
+
+let entry (n : Node.t) scheme =
+  match n.id with
+  | None -> None
+  | Some id ->
+    Some {S.access = Infer.access n.source.kind; binder = id; scheme = scheme}
+
+let weak (scheme : Types.Scheme.t) =
+  List.exists
+    (fun i ->
+       let matches (p : Types.Scheme.parameter) = Int.equal i p.id in
+       Core.Bool.not (List.exists matches scheme.quantified))
+    (Types.Ty.variables scheme.body)
+
+let check_component solver shared nodes =
+  let finish (n : Node.t) =
+    match n.status.* with
+    | Node.Active (_, Some value) ->
+      (match (n.source.kind, nodes) with
+       | A.Mutable, Cons *(_, Cons _) ->
+         Solver.fail
+           n.source.binding_span
+           "initialisation"
+           "Mutable binding in recursive group"
+       | _ -> ());
+      (match (value.desc.*, nodes, n.id) with
+       | E.Fun (_, _), _, _ -> ()
+       | _, [_], Some id -> Initialisation.check id value
+       | _, [_], None -> ()
+       | _ ->
+         Solver.fail
+           n.source.binding_span
+           "initialisation"
+           "Recursive group may force an uninitialised value");
+      let scheme = Infer.scheme solver shared.* n.source.kind value in
+      (* A mutable or expansive value can share mode constraints even
+         when its type contains no unresolved type variables. *)
+      (match (S.parameterised n.scope.globals, scheme.modes) with
+       | true, None ->
+         Solver.fail
+           n.source.binding_span
+           "effectful-provider"
+           "Type providers require immutable, non-expansive bindings"
+       | _ -> ());
+      (match scheme.modes with
+       | None ->
+         Mode.Graph.retain
+           (Solver.graph solver)
+           (Modes.roots scheme.value scheme.body)
+       | Some _ -> ());
+      (match (weak scheme, entry n scheme) with
+       | true, Some v -> shared.* <- Cons (Box.make (v, shared.*))
+       | _ -> ());
+      let item = {
+        E.name = n.id;
+        kind = n.source.kind;
+        value = value;
+        scheme = scheme;
+        binding_span = n.source.binding_span;
+      } in
+      n.status.* <- Node.Done item;
+      Closure.register n.scope.closure item
+    | _ -> raise (Failure "Incomplete component")
+  in
+  List.iter finish nodes
+
+let completed (n : Node.t) =
+  match (n.status.*, n.prototype) with
+  | Node.Done b, false -> Some (Evidence.provide n.evidence b)
+  | _ -> None
+
+let fresh _ = Ptr.make Node.New
+
+let infer (env : Scope.t) shared nodes completed =
+  let stack : ptr[list[Node.t]] = Ptr.make [] in
+  let counter = Ptr.make 0 in
+  let pending (_ : unit) =
+    let provisional (n : Node.t) =
+      match n.status.* with
+      | Node.Active (frame, _) -> entry n frame.provisional
+      | _ -> raise (Failure "Inactive node on stack")
+    in
+    List.append shared.* (List.filter_map provisional stack.*)
+  in
+  let pop index acc =
+    let n = List.hd_exn stack.* in
+    stack.* <- List.tl_exn stack.*;
+    let component = Cons (Box.make (n, acc)) in
+    match n.status.* with
+    | Node.Active (f, _) ->
+      (match Int.equal f.index index with
+       | true -> component
+       | false -> pop index component)
+    | _ -> raise (Failure "Inactive node on stack")
+  in
+  (* Tarjan's edges come from resolution itself. A completed dependency
+     is polymorphic, but a back edge refers to one monomorphic type. *)
+  let visit (node : Node.t) =
+    let index = counter.* in
+    counter.* <- Core.Int.succ index;
+    let low = Ptr.make index in
+    let ty = node.provisional in
+    let frame = {
+      Frame.index = index;
+      low = low;
+      provisional = ty;
+      reference = Ptr.make (fun _ -> ty.body);
+    } in
+    node.status.* <- Node.Active (frame, None);
+    stack.* <- Cons (Box.make (node, stack.*));
+    let demand (v : S.value) =
+      match find nodes v with
+      | None -> Some v
+      | Some child ->
+        match
+          (Types.Ty.same_node child.provisional.body node.provisional.body,
+           node.source.kind)
+        with
+        | true, (A.Nonrecursive | A.Mutable) -> None
+        | _ ->
+          let exposed scheme =
+            match Types.Ty.same_node child.provisional.body v.scheme.body with
+            | true -> Some {v with scheme = scheme}
+            | false -> Some v
+          in
+          let fresh =
+            match child.status.* with
+            | Node.New ->
+              visit child;
+              true
+            | _ -> false
+          in
+          match child.status.* with
+          | Node.Done item -> exposed item.scheme
+          | Node.Active (target, _) ->
+            let link =
+              match fresh with
+              | true -> target.low.*
+              | false -> target.index
+            in
+            low.* <- Core.Int.min low.* link;
+            exposed {target.provisional with body = target.reference.* ()}
+          | Node.New -> raise (Failure "Missing component")
+    in
+    let nested = {node.scope with
+      demand = demand;
+      pending = pending;
+      completed = completed;
+    } in
+    let value =
+      Infer.toplevel nested (fun f -> frame.reference.* <- f) node.source
+    in
+    Solver.unify env.solver node.source.binding_span ty.body value.ty;
+    Flow.equal env.solver node.source.binding_span ty.value value.mode;
+    Flow.global env.solver node.source.binding_span value.ty value.mode;
+    node.status.* <- Node.Active (frame, Some value);
+    match Int.equal low.* index with
+    | false -> ()
+    | true -> check_component env.solver shared (pop index [])
+  in
+  let force (n : Node.t) =
+    (match n.status.* with
+     | Node.New -> visit n
+     | _ -> ());
+    match n.status.* with
+    | Node.Done b -> b
+    | _ -> raise (Failure "Unfinished binding")
+  in
+  let resolve (v : S.value) =
+    match find nodes v with
+    | None -> v
+    | Some n ->
+      match Types.Ty.same_node n.provisional.body v.scheme.body with
+      | false -> v
+      | true ->
+        let scheme = (force n).scheme in
+        {v with scheme = Solver.refresh env.solver scheme}
+  in
+  let local (scope : Scope.t) = {scope with
+    demand = fun v -> Some (resolve v);
+    pending = pending;
+    completed = completed;
+  } in
+  (force, resolve, local)

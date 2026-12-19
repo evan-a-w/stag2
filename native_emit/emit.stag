@@ -1,0 +1,974 @@
+module B = Executable.Block
+
+module L = Core.List
+
+module P = Types.Primitive
+
+module U = Types.Unsafe_int
+
+module A = Syntax.Literal
+
+exception Unsupported of string
+
+let cat xs = String.concat "" xs
+let num n = Int.to_string n
+let bind env id value = Core.Map.add Int.compare env id value
+
+let get env id =
+  match Core.Map.find Int.compare env id with
+  | Some value -> value
+  | None -> raise (Failure "Missing verified register")
+
+let bytes text =
+  let digit i = String.get "0123456789ABCDEF" i in
+  Core.String.init
+    (Int.mul 3 (String.length text))
+    (fun i ->
+       let c = Core.Char.code (String.get text (Int.div i 3)) in
+       match Int.rem i 3 with
+       | 0 -> '\\'
+       | 1 -> digit (Int.div c 16)
+       | _ -> digit (Int.rem c 16))
+
+let comparison op =
+  match op with
+  | P.Equal -> "eq"
+  | P.Lt -> "slt"
+  | P.Le -> "sle"
+  | P.Gt -> "sgt"
+  | P.Ge -> "sge"
+  | P.Ult -> "ult"
+  | P.Ule -> "ule"
+  | P.Ugt -> "ugt"
+  | P.Uge -> "uge"
+
+type event =
+  | Initialised
+  | Hit of Syntax.Expectation.t
+  | Completed
+  | Failed
+  | Diagnostic
+
+let lower verified cases =
+  let labels =
+    Ptr.make
+      (bind
+         Core.Map.empty
+         Names.Binder.division_by_zero.slot
+         Names.Binder.division_by_zero.name)
+  in
+  let markers = [||] in
+  let event marker =
+    let id = Array.length markers in
+    Array.push markers marker;
+    num id
+  in
+  let send emit id = emit ["call void @stag2_checkpoint(i64 "; id; ")"] in
+  let definitions = [||] in
+  let define parts = Array.push definitions (cat parts) in
+  let counter = Ptr.make 0 in
+  let fresh prefix =
+    counter.* <- Core.Int.succ counter.*;
+    String.append prefix (num counter.*)
+  in
+  let literal x =
+    match x with
+    | A.Int n -> num n
+    | A.Char c -> num (Core.Char.code c)
+    | A.Unit | A.Bool false -> "0"
+    | A.Bool true -> "1"
+    | A.String s ->
+      let name = fresh "@bytes" in
+      let n = num (String.length s) in
+      let ty = cat ["["; n; " x i8]"] in
+      define
+        [
+          name;
+          " = private constant { i64, ";
+          ty;
+          " } { i64 ";
+          n;
+          ", ";
+          ty;
+          " c\"";
+          bytes s;
+          "\" }";
+        ];
+      cat ["ptrtoint (ptr "; name; " to i64)"]
+  in
+  let function_body name generate =
+    let lines = [||] in
+    let emit parts = Array.push lines (cat parts) in
+    emit ["define internal i64 "; name; "(i64 %self, i64 %arg) {"];
+    generate emit;
+    emit ["}"];
+    define [String.concat "\n" (Array.to_list lines)]
+  in
+  let temp emit rhs =
+    let v = fresh "%v" in
+    emit [v; " = "; cat rhs];
+    v
+  in
+  let address emit base index =
+    let p = temp emit ["inttoptr i64 "; base; " to ptr"] in
+    temp emit ["getelementptr i64, ptr "; p; ", i64 "; num index]
+  in
+  let load emit base index =
+    temp emit ["load i64, ptr "; address emit base index]
+  in
+  let store emit slot v = emit ["store i64 "; v; ", ptr "; slot] in
+  let pack emit values =
+    let size = num (Int.mul 8 (L.length values)) in
+    let base = temp emit ["call i64 @allocate(i64 "; size; ")"] in
+    let put index v =
+      store emit (address emit base index) v;
+      Core.Int.succ index
+    in
+    let _ = L.fold_left put 0 values in
+    base
+  in
+  let aggregate emit header fields = pack emit [header; pack emit fields] in
+  let field emit base index = load emit (load emit base 1) index in
+  let pointer emit base =
+    pack emit [base; "ptrtoint (ptr @empty_path to i64)"]
+  in
+  let keys = Ptr.make Core.Map.empty in
+  let key label =
+    match Core.Map.find String.compare keys.* label with
+    | Some id -> id
+    | None ->
+      let id = num (Int.sub (-1) (Core.Map.cardinal keys.*)) in
+      keys.* <- Core.Map.add String.compare keys.* label id;
+      id
+  in
+  let step item =
+    match item with
+    | Types.Step.Index i -> num i
+    | Types.Step.Label s -> key s
+  in
+  let lookup emit base item =
+    match item with
+    | Types.Step.Index i -> field emit base i
+    | Types.Step.Label label ->
+      let index =
+        temp
+          emit
+          [
+            "call i64 @field_index(ptr ";
+            address emit base 0;
+            ", i64 ";
+            key label;
+            ")";
+          ]
+      in
+      let data = address emit (load emit base 1) 0 in
+      let slot = temp emit ["getelementptr i64, ptr "; data; ", i64 "; index] in
+      temp emit ["load i64, ptr "; slot]
+  in
+  let restrict emit base names =
+    L.fold_left
+      (fun obj name ->
+         temp emit ["call i64 @without(i64 "; obj; ", i64 "; key name; ")"])
+      base
+      names
+  in
+  let offset emit fields =
+    pack
+      emit
+      (Cons (Box.make (num (Int.mul 8 (L.length fields)), L.map step fields)))
+  in
+  let append emit x y =
+    temp emit ["call i64 @append(i64 "; x; ", i64 "; y; ")"]
+  in
+  let project emit base path =
+    pack emit [load emit base 0; append emit (load emit base 1) path]
+  in
+  let resolve emit ref writable =
+    temp
+      emit
+      [
+        "call ptr @resolve(i64 ";
+        ref;
+        ", i1 ";
+        Core.Bool.to_string writable;
+        ")";
+      ]
+  in
+  let deref emit ref = temp emit ["load i64, ptr "; resolve emit ref false] in
+  let closure emit name args =
+    let code = cat ["ptrtoint (ptr "; name; " to i64)"] in
+    match args with
+    | [] ->
+      let slot = fresh "@closed" in
+      define [slot; " = private constant i64 "; code];
+      cat ["ptrtoint (ptr "; slot; " to i64)"]
+    | _ -> pack emit (Cons (Box.make (code, args)))
+  in
+  let jump emit label = emit ["br label %"; label] in
+  let mark emit label = emit [label; ":"] in
+  let branch emit cond yes no =
+    emit ["br i1 "; cond; ", label %"; yes; ", label %"; no]
+  in
+  let require emit cond failed =
+    let ok = fresh "ok" in
+    branch emit cond ok failed;
+    mark emit ok
+  in
+  let ret emit value = emit ["ret i64 "; value] in
+  let text s = literal (A.String s) in
+  (* A null raised value is a runtime fault, outside guest handlers. *)
+  let fault emit message =
+    emit ["store i64 "; text message; ", ptr @fault_message"];
+    emit ["store i1 true, ptr @raised"];
+    ret emit "0"
+  in
+  let decimal emit n = temp emit ["call i64 @decimal(i64 "; n; ")"] in
+  let guard emit valid message =
+    let ok = fresh "valid" in
+    let failed = fresh "invalid" in
+    branch emit valid ok failed;
+    mark emit failed;
+    let error = L.fold_left (append emit) (text "") (message ()) in
+    emit ["store i1 true, ptr @raised"];
+    ret emit (aggregate emit (num Names.Binder.invalid_argument.slot) [error]);
+    mark emit ok
+  in
+  let buffer emit length =
+    let n = temp emit ["add i64 "; length; ", 8"] in
+    let s = temp emit ["call i64 @allocate(i64 "; n; ")"] in
+    store emit (address emit s 0) length;
+    s
+  in
+  let byte emit s i =
+    temp emit ["getelementptr i8, ptr "; address emit s 1; ", i64 "; i]
+  in
+  let copy emit target source count =
+    emit
+      ["call ptr @memcpy(ptr "; target; ", ptr "; source; ", i64 "; count; ")"]
+  in
+  let concat emit separator =
+    let t rhs = temp emit rhs in
+    let cursor = t ["alloca i64"] in
+    let total = t ["alloca i64"] in
+    let sep_len = load emit separator 0 in
+    let pass destination =
+      let loop = fresh "loop" in
+      let more = fresh "cons" in
+      let done_label = fresh "nil" in
+      store emit cursor "%arg";
+      store emit total "0";
+      jump emit loop;
+      mark emit loop;
+      let xs = t ["load i64, ptr "; cursor] in
+      let tag = load emit xs 0 in
+      branch
+        emit
+        (t ["icmp eq i64 "; tag; ", "; num Names.Binder.cons.slot])
+        more
+        done_label;
+      mark emit more;
+      let pair = deref emit (field emit xs 0) in
+      let head = field emit pair 0 in
+      let len = load emit head 0 in
+      let first = t ["icmp eq i64 "; xs; ", %arg"] in
+      let prefix = t ["select i1 "; first; ", i64 0, i64 "; sep_len] in
+      let pos = t ["load i64, ptr "; total] in
+      let start = t ["add i64 "; pos; ", "; prefix] in
+      (match destination with
+       | None -> ()
+       | Some dest ->
+         copy emit (byte emit dest pos) (address emit separator 1) prefix;
+         copy emit (byte emit dest start) (address emit head 1) len);
+      store emit total (t ["add i64 "; start; ", "; len]);
+      store emit cursor (field emit pair 1);
+      jump emit loop;
+      mark emit done_label
+    in
+    pass None;
+    let result = buffer emit (t ["load i64, ptr "; total]) in
+    pass (Some result);
+    result
+  in
+  let primitive outer p =
+    let name = fresh "@primitive" in
+    let binary second =
+      let more = fresh "@second" in
+      function_body name (fun emit -> ret emit (closure emit more ["%arg"]));
+      function_body
+        more
+        (fun emit -> let x = load emit "%self" 1 in ret emit (second emit x))
+    in
+    let unary first = function_body name (fun emit -> ret emit (first emit)) in
+    (match p with
+     | P.Int_binary op ->
+       binary
+         (fun emit x ->
+            let t rhs = temp emit rhs in
+            let simple opcode = t [opcode; " i64 "; x; ", %arg"] in
+            match op with
+            | P.Add -> simple "add"
+            | P.Sub -> simple "sub"
+            | P.Mul -> simple "mul"
+            | P.Band -> simple "and"
+            | P.Bor -> simple "or"
+            | P.Bxor -> simple "xor"
+            | P.Unsafe op ->
+              let guard condition =
+                let valid =
+                  match condition with
+                  | U.Shift -> t ["icmp ult i64 %arg, 64"]
+                  | U.Nonzero -> t ["icmp ne i64 %arg, 0"]
+                  | U.Representable ->
+                    let other =
+                      t ["icmp ne i64 "; x; ", -9223372036854775808"]
+                    in
+                    let divisor = t ["icmp ne i64 %arg, -1"] in
+                    t ["or i1 "; other; ", "; divisor]
+                in
+                let bad = fresh "invalid" in
+                let ok = fresh "valid" in
+                branch emit valid ok bad;
+                mark emit bad;
+                fault emit (U.message op condition);
+                mark emit ok
+              in
+              L.iter guard (U.conditions op);
+              simple
+                (match op with
+                 | U.Lsl -> "shl"
+                 | U.Lsr -> "lshr"
+                 | U.Asr -> "ashr"
+                 | U.Udiv -> "udiv"
+                 | U.Urem -> "urem"
+                 | U.Sdiv -> "sdiv"
+                 | U.Srem -> "srem")
+            | P.Compare ->
+              let lt = simple "icmp slt" in
+              let gt = simple "icmp sgt" in
+              let pos = t ["zext i1 "; gt; " to i64"] in
+              t ["select i1 "; lt; ", i64 -1, i64 "; pos]
+            | P.Div | P.Rem ->
+              let zero = fresh "zero" in
+              let ok = fresh "divide" in
+              branch emit (t ["icmp eq i64 %arg, 0"]) zero ok;
+              mark emit zero;
+              emit ["store i1 true, ptr @raised"];
+              ret
+                emit
+                (aggregate emit (num Names.Binder.division_by_zero.slot) []);
+              mark emit ok;
+              (* LLVM signed division and remainder overflow on min_int / -1.
+                 Divide by 1 there and use wrapping negation for the quotient. *)
+              let neg = t ["icmp eq i64 %arg, -1"] in
+              let safe = t ["select i1 "; neg; ", i64 1, i64 %arg"] in
+              match op with
+              | P.Div ->
+                let quotient = t ["sdiv i64 "; x; ", "; safe] in
+                let opposite = t ["sub i64 0, "; x] in
+                t ["select i1 "; neg; ", i64 "; opposite; ", i64 "; quotient]
+              | _ -> t ["srem i64 "; x; ", "; safe])
+     | P.Int_predicate _ | P.Scalar_equal (P.Bool | P.Char) ->
+       let op =
+         match p with
+         | P.Int_predicate test -> comparison test
+         | _ -> "eq"
+       in
+       binary
+         (fun emit x ->
+            let cond = temp emit ["icmp "; op; " i64 "; x; ", %arg"] in
+            temp emit ["zext i1 "; cond; " to i64"])
+     | P.Bool_not -> unary (fun emit -> temp emit ["xor i64 %arg, 1"])
+     | P.Int_unary P.Neg -> unary (fun emit -> temp emit ["sub i64 0, %arg"])
+     | P.Int_unary P.Bnot -> unary (fun emit -> temp emit ["xor i64 %arg, -1"])
+     | P.Char_code -> unary (fun _ -> "%arg")
+     | P.Print_char ->
+       unary
+         (fun emit ->
+            let c = temp emit ["trunc i64 %arg to i32"] in
+            emit ["call i32 @putchar(i32 "; c; ")"];
+            "0")
+     | P.Int_to_string ->
+       unary (fun emit -> temp emit ["call i64 @decimal(i64 %arg)"])
+     | P.Print_string | P.Print_endline | P.Print_int ->
+       unary
+         (fun emit ->
+            let s =
+              match p with
+              | P.Print_int -> temp emit ["call i64 @decimal(i64 %arg)"]
+              | _ -> "%arg"
+            in
+            emit ["call void @print(i64 "; s; ")"];
+            (match p with
+             | P.Print_endline -> emit ["call i32 @putchar(i32 10)"]
+             | _ -> ());
+            "0")
+     | P.String_length | P.Array_length ->
+       unary (fun emit -> load emit "%arg" 0)
+     | P.Box_make | P.Ptr_make ->
+       unary (fun emit -> pointer emit (pack emit ["%arg"]))
+     | P.Raise ->
+       unary (fun emit -> emit ["store i1 true, ptr @raised"]; "%arg")
+     | P.Code_run ->
+       unary
+         (fun emit ->
+            let fn =
+              temp emit ["inttoptr i64 "; load emit "%arg" 0; " to ptr"]
+            in
+            let context = aggregate emit "0" [] in
+            temp
+              emit
+              ["musttail call i64 "; fn; "(i64 %arg, i64 "; context; ")"])
+     | P.Array_capacity -> unary (fun emit -> load emit "%arg" 2)
+     | P.Array_clear ->
+       unary (fun emit -> store emit (address emit "%arg" 0) "0"; "0")
+     | P.Array_drop ->
+       unary
+         (fun emit ->
+            let n = load emit "%arg" 0 in
+            let empty = temp emit ["icmp eq i64 "; n; ", 0"] in
+            let pred = temp emit ["sub i64 "; n; ", 1"] in
+            let used = temp emit ["select i1 "; empty; ", i64 0, i64 "; pred] in
+            store emit (address emit "%arg" 0) used;
+            "0")
+     | P.Array_make ->
+       binary
+         (fun emit n ->
+            guard
+              emit
+              (temp
+                 emit
+                 [
+                   "icmp ule i64 ";
+                   n;
+                   ", ";
+                   num Executable.Array_growth.maximum;
+                 ])
+              (fun _ -> [text "Array.make"]);
+            let bytes = temp emit ["mul i64 "; n; ", 8"] in
+            let data = temp emit ["call i64 @allocate(i64 "; bytes; ")"] in
+            let array = pack emit ["0"; data; n] in
+            jump emit "fill";
+            mark emit "fill";
+            let used = load emit array 0 in
+            branch
+              emit
+              (temp emit ["icmp eq i64 "; used; ", "; n])
+              "done"
+              "add";
+            mark emit "add";
+            emit ["call void @push(i64 "; array; ", i64 %arg)"];
+            jump emit "fill";
+            mark emit "done";
+            array)
+     | P.Array_push ->
+       binary
+         (fun emit x ->
+            guard
+              emit
+              (temp
+                 emit
+                 [
+                   "icmp ult i64 ";
+                   load emit x 0;
+                   ", ";
+                   num Executable.Array_growth.maximum;
+                 ])
+              (fun _ -> [text "Array.push"]);
+            emit ["call void @push(i64 "; x; ", i64 %arg)"];
+            "0")
+     | P.Offset (P.Ptr_at | P.Box_at) ->
+       binary (fun emit base -> project emit base "%arg")
+     | P.Offset P.Compose -> binary (fun emit x -> append emit x "%arg")
+     | P.Char_of_code ->
+       unary
+         (fun emit ->
+            guard
+              emit
+              (temp emit ["icmp ult i64 %arg, 256"])
+              (fun _ ->
+                 [
+                   text "Char.of_code: invalid character code ";
+                   decimal emit "%arg";
+                 ]);
+            "%arg")
+     | P.Char_to_string ->
+       unary
+         (fun emit ->
+            let s = buffer emit "1" in
+            let c = temp emit ["trunc i64 %arg to i8"] in
+            emit ["store i8 "; c; ", ptr "; address emit s 1];
+            s)
+     | P.String_compare | P.Scalar_equal P.String ->
+       binary
+         (fun emit x ->
+            let sign = temp emit ["call i64 @compare(i64 "; x; ", i64 %arg)"] in
+            match p with
+            | P.String_compare -> sign
+            | _ ->
+              let equal = temp emit ["icmp eq i64 "; sign; ", 0"] in
+              temp emit ["zext i1 "; equal; " to i64"])
+     | P.String_append ->
+       binary
+         (fun emit x -> temp emit ["call i64 @append(i64 "; x; ", i64 %arg)"])
+     | P.String_concat -> binary concat
+     | P.String_get ->
+       binary
+         (fun emit s ->
+            let n = load emit s 0 in
+            guard
+              emit
+              (temp emit ["icmp ult i64 %arg, "; n])
+              (fun _ ->
+                 [
+                   text "String.get: index ";
+                   decimal emit "%arg";
+                   text " out of bounds of a string of length ";
+                   decimal emit n;
+                 ]);
+            let c = temp emit ["load i8, ptr "; byte emit s "%arg"] in
+            temp emit ["zext i8 "; c; " to i64"])
+     | P.String_sub ->
+       let last = fresh "@substring" in
+       binary (fun emit s -> closure emit last [s; "%arg"]);
+       function_body
+         last
+         (fun emit ->
+            let t rhs = temp emit rhs in
+            let s = load emit "%self" 1 in
+            let n = load emit s 0 in
+            let pos = load emit "%self" 2 in
+            let remaining = t ["sub i64 "; n; ", "; pos] in
+            let start_ok = t ["icmp ule i64 "; pos; ", "; n] in
+            let fits = t ["icmp ule i64 %arg, "; remaining] in
+            guard
+              emit
+              (t ["and i1 "; start_ok; ", "; fits])
+              (fun _ ->
+                 [
+                   text "String.sub: invalid substring (position ";
+                   decimal emit pos;
+                   text ", length ";
+                   decimal emit "%arg";
+                   text ") of a string of length ";
+                   decimal emit n;
+                 ]);
+            let dst = buffer emit "%arg" in
+            copy emit (address emit dst 1) (byte emit s pos) "%arg";
+            ret emit dst));
+    closure outer name []
+  in
+  let tests emit slots failed root items =
+    let check condition =
+      let parts =
+        match condition with
+        | B.Equals (A.String s) ->
+          (temp
+             emit
+             [
+               "call i64 @compare(i64 ";
+               root;
+               ", i64 ";
+               literal (A.String s);
+               ")";
+             ],
+           "eq",
+           "0")
+        | B.Equals x -> (root, "eq", literal x)
+        | B.Tag tag -> (load emit root 0, "eq", num tag)
+        | B.Length (n, minimum) ->
+          (load emit root 0,
+           (match minimum with
+            | true -> "uge"
+            | false -> "eq"),
+           num n)
+      in
+      match parts with
+      | actual, op, expected ->
+        require
+          emit
+          (temp emit ["icmp "; op; " i64 "; actual; ", "; expected])
+          failed
+    in
+    L.iter
+      (fun test ->
+         match test with
+         | B.Check c -> check c
+         | B.Bind id -> store emit (get slots id) root
+         | B.Field (index, nested) ->
+           tests emit slots failed (lookup emit root index) nested
+         | B.Rest (names, id) ->
+           store emit (get slots id) (restrict emit root names)
+         | B.Deref nested -> tests emit slots failed (deref emit root) nested
+         | B.Either (left, right) ->
+           let other = fresh "right" in
+           let done_label = fresh "matched" in
+           tests emit slots other root left;
+           jump emit done_label;
+           mark emit other;
+           tests emit slots failed root right;
+           jump emit done_label;
+           mark emit done_label)
+      items
+  in
+  let global index = String.append "@global" (num index) in
+  let block emit env handler destination (code : B.t) =
+    let t parts = temp emit parts in
+    let reg id = get env id in
+    let finish target value =
+      match target with
+      | None -> ret emit value
+      | Some (slot, label) ->
+        store emit slot value;
+        jump emit label
+    in
+    let propagate value = finish handler value in
+    let checked value =
+      let failed = fresh "raised" in
+      let ok = fresh "resume" in
+      branch emit (t ["load i1, ptr @raised"]) failed ok;
+      mark emit failed;
+      propagate value;
+      mark emit ok;
+      value
+    in
+    let dispatch target subject values exceptions =
+      let arms root branches =
+        L.iter
+          (fun (arm : B.arm) ->
+             let failed = fresh "miss" in
+             let ids = B.bound arm.tests in
+             let slots =
+               L.fold_left
+                 (fun m id -> bind m id (t ["alloca i64"]))
+                 Core.Map.empty
+                 ids
+             in
+             tests emit slots failed root arm.tests;
+             let extend m id = bind m id (t ["load i64, ptr "; get slots id]) in
+             let inner = L.fold_left extend env ids in
+             block emit inner handler target arm.body;
+             mark emit failed)
+          branches
+      in
+      (* A null raised result denotes an uncatchable match failure. *)
+      let miss _ =
+        emit ["store i1 true, ptr @raised"];
+        ret emit "0"
+      in
+      match exceptions with
+      | None ->
+        arms subject values;
+        miss ()
+      | Some (caught, label, raised) ->
+        arms subject values;
+        miss ();
+        mark emit label;
+        let error = t ["load i64, ptr "; caught] in
+        let fatal = fresh "fatal" in
+        require emit (t ["icmp eq i64 "; error; ", 0"]) fatal;
+        ret emit "0";
+        mark emit fatal;
+        emit ["store i1 false, ptr @raised"];
+        arms error raised;
+        emit ["store i1 true, ptr @raised"];
+        propagate error
+    in
+    match code with
+    | B.Return id -> finish destination (reg id)
+    | B.Let (id, op, rest) ->
+      let result =
+        match rest.* with
+        | B.Return result -> Int.equal result id
+        | B.Let (_, _, _) -> false
+      in
+      let continue value =
+        block emit (bind env id value) handler destination rest.*
+      in
+      let control lower =
+        match result with
+        | true -> lower destination
+        | false ->
+          let slot = t ["alloca i64"] in
+          let join = fresh "join" in
+          lower (Some (slot, join));
+          mark emit join;
+          continue (t ["load i64, ptr "; slot])
+      in
+      match op with
+      | B.Call (fn, arg) ->
+        (let target = t ["inttoptr i64 "; load emit (reg fn) 0; " to ptr"] in
+         let call =
+           cat ["call i64 "; target; "(i64 "; reg fn; ", i64 "; reg arg; ")"]
+         in
+         match (result, handler, destination) with
+         | true, None, None -> ret emit (t ["musttail "; call])
+         | _ -> continue (checked (t [call])))
+      | B.Select (root, arms) ->
+        control (fun dest -> dispatch dest (reg root) arms None)
+      | B.Handle (body, arms, raised) ->
+        control
+          (fun dest ->
+             let caught = t ["alloca i64"] in
+             let label = fresh "catch" in
+             let subject = t ["alloca i64"] in
+             let done_label = fresh "normal" in
+             block
+               emit
+               env
+               (Some (caught, label))
+               (Some (subject, done_label))
+               body.*;
+             mark emit done_label;
+             dispatch
+               dest
+               (t ["load i64, ptr "; subject])
+               arms
+               (Some (caught, label, raised)))
+      | B.Literal x -> continue (literal x)
+      | B.Primitive p -> continue (primitive emit p)
+      | B.Global i ->
+        continue (checked (t ["call i64 "; global i; "(i64 0, i64 0)"]))
+      | B.Project (base, index) -> continue (lookup emit (reg base) index)
+      | B.Poly_record (base, fields, removed) ->
+        let put acc pair =
+          match pair with label, id -> L.append [key label; reg id] acc
+        in
+        let entries = L.fold_left put [] fields in
+        let count = num (L.length entries) in
+        continue
+          (match base with
+           | None -> aggregate emit count entries
+           | Some id ->
+             let old = restrict emit (reg id) removed in
+             let n = load emit old 0 in
+             let length = t ["add i64 "; count; ", "; n] in
+             let size = t ["mul i64 "; length; ", 8"] in
+             let data = t ["call i64 @allocate(i64 "; size; ")"] in
+             let put i v =
+               store emit (address emit data i) v;
+               Core.Int.succ i
+             in
+             let end_ = L.fold_left put 0 entries in
+             let bytes = t ["mul i64 "; n; ", 8"] in
+             emit
+               [
+                 "call ptr @memcpy(ptr ";
+                 address emit data end_;
+                 ", ptr ";
+                 address emit (load emit old 1) 0;
+                 ", i64 ";
+                 bytes;
+                 ")";
+               ];
+             pack emit [length; data])
+      | B.Tuple args ->
+        continue (aggregate emit (num (L.length args)) (L.map reg args))
+      | B.Array args ->
+        let n = num (L.length args) in
+        continue (pack emit [n; pack emit (L.map reg args); n])
+      | B.Construct (tag, label, args) ->
+        (match label with
+         | None -> ()
+         | Some name -> labels.* <- bind labels.* tag name);
+        continue (aggregate emit (num tag) (L.map reg args))
+      | B.Cell x -> continue (pointer emit (pack emit [reg x]))
+      | B.Load x -> continue (deref emit (reg x))
+      | B.Store (base, x) ->
+        store emit (resolve emit (reg base) true) (reg x);
+        continue "0"
+      | B.Index (base, key) | B.Array_cell (base, key) ->
+        continue
+          (let size = load emit (reg base) 0 in
+           let ok = fresh "valid" in
+           let failed = fresh "bounds" in
+           branch emit (t ["icmp ult i64 "; reg key; ", "; size]) ok failed;
+           mark emit failed;
+           emit ["store i1 true, ptr @raised"];
+           propagate
+             (aggregate
+                emit
+                (num Names.Binder.invalid_argument.slot)
+                [literal (A.String "index out of bounds")]);
+           mark emit ok;
+           let first = address emit (load emit (reg base) 1) 0 in
+           let cell = t ["getelementptr i64, ptr "; first; ", i64 "; reg key] in
+           match op with
+           | B.Index (_, _) -> t ["load i64, ptr "; cell]
+           | _ -> pointer emit (t ["ptrtoint ptr "; cell; " to i64"]))
+      | B.Closure (self, arg, captures, body) ->
+        let name = fresh "@fn" in
+        function_body
+          name
+          (fun inner ->
+             let scope = bind Core.Map.empty arg "%arg" in
+             let nonrec scope =
+               match self with
+               | None -> scope
+               | Some key -> bind scope key "%self"
+             in
+             let capture pair key =
+               match pair with
+               | index, m ->
+                 (Core.Int.succ index, bind m key (load inner "%self" index))
+             in
+             match L.fold_left capture (1, scope) captures with
+             | _, local -> block inner local None None body.*);
+        continue (closure emit name (L.map reg captures))
+      | B.Offset fields -> continue (offset emit fields)
+      | B.Field_cell (base, index) ->
+        continue (project emit (reg base) (offset emit [index]))
+      | B.Template _ -> raise (Unsupported "compile-time template")
+      | B.Expect marker ->
+        send emit (event (Hit marker));
+        continue "0"
+      | B.Foreign _ -> raise (Unsupported "external declaration")
+  in
+  let initialise i body =
+    let state = fresh "@state" in
+    let slot = fresh "@slot" in
+    define [state; " = internal global i8 0"];
+    define [slot; " = internal global i64 0"];
+    function_body
+      (global i)
+      (fun emit ->
+         let current = temp emit ["load i8, ptr "; state] in
+         emit
+           [
+             "switch i8 ";
+             current;
+             ", label %cycle [i8 0, label %init i8 2, label %ready i8 3, label %error]";
+           ];
+         mark emit "cycle";
+         fault emit "Cyclic global initialisation";
+         mark emit "init";
+         emit ["store i8 1, ptr "; state];
+         block
+           emit
+           Core.Map.empty
+           (Some (slot, "failed"))
+           (Some (slot, "success"))
+           body;
+         mark emit "success";
+         emit ["store i8 2, ptr "; state];
+         jump emit "ready";
+         mark emit "failed";
+         emit ["store i8 3, ptr "; state];
+         jump emit "error";
+         mark emit "error";
+         emit ["store i1 true, ptr @raised"];
+         jump emit "ready";
+         mark emit "ready";
+         ret emit (temp emit ["load i64, ptr "; slot]));
+    Core.Int.succ i
+  in
+  define [Runtime.source];
+  let _ = L.fold_left initialise 0 (Executable.Program.globals verified) in
+  let entry name body =
+    function_body name (fun emit -> block emit Core.Map.empty None None body)
+  in
+  (match cases with
+   | None -> entry "@body" (Executable.Program.body verified)
+   | Some tests ->
+     define ["declare void @stag2_checkpoint(i64)"];
+     entry "@setup" (Executable.Program.body verified);
+     let test (item : Executable.Program.case) =
+       let name = fresh "@test" in
+       entry name item.code;
+       name
+     in
+     let names = L.map test tests in
+     function_body
+       "@describe"
+       (fun emit ->
+          let tagged = fresh "tagged" in
+          branch emit (temp emit ["icmp eq i64 %arg, 0"]) "missing" tagged;
+          mark emit "missing";
+          let fault = temp emit ["load i64, ptr @fault_message"] in
+          let empty = temp emit ["icmp eq i64 "; fault; ", 0"] in
+          ret
+            emit
+            (temp
+               emit
+               [
+                 "select i1 ";
+                 empty;
+                 ", i64 ";
+                 text "Match failure";
+                 ", i64 ";
+                 fault;
+               ]);
+          mark emit tagged;
+          let tag = load emit "%arg" 0 in
+          let test id value =
+            let more = fresh "more" in
+            require emit (temp emit ["icmp eq i64 "; tag; ", "; num id]) more;
+            ret emit (value ());
+            mark emit more
+          in
+          L.iter
+            (fun id -> test id (fun _ -> field emit "%arg" 0))
+            Names.Binder.message_tags;
+          L.iter
+            (fun pair ->
+               match pair with
+               | id, name ->
+                 test
+                   id
+                   (fun _ -> text (String.append "Uncaught exception " name)))
+            (Core.Map.to_list labels.*);
+          ret emit (text "Uncaught exception"));
+     function_body
+       "@body"
+       (fun emit ->
+          let failure value =
+            send emit (event Failed);
+            let message =
+              temp emit ["call i64 @describe(i64 0, i64 "; value; ")"]
+            in
+            emit ["call void @print(i64 "; message; ")"];
+            send emit (event Diagnostic);
+            emit ["store i64 0, ptr @fault_message"];
+            emit ["store i1 false, ptr @raised"]
+          in
+          let setup = temp emit ["call i64 @setup(i64 0, i64 0)"] in
+          emit ["%failed = load i1, ptr @raised"];
+          emit ["br i1 %failed, label %abort, label %start"];
+          mark emit "abort";
+          failure setup;
+          jump emit "end";
+          mark emit "start";
+          send emit (event Initialised);
+          let finished = event Completed in
+          let execute name =
+            let value = temp emit ["call i64 "; name; "(i64 0, i64 0)"] in
+            let error = fresh "error" in
+            let success = fresh "success" in
+            let done_label = fresh "done" in
+            branch emit (temp emit ["load i1, ptr @raised"]) error success;
+            mark emit error;
+            failure value;
+            jump emit done_label;
+            mark emit success;
+            send emit finished;
+            jump emit done_label;
+            mark emit done_label
+          in
+          L.iter execute names;
+          jump emit "end";
+          mark emit "end";
+          ret emit "0"));
+  (String.concat "\n" (Array.to_list definitions), markers)
+
+let program verified =
+  match lower verified None with
+  | exception Unsupported feature ->
+    Error (String.append "LLVM does not support " feature)
+  | source, _ -> Ok source
+
+let suite item =
+  match
+    lower (Executable.Program.setup item) (Some (Executable.Program.cases item))
+  with
+  | exception Unsupported feature ->
+    Error (String.append "LLVM does not support " feature)
+  | compiled -> Ok compiled

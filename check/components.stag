@@ -22,6 +22,7 @@ type t = {mode : V.t; detail : box[detail]}
 type detail =
   | Opaque
   | Product of list[t]
+  | Record of list[string * t] * list[string] * option[t]
   | Variant of B.t * list[t]
   | Join of int * list[t]
 
@@ -49,7 +50,7 @@ let select index tag src =
   let fallback _ = [opaque src.mode] in
   match src.detail.* with
   | Join (_, _) -> raise (Failure "Expected a component alternative")
-  | Opaque -> fallback ()
+  | Opaque | Record (_, _, _) -> fallback ()
   | Variant (binder, xs) ->
     (match tag with
      | Some id ->
@@ -65,6 +66,46 @@ let choose index tag src =
     src
     (fun root -> parts.* <- L.rev_append (select index tag root) parts.*);
   L.rev parts.*
+
+let labelled name src =
+  let recs = Ptr.make [] in
+  let seen = Ptr.make Core.Map.empty in
+  let follow depth src =
+    match src.detail.* with
+    | Join (id, xs) ->
+      (let depths =
+         match Core.Map.find Int.compare seen.* id with
+         | None -> []
+         | Some ds -> ds
+       in
+       match L.mem Int.equal depth depths with
+       | true -> ()
+       | false ->
+         seen.* <-
+           Core.Map.add Int.compare seen.* id (Cons (Box.make (depth, depths)));
+         L.iter (follow depth) xs)
+    | Record (updates, removed, base) ->
+      (let prior n =
+         match base with
+         | None -> raise (Failure "Missing structural component")
+         | Some x ->
+           match L.mem String.equal name removed with
+           | true -> follow (Core.Int.succ n) x
+           | false -> follow n x
+       in
+       match (L.assoc String.equal name updates, depth) with
+       | None, n -> prior n
+       | Some x, 0 -> recs.* <- Cons (Box.make (x, recs.*))
+       | Some _, n -> prior (Int.sub n 1))
+    | _ -> recs.* <- Cons (Box.make (opaque src.mode, recs.*))
+  in
+  follow 0 src;
+  recs.*
+
+let projection step src =
+  match step with
+  | Types.Step.Index i -> choose i None src
+  | Types.Step.Label label -> labelled label src
 
 let merge env mode xs =
   let id = env.next.* in
@@ -92,21 +133,39 @@ let inferred env (x : E.t) =
      | None -> opaque x.mode
      | Some v -> {v with mode = x.mode})
   | E.Tuple xs -> here (Product (L.map recur xs))
+  | E.Poly_variant (_, child) -> here (Product [recur child])
   | E.Construct (id, xs) -> here (Variant (id, L.map recur xs))
-  | E.Record (prev, count, updates) ->
+  | E.Record (prev, E.Structural removed, updates) ->
+    let base =
+      match prev with
+      | None -> None
+      | Some x -> Some (recur x)
+    in
+    let item pair =
+      match pair with
+      | Types.Step.Label key, v -> (key, recur v)
+      | _ -> raise (Failure "Expected structural field")
+    in
+    here (Record (L.map item updates, removed, base))
+  | E.Record (prev, E.Nominal count, updates) ->
     let base =
       match prev with
       | None -> opaque x.mode
       | Some v -> recur v
     in
     let field i =
-      match L.assoc Int.equal i updates with
+      let matches i step =
+        match step with
+        | Types.Step.Index j -> Int.equal i j
+        | _ -> false
+      in
+      match L.assoc matches i updates with
       | Some v -> recur v
       | None -> join env base.mode (choose i None base)
     in
     here (Product (L.init count field))
   | E.Field (receiver, index) ->
-    join env x.mode (choose index None (recur receiver))
+    join env x.mode (projection index (recur receiver))
   | E.Let (b, body) -> of_expr (bind env b) body
   | E.Seq (_, body) -> recur body
   | E.Match (_, arms) -> merge env x.mode (L.map branch arms)
@@ -125,10 +184,17 @@ let bind env (b : E.binding) =
 let transfer s span ty src dst =
   alternatives src (fun part -> Flow.move s span V.Same ty part.mode dst)
 
-let field s env span (receiver : E.t) index ty =
+let member s span modality src =
+  match src.detail.* with
+  | Opaque -> opaque (Flow.member s span modality src.mode)
+  | _ -> src
+
+let field s env span (receiver : E.t) index ty modality =
   let mode = Flow.fresh s in
-  let parts = choose index None (of_expr env receiver) in
-  L.iter (fun part -> transfer s span ty part mode) parts;
+  let parts = projection index (of_expr env receiver) in
+  L.iter
+    (fun part -> transfer s span ty (member s span modality part) mode)
+    parts;
   Flow.require s span "Field evaluation" [V.evaluate receiver.mode mode];
   Flow.reference s span (E.Field (receiver, index)) ty mode
 
@@ -153,11 +219,32 @@ let pattern s env source (p : P.t) bindings =
        | Some entry ->
          transfer s p.span p.ty src entry.scheme.value;
          parts.* <- Cons (Box.make ((id, src), parts.*)))
+    | P.Poly_record (fields, rest) ->
+      (let child pair =
+         match pair with
+         | name, x ->
+           let nonrec x : P.t = x in
+           let selected = labelled name src in
+           let v = Flow.fresh s in
+           L.iter (fun part -> transfer s x.span x.ty part v) selected;
+           visit (join env v selected) x
+       in
+       L.iter child fields;
+       match rest with
+       | None -> ()
+       | Some x ->
+         let labels =
+           L.map (fun pair -> match pair with key, _ -> key) fields
+         in
+         visit (make src.mode (Record ([], labels, Some src))) x)
+    | P.Poly_variant (_, child) -> children None [child]
     | P.Tuple xs -> children None xs
     | P.Construct (id, xs) -> children (Some id) xs
-    | P.Array (xs, _) -> L.iter (visit (opaque src.mode)) xs
+    | P.Array (xs, _) ->
+      L.iter (visit (opaque (Flow.array_element s p.span src.mode))) xs
+    | P.Member (modality, x) -> visit (member s x.span modality src) x
     | P.Deref x ->
-      (match T.view (Solver.apply s p.ty) with
+      (match Solver.view s p.ty with
        | T.Ptr (_, held) ->
          let mode = Flow.fresh s in
          Flow.require

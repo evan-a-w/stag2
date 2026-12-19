@@ -80,6 +80,86 @@ let substitute s pairs ty =
       ignore_named
       ty
 
+let mode_cell ty =
+  match T.view ty with
+  | T.Mode_argument held -> held
+  | _ -> raise (Failure "Expected mode argument")
+
+let fresh_mode s =
+  let v = V.fresh s.graph in
+  make s (T.Mode_argument {stage = V.component v A.Stage; provenance = V.component v A.Provenance})
+
+let formal_args s (d : Types.Signature.declaration) =
+  let arg key =
+    match List.assoc Int.equal key d.mode_parameters with
+    | None -> make s (T.Var key)
+    | Some m -> m
+  in
+  List.map arg d.parameters
+
+(* The declaration can constrain its own parameters, e.g. when a
+   parameter is the mode of a function result. Instantiate these bounds
+   together without sharing the declaration's cells with any use. *)
+let instantiate_modes s (d : Types.Signature.declaration) =
+  match d.mode_parameters with
+  | [] -> []
+  | modes ->
+    let roots pair =
+      match pair with
+      | _, ty ->
+        let held = mode_cell ty in
+        [held.stage; held.provenance]
+    in
+    let graph = s.graph in
+    let scheme = G.publish graph (List.concat_map roots modes) [] in
+    match G.instantiate_map graph scheme with
+    | Error _ -> raise (Failure "Inconsistent declaration modes")
+    | Ok mapping ->
+      let arg pair =
+        match pair with
+        | key, ty ->
+          let held = mode_cell ty in
+          let cell = {
+            T.stage = G.relocate mapping held.stage;
+            provenance = G.relocate mapping held.provenance;
+          } in
+          (key, make s (T.Mode_argument cell))
+      in
+      List.map arg modes
+
+let fresh_args s (d : Types.Signature.declaration) =
+  let modes = instantiate_modes s d in
+  let arg key =
+    match List.assoc Int.equal key modes with
+    | None -> fresh s
+    | Some arg -> arg
+  in
+  List.map arg d.parameters
+
+let specialise_type s (d : Types.Signature.declaration) args =
+  let subst = List.zip_exn d.parameters args in
+  match d.mode_parameters with
+  | [] -> substitute s subst
+  | params ->
+    let bind pair =
+      match pair with
+      | key, source ->
+        match List.assoc Int.equal key subst with
+        | None -> raise (Failure "Missing mode parameter")
+        | Some target ->
+          let x = mode_cell source in
+          let y = mode_cell target in
+          [(x.stage, y.stage); (x.provenance, y.provenance)]
+    in
+    let slots = List.concat_map bind params in
+    let replace n = match List.assoc G.same n slots with Some x -> x | None -> n in
+    let cell (c : T.cell) = {T.stage = replace c.stage; provenance = replace c.provenance} in
+    let value v = V.of_nodes s.graph (List.map replace (V.nodes v)) in
+    let arrow (a : T.arrow) =
+      {T.domain = value a.domain; result = value a.result; curry = value a.curry}
+    in
+    fun ty -> substitute s subst (T.remap s.arena arrow cell ty)
+
 let rename_evidence s contract ty = T.rename_evidence s.arena contract ty
 
 let reveal s named ty = T.rewrite s.arena ignore_node ignore_node named ty
@@ -161,6 +241,14 @@ let apply s ty =
   match T.variables ty with
   | [] -> ty
   | _ -> T.rewrite s.arena resolve ignore_node ignore_named ty
+
+let view s ty =
+  let expose node =
+    match T.view node with
+    | T.Fix (_, _) -> expose (T.unfold s.arena node)
+    | desc -> desc
+  in
+  expose (apply s ty)
 
 let ensure s span rules =
   let reason = {G.span = span; message = "Layout of the inferred type"} in
@@ -272,12 +360,12 @@ let refresh s (scheme : S.t) =
           (fun n -> Core.Bool.not (List.mem G.same n before))
           (T.mode_nodes body)
       in
-      let shared = List.append introduced (G.outer snapshot) in
       let fresh =
-        G.publish
+        G.rebind
           s.graph
           (Modes.ports scheme.quantified scheme.value body)
-          shared
+          introduced
+          snapshot
       in
       {scheme with body = body; modes = Some fresh}
 
@@ -288,12 +376,11 @@ let export s (scheme : S.t) =
     settle s scheme.body;
     let current = refresh s scheme in
     let roots = Modes.ports current.quantified current.value current.body in
-    let shared =
+    let snapshot =
       match current.modes with
-      | None -> roots
-      | Some snapshot -> G.outer snapshot
+      | None -> G.publish s.graph roots roots
+      | Some prior -> G.republish s.graph roots prior
     in
-    let snapshot = G.publish s.graph roots shared in
     {current with modes = Some snapshot}
 
 let close s scheme =
@@ -443,14 +530,41 @@ let settle s ty =
   in
   List.iter collapse (variables (apply s ty))
 
-let occurs s span i ty =
-  match variables (apply s ty) with
-  | [] -> ()
+let tie s span i ty =
+  let shape = apply s ty in
+  match variables shape with
+  | [] -> ty
   | ids ->
     let members = component s i in
-    match List.exists (fun id -> List.mem Int.equal id members) ids with
-    | true -> fail span "occurs-check" "This variable would contain itself"
-    | false -> ()
+    let member id = List.mem Int.equal id members in
+    match List.exists member ids with
+    | false -> ty
+    | true ->
+      let reject _ =
+        fail span "occurs-check" "This variable would contain itself"
+      in
+      let guarded recur t =
+        match T.view t with
+        | T.Ptr (_, _) | T.Box _ | T.Array _ -> true
+        | T.Fix (_, body) -> recur body
+        | T.Variant (fields, tail)
+        | T.Poly_record (fields, tail)
+        | T.Row (fields, tail) ->
+          List.for_all recur (T.row_types fields tail)
+        | T.Tuple xs | T.Named (_, xs) -> List.for_all recur xs
+        | _ -> Core.Bool.not (List.exists member (variables t))
+      in
+      match (T.view shape, T.memoise guarded shape) with
+      | T.Row (_, _), _ | _, false -> reject ()
+      | _, true ->
+        let binder = make s T.Self in
+        let replace id =
+          match member id with
+          | true -> Some binder
+          | false -> None
+        in
+        let body = T.rewrite s.arena ignore_node replace ignore_named shape in
+        make s (T.Fix (binder, body))
 
 let wake s edge =
   match edge.waiting.* with
@@ -464,6 +578,11 @@ let bind (s : t) span compare_layouts i ty =
   | Rigid _ -> mismatch span
   | Link _ -> raise (Failure "Expected an unbound variable")
   | Free (required, edges) ->
+    let nonrec ty =
+      match T.view ty with
+      | T.Var _ -> ty
+      | _ -> tie s span i ty
+    in
     (match T.view ty with
      | T.Var j ->
        (match s.cells.[j] with
@@ -483,7 +602,6 @@ let bind (s : t) span compare_layouts i ty =
            | false -> ());
           List.iter (wake s) edges)
      | _ ->
-       occurs s span i ty;
        (match required with
         | true -> require_pointer_free s span ty
         | false -> ());
@@ -568,7 +686,7 @@ let relate_using matching s defer span direction emit a b =
         | _ ->
           (* A use fixes the shape, not the modes, of a previously unknown
              type. Each occurrence contributes a directional constraint. *)
-          occurs s span i ty;
+          let nonrec ty = tie s span i ty in
           let shape =
             T.remap
               s.arena
@@ -611,6 +729,8 @@ let relate_using matching s defer span direction emit a b =
            | _ -> assign i y)
       | T.Var i, _ -> variable i y
       | _, T.Var i -> variable i x
+      | T.Fix (_, _), _ -> loop p (T.unfold s.arena x) y
+      | _, T.Fix (_, _) -> loop p x (T.unfold s.arena y)
       | T.Arrow (left_pair, l), T.Arrow (right_pair, r) ->
         (match (left_pair.*, right_pair.*) with
          | (a, b), (c, d) ->
@@ -619,6 +739,12 @@ let relate_using matching s defer span direction emit a b =
             | Some polarity -> Modes.arrows emit polarity l r);
            loop reversed a c;
            loop p b d)
+      | T.Mode_argument l, T.Mode_argument r ->
+        (match p with
+         | None -> ()
+         | Some polarity ->
+           emit {Modes.left = l.stage; right = r.stage; polarity = polarity};
+           emit {Modes.left = l.provenance; right = r.provenance; polarity = polarity})
       | T.Offset (a, b, l), T.Offset (x, y, r) ->
         (match p with
          | None -> ()
@@ -630,8 +756,67 @@ let relate_using matching s defer span direction emit a b =
          | None -> ()
          | Some _ -> Modes.cells emit l r);
         loop invariant a b
-      | T.List a, T.List b | T.Box a, T.Box b -> loop p a b
+      | T.Code a, T.Code b | T.List a, T.List b | T.Box a, T.Box b -> loop p a b
       | T.Array a, T.Array b -> loop invariant a b
+      | T.Row (_, _), T.Row (_, _)
+      | T.Poly_record (_, _), T.Poly_record (_, _)
+      | T.Variant (_, _), T.Variant (_, _) ->
+        (let row t =
+           match T.view t with
+           | T.Row (fields, tail)
+           | T.Poly_record (fields, tail)
+           | T.Variant (fields, tail) ->
+             (match tail with
+              | None -> (fields, None)
+              | Some r ->
+                let rest = root s r in
+                match T.view rest with
+                | T.Var _ -> (fields, Some rest)
+                | T.Row (_, _) -> row (make s (T.Row (fields, Some rest)))
+                | _ -> mismatch span)
+           | _ -> raise (Failure "Expected a structural row")
+         in
+         (* Rows are sorted stably by label. A field present on just one side
+            must be supplied by the other side's open tail. *)
+         let split left right extra missing =
+           match (left, right) with
+           | [], _ -> (extra, List.rev_append right missing)
+           | _, [] -> (List.rev_append left extra, missing)
+           | Cons *((x, a), xs), Cons *((y, b), ys) ->
+             match String.compare x y with
+             | 0 ->
+               loop p a b;
+               split xs ys extra missing
+             | n ->
+               match Int.lt n 0 with
+               | true ->
+                 split xs right (Cons (Box.make ((x, a), extra))) missing
+               | false ->
+                 split left ys extra (Cons (Box.make ((y, b), missing)))
+         in
+         match (row x, row y) with
+         | (xs, a), (ys, b) ->
+           let extend tail fields rest =
+             match (fields, rest) with
+             | [], Some r -> loop invariant tail r
+             | _ -> loop invariant tail (make s (T.Row (List.rev fields, rest)))
+           in
+           match (split xs ys [] [], a, b) with
+           | ([], []), None, None -> ()
+           | ([], []), Some l, Some r -> loop invariant l r
+           | ([], missing), Some l, None -> extend l missing None
+           | (missing, []), None, Some r -> extend r missing None
+           | (extra, missing), Some l, Some r ->
+             (match (T.view (root s l), T.view (root s r), matching) with
+              | T.Var i, T.Var j, Solve ->
+                (match Int.equal i j with
+                 | true -> mismatch span
+                 | false ->
+                   let tail = Some (fresh s) in
+                   extend l missing tail;
+                   extend r extra tail)
+              | _ -> mismatch span)
+           | _ -> mismatch span)
       | T.Tuple xs, T.Tuple ys -> many (loop p) xs ys
       | T.Evidence (id, xs), T.Evidence (other, ys) ->
         (match Names.Binder.equal id other with
@@ -736,7 +921,18 @@ let compare_schemes direction s span actual expected reveal_left reveal_right =
       | Ok () -> ()
       | Error _ -> fail span "mode-mismatch" "These type modes do not agree"
     in
-    Modes.value emit direction left right;
+    (* A pointer-free value carries no provenance between storage and a
+       signature view. Either direction of a mutable view can therefore
+       cross this axis, even when its two modalities are fixed. *)
+    let storage (pair : Modes.relation) =
+      match G.same pair.left (V.component left A.Provenance) with
+      | false -> emit pair
+      | true ->
+        match ((crossing s lhs).physical, (crossing s rhs).physical) with
+        | V.Always, V.Always -> ()
+        | _ -> emit pair
+    in
+    Modes.value storage direction left right;
     relate s false span direction emit lhs rhs;
     drain s;
     let shared (r : Modes.relation) = List.mem G.same r.right weak_right in

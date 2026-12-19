@@ -1,0 +1,490 @@
+module D = Syntax.Ast.Declaration
+
+module A = Syntax.Ast.Type_expr
+
+module T = Types.Ty
+
+module B = Names.Binder
+
+module S = Types.Signature
+
+module M = Interface_modes
+
+module L = Core.List
+
+module Str = Core.String
+
+let cat = Str.concat ""
+
+let brackets xs =
+  match xs with
+  | [] -> ""
+  | _ -> cat ["["; Str.concat ", " xs; "]"]
+
+let parens need x =
+  match need with
+  | true -> cat ["("; x; ")"]
+  | false -> x
+
+let unsupported span =
+  Solver.fail
+    span
+    "interface-format"
+    "Cannot represent this declaration in a generated interface"
+
+let path (p : Syntax.Path.t) =
+  let head =
+    match p.root with
+    | true -> "."
+    | false -> ""
+  in
+  let parts = L.map (fun (n : Syntax.Name.t) -> n.text) p.modules in
+  Str.append head (Str.concat "." (L.append parts [p.name.text]))
+
+let variable i =
+  let digit =
+    Core.String.sub "abcdefghijklmnopqrstuvwxyz" (Core.Int.rem i 26) 1
+  in
+  match Int.lt i 26 with
+  | true -> Str.append "'" digit
+  | false -> cat ["'"; digit; Int.to_string (Int.div i 26)]
+
+(* Use the declaration's resolved identity to shorten local references.
+   A manifest annotation retains its spelling even after alias expansion. *)
+let explicit_type (item : A.t) =
+  match item.desc.* with
+  | A.Named (p, xs) -> Str.append (path p) (brackets (L.map explicit_type xs))
+  | A.Variable n -> Str.append "'" n.text
+  | A.Tuple xs -> Str.concat " * " (L.map explicit_type xs)
+  | _ -> unsupported item.span
+
+let contract (spec : D.module_type) =
+  match spec.type_desc.* with
+  | D.Named expr ->
+    (match expr.expr_desc.* with
+     | D.Module_path p -> path p
+     | _ -> unsupported expr.expr_span)
+  | D.With_type (base, name, [], rhs) ->
+    cat [contract base; " with type "; path name; " = "; explicit_type rhs]
+  | _ -> unsupported spec.type_span
+
+let implicit_parameter (p : D.parameter) =
+  cat ["{"; p.parameter_name.text; " : "; contract p.parameter_type; "}"]
+
+let printer solver span visible ids modes params witnesses =
+  let held (cell : T.cell) =
+    let same (pair : string * T.t) =
+      match pair with
+      | name, ty ->
+        match T.view ty with
+        | T.Mode_argument m ->
+          (match
+             (Mode.Graph.same cell.stage m.stage,
+              Mode.Graph.same cell.provenance m.provenance)
+           with
+           | true, true -> Some name
+           | _ -> None)
+        | _ -> None
+    in
+    L.find_map same modes
+  in
+  let graph = Solver.graph solver in
+  let vars = Ptr.make (L.mapi (fun i id -> (id, variable i)) ids) in
+  let var i =
+    match L.assoc Int.equal i vars.* with
+    | Some name -> name
+    | None ->
+      let name = variable (L.length vars.*) in
+      vars.* <- Cons (Box.make ((i, name), vars.*));
+      name
+  in
+  let named (id : B.t) =
+    match L.assoc B.equal id visible with
+    | Some label -> label
+    | None ->
+      let modules =
+        match L.equal Str.equal id.owner (T.owner (Solver.identity solver)) with
+        | true -> id.nested
+        | false -> B.path id
+      in
+      Str.concat "." (L.append modules [id.name])
+  in
+  let hint (item : A.t) =
+    match item.desc.* with
+    | A.Named (p, xs) ->
+      (let args = L.filter_map hint xs in
+       match Int.equal (L.length xs) (L.length args) with
+       | true -> Some (Str.append (path p) (brackets args))
+       | false -> None)
+    | A.Moded (Some t, _) | A.Modality (t, _) -> hint t
+    | _ -> None
+  in
+  let ty precedence args result_hint root =
+    let plain x = ty 0 [] None x in
+    let child x = ty 2 [] None x in
+    let app name xs = Str.append name (brackets (L.map plain xs)) in
+    let row field left right sep fields tail =
+      let more =
+        match tail with
+        | None -> []
+        | Some x -> [Str.append ".." (plain x)]
+      in
+      cat [left; Str.concat sep (L.append (L.map field fields) more); right]
+    in
+    let annotated value written =
+      match written with
+      | None -> value
+      | Some item ->
+        match hint item with
+        | None -> value
+        | Some text -> text
+    in
+    let shape _ =
+      match T.view root with
+      | T.Int -> "int"
+      | T.Unit -> "unit"
+      | T.Char -> "char"
+      | T.Exn -> "exn"
+      | T.Bool -> "bool"
+      | T.String -> "string"
+      | T.Var i ->
+        (match L.assoc Int.equal i witnesses with
+         | None -> var i
+         | Some name -> name)
+      | T.Mode_argument cell ->
+        (match held cell with
+         | Some name -> name
+         | None -> M.cell graph cell)
+      | T.Named (id, xs) -> app (named id) xs
+      | T.List x -> app "list" [x]
+      | T.Array x -> app "array" [x]
+      | T.Box x -> app "box" [x]
+      | T.Ptr (x, cell) ->
+        (match held cell with
+         | None ->
+           (match M.default_cell graph cell Mode.Axis.Gc with
+            | true -> app "ptr" [x]
+            | false -> cat ["ptr["; plain x; " @@ "; M.cell graph cell; "]"])
+         | Some mode -> cat ["ptr["; plain x; " @@ "; mode; "]"])
+      | T.Offset (x, y, _) -> app "offset" [x; y]
+      | T.Code fn ->
+        (match T.view fn with
+         | T.Arrow (pair, _) ->
+           (match pair.* with
+            | domain, result ->
+              match T.view domain with
+              | T.Poly_record (fields, tail) ->
+                let field pair = match pair with name, x -> cat [name; " : "; plain x] in
+                cat ["<"; plain result; ">"; row field "{" "}" "; " fields tail]
+              | _ -> unsupported span)
+         | _ -> unsupported span)
+      | T.Poly_record (fields, tail) ->
+        let field pair = match pair with n, x -> cat ["`"; n; " : "; plain x] in
+        row field "{ " " }" "; " fields tail
+      | T.Variant (fields, tail) ->
+        let field pair =
+          match pair with n, x -> cat ["`"; n; " of "; child x]
+        in
+        row field "[ " " ]" " | " fields tail
+      | T.Tuple xs ->
+        parens (Int.gt precedence 1) (Str.concat " * " (L.map child xs))
+      | T.Arrow (_, _) ->
+        (let collect rev hints current =
+           match T.view current with
+           | T.Arrow (pair, modes) ->
+             (match pair.* with
+              | x, y ->
+                let split =
+                  match hints with
+                  | [] -> (None, [])
+                  | Cons *(a, b) -> (a, b)
+                in
+                match split with
+                | written, rest ->
+                  let input = annotated (ty 1 [] None x) written in
+                  let inputs = Cons (Box.make ((input, modes.domain), rev)) in
+                  match T.view y with
+                  | T.Arrow (_, _) -> collect inputs rest y
+                  | _ ->
+                    (L.rev inputs,
+                     annotated (plain y) result_hint,
+                     modes.result))
+           | _ -> unsupported span
+         in
+         match collect [] args root with
+         | inputs, result, output ->
+           match L.unzip inputs with
+           | domains, modes ->
+             match M.arrow graph params modes output with
+             | annotations, last ->
+               let argument pair =
+                 match pair with
+                 | a, "" -> a
+                 | a, m -> cat [a; " @ "; m]
+               in
+               let texts = L.map argument (L.zip_exn domains annotations) in
+               let all = L.append texts [argument (result, last)] in
+               parens (Int.gt precedence 0) (Str.concat " -> " all))
+      | T.Evidence (_, _) | T.Self | T.Fix (_, _) | T.Row (_, _) ->
+        unsupported span
+    in
+    match (T.view root, args) with
+    | T.Arrow (_, _), _ -> shape ()
+    | _ -> annotated (shape ()) result_hint
+  in
+  ty
+
+let indent lines = L.map (fun line -> Str.append "  " line) lines
+
+let qualify prefix (d : S.declaration) = (d.id, Str.append prefix d.id.name)
+
+let render solver parents span (api : S.t) items =
+  let visible = L.append (L.map (qualify "") api.declarations) parents in
+  let value implicit_params args result_hint (v : S.value) =
+    let graph = Solver.graph solver in
+    let cell = v.scheme in
+    let local =
+      match Modes.foreign graph cell with
+      | true -> Solver.instance solver cell
+      | false -> (Solver.apply solver cell.body, cell.value)
+    in
+    match local with
+    | body, mode ->
+      let witnesses = Ptr.make [] in
+      let remove current (p : D.parameter) =
+        match T.view current with
+        | T.Arrow (pair, _) ->
+          (match pair.* with
+           | domain, rest ->
+             match T.view domain with
+             | T.Evidence (id, types) ->
+               let matches (pair : string * S.t) =
+                 match pair with _, spec -> S.same spec.identity (S.Module id)
+               in
+               (match L.find matches api.module_types with
+                | None -> unsupported p.parameter_span
+                | Some (_, spec) ->
+                  let keys = Instances.members p.parameter_span spec in
+                  let bind (entry : B.t * T.t) =
+                    match entry with
+                    | key, ty ->
+                      match T.view ty with
+                      | T.Var i ->
+                        let text = cat [p.parameter_name.text; "."; key.name] in
+                        witnesses.* <- Cons (Box.make ((i, text), witnesses.*))
+                      | _ -> ()
+                  in
+                  L.iter bind (L.zip_exn keys types));
+               rest
+             | _ -> unsupported p.parameter_span)
+        | _ -> unsupported p.parameter_span
+      in
+      let actual = L.fold_left remove body implicit_params in
+      let ty = printer solver span visible [] [] cell.quantified witnesses.* in
+      let header p = Str.append (implicit_parameter p) " -> " in
+      let modifier =
+        match v.access with
+        | S.Mutable -> "mut "
+        | _ -> ""
+      in
+      [
+        cat
+          [
+            "val ";
+            modifier;
+            v.binder.name;
+            " : ";
+            cat (L.map header implicit_params);
+            ty 0 args result_hint actual;
+            M.modality graph v.access mode;
+          ];
+      ]
+  in
+  let ctor ty (c : S.constructor) =
+    match c.fields with
+    | [] -> c.tag.name
+    | xs -> cat [c.tag.name; " of "; Str.concat " * " (L.map (ty 2 [] None) xs)]
+  in
+  let exception_ (entry : S.constructor) = [
+    Str.append
+      "exception "
+      (ctor (printer solver span visible [] [] [] []) entry);
+  ] in
+  let declaration (decl : S.declaration) =
+    let modes = Ptr.make [] in
+    let ids = Ptr.make [] in
+    let parameter id =
+      match L.assoc Int.equal id decl.mode_parameters with
+      | None ->
+        let name = variable (L.length ids.*) in
+        ids.* <- Cons (Box.make (id, ids.*));
+        (name, name)
+      | Some mode ->
+        let name = Str.append "'m" (Int.to_string (L.length modes.*)) in
+        modes.* <- Cons (Box.make ((name, mode), modes.*));
+        (name, Str.append name " : mode")
+    in
+    let parameters = L.map parameter decl.parameters in
+    let ty = printer solver span visible (L.rev ids.*) modes.* [] [] in
+    let suffix =
+      brackets (L.map (fun p -> match p with _, text -> text) parameters)
+    in
+    let definition =
+      match decl.definition with
+      | S.Abstract -> ""
+      | S.Alias rhs -> Str.append " = " (ty 0 [] None rhs)
+      | S.Record fields ->
+        let field (f : S.field) =
+          let mode =
+            match f.modality with
+            | S.Fixed [] -> ""
+            | S.Fixed ps ->
+              Str.append " @@ " (Str.concat " " (L.map M.point ps))
+            | S.Parameter i ->
+              match L.nth_exn parameters i with
+              | name, _ -> Str.append " @@ " name
+          in
+          cat [f.label; " : "; ty 0 [] None f.field_ty; mode]
+        in
+        cat [" = { "; Str.concat "; " (L.map field fields); " }"]
+      | S.Variant cs -> Str.append " = " (Str.concat " | " (L.map (ctor ty) cs))
+    in
+    [cat ["type "; decl.id.name; suffix; definition]]
+  in
+  let kind label = cat ["module type "; label; " = sig"] in
+  let ordinary label = cat ["module "; label; " : sig"] in
+  let signature header child body =
+    let lines = render solver visible span child body in
+    L.concat [[header]; indent lines; ["end"]]
+  in
+  let member label (child : S.child) =
+    match (child.sharing, child.api.identity) with
+    | S.Alias_of, S.Module id ->
+      let parts = L.append id.nested [id.name] in
+      [cat ["module "; label; " = "; Str.concat "." parts]]
+    | _ -> signature (ordinary label) child.api None
+  in
+  let rec_path (expr : D.module_expr) =
+    match expr.expr_desc.* with
+    | D.Module_path p -> path p
+    | D.Select (inner, n) -> cat [rec_path inner; "."; n.text]
+    | D.Apply (fn, args) ->
+      let arg x = cat ["("; rec_path x; ")"] in
+      Str.append (rec_path fn) (cat (L.map arg args))
+    | _ -> unsupported expr.expr_span
+  in
+  let functor_ label (a : S.arrow) ps body =
+    let bind state pair =
+      match (state, pair) with
+      | (names, prefix, rev), (p, domain) ->
+        let name = p.D.parameter_name.text in
+        let header = cat [prefix; " ("; name; " : sig"] in
+        let lines = render solver names span domain None in
+        let own = L.map (qualify (Str.append name ".")) domain.declarations in
+        (L.append own names,
+         "end)",
+         L.append (L.rev (indent lines)) (Cons (Box.make (header, rev))))
+    in
+    let start = (visible, Str.append "module " label, []) in
+    match L.fold_left bind start (L.zip_exn ps a.domains) with
+    | names, prefix, rev ->
+      let lines = render solver names span a.result.* (Some body) in
+      L.concat [L.rev rev; [Str.append prefix " : sig"]; indent lines; ["end"]]
+  in
+  let item (d : D.t) =
+    let get n implicit_params args result =
+      match
+        L.find (fun (v : S.value) -> Str.equal v.binder.name n) api.values
+      with
+      | None -> []
+      | Some v -> value implicit_params args result v
+    in
+    match d.desc with
+    | D.Let b ->
+      (match b.name with
+       | None -> []
+       | Some n ->
+         let ann (p : Syntax.Ast.Parameter.t) = p.annotation in
+         get n.text b.implicit_params (L.map ann b.parameters) b.annotation)
+    | D.External x -> get x.external_name.text [] [] None
+    | D.Val (n, _) | D.Val_mut (n, _) -> get n.text [] [] None
+    | D.Exception c ->
+      (match
+         L.find
+           (fun (v : S.constructor) -> Str.equal v.tag.name c.name.text)
+           api.exceptions
+       with
+       | None -> []
+       | Some entry -> exception_ entry)
+    | D.Type (_, n, _, _) ->
+      (match
+         L.find
+           (fun (v : S.declaration) -> Str.equal v.id.name n.text)
+           api.declarations
+       with
+       | None -> []
+       | Some decl -> declaration decl)
+    | D.Implicit_module (h, Some spec, _, fallback)
+    | D.Implicit_spec (h, spec, fallback) ->
+      let arg p = Str.append " " (implicit_parameter p) in
+      let parameter (n : Syntax.Name.t) = Str.append "'" n.text in
+      let suffix =
+        match fallback with
+        | true -> " [@@implicit.fallback]"
+        | false -> ""
+      in
+      [
+        cat
+          [
+            "implicit module ";
+            h.module_name.text;
+            brackets (L.map parameter h.type_params);
+            cat (L.map arg h.implicit_params);
+            " : ";
+            contract spec;
+            suffix;
+          ];
+      ]
+    | D.Module_type (n, spec) ->
+      (match L.assoc Str.equal n.text api.module_types with
+       | None -> []
+       | Some t ->
+         let items =
+           match spec.type_desc.* with
+           | D.Signature items -> Some items
+           | _ -> None
+         in
+         signature (kind n.text) t items)
+    | D.Module_spec (n, _) ->
+      (match L.assoc Str.equal n.text api.modules with
+       | None -> []
+       | Some child -> member n.text child)
+    | D.Module (n, annotation, expr) ->
+      (match L.assoc Str.equal n.text api.modules with
+       | None -> []
+       | Some child ->
+         match (expr.expr_desc.*, annotation, child.api.arrow) with
+         | D.Functor (ps, _, body), _, Some a -> functor_ n.text a ps body
+         | D.Structure body, None, _ ->
+           signature (ordinary n.text) child.api (Some body)
+         | (D.Module_path _ | D.Apply (_, _) | D.Select (_, _)), None, _ ->
+           [cat ["module "; n.text; " = "; rec_path expr]]
+         | _ -> member n.text child)
+    | D.Expect_test (_, _) | D.Bench (_, _, _) -> []
+    | _ -> unsupported d.span
+  in
+  match items with
+  | Some body -> L.concat_map item body
+  | None ->
+    let module_ pair = match pair with n, child -> member n child in
+    let template pair = match pair with n, t -> signature (kind n) t None in
+    L.concat
+      [
+        L.concat_map declaration (L.rev api.declarations);
+        L.concat_map exception_ (L.rev api.exceptions);
+        L.concat_map (value [] [] None) (L.rev api.values);
+        L.concat_map template (L.rev api.module_types);
+        L.concat_map module_ (L.rev api.modules);
+      ]
+
+let item solver api (d : D.t) = render solver [] d.span api (Some [d])
