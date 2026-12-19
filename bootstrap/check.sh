@@ -13,6 +13,8 @@ if [[ -n ${SINK_ROOT:-} ]]; then
   git -C "$SINK_ROOT" archive "$sink" sink | tar -x -C "$out"
   diff -ru "$out/sink" vendor/sink
 fi
+"$exe" compile --target=js check_layers -o "$out/layers.mjs"
+node "$out/layers.mjs" */stag vendor/sink/stag
 "$exe" compile --target=js probe -o "$out/a.mjs"
 "$exe" compile --target=js probe -o "$out/b.mjs"
 cmp "$out/a.mjs" "$out/b.mjs"
@@ -26,6 +28,17 @@ echo 'JS node, layout, reproducible emission, arguments and file I/O passed'
 "$exe" compile --target=js stag2_build -o "$out/stag2_build.mjs"
 bash build_app/test.sh "$out/stag2_build.mjs" "$out/build-project"
 bash js_test/run.sh "$out/stag2.mjs" "$out/js_test"
+(
+  cd "$out/js_test"
+  mkdir reference
+  cp places.stag reference/main.stag
+  cd reference
+  touch stag-project
+  printf '(executable (name main))\n' > stag
+  "$exe" compile --target=js main -o "$PWD/main.mjs"
+  node main.mjs > reference.out
+  cmp reference.out ../places.actual
+)
 cd "$out"
 printf 'let id x = x\n' > example.stag
 printf "val id : 'a -> 'a\n" > example.stagi
@@ -35,6 +48,12 @@ status=0
 node stag2.mjs parse bad.stag 2>actual || status=$?
 test "$status" = 1
 printf 'bad.stag:1:8: syntax: Expected an expression\n' > expected
+diff -u expected actual
+printf 'let _ = 1\nlet _ = 2\n' > duplicate.stag
+status=0
+node stag2.mjs check duplicate.stag 2>actual || status=$?
+test "$status" = 1
+printf 'duplicate.stag:2:5: duplicate-value: Duplicate value\n' > expected
 diff -u expected actual
 echo 'Stag 2 parse and diagnostic smoke tests passed'
 
@@ -76,8 +95,8 @@ let mark n = print_int n; n
 let original = {right = mark 2; left = mark 1}
 let changed = {original with left = mark 3}
 let sum pair = match pair with {left = x; right = y} -> Int.add x y
-let _ = print_int original.left
-let _ = print_int (sum changed)
+let print_original = print_int original.left
+let print_changed = print_int (sum changed)
 STAG
 printf '21315' > expected
 node stag2.mjs run records.stag > interpreted

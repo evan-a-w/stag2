@@ -162,6 +162,147 @@ let bracket_args p parse_one =
      | _ -> fail p "Expected ']'")
   | _ -> []
 
+let mode_atoms p =
+  let same_axis a b =
+    match (Mode.axis a, Mode.axis b) with
+    | Mode.Stage, Mode.Stage
+    | Mode.Provenance, Mode.Provenance
+    | Mode.Locality, Mode.Locality
+    | Mode.Access, Mode.Access ->
+      true
+    | _ -> false
+  in
+  let loop rev =
+    let add atom =
+      match List.exists (same_axis atom) rev with
+      | true -> fail p "A mode has at most one atom per axis"
+      | false ->
+        advance p;
+        loop (Cons (Box.make (atom, rev)))
+    in
+    match (peek p, rev) with
+    | K.Lident ("and" | "where" | "under" | "as"), Cons _ -> List.rev rev
+    | K.External, _ -> add Mode.External
+    | K.Lident text, _ ->
+      (match Mode.atom text with
+       | Some atom -> add atom
+       | None -> fail p "Unknown mode")
+    | _, [] -> fail p "Expected a mode"
+    | _ -> List.rev rev
+  in
+  loop []
+
+let mode_variable p =
+  match peek p with
+  | K.Underscore ->
+    advance p;
+    Mode.Anonymous
+  | _ -> Mode.Named (tyvar p)
+
+let is_bound p =
+  match (peek p, Cursor.next p) with
+  | (K.Less | K.Greater), K.Equal -> true
+  | _ -> false
+
+let mode_bound p inline =
+  let at_most =
+    match (peek p, Cursor.next p) with
+    | K.Less, K.Equal -> true
+    | K.Greater, K.Equal -> false
+    | _ -> fail p "Expected '<=' or '>='"
+  in
+  advance p;
+  advance p;
+  let target =
+    match (inline, peek p, Cursor.next p) with
+    | true, K.Tyvar _, _ -> Mode.Variable (tyvar p)
+    | true, K.Lident s, K.Lparen ->
+      let axis =
+        match s with
+        | "stage" -> Mode.Stage
+        | "provenance" -> Mode.Provenance
+        | "locality" -> Mode.Locality
+        | "access" -> Mode.Access
+        | _ -> fail p "Unknown mode axis"
+      in
+      advance p;
+      advance p;
+      let vars = separated p comma tyvar in
+      (match (at_most, vars) with
+       | true, Cons *(_, Cons _) -> fail p "Projected joins require '>='"
+       | _ -> ());
+      close p;
+      Mode.Projection (axis, vars)
+    | _ -> Mode.Constants (mode_atoms p)
+  in
+  match at_most with
+  | true -> Mode.At_most target
+  | false -> Mode.At_least target
+
+let mode_group p curried : Mode.t =
+  let first = start p in
+  (match peek p with
+   | K.Lparen -> advance p
+   | _ -> fail p "Expected '('");
+  let base =
+    match is_bound p with
+    | true -> None
+    | false -> Some (mode p)
+  in
+  let loop rev =
+    match is_bound p with
+    | true ->
+      let b = mode_bound p false in
+      loop (Cons (Box.make (b, rev)))
+    | false -> List.rev rev
+  in
+  let bounds = loop [] in
+  match (curried, base, bounds) with
+  | true, Some inner, [] ->
+    close p;
+    inner
+  | _, _, [] -> fail p "Expected '<=' or '>='"
+  | _ ->
+    close p;
+    {Mode.desc = Box.make (Mode.Bounded (base, bounds)); span = since p first}
+
+let mode p : Mode.t =
+  let first = start p in
+  let make desc = {Mode.desc = Box.make desc; span = since p first} in
+  match (peek p, Cursor.next p) with
+  | K.Lparen, _ -> mode_group p false
+  | K.Lident "meet", K.Lparen ->
+    advance p;
+    advance p;
+    let x = mode_variable p in
+    (match peek p with
+     | K.Comma -> advance p
+     | _ -> fail p "Expected ','");
+    let y = mode_variable p in
+    close p;
+    make (Mode.Meet (x, y))
+  | K.Lident "exclave", K.Lparen ->
+    advance p;
+    advance p;
+    let inner = mode p in
+    close p;
+    make (Mode.Exclave inner)
+  | (K.Underscore | K.Tyvar _), _ ->
+    let var = mode_variable p in
+    let bounds = bracket_args p (fun q -> mode_bound q true) in
+    make (Mode.Var (var, bounds))
+  | _ ->
+    let atoms = mode_atoms p in
+    match peek p with
+    | K.Tyvar _ | K.Underscore ->
+      (match atoms with
+       | [a] ->
+         (match Mode.axis a with
+          | Mode.Locality -> make (Mode.Var_at (a, mode_variable p))
+          | _ -> fail p "A mode variable already supplies that axis")
+       | _ -> fail p "Only a locality may precede a mode variable")
+    | _ -> make (Mode.Atoms atoms)
+
 let ty p first desc = {Type_expr.desc = Box.make desc; span = since p first}
 
 let type_atom p =
@@ -187,24 +328,62 @@ let type_atom p =
   | _ -> fail p "Expected a type"
 
 let type_expr p : Type_expr.t =
+  let value = moded_type p in
+  match value.desc.* with
+  | Type_expr.Moded (_, m) ->
+    fail_at m.span "A mode here requires an arrow operand or binding annotation"
+  | _ -> value
+
+let modality p parse_type =
+  let first = start p in
+  let value = parse_type p in
+  match peek p with
+  | K.At_at ->
+    advance p;
+    let m = mode p in
+    ty p first (Type_expr.Modality (value, m))
+  | _ -> value
+
+let moded_type p : Type_expr.t =
   let first = start p in
   let arg =
     match separated p star type_atom with
     | [single] -> single
     | items -> ty p first (Type_expr.Tuple items)
   in
+  let domain =
+    match peek p with
+    | K.At ->
+      advance p;
+      let m = mode p in
+      ty p first (Type_expr.Moded (Some arg, m))
+    | _ -> arg
+  in
   match peek p with
   | K.Arrow ->
-    advance p;
-    let result = type_expr p in
-    ty p first (Type_expr.Arrow (arg, result))
-  | _ -> arg
+    (advance p;
+     match peek p with
+     | K.At ->
+       advance p;
+       let m = mode_group p true in
+       let result = moded_type p in
+       ty p first (Type_expr.Curried_arrow (domain, m, result))
+     | _ ->
+       let result = moded_type p in
+       ty p first (Type_expr.Arrow (domain, result)))
+  | K.At -> fail p "A type has only one mode"
+  | _ -> domain
 
 let annotation p =
   match peek p with
   | K.Colon ->
     advance p;
-    Some (type_expr p)
+    Some (moded_type p)
+  | K.At ->
+    let first = start p in
+    advance p;
+    let m = mode p in
+    Some (ty p first (Type_expr.Moded (None, m)))
   | _ -> None
 
 let parameters p =
@@ -222,6 +401,9 @@ let parameters p =
       advance p;
       let item = binder p in
       let annot = annotation p in
+      (match annot with
+       | None -> fail p "Expected ':' or '@' after a parenthesised parameter"
+       | _ -> ());
       close p;
       add item annot
     | _ -> List.rev rev
@@ -455,6 +637,45 @@ let nominal_ahead (p : Cursor.t) =
   | K.Root -> loop (List.tl_exn p.rest.*)
   | _ -> loop p.rest.*
 
+let rooted_field p =
+  advance p;
+  (match peek p with
+   | K.Root -> ()
+   | _ -> fail p "Expected a rooted field path");
+  let field = field_path p in
+  close p;
+  field
+
+(* After '(', (.M.x) is an offset but (.M.x arg) is an application.
+   Probe the entire sequence before committing to either interpretation. *)
+let offset_literal (p : Cursor.t) =
+  match peek p with
+  | K.Dot | K.Root ->
+    (let q = {p with
+       rest = Ptr.make p.rest.*;
+       previous_end = Ptr.make p.previous_end.*;
+     } in
+     let steps _ =
+       advance q;
+       (match peek q with
+        | K.Label _ -> advance q
+        | K.Lparen ->
+          let _ = rooted_field q in
+          ()
+        | K.Lident _ | K.Uident _ ->
+          let _ = field_path q in
+          ()
+        | _ -> fail q "Expected an offset field");
+       match peek q with
+       | K.Dot -> steps ()
+       | K.Rparen -> Some (Span.stop (Cursor.token q).span)
+       | _ -> None
+     in
+     match steps () with
+     | stop -> stop
+     | exception Failed _ -> None)
+  | _ -> None
+
 let atom p : Expr.t * list[Expr.t] =
   let first = start p in
   let single desc = (expr p first desc, []) in
@@ -495,6 +716,12 @@ let atom p : Expr.t * list[Expr.t] =
      | ref, true -> single (Expr.Construct (ref, [])))
   | K.Lparen ->
     (advance p;
+     (match offset_literal p with
+      | Some stop ->
+        fail_at
+          (Span.create p.snapshot first stop)
+          "Offset literals are not supported yet"
+      | None -> ());
      match peek p with
      | K.Rparen ->
        advance p;
@@ -526,6 +753,10 @@ let postfix p : Expr.t * list[Expr.t] =
   let first = start p in
   let loop value items =
     match peek p with
+    | K.Dot_at ->
+      (advance p;
+       match atom p with
+       | offset, _ -> loop (expr p first (Expr.At_offset (value, offset))) [])
     | K.Dot_star ->
       advance p;
       loop (expr p first (Expr.Deref value)) []
@@ -538,7 +769,11 @@ let postfix p : Expr.t * list[Expr.t] =
       loop (expr p first (Expr.Index (value, index))) []
     | K.Dot ->
       advance p;
-      let field = field_path p in
+      let field =
+        match peek p with
+        | K.Lparen -> rooted_field p
+        | _ -> field_path p
+      in
       loop (expr p first (Expr.Field (value, field))) []
     | _ -> (value, items)
   in
@@ -600,19 +835,60 @@ let arrow p =
   | K.Arrow -> advance p
   | _ -> fail p "Expected '->'"
 
-let binding p : Expr.binding =
+let assignment p : Expr.t =
+  let first = start p in
+  let target = tuple p in
+  match peek p with
+  | K.Larrow ->
+    let under_deref (x : Expr.t) =
+      match x.desc.* with
+      | Expr.Deref _ | Expr.At_offset (_, _) -> ()
+      | Expr.Field (inner, _) -> under_deref inner
+      | _ -> fail_at target.span "Only a field of a dereference is mutable"
+    in
+    let store =
+      match target.desc.* with
+      | Expr.Var path -> fun value -> Expr.Assign (path, value)
+      | Expr.Index (a, i) -> fun value -> Expr.Index_set (a, i, value)
+      | Expr.Deref _ | Expr.At_offset (_, _) | Expr.Field (_, _) ->
+        under_deref target;
+        fun value -> Expr.Store (target, value)
+      | _ -> fail_at target.span "Expected an assignable target"
+    in
+    advance p;
+    let value = assignment p in
+    expr p first (store value)
+  | _ -> target
+
+(* A structure item named _ participates in duplicate checks. Only a
+   local binder, parameter or pattern discards the name. *)
+let declaration_name p =
+  match peek p with
+  | K.Underscore -> Some (name p "_")
+  | _ -> Some (lower p)
+
+let binding p parse_name : Expr.binding =
   let first = start p in
   advance p;
-  let recursive =
-    match peek p with
-    | K.Nonrec ->
+  let kind =
+    match (peek p, Cursor.next p) with
+    | K.Nonrec, K.Mut | K.Mut, K.Nonrec ->
+      fail p "Mutable variables are never recursive. Remove 'nonrec'"
+    | K.Mut, _ ->
       advance p;
-      false
-    | K.Rec -> fail p "Lets are recursive by default. Remove 'rec'"
-    | _ -> true
+      Expr.Mutable
+    | K.Nonrec, _ ->
+      advance p;
+      Expr.Nonrecursive
+    | K.Rec, _ -> fail p "Lets are recursive by default. Remove 'rec'"
+    | _ -> Expr.Recursive
   in
-  let n = binder p in
+  let at = (Cursor.token p).span in
+  let n = parse_name p in
   let params = parameters p in
+  (match (kind, params) with
+   | Expr.Mutable, Cons _ -> fail_at at "A mutable variable has no parameters"
+   | _ -> ());
   let annot = annotation p in
   (match peek p with
    | K.Equal -> advance p
@@ -620,7 +896,7 @@ let binding p : Expr.binding =
   let value = expression p in
   {
     Expr.name = n;
-    recursive = recursive;
+    kind = kind;
     parameters = params;
     annotation = annot;
     value = value;
@@ -652,7 +928,7 @@ let expression_mode p seq : Expr.t =
   let first = start p in
   match peek p with
   | K.Let ->
-    let item = binding p in
+    let item = binding p binder in
     (match peek p with
      | K.In -> advance p
      | _ -> fail p "Expected 'in'");
@@ -676,7 +952,7 @@ let expression_mode p seq : Expr.t =
     let body = expression_mode p seq in
     expr p first (Expr.Fun (params, body))
   | _ ->
-    let left = tuple p in
+    let left = assignment p in
     match (peek p, seq) with
     | K.Semi, true ->
       advance p;
@@ -695,7 +971,7 @@ let constructor p =
     match peek p with
     | K.Of ->
       advance p;
-      separated p star type_atom
+      separated p star (fun q -> modality q type_atom)
     | _ -> []
   in
   {Declaration.name = n; arguments = args; constructor_span = since p first}
@@ -710,7 +986,7 @@ let definition p =
       (match peek q with
        | K.Colon -> advance q
        | _ -> fail q "Expected ':'");
-      let t = type_expr q in
+      let t = modality q type_expr in
       {Declaration.field_name = n; field_type = t; field_span = since q first}
     in
     Declaration.Record (record_fields p field)
@@ -952,13 +1228,22 @@ let declaration p interface =
       | _ -> fail p "Expected '='"
     in
     Declaration.Type (n, vars, def)
-  | K.Let, false -> Declaration.Let (binding p)
+  | K.Let, false -> Declaration.Let (binding p declaration_name)
   | K.Val, true ->
-    advance p;
-    let n = lower p in
-    colon p;
-    let sig_ty = type_expr p in
-    Declaration.Val (n, sig_ty)
+    (advance p;
+     let mutable_ =
+       match peek p with
+       | K.Mut ->
+         advance p;
+         true
+       | _ -> false
+     in
+     let n = lower p in
+     colon p;
+     let sig_ty = modality p type_expr in
+     match mutable_ with
+     | true -> Declaration.Val_mut (n, sig_ty)
+     | false -> Declaration.Val (n, sig_ty))
   | _, true -> fail p "Expected a signature item"
   | _, false -> fail p "Expected a declaration"
 

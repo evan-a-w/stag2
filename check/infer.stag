@@ -64,12 +64,19 @@ let pattern (env : Scope.t) expected p =
           Solver.unify s p.span expected v.scheme.body;
           v.binder
       in
-      let entry = {S.binder = id; scheme = Scope.mono expected} in
+      let entry =
+        {S.access = S.Immutable; binder = id; scheme = Scope.mono expected}
+      in
       names.* <- Cons (Box.make (entry, names.*));
       make (Q.Variable id)
     | P.Deref x ->
       let item = Solver.fresh s in
-      Solver.unify s p.span expected (Solver.make s (T.Box item));
+      let container =
+        match T.view (Solver.apply s expected) with
+        | T.Box _ -> T.Box item
+        | _ -> T.Ptr item
+      in
+      Solver.unify s p.span expected (Solver.make s container);
       make (Q.Deref (loop item x names reuse))
     | P.Array (xs, rest) ->
       let item = Solver.fresh s in
@@ -150,6 +157,11 @@ let pattern (env : Scope.t) expected p =
   let result = loop expected p names [] in
   (result, {env with locals = List.append names.* env.locals})
 
+let access kind =
+  match kind with
+  | A.Mutable -> S.Mutable
+  | _ -> S.Immutable
+
 let expr env a = infer env None a
 
 let infer (env : Scope.t) expected (a : A.t) : E.t =
@@ -159,21 +171,105 @@ let infer (env : Scope.t) expected (a : A.t) : E.t =
    | Some ty -> Solver.unify env.solver a.span value.ty ty);
   value
 
+let dereference s (value : E.t) =
+  match T.view (Solver.apply s value.ty) with
+  | T.Box item -> (T.Box item, item)
+  | _ ->
+    let item = Solver.fresh s in
+    Solver.unify s value.span value.ty (Solver.make s (T.Ptr item));
+    (T.Ptr item, item)
+
+let place (env : Scope.t) (a : A.t) =
+  let s = env.solver in
+  let cell desc item =
+    ({E.desc = Box.make desc; ty = Solver.make s (T.Ptr item); span = a.span},
+     item)
+  in
+  let readonly (_ : unit) =
+    Solver.fail a.span "read-only" "Expected a writable place"
+  in
+  match a.desc.* with
+  | A.Var ref ->
+    (match Scope.value env ref with
+     | E.Var id, item, S.Mutable ->
+       (match
+          List.exists
+            (fun (v : S.value) -> Names.Binder.equal id v.binder)
+            env.locals
+        with
+        | true -> cell (E.Var id) item
+        | false ->
+          Solver.fail
+            a.span
+            "global-address"
+            "A toplevel binding has no address")
+     | _ -> readonly ())
+  | A.Deref x ->
+    (let ptr = expr env x in
+     match dereference s ptr with _, item -> (ptr, item))
+  | A.Index (x, i) ->
+    let item = Solver.fresh s in
+    let array = infer env (Some (Solver.make s (T.Array item))) x in
+    let index = infer env (Some (Solver.make s T.Int)) i in
+    Scope.require_pointer_free env a.span item;
+    cell (E.Array_cell (array, index)) item
+  | A.Field (x, path) ->
+    (match place env x with
+     | base, ty ->
+       let record = Record.resolve env a.span None (Some ty) [path] in
+       let field = Record.field record path in
+       let desc = E.Field_cell (base, field.index) in
+       match T.view (Solver.apply s base.ty) with
+       | T.Box _ ->
+         ({
+            E.desc = Box.make desc;
+            ty = Solver.make s (T.Box field.ty);
+            span = a.span;
+          },
+          field.ty)
+       | _ -> cell desc field.ty)
+  | A.At_offset (_, _) -> unsupported_offset a.span
+  | _ -> readonly ()
+
+let unsupported_offset span =
+  Solver.fail span "unsupported-offset" "Offsets are not supported"
+
 let infer_node (env : Scope.t) expected (a : A.t) : E.t =
   let s = env.solver in
   let make desc ty = {E.desc = Box.make desc; ty = ty; span = a.span} in
+  let store ptr item rhs =
+    let value = infer env (Some item) rhs in
+    make (E.Store (ptr, value)) (Solver.make s T.Unit)
+  in
   match a.desc.* with
   | A.Literal v -> make (E.Literal v) (Solver.make s (literal v))
-  | A.Var ref -> (match Scope.value env ref with desc, ty -> make desc ty)
-  | A.Addr _ ->
-    Solver.fail
-      a.span
-      "unsupported-address"
-      "Taking an address requires place support"
-  | A.Deref x ->
+  | A.Var ref ->
+    (match Scope.value env ref with
+     | desc, ty, S.Immutable -> make desc ty
+     | desc, ty, _ -> make (E.Load (make desc (Solver.make s (T.Ptr ty)))) ty)
+  | A.Assign (ref, rhs) ->
+    (match Scope.value env ref with
+     | desc, item, S.Mutable ->
+       store (make desc (Solver.make s (T.Ptr item))) item rhs
+     | _ -> Solver.fail ref.span "read-only" "Expected a writable place")
+  | A.Store (target, rhs) ->
+    (match place env target with
+     | ptr, item ->
+       Solver.unify s target.span ptr.ty (Solver.make s (T.Ptr item));
+       store ptr item rhs)
+  | A.Index_set (x, i, rhs) ->
     let item = Solver.fresh s in
-    let value = infer env (Some (Solver.make s (T.Box item))) x in
-    make (E.Deref value) item
+    let array = infer env (Some (Solver.make s (T.Array item))) x in
+    let index = infer env (Some (Solver.make s T.Int)) i in
+    let value = infer env (Some item) rhs in
+    make (E.Index_set (array, index, value)) (Solver.make s T.Unit)
+  | A.At_offset (_, _) -> unsupported_offset a.span
+  | A.Addr x -> (match place env x with ptr, _ -> ptr)
+  | A.Deref x ->
+    (let value = expr env x in
+     match dereference s value with
+     | T.Box _, item -> make (E.Deref value) item
+     | _, item -> make (E.Load value) item)
   | A.Index (x, i) ->
     let item = Solver.fresh s in
     let value = infer env (Some (Solver.make s (T.Array item))) x in
@@ -275,13 +371,13 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
     let result = Solver.fresh s in
     Solver.unify s a.span fn.ty (Solver.arrow s arg.ty result);
     make (E.Apply (fn, arg)) result
-  | A.Fun (params, body) -> function_body env params None body a.span
+  | A.Fun (params, body) -> function_body env expected params None body a.span
   | A.Let (b, inner) ->
     let item = binding env b in
     let scope =
       match item.name with
       | None -> env
-      | Some id -> Scope.add env id item.scheme
+      | Some id -> Scope.add env (access item.kind) id item.scheme
     in
     let body = infer scope expected inner in
     make (E.Let (item, body)) body.ty
@@ -308,14 +404,14 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
     let value = infer env (Some wanted) x in
     {value with span = a.span}
 
-let function_body (env : Scope.t) params annot body span : E.t =
+let function_body (env : Scope.t) expected params annot body span : E.t =
   let vars = Ptr.make [] in
-  let loop scope (ps : list[Syntax.Parameter.t]) ids types =
+  let loop scope wanted (ps : list[Syntax.Parameter.t]) ids types =
     match ps with
     | [] ->
       (let expected =
          match annot with
-         | None -> None
+         | None -> wanted
          | Some item -> Some (Scope.annotation env vars item)
        in
        let value = infer scope expected body in
@@ -334,17 +430,34 @@ let function_body (env : Scope.t) params annot body span : E.t =
            desc = Box.make (E.Fun (List.rev ids, value));
          })
     | Cons *(param, rest) ->
-      let ty = Solver.fresh env.solver in
+      let arrow =
+        match wanted with
+        | None -> None
+        | Some t ->
+          match T.view (Solver.apply env.solver t) with
+          | T.Arrow *(domain, result) -> Some (domain, result)
+          | _ -> None
+      in
+      let ty =
+        match arrow with
+        | None -> Solver.fresh env.solver
+        | Some (domain, _) -> domain
+      in
+      let result =
+        match arrow with
+        | None -> None
+        | Some (_, codomain) -> Some codomain
+      in
       annotate env vars param.annotation ty;
       let more = Cons (Box.make (ty, types)) in
       match param.name with
-      | None -> loop scope rest (Cons (Box.make (None, ids))) more
+      | None -> loop scope result rest (Cons (Box.make (None, ids))) more
       | Some name ->
         let id = Scope.binder env name in
-        let nested = Scope.add scope id (Scope.mono ty) in
-        loop nested rest (Cons (Box.make (Some id, ids))) more
+        let nested = Scope.add scope S.Immutable id (Scope.mono ty) in
+        loop nested result rest (Cons (Box.make (Some id, ids))) more
   in
-  loop env params [] []
+  loop env expected params [] []
 
 let nonexpansive (e : E.t) =
   match e.desc.* with
@@ -364,15 +477,22 @@ let nonexpansive (e : E.t) =
      | E.Primitive Types.Primitive.Box_make -> nonexpansive arg
      | _ -> false)
   | E.Let (b, body) ->
-    (match nonexpansive b.value with
-     | true -> nonexpansive body
-     | false -> false)
+    (match (b.kind, nonexpansive b.value) with
+     | A.Mutable, _ -> false
+     | _, true -> nonexpansive body
+     | _ -> false)
+  | E.Load _
+  | E.Store (_, _)
+  | E.Array_cell (_, _)
+  | E.Field_cell (_, _)
+  | E.Index_set (_, _, _) ->
+    false
   | E.Array _ | E.Index (_, _) | E.Match (_, _) | E.Seq (_, _) -> false
 
-let scheme s weak (value : E.t) =
-  match nonexpansive value with
-  | true -> Solver.generalise s weak value.ty
-  | false -> Scope.mono (Solver.apply s value.ty)
+let scheme s weak kind (value : E.t) =
+  match (kind, nonexpansive value) with
+  | (A.Recursive | A.Nonrecursive), true -> Solver.generalise s weak value.ty
+  | _ -> Scope.mono (Solver.apply s value.ty)
 
 let binding (env : Scope.t) (b : A.binding) : E.binding =
   let id =
@@ -382,26 +502,26 @@ let binding (env : Scope.t) (b : A.binding) : E.binding =
   in
   let ty = Solver.fresh env.solver in
   let scope =
-    match (id, b.recursive) with
-    | Some n, true -> Scope.add env n (Scope.mono ty)
+    match (id, b.kind) with
+    | Some n, A.Recursive -> Scope.add env S.Immutable n (Scope.mono ty)
     | _ -> env
   in
   let value =
-    function_body scope b.parameters b.annotation b.value b.binding_span
+    function_body scope None b.parameters b.annotation b.value b.binding_span
   in
   Solver.unify env.solver b.binding_span ty value.ty;
-  (match (id, b.recursive) with
-   | Some n, true -> Initialisation.check n value
+  (match (id, b.kind) with
+   | Some n, A.Recursive -> Initialisation.check n value
    | _ -> ());
   let weak = List.append env.locals (env.pending ()) in
-  let nonrec scheme = scheme env.solver weak value in
+  let nonrec scheme = scheme env.solver weak b.kind value in
   {
     E.name = id;
-    recursive = b.recursive;
+    kind = b.kind;
     scheme = scheme;
     value = value;
     binding_span = b.binding_span;
   }
 
 let toplevel env (b : A.binding) =
-  function_body env b.parameters b.annotation b.value b.binding_span
+  function_body env None b.parameters b.annotation b.value b.binding_span

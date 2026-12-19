@@ -19,7 +19,7 @@ node _build/stag2.mjs compile --target=js -o _build/example.mjs _build/example.s
 node _build/example.mjs
 ```
 
-Commands accept explicit .stag and .stagi files. The parse command reports syntax errors without typechecking. The first subset supports functions, applications, tuples, records, simple variants, pattern matching, sealed imports, recursive functions and a small set of primitives. Both execution paths consume the same verified IR. The interpreter and JS emitter initialise globals on first demand and force the remaining bindings in source order.
+Commands accept explicit .stag and .stagi files. The parse command reports syntax errors without typechecking. The current subset supports functions, tuples, records, variants, pattern matching, lists, arrays, boxes, mutable bindings, writable pointers, nested modules, aliases and signatures. The parser also recognises some constructs that the checker still rejects, including functors and mode annotations. The checker does not yet enforce local pointer lifetimes or all layout constraints. Keep Stag 1 as the reference for program validity. Both execution paths consume the same verified IR. The interpreter and JS emitter initialise globals on first demand and force the remaining bindings in source order.
 
 Build the project driver with `"$build" compile --target=js stag2_build -o _build/stag2_build.mjs`. Run it with Node from a directory in a Stag project. It accepts `build`, `exec NAME` and `compile --target=js -o OUT NAME`. It currently uses a Node adapter for filesystem discovery. Per-file interfaces work. Whole-library interfaces and JS external linking are diagnosed as unsupported.
 
@@ -37,6 +37,6 @@ node syntax_test/corpus/compare.mjs "$STAG_ROOT" _build/corpus.mjs
 node syntax_test/corpus/run.mjs _build/corpus.mjs > _build/corpus.json
 ```
 
-The shell check builds the compiler under Stag 1, runs it under Node and executes the JS it generates for sample programs. It also tests diagnostics, sealing, byte strings, initialisation, recursion and or-patterns. Running tests under both Stag 1 backends helps distinguish compiler errors from host differences.
+The shell check builds the compiler under Stag 1, runs it under Node and executes the JS it generates for sample programs. It also checks compiler dependencies and tests diagnostics, sealing, byte strings, initialisation, recursion and or-patterns. A mutation fixture compares the interpreter and emitted JS with Stag 1, including element pointers that outlive array reallocation. Running tests under both Stag 1 backends helps distinguish compiler errors from host differences.
 
 [Sink](https://github.com/evan-a-w/sink) is vendored unchanged under vendor/sink. Set SINK_ROOT to a local clone when running bootstrap/check.sh to compare it with the pinned Git tree. Only the library sources are needed to build. To refresh, import the sink directory from the new commit into a clean staging directory, review the entire tree difference including removals, and update bootstrap/pins together with the sources.

@@ -3,7 +3,9 @@ set -euo pipefail
 
 compiler=$1
 mkdir "$2"
+cp "$(dirname "$0")/places.stag.in" "$2/places.stag"
 cd "$2"
+printf '42\n1\n9\n4\n3\n7\n0\n8\n8\n2\n1\n3\n3\n9\n9\n8\n5\n2\n' > places.expected
 
 node --input-type=module <<'JS'
 import {writeFileSync} from 'node:fs';
@@ -17,8 +19,8 @@ const yes = tuple(i => i % 2);
 const no = tuple(i => i === 24 ? 2 : 1);
 writeFileSync('wide.stag', [
   'let choose t = match t with ' + pattern + ' -> 42 | _ -> 0',
-  'let _ = print_endline (Int.to_string (choose ' + yes + '))',
-  'let _ = print_endline (Int.to_string (choose ' + no + '))',
+  'let matched = print_endline (Int.to_string (choose ' + yes + '))',
+  'let missed = print_endline (Int.to_string (choose ' + no + '))',
   ''
 ].join('\n'));
 writeFileSync('wide.expected', '42\n0\n');
@@ -28,8 +30,8 @@ for (const [name, size] of [['shortlist', 128], ['longlist', 256]]) {
   const values = list([...prefix.map(() => 1), 42]);
   writeFileSync(name + '.stag', [
     'let last xs = match xs with ' + list([...prefix, 'x']) + ' -> x | _ -> -1',
-    'let _ = print_endline (Int.to_string (last ' + values + '))',
-    'let _ = print_endline (Int.to_string (last [1; 2]))',
+    'let full = print_endline (Int.to_string (last ' + values + '))',
+    'let short = print_endline (Int.to_string (last [1; 2]))',
     ''
   ].join('\n'));
   writeFileSync(name + '.expected', '42\n-1\n');
@@ -45,9 +47,9 @@ let count n =
   match Int.equal n 0 with
   | true -> 0
   | false -> Int.add 1 (count (Int.sub n 1))
-let _ = print_endline (Int.to_string (countdown 20000))
-let _ = print_endline (Int.to_string (count 20000))
-let _ = print_endline (Int.to_string (Int.add 9223372036854775807 1))
+let tail = print_endline (Int.to_string (countdown 20000))
+let deep = print_endline (Int.to_string (count 20000))
+let overflow = print_endline (Int.to_string (Int.add 9223372036854775807 1))
 STAG
 printf '0\n20000\n-9223372036854775808\n' > recursion.expected
 
@@ -62,9 +64,9 @@ let choose pair =
   match pair with
   | (x, 0) | (0, x) -> x
   | _ -> -1
-let _ = print_endline (Int.to_string (choose (11, 0)))
-let _ = print_endline (Int.to_string (choose (0, 23)))
-let _ = print_endline (Int.to_string (choose (1, 1)))
+let left = print_endline (Int.to_string (choose (11, 0)))
+let right = print_endline (Int.to_string (choose (0, 23)))
+let neither = print_endline (Int.to_string (choose (1, 1)))
 STAG
 printf '11\n23\n-1\n' > either.expected
 cat > collections.stag <<'STAG'
@@ -86,15 +88,15 @@ let pair xs =
   match xs with
   | [x; y] -> Int.add x y
   | _ -> 0
-let _ = print_endline (Int.to_string (example 1))
-let _ = print_endline (Int.to_string (first [5; 3]))
-let _ = print_endline (Int.to_string (first []))
-let _ = print_endline (Int.to_string (pair (Cons (Box.make (7, [4])))))
-let _ = print_endline (Int.to_string (pair [1; 2; 3]))
+let array_result = print_endline (Int.to_string (example 1))
+let nonempty = print_endline (Int.to_string (first [5; 3]))
+let empty = print_endline (Int.to_string (first []))
+let two = print_endline (Int.to_string (pair (Cons (Box.make (7, [4])))))
+let three = print_endline (Int.to_string (pair [1; 2; 3]))
 STAG
 printf '21\n5\n0\n11\n0\n' > collections.expected
 
-for name in either wide collections shortlist longlist; do
+for name in places either wide collections shortlist longlist; do
   node "$compiler" run "$name.stag" > "$name.interpreted"
   cmp "$name.expected" "$name.interpreted"
   node "$compiler" compile --target=js -o "$name.mjs" "$name.stag"
