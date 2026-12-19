@@ -1,0 +1,174 @@
+module List = Core.List
+
+module S = Types.Signature
+
+module E = Typed.Expr
+
+module A = Syntax.Expr
+
+module D = Syntax.Declaration
+
+module Frame = struct
+  type t = {index : int; low : ptr[int]; provisional : Types.Ty.t}
+end
+
+module Node = struct
+  type status = New | Active of Frame.t * option[E.t] | Done of E.binding
+
+  type t = {
+    id : option[Names.Binder.t];
+    source : A.binding;
+    status : ptr[status];
+  }
+end
+
+let find nodes name =
+  let member (n : Node.t) =
+    match n.id with
+    | None -> false
+    | Some id -> String.equal id.name name
+  in
+  List.find member nodes
+
+let prepare (scope : Scope.t) declarations =
+  let loop env rev (items : list[D.t]) =
+    match items with
+    | [] -> (env, List.rev rev)
+    | Cons *(d, rest) ->
+      match d.desc with
+      | D.Let b ->
+        let id =
+          match b.name with
+          | None -> None
+          | Some name ->
+            match find rev name.text with
+            | Some _ ->
+              Solver.fail name.span "duplicate-value" "Duplicate value"
+            | None -> Some (Scope.binder env name)
+        in
+        let node = {Node.id = id; source = b; status = Ptr.make Node.New} in
+        loop env (Cons (Box.make (node, rev))) rest
+      | D.Type (name, vars, def) ->
+        loop (Scope.declare env name vars def) rev rest
+      | D.Val (_, _) | D.Error ->
+        Solver.fail d.span "invalid-declaration" "Invalid implementation"
+  in
+  loop scope [] declarations
+
+let entry (n : Node.t) scheme =
+  match n.id with
+  | None -> None
+  | Some id -> Some {S.binder = id; scheme = scheme}
+
+let check_component solver nodes =
+  let finish (n : Node.t) =
+    match n.status.* with
+    | Node.Active (frame, Some value) ->
+      (match (value.desc.*, nodes, n.id) with
+       | E.Fun (_, _), _, _ -> ()
+       | _, [_], Some id -> Initialisation.check id value
+       | _, [_], None -> ()
+       | _ ->
+         Solver.fail
+           n.source.binding_span
+           "initialisation"
+           "Recursive group may force an uninitialised value");
+      let scheme = Solver.generalise solver [] frame.provisional in
+      let item = {
+        E.name = n.id;
+        recursive = n.source.recursive;
+        value = value;
+        scheme = scheme;
+        binding_span = n.source.binding_span;
+      } in
+      n.status.* <- Node.Done (Freeze.binding solver item)
+    | _ -> raise (Failure "Incomplete component")
+  in
+  List.iter finish nodes
+
+let check scope declarations =
+  match prepare scope declarations with
+  | env, nodes ->
+    let stack : ptr[list[Node.t]] = Ptr.make [] in
+    let counter = Ptr.make 0 in
+    let pending (_ : unit) =
+      let provisional (n : Node.t) =
+        match n.status.* with
+        | Node.Active (frame, _) -> entry n (Scope.mono frame.provisional)
+        | _ -> raise (Failure "Inactive node on stack")
+      in
+      List.filter_map provisional stack.*
+    in
+    let pop index acc =
+      let n = List.hd_exn stack.* in
+      stack.* <- List.tl_exn stack.*;
+      let component = Cons (Box.make (n, acc)) in
+      match n.status.* with
+      | Node.Active (f, _) ->
+        (match Int.equal f.index index with
+         | true -> component
+         | false -> pop index component)
+      | _ -> raise (Failure "Inactive node on stack")
+    in
+    (* Tarjan's edges come from resolution itself. A completed dependency
+       is polymorphic, but a back edge refers to one monomorphic type. *)
+    let visit (node : Node.t) =
+      let index = counter.* in
+      counter.* <- Core.Int.succ index;
+      let low = Ptr.make index in
+      let ty = Solver.fresh env.solver in
+      let frame = {Frame.index = index; low = low; provisional = ty} in
+      node.status.* <- Node.Active (frame, None);
+      stack.* <- Cons (Box.make (node, stack.*));
+      let self name =
+        match (node.id, node.source.recursive) with
+        | Some id, false -> String.equal name id.name
+        | _ -> false
+      in
+      let demand name =
+        match (self name, find nodes name) with
+        | true, _ | _, None -> None
+        | false, Some child ->
+          let fresh =
+            match child.status.* with
+            | Node.New ->
+              visit child;
+              true
+            | _ -> false
+          in
+          match child.status.* with
+          | Node.Done item -> entry child item.scheme
+          | Node.Active (target, _) ->
+            let link =
+              match fresh with
+              | true -> target.low.*
+              | false -> target.index
+            in
+            low.* <- Core.Int.min low.* link;
+            entry child (Scope.mono target.provisional)
+          | Node.New -> raise (Failure "Missing component")
+      in
+      let nested = {env with demand = demand; pending = pending} in
+      let value = Infer.toplevel nested node.source in
+      Solver.unify env.solver node.source.binding_span ty value.ty;
+      node.status.* <- Node.Active (frame, Some value);
+      match Int.equal low.* index with
+      | false -> ()
+      | true -> check_component env.solver (pop index [])
+    in
+    let force (n : Node.t) =
+      (match n.status.* with
+       | Node.New -> visit n
+       | _ -> ());
+      match n.status.* with
+      | Node.Done b -> b
+      | _ -> raise (Failure "Unfinished binding")
+    in
+    let bindings = List.map force nodes in
+    let export e (b : E.binding) =
+      match b.name with
+      | Some id -> Scope.export e id b.scheme b.binding_span
+      | None -> e
+    in
+    let result = List.fold_left export env bindings in
+    (result.globals, bindings)
