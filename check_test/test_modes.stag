@@ -1,0 +1,429 @@
+module G = Mode.Graph
+
+module V = Mode.Value
+
+module A = Mode.Axis
+
+module T = Types.Ty
+
+module S = Check.Solver
+
+module List = Core.List
+
+let solver (_ : unit) = S.create ["Main"] (Check.Layout.empty ())
+
+let source =
+  Source.Snapshot.create (Source.File_id.create "test" "modes.stag") "mode"
+
+let span = Source.Span.create source 0 4
+
+let report f =
+  match f () with
+  | () -> print_endline "accepted"
+  | exception S.Failed d -> print_endline (Source.Diagnostic.code d)
+
+let expect b =
+  match b with
+  | true -> ()
+  | false -> raise (Failure "Unexpected mode relation")
+
+let fix s node point =
+  let rule r =
+    {G.rule = r; reason = {G.span = Some span; message = "annotation"}}
+  in
+  match
+    G.add
+      (S.graph s)
+      [rule (G.Lower (node, point)); rule (G.Upper (node, point))]
+  with
+  | Ok () -> ()
+  | Error _ -> raise (Failure "Conflicting annotation")
+
+let domain x =
+  match T.view x with
+  | T.Arrow (_, m) -> V.component m.domain A.Locality
+  | _ -> raise (Failure "Missing arrow")
+
+let arrow s locality =
+  let t = S.make s T.String in
+  let f = S.arrow s t t in
+  fix s (domain f) locality;
+  f
+
+let%expect_test "directional uses and higher order signature polarity" =
+  let compare wrap given wanted =
+    let s = solver () in
+    let make p = S.generalise s [] (wrap s (arrow s p)) in
+    let actual = make given in
+    let required = make wanted in
+    report (fun _ -> S.subsumes s span actual required)
+  in
+  let id _ x = x in
+  let higher s x = S.arrow s x (S.make s T.Unit) in
+  compare id A.Local A.Global;
+  compare id A.Global A.Local;
+  compare higher A.Local A.Global;
+  compare higher A.Global A.Local;
+  compare (fun s x -> S.make s (T.Array x)) A.Local A.Global;
+  compare (fun s x -> S.make s (T.Box x)) A.Local A.Global;
+  let s = solver () in
+  let x = arrow s A.Local in
+  let y = arrow s A.Global in
+  report (fun _ -> S.use s span x y);
+  report (fun _ -> S.unify s span x y);
+  [%expect {|
+    accepted
+    mode-generality
+    mode-generality
+    accepted
+    mode-generality
+    accepted
+    accepted
+    mode-mismatch
+    |}]
+
+let%expect_test "fresh arrow, cell and binding roots traverse shared type DAGs once" =
+  let src = solver () in
+  let arg = S.fresh src in
+  let f = S.arrow src arg arg in
+  let pointer = S.pointer src f in
+  let pair = S.make src (T.Tuple [pointer; pointer]) in
+  let scheme = S.close src (S.generalise src [] pair) in
+  let dst = solver () in
+  let read (_ : unit) =
+    match S.instance dst scheme with
+    | ty, value ->
+      List.iter
+        (fun n -> expect (G.owns (S.graph dst) n))
+        (Check.Modes.roots value ty);
+      match T.view ty with
+      | T.Tuple [x; y] ->
+        (expect (T.same_node x y);
+         match T.view x with
+         | T.Ptr (body, cell) -> (body, cell.stage, V.component value A.Access)
+         | _ -> raise (Failure "Expected pointer"))
+      | _ -> raise (Failure "Expected pair")
+  in
+  (match (read (), read ()) with
+   | (a, p, v), (b, q, w) ->
+     fix dst (domain a) A.Local;
+     fix dst (domain b) A.Global;
+     fix dst p A.Nonportable;
+     fix dst q A.Const;
+     fix dst v A.Writable;
+     fix dst w A.Read_only;
+     print_endline "roots independent across uses and shared within");
+  [%expect {| roots independent across uses and shared within |}]
+
+let%expect_test "weak variables solved after generalisation are shared only in the receiving graph" =
+  let src = solver () in
+  let hole = S.fresh src in
+  let binding = S.mono src hole in
+  let outer = {
+    Types.Signature.binder = Names.Binder.nil;
+    access = Types.Signature.Immutable;
+    scheme = binding;
+  } in
+  let early = S.generalise src [outer] hole in
+  let t = S.make src T.String in
+  let f = S.arrow src t t in
+  S.unify src span hole f;
+  let exported = S.close src early in
+  let alias = S.close src binding in
+  let dst = solver () in
+  let forwarded = S.close dst (S.refresh dst exported) in
+  let use s item = domain (S.instantiate s item) in
+  let x = use dst forwarded in
+  let y = use dst alias in
+  expect (G.same x y);
+  expect (G.same x (use dst exported));
+  expect (Core.Bool.not (G.same x (domain f)));
+  fix dst x A.Local;
+  fix src (domain f) A.Global;
+  let third = solver () in
+  fix third (use third exported) A.Regional;
+  print_endline "shared aliases, isolated consumers";
+  [%expect {| shared aliases, isolated consumers |}]
+
+let%expect_test "mutable payloads and pointer cell annotations are invariant" =
+  let s = solver () in
+  let make p =
+    let cell = S.fresh_cell s in
+    fix s cell.provenance p;
+    S.generalise s [] (S.make s (T.Ptr (S.make s T.Int, cell)))
+  in
+  let x = make A.Static in
+  let y = make A.Gc in
+  report (fun _ -> S.subsumes s span x y);
+  report (fun _ -> S.subsumes s span y x);
+  report (fun _ -> S.subsumes s span x x);
+  [%expect {|
+    mode-generality
+    mode-generality
+    accepted
+    |}]
+
+let%expect_test "direction survives late arrow discovery from either side" =
+  let run given expected reversed =
+    let s = solver () in
+    let a = S.fresh s in
+    let b = S.fresh s in
+    S.use s span a b;
+    let left (_ : unit) = S.unify s span a (arrow s given) in
+    let right (_ : unit) = S.unify s span b (arrow s expected) in
+    match reversed with
+    | true ->
+      right ();
+      left ()
+    | false ->
+      left ();
+      right ()
+  in
+  List.iter
+    (fun reverse ->
+       report (fun _ -> run A.Local A.Global reverse);
+       report (fun _ -> run A.Global A.Local reverse))
+    [true; false];
+  [%expect {|
+    accepted
+    mode-mismatch
+    accepted
+    mode-mismatch
+    |}]
+
+let%expect_test "pending joins collapse at generalisation, with transitive occurs checking" =
+  let s = solver () in
+  let a = S.fresh s in
+  let b = S.fresh s in
+  let result = S.fresh s in
+  S.use s span a result;
+  S.use s span b result;
+  let scheme = S.generalise s [] (S.arrow s a (S.arrow s b result)) in
+  print_endline (Int.to_string (List.length scheme.quantified));
+  let x = S.fresh s in
+  let y = S.fresh s in
+  let z = S.fresh s in
+  S.use s span x y;
+  S.use s span y z;
+  report (fun _ -> S.unify s span z (S.make s (T.List x)));
+  [%expect {|
+    1
+    occurs-check
+    |}]
+
+let%expect_test "deeply nested pending uses do not replay twice per level" =
+  let s = solver () in
+  let a = S.fresh s in
+  let b = S.fresh s in
+  S.use s span a b;
+  let nest x =
+    List.fold_left (fun t _ -> S.make s (T.Box t)) x (List.init 30 (fun i -> i))
+  in
+  let refine x _ =
+    let inner = S.fresh s in
+    S.unify s span x (S.make s (T.Box inner));
+    inner
+  in
+  let leaf = List.fold_left refine a (List.init 30 (fun i -> i)) in
+  S.unify s span leaf (arrow s A.Local);
+  report (fun _ -> S.unify s span b (nest (arrow s A.Global)));
+  [%expect {| accepted |}]
+
+let guarded s ty axis before after =
+  let src = V.fresh (S.graph s) in
+  let dst = V.fresh (S.graph s) in
+  fix s (V.component src axis) before;
+  fix s (V.component dst axis) after;
+  let rule r =
+    {G.rule = r; reason = {G.span = Some span; message = "transfer"}}
+  in
+  let rules = V.flow V.Same (S.crossing s ty) src dst in
+  match G.add (S.graph s) (List.map rule rules) with
+  | Ok () -> ()
+  | Error _ -> S.fail span "mode-mismatch" "Invalid transfer"
+
+let%expect_test "late crossing distinguishes physical layout from mutable access" =
+  let run late access desc =
+    let s = solver () in
+    let a = S.fresh s in
+    let b = S.fresh s in
+    let x = S.make s (T.Tuple [a; b]) in
+    let bind (_ : unit) =
+      S.unify s span a (S.make s T.Int);
+      S.unify s span b (desc s)
+    in
+    (match late with
+     | false -> bind ()
+     | true -> ());
+    (match access with
+     | true -> guarded s x A.Access A.Read_only A.Writable
+     | false -> guarded s x A.Locality A.Local A.Global);
+    match late with
+    | true -> bind ()
+    | false -> ()
+  in
+  List.iter
+    (fun late ->
+       report (fun _ -> run late false (fun s -> S.make s T.Bool));
+       report (fun _ -> run late false (fun s -> S.make s T.String));
+       report (fun _ -> run late true (fun s -> S.make s T.String));
+       report
+         (fun _ ->
+            run
+              late
+              true
+              (fun s -> S.make s (T.List (S.pointer s (S.make s T.Int))))))
+    [true; false];
+  [%expect {|
+    accepted
+    mode-mismatch
+    accepted
+    mode-mismatch
+    accepted
+    mode-mismatch
+    accepted
+    mode-mismatch
+    |}]
+
+let%expect_test "generic crossing constraints follow each fresh type parameter" =
+  let s = solver () in
+  let a = S.fresh s in
+  let b = S.fresh s in
+  S.use s span a b;
+  guarded s b A.Locality A.Local A.Global;
+  let scheme = S.close s (S.generalise s [] a) in
+  let dst = solver () in
+  let use desc =
+    S.unify dst span (S.instantiate dst scheme) (S.make dst desc)
+  in
+  report (fun _ -> use T.Int);
+  report (fun _ -> use T.String);
+  report (fun _ -> use T.Bool);
+  [%expect {|
+    accepted
+    mode-mismatch
+    accepted
+    |}]
+
+let%expect_test "a layout-dependent implementation cannot claim an unrestricted parameter" =
+  let s = solver () in
+  let scheme restricted =
+    let a = S.fresh s in
+    (match restricted with
+     | true -> guarded s a A.Locality A.Local A.Global
+     | false -> ());
+    S.generalise s [] a
+  in
+  let x = scheme true in
+  let y = scheme false in
+  report (fun _ -> S.subsumes s span x y);
+  report (fun _ -> S.subsumes s span y x);
+  report (fun _ -> S.subsumes s span x x);
+  [%expect {|
+    mode-generality
+    accepted
+    accepted
+    |}]
+
+let%expect_test "monomorphic signatures constrain a shared binding once" =
+  let s = solver () in
+  let x = S.mono s (S.make s T.Int) in
+  let required point =
+    let y = S.mono s (S.make s T.Int) in
+    fix s (V.component y.value A.Locality) point;
+    y
+  in
+  report (fun _ -> S.subsumes s span x (required A.Global));
+  let y = S.mono s (S.make s T.Int) in
+  fix s (V.component y.value A.Locality) A.Local;
+  report (fun _ -> S.subsumes s span y x);
+  [%expect {|
+    accepted
+    mode-mismatch
+    |}]
+
+let%expect_test "existential predecessors do not double at each scheme boundary" =
+  let s = solver () in
+  let g = S.graph s in
+  let ty = S.make s T.Int in
+  let initial = V.fresh g in
+  fix s (V.component initial A.Stage) A.Portable;
+  let step scheme _ =
+    let root = V.fresh g in
+    let use (_ : unit) =
+      match S.instance s scheme with
+      | _, v ->
+        let c = {
+          G.rule = V.evaluate v root;
+          reason = {G.span = Some span; message = "evaluation"};
+        } in
+        match G.add g [c] with
+        | Ok () -> ()
+        | Error _ -> raise (Failure "evaluation")
+    in
+    use ();
+    use ();
+    S.generalise_at s [] root ty
+  in
+  let start = S.generalise_at s [] initial ty in
+  let result = List.fold_left step start (List.init 26 (fun i -> i)) in
+  let dst = solver () in
+  (match S.instance dst (S.close s result) with
+   | _, v ->
+     match G.lower (S.graph dst) (V.component v A.Stage) with
+     | A.Portable -> print_endline "portable"
+     | _ -> print_endline "lost binding time");
+  [%expect {| portable |}]
+
+let%expect_test "published schemes retain the relation to captured outer facts" =
+  let points = [A.Writable; A.Read_only] in
+  let c rule =
+    {G.rule = rule; reason = {G.span = Some span; message = "transfer"}}
+  in
+  let run closes hidden_level =
+    let src = G.create () in
+    let root = G.fresh src A.Access in
+    let outer = G.fresh src A.Access in
+    let hidden = G.fresh src A.Access in
+    let relay = G.fresh src A.Access in
+    let constraints = [
+      G.Lower (hidden, hidden_level);
+      G.Meet (outer, hidden, relay);
+      G.Le (relay, A.Identity, root);
+    ] in
+    (match G.add src (List.map c constraints) with
+     | Ok () -> ()
+     | Error _ -> raise (Failure "constraints"));
+    let scheme = G.publish src [root] [outer] in
+    let query g r o rp op =
+      let exact n p = [c (G.Lower (n, p)); c (G.Upper (n, p))] in
+      match G.probe g (List.append (exact r rp) (exact o op)) with
+      | Ok () -> true
+      | Error _ -> false
+    in
+    let dst =
+      match closes with
+      | true -> G.create ()
+      | false -> src
+    in
+    let snapshot =
+      match closes with
+      | true -> G.close src scheme
+      | false -> scheme
+    in
+    match G.instantiate_map dst snapshot with
+    | Error _ -> raise (Failure "instantiate")
+    | Ok map ->
+      let compare rp op =
+        let actual =
+          query dst (G.relocate map root) (G.relocate map outer) rp op
+        in
+        match (query src root outer rp op, actual) with
+        | true, true | false, false -> ()
+        | _ -> raise (Failure "changed relation")
+      in
+      List.iter (fun rp -> List.iter (compare rp) points) points
+  in
+  List.iter (fun closes -> List.iter (run closes) points) [true; false];
+  print_endline "16 open and closed assignments agree";
+  [%expect {| 16 open and closed assignments agree |}]

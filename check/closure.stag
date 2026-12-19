@@ -1,0 +1,200 @@
+module A = Mode.Axis
+
+module G = Mode.Graph
+
+module V = Mode.Value
+
+module S = Types.Signature
+
+module T = Types.Ty
+
+module E = Typed.Expr
+
+module L = Core.List
+
+type frame = {outside : list[S.value]; allocation : V.t}
+type position = Nontail | Returns of V.t | Applied
+type use = Value | Alias | Callee
+
+type t = {
+  frames : list[frame];
+  position : position;
+  use : use;
+  aliases : Intrinsic.t;
+}
+
+let create imports = {
+  frames = [];
+  position = Nontail;
+  use = Value;
+  aliases = Intrinsic.create imports;
+}
+
+let register ctx item = Intrinsic.register ctx.aliases item
+let alias ctx = {ctx with use = Alias}
+
+(* A branch or continuation retains tail position, but its value is not
+   itself a bare primitive reference at the original application site. *)
+let continuation ctx = {ctx with use = Value}
+let nontail ctx = {ctx with position = Nontail; use = Value}
+
+let reference s ctx span desc ty mode =
+  let value = Flow.reference s span desc ty mode in
+  (match (ctx.use, Intrinsic.resolve ctx.aliases desc) with
+   | Value, Some op ->
+     (match (Intrinsic.curried op, T.view (Solver.apply s ty)) with
+      | true, T.Arrow (pair, arrow) ->
+        (match pair.* with _, result -> Flow.global s span result arrow.result)
+      | _ -> ())
+   | _ -> ());
+  value
+
+let returning ctx (arrow : T.arrow) = {ctx with position = Returns arrow.result}
+
+(* A tail call bypasses the expression's own locality. Bound what it
+   gives to the caller separately, without restricting sibling branches. *)
+let annotated s span ctx ty annotation =
+  match (ctx.position, annotation) with
+  | Returns target, Some bound ->
+    let given = Flow.fresh s in
+    Flow.move s span V.Same ty given bound;
+    Flow.move s span V.Same ty given target;
+    {ctx with position = Returns given}
+  | _ -> ctx
+
+type call = {site : position; curried : bool; primitives : Intrinsic.t}
+
+(* An annotation interrupts the application chain even when it erases to
+   an application in the typed tree. *)
+let call ctx (f : Syntax.Expr.t) =
+  let curried =
+    match f.desc.* with
+    | Syntax.Expr.Apply (_, _) -> true
+    | _ -> false
+  in
+  let callee =
+    match (ctx.position, curried) with
+    | (Returns _ | Applied), true -> {ctx with position = Applied}
+    | _ -> nontail ctx
+  in
+  ({callee with use = Callee},
+   {site = ctx.position; curried = curried; primitives = ctx.aliases})
+
+let enter s ctx locals =
+  let frame = {outside = locals; allocation = Flow.fresh s} in
+  {ctx with
+    frames = Cons (Box.make (frame, ctx.frames));
+    position = Nontail;
+    use = Value;
+  }
+
+let lower x p = G.Lower (V.component x (A.axis p), p)
+let upper x p = G.Upper (V.component x (A.axis p), p)
+let relate x y axis map = G.Le (V.component x axis, map, V.component y axis)
+
+(* A binding is captured by each enclosing closure whose lexical environment
+   already contained the binder. A toplevel symbol never crosses a frame. *)
+let outside id frame =
+  L.exists (fun (v : S.value) -> Names.Binder.equal v.binder id) frame.outside
+
+let captured ctx desc =
+  match (ctx.frames, desc) with
+  | Cons *(frame, _), E.Var id -> outside id frame
+  | _ -> false
+
+let lookup s ctx span entry =
+  match entry with
+  | E.Var id, ty, access, mode ->
+    (let capture crossed frames =
+       match frames with
+       | [] -> crossed
+       | Cons *(frame, rest) ->
+         match outside id frame with
+         | false -> crossed
+         | true ->
+           Flow.move s span V.Same ty mode frame.allocation;
+           (match access with
+            | S.Immutable -> ()
+            | _ ->
+              Flow.require
+                s
+                span
+                "A closure captures a mutable cell"
+                [lower frame.allocation A.Nonportable]);
+           capture true rest
+     in
+     match capture false ctx.frames with
+     | false -> entry
+     | true ->
+       match access with
+       | S.Immutable ->
+         let inside = Flow.fresh s in
+         Flow.move s span V.Enter ty mode inside;
+         (E.Var id, ty, access, inside)
+       | _ -> entry)
+  | _ -> entry
+
+let finish s span ctx (reversed : list[T.t * T.arrow]) =
+  let closure = (L.hd_exn ctx.frames).allocation in
+  let require = Flow.require s span in
+  (* Each prefix extends the preceding allocation before its locality
+     is released to the caller. The final arrow returns a genuine value. *)
+  let loop previous (arrows : list[T.t * T.arrow]) =
+    match arrows with
+    | [] -> ()
+    | [(_, last)] ->
+      require "This function returns a value" [upper last.curry A.Regional]
+    | Cons *((_, arrow), rest) ->
+      let alloc = Flow.partial s span [previous; arrow.domain] arrow.result in
+      loop alloc rest
+  in
+  loop closure (L.rev reversed);
+  Flow.closure s span closure
+
+let apply s span ctx (fn : E.t) (arg : E.t) ty =
+  let allocator =
+    match Intrinsic.resolve ctx.primitives fn.desc.* with
+    | None -> false
+    | Some op ->
+      match (ctx.site, Intrinsic.curried op) with
+      | Returns _, true -> true
+      | _ -> Intrinsic.allocates op
+  in
+  let survives (x : E.t) =
+    let passed = Flow.fresh s in
+    Flow.move s x.span V.Same x.ty x.mode passed;
+    Flow.require
+      s
+      x.span
+      "A tail call ends the current region"
+      [upper passed A.Regional]
+  in
+  let tail =
+    match ctx.site with
+    | Nontail -> None
+    | Returns _ | Applied ->
+      (match allocator with
+       | true -> ()
+       | false ->
+         (match ctx.curried with
+          | true -> ()
+          | false -> survives fn);
+         survives arg);
+      match ctx.site with
+      | Applied ->
+        (match T.view (Solver.apply s fn.ty) with
+         | T.Arrow (_, m) ->
+           Flow.require
+             s
+             span
+             "The tail call supplies further arguments"
+             [relate m.result m.curry A.Locality A.Identity]
+         | _ -> raise (Failure "Expected a function"));
+        None
+      | Returns dst ->
+        (match allocator with
+         | true -> None
+         | false -> Some dst)
+      | Nontail -> None
+  in
+  Flow.application s span fn arg ty tail

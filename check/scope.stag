@@ -1,9 +1,11 @@
 type t = {
   solver : Solver.t;
+  closure : Closure.t;
+  components : Components.env;
   layouts : Layout.t;
   nested : list[string];
   next : ptr[int];
-  imports : list[Typed.Body.t];
+  imports : list[Imports.t];
   globals : Types.Signature.t;
   locals : list[Types.Signature.value];
   parents : list[Types.Signature.t];
@@ -18,8 +20,6 @@ module S = Types.Signature
 module P = Types.Primitive
 
 module T = Types.Ty
-
-module A = Syntax.Type_expr
 
 module D = Syntax.Declaration
 
@@ -82,14 +82,20 @@ let never = {
 }
 
 let create owner imports =
+  let base = Layout.add (Layout.empty ()) never in
+  let solver = Solver.create owner base in
+  let closure = Closure.create imports in
+  let nonrec imports = List.map (Imports.load solver) imports in
   let layouts =
     List.fold_left
-      (fun index body -> Layout.expose index (Typed.Body.exports body))
-      (Layout.add (Layout.empty ()) never)
+      (fun index (body : Imports.t) -> Layout.expose index body.api)
+      base
       imports
   in
   {
-    solver = Solver.create owner layouts;
+    solver = solver;
+    closure = closure;
+    components = Components.empty ();
     layouts = layouts;
     nested = [];
     next = Ptr.make 0;
@@ -113,8 +119,6 @@ let binder env (name : Syntax.Name.t) =
 
 let require_pointer_free (env : t) span ty =
   Solver.require_pointer_free env.solver span ty
-
-let mono ty = {Types.Scheme.quantified = []; body = ty}
 
 let add env access id scheme =
   let entry = {S.access = access; binder = id; scheme = scheme} in
@@ -147,7 +151,7 @@ let signature env (path : Syntax.Path.t) =
   let imported (_ : unit) =
     let lookup segments =
       List.find
-        (fun b -> List.equal String.equal segments (Typed.Body.path b))
+        (fun (b : Imports.t) -> List.equal String.equal segments b.path)
         env.imports
     in
     match
@@ -156,7 +160,7 @@ let signature env (path : Syntax.Path.t) =
         path
         lookup
     with
-    | Some (body, suffix) -> descend (Typed.Body.exports body) suffix
+    | Some (body, suffix) -> descend body.api suffix
     | None -> None
   in
   match (path.root, prefix path) with
@@ -198,7 +202,7 @@ let primitive s path =
   | [], "print_int" -> (E.Primitive P.Print_int, arrow T.Int T.Unit)
   | ["Ptr"], "make" ->
     let item = Solver.fresh s in
-    (E.Primitive P.Ptr_make, Solver.arrow s item (Solver.make s (T.Ptr item)))
+    (E.Primitive P.Ptr_make, Solver.arrow s item (Solver.pointer s item))
   | ["Box"], "make" ->
     let item = Solver.fresh s in
     (E.Primitive P.Box_make, Solver.arrow s item (Solver.make s (T.Box item)))
@@ -223,11 +227,19 @@ let primitive s path =
 
 let value env (path : Syntax.Path.t) =
   let builtin (_ : unit) =
-    match primitive env.solver path with desc, ty -> (desc, ty, S.Immutable)
+    match primitive env.solver path with
+    | desc, ty ->
+      (desc, ty, S.Immutable, Mode.Value.fresh (Solver.graph env.solver))
   in
   let named (v : S.value) = String.equal path.name.text v.binder.name in
   let found (v : S.value) =
-    (E.Var v.binder, Solver.instantiate env.solver v.scheme, v.access)
+    match Solver.instance env.solver v.scheme with
+    | ty, mode ->
+      Closure.lookup
+        env.solver
+        env.closure
+        path.span
+        (E.Var v.binder, ty, v.access, mode)
   in
   let local =
     match (path.root, path.modules) with
@@ -362,7 +374,12 @@ let constructor env expected (path : Syntax.Path.t) =
   | None, [] -> builtin ()
   | None, _ -> fail ()
 
-let named_type env (path : Syntax.Path.t) args =
+let named_type
+    env
+    modes
+    (path : Syntax.Path.t)
+    args
+    (held : option[Syntax.Mode.t]) =
   let lookup (d : S.declaration) = String.equal d.id.name path.name.text in
   let found =
     match signature env path with
@@ -378,15 +395,24 @@ let named_type env (path : Syntax.Path.t) args =
   let arity (_ : unit) =
     Solver.fail path.span "type-arity" "Wrong number of type arguments"
   in
-  match found with
-  | Some d ->
+  match (found, path.modules, path.name.text, held) with
+  | None, [], "ptr", _ ->
+    (match args with
+     | [x] ->
+       Solver.make
+         env.solver
+         (T.Ptr (x, Annotation_mode.cell modes path.span held))
+     | _ -> arity ())
+  | _, _, _, Some m ->
+    Solver.fail m.span "invalid-mode" "A content modality requires a pointer"
+  | Some d, _, _, None ->
     (match List.zip d.parameters args with
      | None -> arity ()
      | Some subst ->
        match d.definition with
        | S.Alias ty -> Solver.substitute env.solver subst ty
        | _ -> Solver.make env.solver (T.Named (d.id, args)))
-  | None ->
+  | None, _, _, None ->
     let base ty =
       match args with
       | [] -> Solver.make env.solver ty
@@ -399,7 +425,6 @@ let named_type env (path : Syntax.Path.t) args =
     in
     match (path.modules, path.name.text) with
     | [], "list" -> unary (fun x -> T.List x)
-    | [], "ptr" -> unary (fun x -> T.Ptr x)
     | [], "box" -> unary (fun x -> T.Box x)
     | [], "array" -> unary (fun x -> T.Array x)
     | [], "int" -> base T.Int
@@ -414,34 +439,9 @@ let named_type env (path : Syntax.Path.t) args =
         "unbound-type"
         (String.append "Unbound type " path.name.text)
 
-let elaborate env vars strict (annotation : A.t) =
-  let recur item = elaborate env vars strict item in
-  match annotation.desc.* with
-  | A.Moded (_, _) | A.Modality (_, _) | A.Curried_arrow (_, _, _) ->
-    Solver.fail
-      annotation.span
-      "unsupported-mode"
-      "Type modes are not supported"
-  | A.Infer ->
-    (match strict with
-     | true ->
-       Solver.fail annotation.span "missing-type" "Expected a concrete type"
-     | false -> Solver.fresh env.solver)
-  | A.Variable n ->
-    (match List.assoc String.equal n.text vars.* with
-     | Some ty -> ty
-     | None ->
-       match strict with
-       | true -> Solver.fail n.span "unbound-parameter" "Unbound type variable"
-       | false ->
-         let ty = Solver.fresh env.solver in
-         vars.* <- Cons (Box.make ((n.text, ty), vars.*));
-         ty)
-  | A.Arrow (a, b) -> Solver.arrow env.solver (recur a) (recur b)
-  | A.Tuple items -> Solver.make env.solver (T.Tuple (List.map recur items))
-  | A.Named (path, args) -> named_type env path (List.map recur args)
-
-let annotation env vars item = elaborate env vars false item
+let elaborate env = Annotation.declaration env.solver (named_type env)
+let annotation env = Annotation.binding env.solver (named_type env)
+let signature_annotation env = Annotation.signature env.solver (named_type env)
 
 let contains env = Layout.contains env.layouts
 
@@ -457,7 +457,7 @@ let contributes env definition target =
 
 let declare_exception env (c : D.constructor) =
   check_tag env c.name;
-  let fields = List.map (elaborate env (Ptr.make []) true) c.arguments in
+  let fields = List.map (elaborate env (Ptr.make [])) c.arguments in
   let item = {S.tag = binder env c.name; fields = fields} in
   let exceptions = Cons (Box.make (item, env.globals.exceptions)) in
   {env with globals = {env.globals with exceptions = exceptions}}
@@ -496,7 +496,7 @@ let declare_as env id (name : Syntax.Name.t) parameters definition =
   in
   match definition with
   | D.Abstract -> extend S.Abstract
-  | D.Alias ty -> extend (S.Alias (elaborate env vars true ty))
+  | D.Alias ty -> extend (S.Alias (elaborate env vars ty))
   | D.Record fields ->
     let recursive = extend S.Abstract in
     let labels = Ptr.make [] in
@@ -506,7 +506,7 @@ let declare_as env id (name : Syntax.Name.t) parameters definition =
        | true ->
          Solver.fail f.field_span "duplicate-field" "Duplicate record field"
        | false -> labels.* <- Cons (Box.make (label, labels.*)));
-      let ty = elaborate recursive vars true f.field_type in
+      let ty = elaborate recursive vars f.field_type in
       match contains env (Layout.Declaration id) ty with
       | true ->
         Solver.fail
@@ -525,7 +525,7 @@ let declare_as env id (name : Syntax.Name.t) parameters definition =
        | true ->
          Solver.fail c.name.span "duplicate-constructor" "Duplicate constructor"
        | false -> tags.* <- Cons (Box.make (c.name.text, tags.*)));
-      let fields = List.map (elaborate recursive vars true) c.arguments in
+      let fields = List.map (elaborate recursive vars) c.arguments in
       match List.exists (contains env (Layout.Declaration id)) fields with
       | true ->
         Solver.fail

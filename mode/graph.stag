@@ -3,7 +3,14 @@ module List = Core.List
 module A = Axis
 
 type owner = {token : exn; matches : exn -> bool}
-type node = {owner : owner; slot : int; dimension : A.t}
+
+type node = {
+  owner : owner;
+  slot : int;
+  dimension : A.t;
+  source : option[box[node]];
+}
+
 type reason = {span : option[Source.Span.t]; message : string}
 
 type rule =
@@ -23,6 +30,7 @@ type evidence = {step : step; inputs : list[evidence]}
 type clause = {needs : list[fact]; gives : option[fact]; why : reason}
 
 type state = {
+  retained : ptr[bool];
   current : ptr[option[evidence]];
   waiting : ptr[list[clause]];
   incident : ptr[list[int]];
@@ -30,13 +38,22 @@ type state = {
   uncertain : ptr[option[A.point]];
 }
 
-type t = {key : owner; states : array[state]; clauses : array[clause]}
+module M = Core.Map
+
+type t = {
+  key : owner;
+  states : array[state];
+  clauses : array[clause];
+  imported_until : ptr[int];
+  imports : ptr[M.t[int, list[node * node], gc]];
+}
 
 type scheme = {
   roots : list[node];
   shared : list[node];
   locals : list[node];
   body : list[clause];
+  context : option[box[scheme]];
 }
 
 let create (_ : unit) =
@@ -54,6 +71,8 @@ let create (_ : unit) =
     key = {token = Key.Token; matches = Key.matches};
     states = [||];
     clauses = [||];
+    imported_until = Ptr.make 0;
+    imports = Ptr.make M.empty;
   }
 
 let axis n = n.dimension
@@ -68,13 +87,14 @@ let fresh g dimension =
   Array.push
     g.states
     {
+      retained = Ptr.make false;
       current = Ptr.make None;
       waiting = Ptr.make [];
       incident = Ptr.make [];
       excluded = Ptr.make None;
       uncertain = Ptr.make None;
     };
-  {owner = g.key; slot = slot; dimension = dimension}
+  {owner = g.key; slot = slot; dimension = dimension; source = None}
 
 let state g n =
   match g.key.matches n.owner.token with
@@ -82,8 +102,6 @@ let state g n =
   | false -> raise (Invalid_argument "Foreign mode variable")
 
 let proof g n = (state g n).current.*
-
-module M = Core.Map
 
 (* A proof only contains strict raises in one solver history. A variable
    can occur at several thresholds, but at each point at most once. *)
@@ -384,7 +402,9 @@ let upper g n =
 
 (* Existentials are copied once per instance, including witnesses of meets.
    A shared node is a boundary: its other obligations stay in the parent. *)
-let freeze g roots outer =
+let retain g roots = List.iter (fun n -> (state g n).retained.* <- true) roots
+
+let freeze_since first shared_roots g roots outer =
   let visited = Ptr.make M.empty in
   let included = Ptr.make M.empty in
   let locals = Ptr.make [] in
@@ -402,11 +422,22 @@ let freeze g roots outer =
     | true -> ()
     | false ->
       visited.* <- M.add Int.compare visited.* n.slot ();
-      match M.mem Int.compare boundary n.slot with
-      | true -> shared.* <- Cons (Box.make (n, shared.*))
-      | false ->
+      let boundary_node =
+        match (shared_roots, n.source) with
+        | true, Some _ -> true
+        | true, None -> s.retained.*
+        | false, _ -> false
+      in
+      match (boundary_node, M.mem Int.compare boundary n.slot) with
+      | true, _ | _, true -> shared.* <- Cons (Box.make (n, shared.*))
+      | false, false ->
         locals.* <- Cons (Box.make (n, locals.*));
-        List.iter (fun i -> Array.push work i) s.incident.*
+        List.iter
+          (fun i ->
+             match Int.lt i first with
+             | true -> ()
+             | false -> Array.push work i)
+          s.incident.*
   in
   let walk (_ : unit) =
     match Array.pop work with
@@ -423,10 +454,89 @@ let freeze g roots outer =
   in
   List.iter visit roots;
   walk ();
-  {roots = roots; shared = shared.*; locals = locals.*; body = body.*}
+  {
+    roots = roots;
+    shared = shared.*;
+    locals = locals.*;
+    body = body.*;
+    context = None;
+  }
 
-let instantiate_with spend g scheme shared =
-  let copy map n = M.add Int.compare map n.slot (fresh g n.dimension) in
+let freeze = freeze_since 0 false
+
+(* A local node outside the forward cone of the boundary can stay at
+   its least value for every feasible boundary assignment. Larger values
+   only add obligations. Keeping that subgraph would duplicate all prior
+   expression trees at each use, even for a plain tuple of numbers. *)
+let compact g s =
+  let outputs = Ptr.make M.empty in
+  let lookup slot =
+    match M.find Int.compare outputs.* slot with
+    | None -> []
+    | Some xs -> xs
+  in
+  let index c =
+    match c.gives with
+    | None -> ()
+    | Some f ->
+      let edge x =
+        let slot = x.node.slot in
+        outputs.* <-
+          M.add
+            Int.compare
+            outputs.*
+            slot
+            (Cons (Box.make (f.node, lookup slot)))
+      in
+      List.iter edge c.needs
+  in
+  List.iter index s.body;
+  let seen = Ptr.make M.empty in
+  let work = [||] in
+  let visible n = M.mem Int.compare seen.* n.slot in
+  let visit n =
+    match visible n with
+    | true -> ()
+    | false ->
+      seen.* <- M.add Int.compare seen.* n.slot ();
+      Array.push work n
+  in
+  let walk (_ : unit) =
+    match Array.pop work with
+    | None -> ()
+    | Some n ->
+      List.iter visit (lookup n.slot);
+      walk ()
+  in
+  List.iter visit s.roots;
+  List.iter visit s.shared;
+  walk ();
+  let simplify c =
+    let keep =
+      match c.gives with
+      | None -> true
+      | Some f -> visible f.node
+    in
+    let possible f =
+      match visible f.node with
+      | true -> true
+      | false -> A.le f.point (lower g f.node)
+    in
+    match (keep, List.for_all possible c.needs) with
+    | true, true ->
+      Some {c with needs = List.filter (fun f -> visible f.node) c.needs}
+    | _ -> None
+  in
+  {s with
+    body = List.filter_map simplify s.body;
+    locals = List.filter visible s.locals;
+  }
+
+let publish g roots outer = compact g (freeze g roots outer)
+let generalise g roots outer = compact g (freeze_since 0 true g roots outer)
+
+let materialise spend g scheme shared allocate =
+  let copy map n = M.add Int.compare map n.slot (allocate n) in
   let nodes = List.fold_left copy shared scheme.locals in
   let rename n =
     match M.find Int.compare nodes n.slot with
@@ -447,16 +557,95 @@ let instantiate_with spend g scheme shared =
   | Error e -> Error e
   | Ok () -> Ok (List.map rename scheme.roots)
 
-let instantiate g scheme =
-  let keep map n =
-    let _ = state g n in
-    M.add Int.compare map n.slot n
+let instantiate_with spend g scheme shared =
+  materialise spend g scheme shared (fun n -> fresh g n.dimension)
+
+let owns g n = g.key.matches n.owner.token
+let outer scheme = scheme.shared
+
+(* At the final unit boundary, also freeze the constraints of weak roots.
+   In the receiving graph each weak variable is shared across all exports
+   of this source identity, including transparent aliases. *)
+let close g scheme =
+  match (scheme.context, scheme.shared) with
+  | Some _, _ | _, [] -> scheme
+  | None, _ ->
+    let context = freeze g scheme.shared [] in
+    {scheme with
+      context = Some (Box.make {context with roots = context.locals});
+    }
+
+(* Proxies retain the defining graph's identity even along a chain of
+   module aliases. The graph's slot names the receiving solver only. *)
+let source n =
+  match n.source with
+  | None -> n
+  | Some x -> x.*
+
+let bucket g n =
+  match M.find Int.compare g.imports.* n.slot with
+  | None -> []
+  | Some xs -> xs
+
+let known g n =
+  match owns g n with
+  | true -> Some n
+  | false ->
+    let key = source n in
+    match owns g key with
+    | true -> Some key
+    | false -> List.assoc same key (bucket g key)
+
+let proxy g n =
+  match known g n with
+  | Some x -> x
+  | None -> {(fresh g n.dimension) with source = Some (Box.make (source n))}
+
+let register g pair =
+  match pair with
+  | n, target ->
+    match known g n with
+    | Some _ -> ()
+    | None ->
+      let key = source n in
+      let entries = Cons (Box.make ((key, target), bucket g key)) in
+      g.imports.* <- M.add Int.compare g.imports.* key.slot entries
+
+let imported g =
+  let nodes = Ptr.make [] in
+  let add pair =
+    match pair with _, n -> nodes.* <- Cons (Box.make (n, nodes.*))
   in
-  instantiate_with
-    unlimited
-    g
-    scheme
-    (List.fold_left keep M.empty scheme.shared)
+  M.iter (fun _ xs -> List.iter add xs) g.imports.*;
+  nodes.*
+
+let import_context g scheme =
+  let mapped (_ : unit) =
+    let keep map n =
+      match known g n with
+      | None -> raise (Invalid_argument "Foreign mode variable")
+      | Some x -> M.add Int.compare map n.slot x
+    in
+    Ok (List.fold_left keep M.empty scheme.shared)
+  in
+  let missing n =
+    match known g n with
+    | None -> true
+    | Some _ -> false
+  in
+  match (scheme.context, List.exists missing scheme.shared) with
+  | Some context, true ->
+    (match materialise unlimited g context.* M.empty (proxy g) with
+     | Error e -> Error e
+     | Ok copies ->
+       List.iter (register g) (List.zip_exn context.*.roots copies);
+       mapped ())
+  | _ -> mapped ()
+
+let instantiate g scheme =
+  match import_context g scheme with
+  | Error e -> Error e
+  | Ok shared -> instantiate_with unlimited g scheme shared
 
 type polarity = Covariant | Contravariant | Invariant
 type witness = {points : list[Axis.point]; outer : list[fact]}
@@ -928,3 +1117,75 @@ let subsumes_with_budget budget ambient polarities actual required =
 
 let subsumes ambient polarities actual required =
   subsumes_with_budget 500000 ambient polarities actual required
+
+type relocation = M.t[int, node * node, gc]
+
+(* Rewriting typed DAGs should not depend on walking them in the same
+   order twice. Only the published roots are observable across solvers. *)
+let instantiate_map g scheme =
+  match import_context g scheme with
+  | Error e -> Error e
+  | Ok shared ->
+    match instantiate_with unlimited g scheme shared with
+    | Error e -> Error e
+    | Ok roots ->
+      let bind map pair =
+        match pair with
+        | source, target -> M.add Int.compare map source.slot (source, target)
+      in
+      let outer_root map n =
+        match M.find Int.compare shared n.slot with
+        | Some copy -> bind map (n, copy)
+        | None -> raise (Failure "Missing shared root")
+      in
+      let initial = List.fold_left outer_root M.empty scheme.shared in
+      Ok (List.fold_left bind initial (List.zip_exn scheme.roots roots))
+
+let relocate map n =
+  let missing (_ : unit) =
+    raise (Invalid_argument "Unknown mode scheme root")
+  in
+  match M.find Int.compare map n.slot with
+  | None -> missing ()
+  | Some (source, target) ->
+    match same source n with
+    | true -> target
+    | false -> missing ()
+
+type unit_snapshot = Snapshot of scheme
+
+(* The build graph imports every dependency. Only publish this unit's
+   additions to their shared modes, including effects of private code. *)
+let export_unit g roots =
+  let first = g.imported_until.* in
+  let touched n =
+    List.exists (fun i -> Core.Bool.not (Int.lt i first)) (state g n).incident.*
+  in
+  let ports = List.append roots (List.filter touched (imported g)) in
+  Snapshot (freeze_since first false g ports [])
+
+let import_unit g snapshot =
+  (match Int.equal g.imported_until.* (Array.length g.clauses) with
+   | true -> ()
+   | false -> raise (Invalid_argument "Import after local constraints"));
+  let s = match snapshot with Snapshot s -> s in
+  let public =
+    List.fold_left
+      (fun map n -> M.add Int.compare map n.slot ())
+      M.empty
+      s.roots
+  in
+  let allocate n =
+    match M.mem Int.compare public n.slot with
+    | true -> proxy g n
+    | false -> fresh g n.dimension
+  in
+  match materialise unlimited g s M.empty allocate with
+  | Error e -> Error e
+  | Ok copies ->
+    g.imported_until.* <- Array.length g.clauses;
+    let bind map pair =
+      register g pair;
+      match pair with n, _ -> M.add Int.compare map n.slot pair
+    in
+    Ok (List.fold_left bind M.empty (List.zip_exn s.roots copies))

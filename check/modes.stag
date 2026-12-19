@@ -1,0 +1,295 @@
+module G = Mode.Graph
+
+module A = Mode.Axis
+
+module V = Mode.Value
+
+module T = Types.Ty
+
+module S = Types.Signature
+
+module List = Core.List
+
+module B = Names.Binder
+
+module M = Core.Map
+
+type relation = {left : G.node; right : G.node; polarity : G.polarity}
+
+let arrow g = {T.domain = V.fresh g; result = V.fresh g; curry = V.fresh g}
+let cell g = {T.stage = G.fresh g A.Stage; provenance = G.fresh g A.Provenance}
+let roots v body = List.append (V.nodes v) (T.mode_nodes body)
+
+let ports quantified v body =
+  let layouts (p : Types.Scheme.parameter) =
+    match p.guards with
+    | None -> []
+    | Some g -> [g.physical; g.permission]
+  in
+  List.append (List.concat_map layouts quantified) (roots v body)
+
+let foreign g (scheme : Types.Scheme.t) =
+  Core.Bool.not (G.owns g (V.component scheme.value A.Stage))
+
+let relocate arena map ty =
+  let value = V.relocate map in
+  let node = G.relocate map in
+  let transport (m : T.arrow) =
+    {T.domain = value m.domain; result = value m.result; curry = value m.curry}
+  in
+  let held (c : T.cell) =
+    {T.stage = node c.stage; provenance = node c.provenance}
+  in
+  T.remap arena transport held ty
+
+let instance arena g (scheme : Types.Scheme.t) =
+  match scheme.modes with
+  | None ->
+    (match foreign g scheme with
+     | true -> raise (Invalid_argument "Unfrozen foreign binding")
+     | false ->
+       (scheme.body,
+        scheme.value,
+        roots scheme.value scheme.body,
+        scheme.quantified))
+  | Some snapshot ->
+    match G.instantiate_map g snapshot with
+    | Error _ ->
+      raise
+        (Failure
+           "Previously satisfiable mode constraints failed on instantiation")
+    | Ok map ->
+      let node = G.relocate map in
+      let parameter (p : Types.Scheme.parameter) =
+        match p.guards with
+        | None -> p
+        | Some g ->
+          {p with
+            guards =
+              Some
+                {
+                  Types.Scheme.physical = node g.physical;
+                  permission = node g.permission;
+                };
+          }
+      in
+      (relocate arena map scheme.body,
+       V.relocate map scheme.value,
+       List.map node (G.outer snapshot),
+       List.map parameter scheme.quantified)
+
+let reverse p =
+  match p with
+  | G.Covariant -> G.Contravariant
+  | G.Contravariant -> G.Covariant
+  | G.Invariant -> G.Invariant
+
+let compose a b =
+  match (a, b) with
+  | None, _ | _, None -> None
+  | Some G.Invariant, _ | _, Some G.Invariant -> Some G.Invariant
+  | Some G.Covariant, _ -> b
+  | Some G.Contravariant, Some p -> Some (reverse p)
+
+let join a b =
+  match (a, b) with
+  | None, _ -> b
+  | _, None -> a
+  | Some G.Covariant, Some G.Covariant
+  | Some G.Contravariant, Some G.Contravariant ->
+    a
+  | _ -> Some G.Invariant
+
+(* Start recursive parameters at phantom. Each pass can only discover
+   another positive or negative occurrence, including through aliases. *)
+let named layouts =
+  let cache = Ptr.make M.empty in
+  let lookup id count =
+    let changed = Ptr.make false in
+    let inspect key arity =
+      match M.find B.compare cache.* key with
+      | Some variances -> variances
+      | None ->
+        changed.* <- true;
+        let initial = List.init arity (fun _ -> None) in
+        cache.* <- M.add B.compare cache.* key initial;
+        initial
+    in
+    let compute (d : S.declaration) parameter =
+      let node recur t =
+        match T.view t with
+        | T.Var id ->
+          (match Int.equal id parameter with
+           | true -> Some G.Covariant
+           | false -> None)
+        | T.Int | T.Bool | T.Char | T.String | T.Unit | T.Exn -> None
+        | T.List x | T.Box x -> recur x
+        | T.Ptr (x, _) | T.Array x -> compose (Some G.Invariant) (recur x)
+        | T.Arrow (pair, _) ->
+          (match pair.* with
+           | x, y -> join (compose (Some G.Contravariant) (recur x)) (recur y))
+        | T.Tuple xs -> List.fold_left join None (List.map recur xs)
+        | T.Named (n, xs) ->
+          let vars = inspect n (List.length xs) in
+          let arg pair = match pair with x, p -> compose p (recur x) in
+          List.fold_left join None (List.map arg (List.zip_exn xs vars))
+      in
+      let walk = T.memoise node in
+      match d.definition with
+      | S.Abstract -> Some G.Invariant
+      | S.Alias ty -> walk ty
+      | S.Record fs ->
+        List.fold_left
+          join
+          None
+          (List.map (fun (f : S.field) -> walk f.field_ty) fs)
+      | S.Variant cs ->
+        let fields (c : S.constructor) = List.map walk c.fields in
+        List.fold_left join None (List.concat_map fields cs)
+    in
+    let step key old =
+      let next =
+        match Layout.resolved layouts key with
+        | None -> List.map (fun _ -> Some G.Invariant) old
+        | Some d -> List.map (compute d) d.parameters
+      in
+      let equal a b =
+        match (a, b) with
+        | None, None
+        | Some G.Covariant, Some G.Covariant
+        | Some G.Contravariant, Some G.Contravariant
+        | Some G.Invariant, Some G.Invariant ->
+          true
+        | _ -> false
+      in
+      match List.equal equal old next with
+      | true -> ()
+      | false ->
+        changed.* <- true;
+        cache.* <- M.add B.compare cache.* key next
+    in
+    let iterate (_ : unit) =
+      changed.* <- false;
+      M.iter step cache.*;
+      match changed.* with
+      | true -> iterate ()
+      | false -> inspect id count
+    in
+    let previous = inspect id count in
+    match changed.* with
+    | true -> iterate ()
+    | false -> previous
+  in
+  lookup
+
+let value emit polarity x y =
+  let pair a b = emit {left = a; right = b; polarity = polarity} in
+  let _ = List.iter2 pair (V.nodes x) (V.nodes y) in
+  ()
+
+let arrows emit polarity (a : T.arrow) (b : T.arrow) =
+  value emit (reverse polarity) a.domain b.domain;
+  value emit polarity a.result b.result;
+  value emit (reverse polarity) a.curry b.curry
+
+let cells emit (a : T.cell) (b : T.cell) =
+  emit {left = a.stage; right = b.stage; polarity = G.Invariant};
+  emit {left = a.provenance; right = b.provenance; polarity = G.Invariant}
+
+let constrain g span relations =
+  let constraint_ r =
+    let rule =
+      match r.polarity with
+      | G.Covariant -> G.Le (r.left, A.Identity, r.right)
+      | G.Contravariant -> G.Le (r.right, A.Identity, r.left)
+      | G.Invariant -> G.Equal (r.left, r.right)
+    in
+    {
+      G.rule = rule;
+      reason = {G.span = Some span; message = "Type mode comparison"};
+    }
+  in
+  G.add g (List.map constraint_ relations)
+
+let subsumes g left right relations =
+  let actual = G.freeze g (List.map (fun r -> r.left) relations) left in
+  let required = G.freeze g (List.map (fun r -> r.right) relations) right in
+  G.subsumes g (List.map (fun r -> r.polarity) relations) actual required
+
+(* A declaration can reach a cell unconditionally, or via a subset of
+   its parameters. Iterate from no paths to handle recursive containers. *)
+let reaches layouts variable ty =
+  let summaries = Ptr.make M.empty in
+  let changed = Ptr.make false in
+  let inspect id args =
+    match M.find B.compare summaries.* id with
+    | Some result -> result
+    | None ->
+      let empty = (false, List.map (fun _ -> false) args) in
+      summaries.* <- M.add B.compare summaries.* id empty;
+      changed.* <- true;
+      empty
+  in
+  let walk var =
+    let compute recur t =
+      match T.view t with
+      | T.Var i -> var i
+      | T.Int | T.Bool | T.Char | T.String | T.Unit | T.Arrow (_, _) -> false
+      | T.Exn | T.Array _ | T.Ptr (_, _) -> true
+      | T.Box x | T.List x -> recur x
+      | T.Tuple xs -> List.exists recur xs
+      | T.Named (id, args) ->
+        match inspect id args with
+        | true, _ -> true
+        | false, mask ->
+          List.exists
+            (fun pair ->
+               match pair with
+               | false, _ -> false
+               | true, x -> recur x)
+            (List.zip_exn mask args)
+    in
+    T.memoise compute
+  in
+  let step id old =
+    let compute (d : S.declaration) var =
+      let visit = walk var in
+      match d.definition with
+      | S.Abstract -> true
+      | S.Alias t -> visit t
+      | S.Record fields ->
+        List.exists (fun (f : S.field) -> visit f.field_ty) fields
+      | S.Variant cs ->
+        List.exists (fun (c : S.constructor) -> List.exists visit c.fields) cs
+    in
+    let next =
+      match Layout.resolved layouts id with
+      | None -> (true, [])
+      | Some d ->
+        match compute d (fun _ -> false) with
+        | true -> (true, [])
+        | false ->
+          (false, List.map (fun p -> compute d (Int.equal p)) d.parameters)
+    in
+    let same x y =
+      match (x, y) with
+      | true, true | false, false -> true
+      | _ -> false
+    in
+    match (old, next) with
+    | (a, xs), (b, ys) ->
+      match (same a b, List.equal same xs ys) with
+      | true, true -> ()
+      | _ ->
+        summaries.* <- M.add B.compare summaries.* id next;
+        changed.* <- true
+  in
+  let solve (_ : unit) =
+    changed.* <- false;
+    M.iter step summaries.*;
+    match changed.* with
+    | true -> solve ()
+    | false -> walk variable ty
+  in
+  let _ = walk (fun _ -> false) ty in
+  solve ()

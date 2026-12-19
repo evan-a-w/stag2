@@ -1,0 +1,197 @@
+module E = Typed.Expr
+
+module P = Typed.Pattern
+
+module T = Types.Ty
+
+module S = Types.Signature
+
+module V = Mode.Value
+
+module G = Mode.Graph
+
+module A = Mode.Axis
+
+module L = Core.List
+
+module B = Names.Binder
+
+(* Project only demanded paths. Nested tuples can share entire subtrees. *)
+type t = {mode : V.t; detail : box[detail]}
+
+type detail =
+  | Opaque
+  | Product of list[t]
+  | Variant of B.t * list[t]
+  | Join of int * list[t]
+
+type env = {next : ptr[int]; bindings : list[B.t * t]}
+
+let empty _ = {next = Ptr.make 0; bindings = []}
+let make mode detail = {mode = mode; detail = Box.make detail}
+let opaque mode = make mode Opaque
+
+let alternatives root visit =
+  let seen = Ptr.make Core.Map.empty in
+  let walk src =
+    match src.detail.* with
+    | Join (id, xs) ->
+      (match Core.Map.mem Int.compare seen.* id with
+       | true -> ()
+       | false ->
+         seen.* <- Core.Map.add Int.compare seen.* id ();
+         L.iter walk xs)
+    | _ -> visit src
+  in
+  walk root
+
+let select index tag src =
+  let fallback _ = [opaque src.mode] in
+  match src.detail.* with
+  | Join (_, _) -> raise (Failure "Expected a component alternative")
+  | Opaque -> fallback ()
+  | Variant (binder, xs) ->
+    (match tag with
+     | Some id ->
+       (match B.equal binder id with
+        | true -> [L.nth_exn xs index]
+        | false -> [])
+     | None -> fallback ())
+  | Product xs -> [L.nth_exn xs index]
+
+let choose index tag src =
+  let parts = Ptr.make [] in
+  alternatives
+    src
+    (fun root -> parts.* <- L.rev_append (select index tag root) parts.*);
+  L.rev parts.*
+
+let merge env mode xs =
+  let id = env.next.* in
+  env.next.* <- Core.Int.succ id;
+  make mode (Join (id, xs))
+
+let join env mode sources =
+  match sources with
+  | [] -> opaque mode
+  | [x] -> x
+  | _ -> merge env mode sources
+
+let of_expr env (x : E.t) =
+  match x.projection with
+  | E.Whole -> opaque x.mode
+  | E.Components -> inferred env x
+
+let inferred env (x : E.t) =
+  let recur = of_expr env in
+  let here = make x.mode in
+  let branch (arm : E.arm) = recur arm.body in
+  match x.desc.* with
+  | E.Var id ->
+    (match L.assoc B.equal id env.bindings with
+     | None -> opaque x.mode
+     | Some v -> {v with mode = x.mode})
+  | E.Tuple xs -> here (Product (L.map recur xs))
+  | E.Construct (id, xs) -> here (Variant (id, L.map recur xs))
+  | E.Record (prev, count, updates) ->
+    let base =
+      match prev with
+      | None -> opaque x.mode
+      | Some v -> recur v
+    in
+    let field i =
+      match L.assoc Int.equal i updates with
+      | Some v -> recur v
+      | None -> join env base.mode (choose i None base)
+    in
+    here (Product (L.init count field))
+  | E.Field (receiver, index) ->
+    join env x.mode (choose index None (recur receiver))
+  | E.Let (b, body) -> of_expr (bind env b) body
+  | E.Seq (_, body) -> recur body
+  | E.Match (_, arms) -> merge env x.mode (L.map branch arms)
+  | E.Handle (_, arms, handlers) ->
+    merge env x.mode (L.map branch (L.append arms handlers))
+  | _ -> opaque x.mode
+
+let bind env (b : E.binding) =
+  match (b.kind, b.name) with
+  | Syntax.Expr.Mutable, _ | _, None -> env
+  | _, Some id ->
+    {env with
+      bindings = Cons (Box.make ((id, of_expr env b.value), env.bindings));
+    }
+
+let transfer s span ty src dst =
+  alternatives src (fun part -> Flow.move s span V.Same ty part.mode dst)
+
+let field s env span (receiver : E.t) index ty =
+  let mode = Flow.fresh s in
+  let parts = choose index None (of_expr env receiver) in
+  L.iter (fun part -> transfer s span ty part mode) parts;
+  Flow.require s span "Field evaluation" [V.evaluate receiver.mode mode];
+  Flow.reference s span (E.Field (receiver, index)) ty mode
+
+let pattern s env source (p : P.t) bindings =
+  let parts = Ptr.make [] in
+  let visit src (p : P.t) =
+    let children tag xs =
+      let child index (x : P.t) =
+        let selected = choose index tag src in
+        let v = Flow.fresh s in
+        L.iter (fun part -> transfer s x.span x.ty part v) selected;
+        visit (join env v selected) x
+      in
+      let _ = L.mapi child xs in
+      ()
+    in
+    match p.desc.* with
+    | P.Variable id ->
+      (let v = L.find (fun (v : S.value) -> B.equal id v.binder) bindings in
+       match v with
+       | None -> raise (Failure "Missing typed pattern binding")
+       | Some entry ->
+         transfer s p.span p.ty src entry.scheme.value;
+         parts.* <- Cons (Box.make ((id, src), parts.*)))
+    | P.Tuple xs -> children None xs
+    | P.Construct (id, xs) -> children (Some id) xs
+    | P.Array (xs, _) -> L.iter (visit (opaque src.mode)) xs
+    | P.Deref x ->
+      (match T.view (Solver.apply s p.ty) with
+       | T.Ptr (_, held) ->
+         let mode = Flow.fresh s in
+         Flow.require
+           s
+           p.span
+           "Pattern reads a cell"
+           [
+             G.Lower (V.component mode A.Stage, A.Portable);
+             G.Le (held.stage, A.Identity, V.component mode A.Stage);
+             G.Le (held.provenance, A.Identity, V.component mode A.Provenance);
+             G.Le
+               (V.component src.mode A.Access,
+                A.Identity,
+                V.component mode A.Access);
+           ];
+         visit (opaque mode) x
+       | _ -> visit (opaque src.mode) x)
+    | P.Or (a, b) ->
+      visit src a;
+      visit src b
+    | P.Wildcard | P.Literal _ -> ()
+  in
+  visit source p;
+  let add acc (v : S.value) =
+    let collect pair =
+      match pair with
+      | id, x ->
+        match B.equal id v.binder with
+        | true -> Some x
+        | false -> None
+    in
+    Cons
+      (Box.make
+         ((v.binder, join env v.scheme.value (L.filter_map collect parts.*)),
+          acc))
+  in
+  {env with bindings = L.fold_left add env.bindings bindings}
