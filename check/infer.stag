@@ -164,12 +164,114 @@ let access kind =
 
 let expr env a = infer env None a
 
+let implicit_domain s ty =
+  match T.view (Solver.apply s ty) with
+  | T.Arrow (pair, _) ->
+    (match pair.* with
+     | domain, result ->
+       match T.view (Solver.apply s domain) with
+       | T.Evidence (_, _) -> Some (domain, result)
+       | _ -> None)
+  | _ -> None
+
+(* Delay selection until all arguments and the expected result have
+   constrained the abstract members of each implicit parameter. *)
+let curried (f : A.t) =
+  match f.desc.* with
+  | A.Apply (_, _) | A.Implicit_apply (_, _) -> true
+  | _ -> false
+
+let supply (env : Scope.t) span position chained ty build =
+  let s = env.solver in
+  match implicit_domain s ty with
+  | None -> (ty, build)
+  | Some (domain, result) ->
+    let site =
+      match implicit_domain s result with
+      | None -> position
+      | Some _ -> match Closure.call position true with inner, _ -> inner
+    in
+    match Closure.call site chained with
+    | _, call ->
+      let next _ =
+        let fn = build () in
+        let arg = Argument.pass env span domain None in
+        Closure.apply s span call fn arg result
+      in
+      supply env span position true result next
+
+let application (env : Scope.t) expected (a : A.t) =
+  let s = env.solver in
+  match a.desc.* with
+  | A.Apply (f, x) ->
+    (match Closure.call env.closure (curried f) with
+     | callee, initial_call ->
+       match application {env with closure = callee} None f with
+       | ty, build ->
+         let local = {env with closure = Closure.nontail env.closure} in
+         let chain =
+           match implicit_domain s ty with
+           | None -> (callee, initial_call)
+           | Some _ -> Closure.call env.closure true
+         in
+         match chain with
+         | position, call ->
+           match supply local f.span position (curried f) ty build with
+           | fn, ready ->
+             let parts =
+               match T.view (Solver.apply s fn) with
+               | T.Arrow (pair, _) -> pair.*
+               | _ ->
+                 let arg = Solver.fresh s in
+                 let result = Solver.fresh s in
+                 Solver.unify s a.span fn (Solver.arrow s arg result);
+                 (arg, result)
+             in
+             match parts with
+             | domain, result ->
+               (match expected with
+                | None -> ()
+                | Some wanted -> Solver.use s a.span result wanted);
+               let arg = infer local (Some domain) x in
+               (result,
+                fun _ -> Closure.apply s a.span call (ready ()) arg result))
+  | A.Implicit_apply (f, path) ->
+    (match Closure.call env.closure (curried f) with
+     | callee, call ->
+       match application {env with closure = callee} None f with
+       | ty, build ->
+         match implicit_domain s ty with
+         | None ->
+           Solver.fail
+             path.expr_span
+             "unexpected-implicit"
+             "This function does not take an implicit argument"
+         | Some (domain, result) ->
+           let arg =
+             Argument.pass
+               env
+               path.expr_span
+               domain
+               (Some (Template.alias env path))
+           in
+           (result, fun _ -> Closure.apply s a.span call (build ()) arg result))
+  | _ ->
+    let fn = infer_node env None a in
+    (fn.ty, fun _ -> fn)
+
 let infer (env : Scope.t) expected (a : A.t) : E.t =
   let value = infer_node env expected a in
-  (match expected with
-   | None -> ()
-   | Some ty -> Solver.use env.solver a.span value.ty ty);
-  value
+  let pending =
+    match a.desc.* with
+    | A.Var _ -> supply env a.span env.closure false value.ty (fun _ -> value)
+    | _ -> (value.ty, fun _ -> value)
+  in
+  match pending with
+  | result, build ->
+    (match expected with
+     | None -> ()
+     | Some ty -> Solver.use env.solver a.span result ty);
+    build ()
 
 let dereference s (value : E.t) =
   match T.view (Solver.apply s value.ty) with
@@ -395,36 +497,28 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
        match List.map2 check items fields with
        | Some values -> make (E.Construct (id, values)) result
        | None -> arity a.span)
-  | A.Apply (f, x) ->
-    (match Closure.call position f with
-     | callee, call ->
-       let fn = expr {env with closure = callee} f in
-       let parts =
-         match T.view (Solver.apply s fn.ty) with
-         | T.Arrow (pair, _) -> pair.*
-         | _ ->
-           let arg = Solver.fresh s in
-           let result = Solver.fresh s in
-           Solver.unify s a.span fn.ty (Solver.arrow s arg result);
-           (arg, result)
-       in
-       match parts with
-       | domain, result ->
-         (match expected with
-          | None -> ()
-          | Some wanted -> Solver.use s a.span result wanted);
-         let arg = infer env (Some domain) x in
-         Closure.apply s a.span call fn arg result)
-  | A.Implicit_apply (_, path) ->
-    Solver.fail
-      path.expr_span
-      "unsupported-implicit"
-      "Implicit module arguments are not supported yet"
+  | A.Apply (_, _) | A.Implicit_apply (_, _) ->
+    (match application {env with closure = position} expected a with
+     | _, build -> build ())
+  | A.Let_module (is_implicit, name, None, source, body) ->
+    let api = Template.alias env source in
+    let priority =
+      match is_implicit with
+      | true -> S.Implicit
+      | false -> S.Ordinary
+    in
+    let scope =
+      Scope.define
+        (Scope.child env name)
+        name
+        {S.sharing = S.Alias_of; priority = priority; api = api}
+    in
+    infer {scope with closure = Closure.continuation position} expected body
   | A.Let_module (_, name, _, _, _) ->
     Solver.fail
       name.span
       "unsupported-local-module"
-      "Local modules are not supported yet"
+      "Local module ascriptions are not supported yet"
   | A.Fun (ips, params, body) ->
     function_body env expected ips params None body a.span A.Nonrecursive
   | A.Let (b, inner) ->
@@ -524,13 +618,6 @@ let function_body
     rhs
     span
     kind : E.t =
-  (match ips with
-   | [] -> ()
-   | Cons *(p, _) ->
-     Solver.fail
-       p.parameter_span
-       "unsupported-implicit"
-       "Implicit module parameters are not supported yet");
   (* Adjacent unannotated lambdas share a region and partial applications. *)
   let groups params (inner : A.t) =
     match inner.desc.* with
@@ -548,111 +635,162 @@ let function_body
   | params, body ->
     let vars = Annotation.create () in
     let s = env.solver in
-    let loop
-        (scope : Scope.t)
-        wanted
-        (ps : list[Syntax.Ast.Parameter.t])
-        ids
-        types =
-      match ps with
-      | [] ->
-        (let annotation =
-           match annot with
-           | None -> (wanted, None)
-           | Some item ->
-             match Scope.annotation env vars item with ty, m -> (Some ty, m)
-         in
-         match annotation with
-         | expected_ty, mode ->
-           let nonrec scope =
-             match types with
-             | [] -> scope
-             | Cons *((_, last), _) ->
-               {scope with closure = Closure.returning scope.closure last}
-           in
-           let value = infer scope expected_ty body in
-           let result_ty =
-             match expected_ty with
-             | None -> value.ty
-             | Some ty -> ty
-           in
-           let nonrec mode =
-             match (kind, types, mode) with
-             | A.Mutable, [], None -> Some (Flow.fresh s)
-             | _ -> mode
-           in
-           match types with
-           | [] ->
-             let held = Flow.annotate s value.span result_ty value.mode mode in
-             let projection =
-               match mode with
-               | None -> value.projection
-               | Some _ -> E.Whole
-             in
-             {value with ty = result_ty; mode = held; projection = projection}
-           | Cons *((_, last), _) ->
-             let checked = {value with ty = result_ty} in
-             (match mode with
-              | None -> ()
-              | Some annotation -> Flow.equal s span last.result annotation);
-             Flow.result s span last checked;
-             let arrow result pair =
-               match pair with
-               | arg, m -> Solver.make s (T.Arrow (Box.make (arg, result), m))
-             in
-             let ty = List.fold_left arrow result_ty types in
-             let mode = Closure.finish s span scope.closure types in
-             Flow.reference s span (E.Fun (List.rev ids, checked)) ty mode)
-      | Cons *(param, rest) ->
-        let arrow =
-          match wanted with
-          | None -> None
-          | Some t ->
-            match T.view (Solver.apply s t) with
-            | T.Arrow (pair, _) -> Some pair.*
-            | _ -> None
-        in
-        let domain =
-          match arrow with
-          | None -> Solver.fresh s
-          | Some (ty, _) -> ty
-        in
-        let result =
-          match arrow with
-          | None -> None
-          | Some (_, ty) -> Some ty
-        in
-        let annotation =
-          match param.annotation with
-          | None -> None
-          | Some item ->
-            match Scope.annotation env vars item with
-            | ty, m ->
-              Solver.unify s item.span domain ty;
-              m
-        in
-        let modes = Solver.fresh_arrow s in
-        let mode = Flow.parameter s param.span domain modes annotation in
-        let more = Cons (Box.make ((domain, modes), types)) in
-        match param.name with
-        | None -> loop scope result rest (Cons (Box.make (None, ids))) more
-        | Some name ->
-          let id = Scope.binder env name in
-          let nested =
-            Scope.add scope S.Immutable id (Solver.mono_at mode domain)
-          in
-          loop nested result rest (Cons (Box.make (Some id, ids))) more
-    in
-    let scope =
-      match params with
-      | [] -> env
+    let enter =
+      match (ips, params) with
+      | [], [] -> env
       | _ ->
         {env with
           components = Components.empty ();
-          closure = Closure.enter s env.closure env.locals;
+          closure =
+            Closure.enter
+              s
+              env.closure
+              (List.append env.module_locals env.locals);
         }
     in
-    loop scope expected params [] []
+    let parameters
+        (local : Scope.t)
+        (pending : list[Syntax.Ast.Declaration.parameter])
+        ids
+        types
+        evidence =
+      match pending with
+      | [] -> (local, ids, types, evidence)
+      | Cons *(p, rest) ->
+        let api =
+          Template.elaborate
+            (Scope.child local p.parameter_name)
+            p.parameter_type
+        in
+        let param = Evidence.bind local p api in
+        let domain = Evidence.domain param in
+        let arrow = Solver.fresh_arrow s in
+        let mode = Flow.parameter s p.parameter_span domain arrow None in
+        parameters
+          (Evidence.scope param)
+          rest
+          (Cons (Box.make (Some (Evidence.binder param), ids)))
+          (Cons (Box.make ((domain, arrow), types)))
+          (Cons (Box.make ((param, mode), evidence)))
+    in
+    match parameters enter ips [] [] [] with
+    | locals, initial_ids, initial_types, evidence ->
+      let loop
+          (scope : Scope.t)
+          wanted
+          (ps : list[Syntax.Ast.Parameter.t])
+          ids
+          types =
+        match ps with
+        | [] ->
+          (let annotation =
+             match annot with
+             | None -> (wanted, None)
+             | Some item ->
+               match Scope.annotation locals vars item with
+               | ty, m -> (Some ty, m)
+           in
+           match annotation with
+           | expected_ty, mode ->
+             let nonrec scope =
+               match types with
+               | [] -> scope
+               | Cons *((_, last), _) ->
+                 {scope with closure = Closure.returning scope.closure last}
+             in
+             let value = infer scope expected_ty body in
+             let result_ty =
+               match expected_ty with
+               | None -> value.ty
+               | Some ty -> ty
+             in
+             let nonrec mode =
+               match (kind, types, mode) with
+               | A.Mutable, [], None -> Some (Flow.fresh s)
+               | _ -> mode
+             in
+             match types with
+             | [] ->
+               let held =
+                 Flow.annotate s value.span result_ty value.mode mode
+               in
+               let projection =
+                 match mode with
+                 | None -> value.projection
+                 | Some _ -> E.Whole
+               in
+               {value with ty = result_ty; mode = held; projection = projection}
+             | Cons *((_, last), _) ->
+               let checked = {value with ty = result_ty} in
+               (match mode with
+                | None -> ()
+                | Some annotation -> Flow.equal s span last.result annotation);
+               Flow.result s span last checked;
+               let arrow result pair =
+                 match pair with
+                 | arg, m -> Solver.make s (T.Arrow (Box.make (arg, result), m))
+               in
+               let abstract acc pair =
+                 match pair with param, _ -> Evidence.abstract param acc
+               in
+               let unpack acc pair =
+                 match pair with param, held -> Evidence.unpack param held acc
+               in
+               let ty =
+                 List.fold_left
+                   abstract
+                   (List.fold_left arrow result_ty types)
+                   evidence
+               in
+               let nonrec checked = List.fold_left unpack checked evidence in
+               let mode = Closure.finish s span scope.closure types in
+               Flow.reference s span (E.Fun (List.rev ids, checked)) ty mode)
+        | Cons *(param, rest) ->
+          let arrow =
+            match wanted with
+            | None -> None
+            | Some t ->
+              match T.view (Solver.apply s t) with
+              | T.Arrow (pair, _) -> Some pair.*
+              | _ -> None
+          in
+          let domain =
+            match arrow with
+            | None -> Solver.fresh s
+            | Some (ty, _) -> ty
+          in
+          let result =
+            match arrow with
+            | None -> None
+            | Some (_, ty) -> Some ty
+          in
+          let annotation =
+            match param.annotation with
+            | None -> None
+            | Some item ->
+              match Scope.annotation locals vars item with
+              | ty, m ->
+                Solver.unify s item.span domain ty;
+                m
+          in
+          let modes = Solver.fresh_arrow s in
+          let mode = Flow.parameter s param.span domain modes annotation in
+          let more = Cons (Box.make ((domain, modes), types)) in
+          match param.name with
+          | None -> loop scope result rest (Cons (Box.make (None, ids))) more
+          | Some name ->
+            let id = Scope.binder env name in
+            let nested =
+              Scope.add scope S.Immutable id (Solver.mono_at mode domain)
+            in
+            loop nested result rest (Cons (Box.make (Some id, ids))) more
+      in
+      let wanted =
+        match ips with
+        | [] -> expected
+        | _ -> None
+      in
+      loop locals wanted params initial_ids initial_types
 
 let nonexpansive (e : E.t) =
   match e.desc.* with

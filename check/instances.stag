@@ -1,0 +1,175 @@
+module S = Types.Signature
+
+module T = Types.Ty
+
+module B = Names.Binder
+
+module L = Core.List
+
+module M = Core.Map
+
+let lexical (scope : Scope.t) = Cons (Box.make (scope.globals, scope.parents))
+
+(* Search public views by identity. An alias can make a declaration visible
+   without exposing its defining path, and seals can hide instances. *)
+let find_owner scope member =
+  let seen = Ptr.make M.empty in
+  (* An inline include and its enclosing scope share an identity but hold
+     different declarations. Only complete child views can be memoised. *)
+  let visit (api : S.t) =
+    let child pair =
+      let nested = match pair with _, c -> S.view c in
+      match M.mem S.compare seen.* nested.identity with
+      | true -> None
+      | false ->
+        seen.* <- M.add S.compare seen.* nested.identity ();
+        visit nested
+    in
+    match member api with
+    | Some found -> Some (api, found)
+    | None -> L.find_map child api.modules
+  in
+  match L.find_map visit (lexical scope) with
+  | Some found -> Some found
+  | None -> L.find_map (fun (item : Imports.t) -> visit item.api) scope.imports
+
+let unsupported span =
+  Solver.fail
+    span
+    "unsupported-implicit"
+    "Expected a flat first-order implicit signature"
+
+let members span (spec : S.t) =
+  let abstract (d : S.declaration) =
+    match (d.definition, d.parameters) with
+    | S.Abstract, [] -> Some d.id
+    | S.Abstract, _ -> unsupported span
+    | _ -> None
+  in
+  match (spec.modules, spec.module_types, spec.exceptions) with
+  | [], [], [] ->
+    let compare (a : B.t) (b : B.t) = String.compare a.name b.name in
+    L.sort compare (L.filter_map abstract spec.declarations)
+  | _ -> unsupported span
+
+let lookup scope span id =
+  let find (api : S.t) =
+    let matches (pair : string * S.t) =
+      match pair with
+      | _, spec ->
+        match S.same spec.identity (S.Module id) with
+        | true -> Some spec
+        | false -> None
+    in
+    L.find_map matches api.module_types
+  in
+  match find_owner scope find with
+  | Some pair -> pair
+  | None ->
+    Solver.fail
+      span
+      "unbound-module-type"
+      (String.append "Unknown implicit signature " id.name)
+
+let contract scope span id =
+  match lookup scope span id with
+  | _, spec ->
+    let _ = members span spec in
+    spec
+
+let extract solver span spec ids actual =
+  let link = Correspondence.align solver span Correspondence.Seal actual spec in
+  L.map (fun id -> link.reveal (Solver.make solver (T.Named (id, [])))) ids
+
+let arguments solver span spec actual =
+  extract solver span spec (members span spec) actual
+
+let companions scope owner args =
+  let add owners ty =
+    match T.view ty with
+    | T.Named (id, _) ->
+      (let find (api : S.t) =
+         L.find (fun (d : S.declaration) -> B.equal d.id id) api.declarations
+       in
+       match find_owner scope find with
+       | Some (api, _) -> M.add S.compare owners api.identity api
+       | None -> owners)
+    | _ -> owners
+  in
+  let initial = M.add S.compare M.empty owner.S.identity owner in
+  let modules = L.fold_left add initial args in
+  L.concat_map
+    (fun pair -> match pair with _, api -> api.S.modules)
+    (M.to_list modules)
+
+let select (scope : Scope.t) span id args =
+  let solver = scope.solver in
+  let key = S.Module id in
+  let nonrec args = L.map (Solver.apply solver) args in
+  let goal = Solver.make solver (T.Evidence (id, args)) in
+  let missing _ =
+    Solver.fail
+      span
+      "missing-implicit"
+      (String.append "No matching implicit module for " id.name)
+  in
+  (match T.variables goal with
+   | [] -> ()
+   | _ -> missing ());
+  match lookup scope span id with
+  | owner, spec ->
+    let ids = members span spec in
+    let candidate fallback (pair : string * S.child) =
+      match pair with
+      | _, child ->
+        let api = child.api in
+        match (fallback, child.priority) with
+        | false, S.Implicit | true, S.Fallback ->
+          (let direct =
+             match api.direct with
+             | None -> false
+             | Some id -> S.same key id
+           in
+           match (direct, L.mem S.same key api.inherited) with
+           | false, false -> None
+           | _ ->
+             let offered = extract solver span spec ids api in
+             let ty = Solver.make solver (T.Evidence (id, offered)) in
+             match Solver.matches_ground solver span goal ty with
+             | false -> None
+             | true -> Some (direct, api))
+        | _ -> None
+    in
+    let level fallback entries =
+      let matches = L.filter_map (candidate fallback) entries in
+      let direct pair = match pair with flag, _ -> flag in
+      let best =
+        match L.partition direct matches with
+        | [], rest -> rest
+        | preferred, _ -> preferred
+      in
+      match best with
+      | [] -> None
+      | [(_, api)] -> Some api
+      | _ ->
+        Solver.fail
+          span
+          "ambiguous-implicit"
+          (String.append "Multiple matching implicit modules for " id.name)
+    in
+    let local fallback =
+      L.find_map (fun (api : S.t) -> level fallback api.modules) (lexical scope)
+    in
+    match local false with
+    | Some api -> api
+    | None ->
+      let nearby = companions scope owner args in
+      match level false nearby with
+      | Some api -> api
+      | None ->
+        match local true with
+        | Some api -> api
+        | None ->
+          match level true nearby with
+          | Some api -> api
+          | None -> missing ()

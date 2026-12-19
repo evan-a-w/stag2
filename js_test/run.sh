@@ -3,7 +3,7 @@ set -euo pipefail
 
 compiler=$1
 mkdir "$2"
-for name in places exceptions modes integers scalars; do
+for name in places exceptions modes integers scalars implicits; do
   cp "$(dirname "$0")/$name.stag.in" "$2/$name.stag"
 done
 cd "$2"
@@ -125,7 +125,8 @@ String.sub: invalid substring (position -1, length 1) of a string of length 4
 String.sub: invalid substring (position 0, length -1) of a string of length 4
 String.sub: invalid substring (position 2, length 9223372036854775807) of a string of length 4
 EXPECTED
-for name in exceptions places modes integers scalars either wide collections shortlist longlist; do
+printf '42\nexplicit 5\n7\n' > implicits.expected
+for name in exceptions places modes integers scalars implicits either wide collections shortlist longlist; do
   node "$compiler" run "$name.stag" > "$name.interpreted"
   cmp "$name.expected" "$name.interpreted"
   node "$compiler" compile --target=js -o "$name.mjs" "$name.stag"

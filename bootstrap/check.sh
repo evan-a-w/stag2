@@ -34,7 +34,7 @@ bash js_test/run.sh "$out/stag2.mjs" "$out/js_test"
   cd reference
   touch stag-project
   printf '(executable (name main))\n' > stag
-  for name in places exceptions modes integers scalars; do
+  for name in places exceptions modes integers scalars implicits; do
     cp "../$name.stag" main.stag
     "$exe" compile --target=js main -o "$PWD/main.mjs"
     node main.mjs > reference.out
@@ -91,6 +91,28 @@ status=0
 node stag2.mjs check math.stag math.stagi hidden.stag 2>actual || status=$?
 test "$status" = 1
 grep -F 'unbound-value' actual
+cat > render.stag <<'STAG'
+module type S = sig type t val show : t -> string val prefix : string end
+let render {M : S} (x : M.t) = String.append M.prefix (M.show x)
+STAG
+cat > render.stagi <<'STAG'
+module type S = sig type t val prefix : string val show : t -> string end
+val render : {M : S} -> M.t -> string
+STAG
+cat > client.stag <<'STAG'
+implicit module Numbers : Render.S with type t = int = struct
+  type t = int
+  let prefix = "number "
+  let show = Int.to_string
+end
+let main = print_endline (Render.render 42)
+STAG
+printf 'number 42\n' > expected
+node stag2.mjs run client.stag render.stag render.stagi > interpreted
+diff -u expected interpreted
+node stag2.mjs compile --target=js -o client.mjs client.stag render.stag render.stagi
+node client.mjs > compiled
+diff -u expected compiled
 cat > records.stag <<'STAG'
 type pair = {left : int; right : int}
 let mark n = print_int n; n
