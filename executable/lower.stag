@@ -1,0 +1,163 @@
+module E = Typed.Expr
+
+module P = Typed.Pattern
+
+module B = Block
+
+module L = Core.List
+
+module Registers = struct
+  type t = {next : ptr[int]; ids : ptr[list[Names.Binder.t * int]]}
+
+  let create (_ : unit) = {next = Ptr.make 0; ids = Ptr.make []}
+
+  let fresh (t : t) =
+    let id = t.next.* in
+    t.next.* <- Core.Int.succ id;
+    id
+
+  let resolve (t : t) name =
+    let lookup pair =
+      match pair with
+      | key, slot ->
+        match Names.Binder.equal key name with
+        | true -> Some slot
+        | false -> None
+    in
+    match L.find_map lookup t.ids.* with
+    | Some slot -> slot
+    | None ->
+      let slot = fresh t in
+      t.ids.* <- Cons (Box.make ((name, slot), t.ids.*));
+      slot
+
+  let param t name =
+    match name with
+    | None -> fresh t
+    | Some n -> resolve t n
+end
+
+module Builder = struct
+  type t = {regs : Registers.t; ops : ptr[list[int * B.op]]}
+
+  let create regs = {regs = regs; ops = Ptr.make []}
+
+  let emit (t : t) op =
+    let id = Registers.fresh t.regs in
+    t.ops.* <- Cons (Box.make ((id, op), t.ops.*));
+    id
+
+  let finish (t : t) output =
+    L.fold_left
+      (fun tail step ->
+         match step with reg, op -> B.Let (reg, op, Box.make tail))
+      (B.Return output)
+      t.ops.*
+end
+
+module Case = struct
+  type t = {tests : list[B.test]; bindings : list[int * list[int]]}
+
+  let empty = {tests = []; bindings = []}
+
+  let expand regs path (p : P.t) (acc : t) : list[t] =
+    let fields children start =
+      L.fold_left
+        (fun cases pair ->
+           match pair with
+           | index, child ->
+             let nested = L.append path [index] in
+             L.concat_map (expand regs nested child) cases)
+        [start]
+        (L.mapi (fun i child -> (i, child)) children)
+    in
+    let test cond =
+      let item = {B.path = path; condition = cond} in
+      {acc with tests = Cons (Box.make (item, acc.tests))}
+    in
+    match p.desc.* with
+    | P.Wildcard -> [acc]
+    | P.Variable name ->
+      let binding = (Registers.resolve regs name, path) in
+      [{acc with bindings = Cons (Box.make (binding, acc.bindings))}]
+    | P.Literal l -> [test (B.Equals l)]
+    | P.Tuple ps -> fields ps acc
+    | P.Construct (name, ps) ->
+      fields ps (test (B.Tag (Registers.resolve regs name)))
+    | P.Or (a, b) -> L.append (expand regs path a acc) (expand regs path b acc)
+end
+
+let expr (b : Builder.t) (e : E.t) =
+  let regs = b.regs in
+  let emit op = Builder.emit b op in
+  let sub x = expr b x in
+  let nested x =
+    let child = Builder.create regs in
+    let output = expr child x in
+    Builder.finish child output
+  in
+  match e.desc.* with
+  | E.Var name -> Registers.resolve regs name
+  | E.Literal l -> emit (B.Literal l)
+  | E.Primitive p -> emit (B.Primitive p)
+  | E.Tuple args -> emit (B.Tuple (L.map sub args))
+  | E.Construct (name, args) ->
+    emit (B.Construct (Registers.resolve regs name, L.map sub args))
+  | E.Apply (f, arg) ->
+    let fn = sub f in
+    let x = sub arg in
+    emit (B.Call (fn, x))
+  | E.Seq (a, z) ->
+    let _ = sub a in
+    sub z
+  | E.Let (binding, body) ->
+    lower_binding b binding;
+    sub body
+  | E.Fun (params, body) -> emit (function_op regs None params body)
+  | E.Match (x, arms) ->
+    let scrutinee = sub x in
+    let branch (arm : E.arm) =
+      let cases = Case.expand regs [] arm.pattern Case.empty in
+      let body = nested arm.body in
+      L.map
+        (fun (c : Case.t) ->
+           {B.tests = L.rev c.tests; bindings = c.bindings; body = body})
+        cases
+    in
+    emit (B.Select (scrutinee, L.concat_map branch arms))
+
+let function_op regs self params body =
+  match params with
+  | [] -> raise (Failure "empty parameter list")
+  | Cons cell ->
+    match cell.* with
+    | param, rest ->
+      let arg = Registers.param regs param in
+      let child = Builder.create regs in
+      let r =
+        match rest with
+        | [] -> expr child body
+        | _ -> Builder.emit child (function_op regs None rest body)
+      in
+      let code = Builder.finish child r in
+      B.Closure (self, arg, Capture.closure self arg code, Box.make code)
+
+let lower_binding (b : Builder.t) (binding : E.binding) =
+  let result =
+    match (binding.recursive, binding.name, binding.value.desc.*) with
+    | true, Some name, E.Fun (params, body) ->
+      let id = Registers.resolve b.regs name in
+      Builder.emit b (function_op b.regs (Some id) params body)
+    | _ -> expr b binding.value
+  in
+  match binding.name with
+  | None -> ()
+  | Some name -> b.regs.ids.* <- Cons (Box.make ((name, result), b.regs.ids.*))
+
+let program bodies =
+  let b = Builder.create (Registers.create ()) in
+  L.iter
+    (fun body -> L.iter (lower_binding b) (Typed.Body.bindings body))
+    bodies;
+  let result = Builder.emit b (B.Literal Syntax.Literal.Unit) in
+  Program.verify (Builder.finish b result)
