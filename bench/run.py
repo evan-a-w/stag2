@@ -17,6 +17,9 @@ from pathlib import Path
 
 from cases import cases
 
+# Runs JS-hosted Stag 2 tools with a deep stack.
+HOST = str(Path(__file__).resolve().parent.parent / "bootstrap/node")
+
 BACKENDS = ("treewalk", "runtime", "js1", "llvm0", "llvm", "interp2", "js2")
 SCALE = dict(
     treewalk=1,
@@ -122,19 +125,19 @@ def measure_batch(args, backend, case, path, multiplier):
         warmups = [n] * args.warmups
         samples = args.samples or 5
     source = path / "main.stag"
-    build_code = plan.requires == "runtime codegen"
+    build_code = plan.runs_code
     source.write_text(case.program(n, samples, warmups))
     interpreter = backend in ("treewalk", "runtime", "interp2", "native2")
     if backend == "native2":
         command = [args.native, source.name]
     elif backend == "interp2":
-        command = ["node", args.runner, source.name]
+        command = [HOST, args.runner, source.name]
     elif interpreter:
         command = [args.host, backend, source.name]
     else:
         emitted = backend in ("jit2", "llvm2")
         compiler = (
-            ["node", args.compiler]
+            [HOST, args.compiler]
             if emitted or backend == "js2"
             else [args.root / "_build/default/bin/stag/main.exe"]
         )

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 compiler=$1
+host=$(cd "$(dirname "$0")/.." && pwd)/bootstrap/node
 mkdir "$2"
 cd "$2"
 
 run_build() {
-  node "$compiler" "$@"
+  "$host" "$compiler" "$@"
 }
 
 reject() {

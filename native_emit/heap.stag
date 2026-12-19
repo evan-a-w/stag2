@@ -1,0 +1,222 @@
+(* Each allocation has a link, payload size and mark-stack link.
+   All guest pointers are stable. Root slots are spilled by the emitter
+   before calls that can reach a collection point. *)
+let source = {llvm|
+%object = type {ptr, i64, ptr}
+@heap = internal global ptr null
+@frames = internal global ptr null
+@occupancy = internal global i64 0
+@objects = internal global i64 0
+@baseline = internal global i64 0
+@work = internal global ptr null
+
+declare ptr @calloc(i64, i64)
+declare void @qsort(ptr, i64, i64, ptr)
+
+define internal i64 @allocate(i64 %bytes) {
+entry:
+  ; Keep the data address inside the allocation for an empty vector.
+  %empty = icmp eq i64 %bytes, 0
+  %payload = select i1 %empty, i64 8, i64 %bytes
+  %size = add i64 %payload, ptrtoint (ptr getelementptr (%object, ptr null, i64 1) to i64)
+  %p = call ptr @calloc(i64 1, i64 %size)
+  %bad = icmp eq ptr %p, null
+  br i1 %bad, label %fail, label %ok
+fail:
+  call void @abort()
+  unreachable
+ok:
+  %head = load ptr, ptr @heap
+  store ptr %head, ptr %p
+  store ptr %p, ptr @heap
+  %slot = getelementptr %object, ptr %p, i32 0, i32 1
+  store i64 %payload, ptr %slot
+  %count = load i64, ptr @objects
+  %next = add i64 %count, 1
+  store i64 %next, ptr @objects
+  %used = load i64, ptr @occupancy
+  %total = add i64 %used, %size
+  store i64 %total, ptr @occupancy
+  %data = getelementptr %object, ptr %p, i64 1
+  %word = ptrtoint ptr %data to i64
+  ret i64 %word
+}
+
+define internal i32 @by_address(ptr %a, ptr %b) {
+  %x = load ptr, ptr %a
+  %y = load ptr, ptr %b
+  %lt = icmp ult ptr %x, %y
+  %gt = icmp ugt ptr %x, %y
+  %pos = zext i1 %gt to i32
+  %sign = select i1 %lt, i32 -1, i32 %pos
+  ret i32 %sign
+}
+
+; An array-element pointer can point inside an old backing store after
+; growth. Find the last object whose header precedes the candidate.
+define internal void @mark(ptr %index, i64 %count, i64 %word) {
+entry:
+  %first = load ptr, ptr %index
+  %pointer = inttoptr i64 %word to ptr
+  %skip = icmp ult ptr %pointer, %first
+  br i1 %skip, label %done, label %search
+search:
+  %lo = phi i64 [0, %entry], [%left, %compare]
+  %hi = phi i64 [%count, %entry], [%right, %compare]
+  %sum = add i64 %lo, %hi
+  %mid = lshr i64 %sum, 1
+  %pos = getelementptr ptr, ptr %index, i64 %mid
+  %obj = load ptr, ptr %pos
+  %found = icmp eq i64 %lo, %mid
+  br i1 %found, label %check, label %compare
+compare:
+  %higher = icmp ugt ptr %obj, %pointer
+  %left = select i1 %higher, i64 %lo, i64 %mid
+  %right = select i1 %higher, i64 %mid, i64 %hi
+  br label %search
+check:
+  %data = getelementptr %object, ptr %obj, i64 1
+  %base = ptrtoint ptr %data to i64
+  %offset = sub i64 %word, %base
+  %slot = getelementptr %object, ptr %obj, i32 0, i32 1
+  %bytes = load i64, ptr %slot
+  %inside = icmp ult i64 %offset, %bytes
+  %exact = icmp eq i64 %offset, 0
+  %valid = or i1 %inside, %exact
+  br i1 %valid, label %visit, label %done
+visit:
+  %link = getelementptr %object, ptr %obj, i32 0, i32 2
+  %old = load ptr, ptr %link
+  %new = icmp eq ptr %old, null
+  br i1 %new, label %push, label %done
+push:
+  %prev = load ptr, ptr @work
+  store ptr %prev, ptr %link
+  store ptr %obj, ptr @work
+  br label %done
+done:
+  ret void
+}
+
+define internal void @scan(ptr %index, i64 %count, ptr %data, i64 %length) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [0, %entry], [%next, %visit]
+  %end = icmp eq i64 %i, %length
+  br i1 %end, label %done, label %visit
+visit:
+  %slot = getelementptr i64, ptr %data, i64 %i
+  %word = load i64, ptr %slot
+  call void @mark(ptr %index, i64 %count, i64 %word)
+  %next = add i64 %i, 1
+  br label %loop
+done:
+  ret void
+}
+
+define internal void @collect(i64 %self, i64 %arg) {
+entry:
+  %n = load i64, ptr @objects
+  %bytes = mul i64 %n, 8
+  %index = call ptr @malloc(i64 %bytes)
+  %bad = icmp eq ptr %index, null
+  br i1 %bad, label %fail, label %begin
+fail:
+  call void @abort()
+  unreachable
+begin:
+  %head = load ptr, ptr @heap
+  br label %gather
+gather:
+  %p = phi ptr [%head, %begin], [%next, %gather]
+  %i = phi i64 [0, %begin], [%j, %gather]
+  %cell = getelementptr ptr, ptr %index, i64 %i
+  store ptr %p, ptr %cell
+  %j = add i64 %i, 1
+  %next = load ptr, ptr %p
+  %last = icmp eq i64 %j, %n
+  br i1 %last, label %roots, label %gather
+roots:
+  call void @qsort(ptr %index, i64 %n, i64 8, ptr @by_address)
+  ; The address of the stack head is its sentinel. Null means unmarked.
+  store ptr @work, ptr @work
+  call void @mark(ptr %index, i64 %n, i64 %self)
+  call void @mark(ptr %index, i64 %n, i64 %arg)
+  call void @mark_globals(ptr %index, i64 %n)
+  %top = load ptr, ptr @frames
+  br label %frame
+frame:
+  %f = phi ptr [%top, %roots], [%prev, %stack]
+  %bottom = icmp eq ptr %f, null
+  br i1 %bottom, label %drain, label %stack
+stack:
+  %prev = load ptr, ptr %f
+  %size = getelementptr i64, ptr %f, i64 1
+  %length = load i64, ptr %size
+  %slots = getelementptr i64, ptr %f, i64 2
+  call void @scan(ptr %index, i64 %n, ptr %slots, i64 %length)
+  br label %frame
+drain:
+  %obj = load ptr, ptr @work
+  %empty = icmp eq ptr %obj, @work
+  br i1 %empty, label %sweep, label %trace
+trace:
+  %link = getelementptr %object, ptr %obj, i32 0, i32 2
+  %rest = load ptr, ptr %link
+  store ptr %rest, ptr @work
+  %data = getelementptr %object, ptr %obj, i64 1
+  %slot = getelementptr %object, ptr %obj, i32 0, i32 1
+  %payload = load i64, ptr %slot
+  %words = lshr i64 %payload, 3
+  call void @scan(ptr %index, i64 %n, ptr %data, i64 %words)
+  br label %drain
+sweep:
+  call void @free(ptr %index)
+  br label %walk
+walk:
+  %cursor = phi ptr [@heap, %sweep], [%cursor, %drop], [%current, %keep]
+  %total = phi i64 [0, %sweep], [%total, %drop], [%updated, %keep]
+  %count = phi i64 [0, %sweep], [%count, %drop], [%increment, %keep]
+  %current = load ptr, ptr %cursor
+  %done = icmp eq ptr %current, null
+  br i1 %done, label %end, label %inspect
+inspect:
+  %mark = getelementptr %object, ptr %current, i32 0, i32 2
+  %seen = load ptr, ptr %mark
+  %dead = icmp eq ptr %seen, null
+  br i1 %dead, label %drop, label %keep
+drop:
+  %tail = load ptr, ptr %current
+  store ptr %tail, ptr %cursor
+  call void @free(ptr %current)
+  br label %walk
+keep:
+  store ptr null, ptr %mark
+  %where = getelementptr %object, ptr %current, i32 0, i32 1
+  %len = load i64, ptr %where
+  %cost = add i64 %len, ptrtoint (ptr getelementptr (%object, ptr null, i64 1) to i64)
+  %updated = add i64 %total, %cost
+  %increment = add i64 %count, 1
+  br label %walk
+end:
+  store i64 %total, ptr @occupancy
+  store i64 %count, ptr @objects
+  %twice = mul i64 %total, 2
+  store i64 %twice, ptr @baseline
+  ret void
+}
+
+define internal void @poll(i64 %self, i64 %arg) {
+  %used = load i64, ptr @occupancy
+  %baseline = load i64, ptr @baseline
+  %limit = add i64 %baseline, 4194304
+  %due = icmp uge i64 %used, %limit
+  br i1 %due, label %collect, label %end
+collect:
+  call void @collect(i64 %self, i64 %arg)
+  br label %end
+end:
+  ret void
+}
+|llvm}

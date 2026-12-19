@@ -13,13 +13,15 @@ build="$STAG_ROOT/_build/default/bin/stag_build/main.exe"
 mkdir -p _build
 "$build" compile --target=js stag2 -o _build/stag2.mjs
 printf 'let twice f x = f (f x)\nlet _ = print_int (twice (Int.add 1) 40)\n' > _build/example.stag
-node _build/stag2.mjs check _build/example.stag
-node _build/stag2.mjs run _build/example.stag
-node _build/stag2.mjs compile --target=js -o _build/example.mjs _build/example.stag
+bootstrap/node _build/stag2.mjs check _build/example.stag
+bootstrap/node _build/stag2.mjs run _build/example.stag
+bootstrap/node _build/stag2.mjs compile --target=js -o _build/example.mjs _build/example.stag
 node _build/example.mjs
 ```
 
-Commands accept explicit .stag and .stagi files. The parse command reports syntax errors without typechecking. The current subset supports functions, tuples, records, variants, pattern matching, lists, arrays, boxes, mutable bindings, writable pointers, exceptions, nested modules, aliases and signatures. The checker tracks stage, provenance, locality and access, including across module interfaces. Mode inference and layout checking are still under development. The parser recognises functors, macro applications, quotations and splices. Stag 2 checks and applies functors, with some gaps in recursive and cross-unit applications. Macro expansion is still pending. Stag 1 expands the macros used to build this compiler, including the Sink bindings in `workspace/files.stag` and the generated mode tables in `mode/axis.stag`. Keep Stag 1 as the reference for program validity. The interpreter, JS emitter and experimental LLVM emitter consume the same verified IR. The interpreter and JS emitter initialise globals on first demand and force the remaining bindings in source order.
+[`bootstrap/node`](bootstrap/node) runs a JS-hosted tool with a deep stack: the hosted compiler recurses over syntax trees, and its JS frames overflow Node's default stack on inputs such as a 256-element list literal. Use it for `stag2.mjs` and `stag2_build.mjs`; generated programs run under plain `node`.
+
+Commands accept explicit .stag and .stagi files. The parse command reports syntax errors without typechecking. The current subset supports functions, tuples, records, variants, pattern matching, lists, arrays, boxes, mutable bindings, writable pointers, exceptions, nested modules, aliases and signatures. The checker tracks stage, provenance, locality and access, including across module interfaces. Mode inference and layout checking are still under development. Stag 2 checks and applies functors, with gaps in recursive and cross-unit applications. It executes expression macros, evaluates splices, and checks generated declarations. The bootstrap check runs the compiler's own `macros_test` project under Stag 2. Stag 1 still builds the compiler, including the Sink bindings in `workspace/files.stag` and the generated mode tables in `mode/axis.stag`. Keep Stag 1 as the reference for program validity. The interpreter, JS emitter and experimental LLVM emitter consume the same verified IR. The interpreter and JS emitter initialise globals on first demand and force the remaining bindings in source order.
 
 Build the project driver with `"$build" compile --target=js stag2_build -o _build/stag2_build.mjs`. Run it with Node from a directory in a Stag project. It accepts `build`, `bench [FILTER ...]`, `test [--jit|-fuel N] [NAME ...]`, `promote`, `exec [--jit] NAME` and `compile --target=js|--target=llvm -o OUT NAME`. It currently uses a Node adapter for filesystem discovery. Per-file interfaces work. Whole-library interfaces remain unsupported. JS compilation links `[@@js]` declarations using `js_externals` from the target and its dependencies. See the [standard library notes](bootstrap/stdlib.md) for Core coverage.
 
@@ -29,7 +31,7 @@ The in-memory project planner and incremental workspace are also available as li
 
 ## Benchmarks
 
-Use `node _build/stag2_build.mjs bench [FILTER ...]` in a Stag project. It selects `let%bench` cases by substring, evaluates each selected argument once and reports the median of five timed batches. The runner initialises targets with selected cases and discards program output during benchmarking. These timings measure the Stag 2 interpreter. See [the comparison harness](bench/README.md) to compare the same workloads across interpreters, generated JS and LLVM.
+Use `bootstrap/node _build/stag2_build.mjs bench [FILTER ...]` in a Stag project. It selects `let%bench` cases by substring, evaluates each selected argument once and reports the median of five timed batches. The runner initialises targets with selected cases and discards program output during benchmarking. These timings measure the Stag 2 interpreter. See [the comparison harness](bench/README.md) to compare the same workloads across interpreters, generated JS and LLVM.
 
 Parameter labels use the argument's source text with whitespace collapsed and a 40-byte limit, following the Stag 1 compiled convention. Stag 2 validates all labels in each target before filtering, so a duplicate can fail a target even when the filter excludes it. Stag 1 detects parameter collisions while preparing matching groups.
 
@@ -53,11 +55,11 @@ For Stag 2 programs, use the project driver with the built worker and a runtime 
 ```sh
 export STAG2_JIT="$PWD/_build/stag-jit"
 export STAG2_RUNTIME="$STAG_ROOT/_build/default/c_runtime/libstag_rt.a"
-node _build/stag2_build.mjs test --jit
-node _build/stag2_build.mjs exec --jit my_executable
+bootstrap/node _build/stag2_build.mjs test --jit
+bootstrap/node _build/stag2_build.mjs exec --jit my_executable
 ```
 
-Use these commands in a project containing supported Stag 2 sources. The project driver emits LLVM IR and batches test files within a target. Each file gets its own globals and the same expectation checks and promotion workflow as interpreted tests. The worker has a two-minute batch timeout. This experimental backend uses a private 64-bit representation and retains allocations until the program exits. Use it only for trusted code.
+Use these commands in a project containing supported Stag 2 sources. The project driver emits LLVM IR and batches test files within a target. Each file gets its own globals and the same expectation checks and promotion workflow as interpreted tests. The worker has a two-minute batch timeout. This experimental backend uses a private 64-bit representation and a [conservative, nonmoving collector](native_emit_test/README.md). Use it only for trusted code.
 
 The [reference JIT fixture suite](native/jit/README.md) uses Stag 1 to emit IR. It checks both runtime archives and repeats programs in reverse order. Add `--aot` with Clang on PATH to compare against linked executables and time both paths.
 

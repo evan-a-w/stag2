@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+host=$PWD/bootstrap/node
 source bootstrap/pins
 : "${STAG_ROOT:?Set STAG_ROOT to a built Stag checkout}"
 root=$(cd "$STAG_ROOT" && pwd)
@@ -30,6 +31,10 @@ echo 'JS node, layout, reproducible emission, arguments and file I/O passed'
 "$exe" compile --target=js stag2 -o "$out/stag2.mjs"
 "$exe" compile --target=js stag2_build -o "$out/stag2_build.mjs"
 bash build_app/test.sh "$out/stag2_build.mjs" "$out/build-project"
+mkdir "$out/macros-project"
+cp -R stag-project macros macros_test "$out/macros-project/"
+(cd "$out/macros-project" && "$host" "$out/stag2_build.mjs" test macros_test)
+echo 'Stag 2 expanded and tested its own binding macros'
 python3 -B bootstrap/update-stdlib.py --check
 bash bootstrap/test-stdlib.sh "$out/stag2.mjs" "$out/stdlib"
 bash js_test/run.sh "$out/stag2.mjs" "$out/js_test"
@@ -61,16 +66,16 @@ fi
 cd "$out"
 printf 'let id x = x\n' > example.stag
 printf "val id : 'a -> 'a\n" > example.stagi
-node stag2.mjs parse example.stag example.stagi
+"$host" stag2.mjs parse example.stag example.stagi
 printf 'let x =' > bad.stag
 status=0
-node stag2.mjs parse bad.stag 2>actual || status=$?
+"$host" stag2.mjs parse bad.stag 2>actual || status=$?
 test "$status" = 1
 printf 'bad.stag:1:8: syntax: Expected an expression\n' > expected
 diff -u expected actual
 printf 'let _ = 1\nlet _ = 2\n' > duplicate.stag
 status=0
-node stag2.mjs check duplicate.stag 2>actual || status=$?
+"$host" stag2.mjs check duplicate.stag 2>actual || status=$?
 test "$status" = 1
 printf 'duplicate.stag:2:5: duplicate-value: Duplicate value\n' > expected
 diff -u expected actual
@@ -98,14 +103,14 @@ let answer =
   | false -> Unknown
 STAG
 printf 'once\n42\n' > expected
-node stag2.mjs run main.stag math.stagi math.stag > interpreted
+"$host" stag2.mjs run main.stag math.stagi math.stag > interpreted
 diff -u expected interpreted
-node stag2.mjs compile --target=js -o main.mjs math.stag main.stag math.stagi
+"$host" stag2.mjs compile --target=js -o main.mjs math.stag main.stag math.stagi
 node main.mjs > compiled
 diff -u expected compiled
 printf 'let bad = Math.hidden\n' > hidden.stag
 status=0
-node stag2.mjs check math.stag math.stagi hidden.stag 2>actual || status=$?
+"$host" stag2.mjs check math.stag math.stagi hidden.stag 2>actual || status=$?
 test "$status" = 1
 grep -F 'unbound-value' actual
 cat > render.stag <<'STAG'
@@ -125,9 +130,9 @@ end
 let main = print_endline (Render.render 42)
 STAG
 printf 'number 42\n' > expected
-node stag2.mjs run client.stag render.stag render.stagi > interpreted
+"$host" stag2.mjs run client.stag render.stag render.stagi > interpreted
 diff -u expected interpreted
-node stag2.mjs compile --target=js -o client.mjs client.stag render.stag render.stagi
+"$host" stag2.mjs compile --target=js -o client.mjs client.stag render.stag render.stagi
 node client.mjs > compiled
 diff -u expected compiled
 cat > records.stag <<'STAG'
@@ -140,9 +145,9 @@ let print_original = print_int original.left
 let print_changed = print_int (sum changed)
 STAG
 printf '21315' > expected
-node stag2.mjs run records.stag > interpreted
+"$host" stag2.mjs run records.stag > interpreted
 diff -u expected interpreted
-node stag2.mjs compile --target=js -o records.mjs records.stag
+"$host" stag2.mjs compile --target=js -o records.mjs records.stag
 node records.mjs > compiled
 diff -u expected compiled
 cat > library.stag <<'STAG'
@@ -169,14 +174,14 @@ let value = .Library.Alias.make Library.answer
 let _ = print_int (Int.add (C.get value) Library.answer)
 STAG
 printf '42' > expected
-node stag2.mjs run client.stag library.stagi library.stag > interpreted
+"$host" stag2.mjs run client.stag library.stagi library.stag > interpreted
 diff -u expected interpreted
-node stag2.mjs compile --target=js -o client.mjs client.stag library.stag library.stagi
+"$host" stag2.mjs compile --target=js -o client.mjs client.stag library.stag library.stagi
 node client.mjs > compiled
 diff -u expected compiled
 printf 'let bad = Library.Alias.hidden\n' > hidden.stag
 status=0
-node stag2.mjs check library.stag library.stagi hidden.stag 2>actual || status=$?
+"$host" stag2.mjs check library.stag library.stagi hidden.stag 2>actual || status=$?
 test "$status" = 1
 grep -Fq 'unbound-value' actual
 cat > views.stag <<'STAG'
@@ -195,9 +200,9 @@ module P : Views.S = struct module B = Views.A end
 module Q : Views.M.S = struct module B = Views.M.A end
 let _ = print_int (Int.add P.B.x Q.B.x)
 STAG
-node stag2.mjs run use.stag views.stag > interpreted
+"$host" stag2.mjs run use.stag views.stag > interpreted
 diff -u expected interpreted
-node stag2.mjs compile --target=js -o use.mjs views.stag use.stag
+"$host" stag2.mjs compile --target=js -o use.mjs views.stag use.stag
 node use.mjs > compiled
 diff -u expected compiled
 cat > signals.stag <<'STAG'
@@ -226,14 +231,14 @@ let main =
   | exception Change _ -> print_int 1
   | exception Signals.Alias.Change n -> Signals.bump n; print_int Signals.count
 STAG
-node stag2.mjs run receive.stag signals.stagi signals.stag > interpreted
+"$host" stag2.mjs run receive.stag signals.stagi signals.stag > interpreted
 diff -u expected interpreted
-node stag2.mjs compile --target=js -o receive.mjs signals.stagi receive.stag signals.stag
+"$host" stag2.mjs compile --target=js -o receive.mjs signals.stagi receive.stag signals.stag
 node receive.mjs > compiled
 diff -u expected compiled
 printf 'let bad = Signals.count <- 1\n' > write.stag
 status=0
-node stag2.mjs check signals.stag signals.stagi write.stag 2>actual || status=$?
+"$host" stag2.mjs check signals.stag signals.stagi write.stag 2>actual || status=$?
 test "$status" = 1
 grep -Fq 'read-only' actual
 echo 'Stag 2 sealed imports, nested modules, initialisation, exceptions, mutation and JS emission passed'

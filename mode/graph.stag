@@ -377,7 +377,9 @@ let propagate spend g commit clauses observe =
   in
   List.iter install clauses;
   let result = loop () in
-  (match observe with None -> () | Some (n, output) -> output.* <- lower g n);
+  (match observe with
+   | None -> ()
+   | Some (n, output) -> output.* <- lower g n);
   (match (commit, result) with
    | true, Ok () ->
      List.iter (remember g) clauses;
@@ -395,9 +397,21 @@ let solve_metered spend g commit clauses = propagate spend g commit clauses None
 let lower_assuming g facts n =
   let output = Ptr.make (lower g n) in
   let assume f =
-    compile g {rule = Lower (f.node, f.point); reason = {span = None; message = "assumption"}}
+    compile
+      g
+      {
+        rule = Lower (f.node, f.point);
+        reason = {span = None; message = "assumption"};
+      }
   in
-  let _ = propagate unlimited g false (List.concat_map assume facts) (Some (n, output)) in
+  let _ =
+    propagate
+      unlimited
+      g
+      false
+      (List.concat_map assume facts)
+      (Some (n, output))
+  in
   output.*
 
 let solve g commit clauses = solve_metered unlimited g commit clauses
@@ -425,6 +439,31 @@ let upper g n =
    A shared node is a boundary: its other obligations stay in the parent. *)
 let retain g roots = List.iter (fun n -> (state g n).retained.* <- true) roots
 
+(* A shared boundary may have accumulated the same implication through
+   many instantiations. Copy each logical clause once, retaining a source
+   for diagnostics. All nodes here are in the same solver. *)
+let compare_clause (a : clause) (b : clause) =
+  let compare_fact x y =
+    match Int.compare x.node.slot y.node.slot with
+    | 0 ->
+      (match A.same x.point y.point with
+       | true -> 0
+       | false ->
+         match A.le x.point y.point with
+         | true -> -1
+         | false -> 1)
+    | order -> order
+  in
+  let premises _ = List.compare compare_fact a.needs b.needs in
+  match (a.gives, b.gives) with
+  | None, None -> premises ()
+  | None, Some _ -> -1
+  | Some _, None -> 1
+  | Some x, Some y ->
+    match compare_fact x y with
+    | 0 -> premises ()
+    | order -> order
+
 let freeze_since first shared_roots g roots outer =
   (* A fresh token isolates visits even if a previous traversal aborted.
      Grow scratch storage lazily since each solver allocates dense slots. *)
@@ -449,6 +488,7 @@ let freeze_since first shared_roots g roots outer =
   let locals = Ptr.make [] in
   let shared = Ptr.make [] in
   let body = Ptr.make [] in
+  let clauses = Ptr.make M.empty in
   let work = [||] in
   let check map n =
     let _ = state g n in
@@ -485,8 +525,12 @@ let freeze_since first shared_roots g roots outer =
        | true -> ()
        | false ->
          let c = g.clauses.[index] in
-         body.* <- Cons (Box.make (c, body.*));
-         List.iter (fun f -> visit f.node) (facts c));
+         match M.mem compare_clause clauses.* c with
+         | true -> ()
+         | false ->
+           clauses.* <- M.add compare_clause clauses.* c ();
+           body.* <- Cons (Box.make (c, body.*));
+           List.iter (fun f -> visit f.node) (facts c));
       walk ()
   in
   List.iter visit roots;
@@ -858,7 +902,7 @@ module Projection = struct
 
   (* Compare in a private solver. Quantified slots are local to each
      scheme, whereas shared slots have precisely one copy in the model. *)
-  let model spend ambient actual required =
+  let model spend ambient frame actual required =
     let seen = Ptr.make M.empty in
     let distinct n =
       let _ = state ambient n in
@@ -871,7 +915,7 @@ module Projection = struct
     let shared =
       List.filter distinct (List.append actual.shared required.shared)
     in
-    let context = freeze ambient shared [] in
+    let context = frame shared in
     let g = create () in
     let copy scheme outer =
       match instantiate_with spend g scheme outer with
@@ -1061,7 +1105,11 @@ module Projection = struct
             true
     in
     (* Preserve a located premise when an inferred edge has no source. *)
-    let located x y = match (x.span, y.span) with None, Some _ -> y | _ -> x in
+    let located x y =
+      match (x.span, y.span) with
+      | None, Some _ -> y
+      | _ -> x
+    in
     let propagate f seeds why c =
       spend ();
       let combine inputs origin needed =
@@ -1078,7 +1126,11 @@ module Projection = struct
             let use s =
               spend ();
               match A.le x.point s.level with
-              | true -> combine (merge spend inputs s.seeds) (located origin s.origin) rest
+              | true ->
+                combine
+                  (merge spend inputs s.seeds)
+                  (located origin s.origin)
+                  rest
               | false -> ()
             in
             let v = at x.node in
@@ -1142,16 +1194,45 @@ module Projection = struct
     (match List.iter2 validate actual.roots required.roots with
      | None -> raise (Invalid_argument "Mode scheme arity")
      | Some () -> ());
-    match model spend ambient actual required with
-    | g, roots, outer, witness ->
-      let pairs =
-        match List.zip actual_roots roots with
-        | Some pairs -> pairs
-        | None -> raise (Invalid_argument "Mode scheme arity")
-      in
-      let canonical = Equivalence.representatives spend g in
-      let output seeds gives _ = challenge spend g witness seeds gives in
-      enumerate spend actual pairs outer canonical (require g) output
+    let attempt frame =
+      remaining.* <- budget;
+      match model spend ambient frame actual required with
+      | g, roots, outer, witness ->
+        let pairs =
+          match List.zip actual_roots roots with
+          | Some pairs -> pairs
+          | None -> raise (Invalid_argument "Mode scheme arity")
+        in
+        let canonical = Equivalence.representatives spend g in
+        let output seeds gives _ = challenge spend g witness seeds gives in
+        enumerate spend actual pairs outer canonical (require g) output
+    in
+    (* The ambient constraints on shared nodes can span a whole unit.
+       Their separate bounds are a weaker context: inclusion under them
+       implies inclusion under the full context. Only a failure needs the
+       relations between shared nodes. *)
+    let full shared = freeze ambient shared [] in
+    let bounds shared =
+      let reason = {span = None; message = "shared mode bounds"} in
+      let rules n = [
+        {rule = Lower (n, lower ambient n); reason = reason};
+        {rule = Upper (n, upper ambient n); reason = reason};
+      ] in
+      {
+        roots = shared;
+        shared = [];
+        locals = shared;
+        body = List.concat_map (compile ambient) (List.concat_map rules shared);
+        context = None;
+        capture = None;
+      }
+    in
+    match (actual.shared, required.shared) with
+    | [], [] -> attempt full
+    | _ ->
+      match attempt bounds with
+      | () -> ()
+      | exception Stop _ -> attempt full
 
   (* Eliminate hidden variables by the same implication projection used
      for subsumption. On expensive joins retain the exact original scheme. *)

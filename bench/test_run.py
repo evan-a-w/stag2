@@ -110,6 +110,13 @@ class BatchTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "expected 42"):
                 measure_batch(args, "llvm2", case, path, 1)
 
+    def test_running_generated_code(self):
+        plan = Plan(43046721, 50, "Stag.Code.run x", runs_code=True)
+        for backend in ("interp2", "native2", "js2", "llvm2", "jit2", "llvm"):
+            self.assertIsNone(plan.unsupported(backend))
+        for backend in ("jit", "js1"):
+            self.assertIn("linked executable", plan.unsupported(backend))
+
     def test_truncated_output(self):
         with self.assertRaisesRegex(ValueError, "unexpected output"):
             batches([("start", 1), ("stop", 2)], 42, 1, [])

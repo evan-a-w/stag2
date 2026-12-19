@@ -1,0 +1,172 @@
+module M = Core.Map
+
+module L = Core.List
+
+module S = Types.Signature
+
+module D = Syntax.Ast.Declaration
+
+(* A splice may demand a value in a structure whose body is still to come.
+   Keep the provisional values and their SCC states together. Signatures,
+   aliases and functor applications need their own elaboration first. *)
+type t = {
+  states : ptr[M.t[Names.Binder.t, Group_inference.Node.state, gc]];
+  children : ptr[M.t[string, box[t], gc]];
+  header : ptr[option[S.t]];
+}
+
+let create _ = {
+  states = Ptr.make M.empty;
+  children = Ptr.make M.empty;
+  header = Ptr.make None;
+}
+
+let state t id =
+  match M.find Names.Binder.compare t.states.* id with
+  | Some status -> status
+  | None ->
+    let status = Group_inference.fresh () in
+    t.states.* <- M.add Names.Binder.compare t.states.* id status;
+    status
+
+let register (env : Scope.t) (d : D.t) =
+  match d.desc with
+  | D.Let b ->
+    (match b.name with
+     | None -> env
+     | Some name ->
+       let provisional = Solver.mono env.solver (Solver.fresh env.solver) in
+       Scope.export
+         env
+         (Infer.access b.kind)
+         (Scope.binder env name)
+         provisional
+         name.span)
+  | _ -> env
+
+let initialise t (scope : Scope.t) items =
+  match t.header.* with
+  | None -> L.fold_left register scope items
+  | Some api ->
+    {scope with
+      globals =
+        {scope.globals with identity = api.identity; values = api.values};
+    }
+
+let child t (name : Syntax.Name.t) =
+  match M.find String.compare t.children.* name.text with
+  | None -> create ()
+  | Some result -> result.*
+
+let structure (d : D.t) =
+  match d.desc with
+  | D.Module (n, None, expr) ->
+    (match expr.expr_desc.* with
+     | D.Structure items -> Some (n, Macro_block.expand items)
+     | _ -> None)
+  | _ -> None
+
+let reserve t tree scope items =
+  let add current d =
+    match structure d with
+    | None -> current
+    | Some (name, body) ->
+      let pending = child t name in
+      let api =
+        match pending.header.* with
+        | Some api -> api
+        | None ->
+          let structures =
+            let%apply.Macros.Bind.some parent = tree in
+            let%apply.Macros.Bind.some entry =
+              L.assoc String.equal name.text parent.S.modules
+            in
+            Some (S.view entry)
+          in
+          let local = Scope.structure_scope current name [] in
+          let view =
+            match structures with
+            | None -> local
+            | Some declared ->
+              {local with
+                globals = {local.globals with
+                  identity = declared.identity;
+                  declarations = declared.declarations;
+                };
+              }
+          in
+          let values = initialise pending view body in
+          let full : Scope.t = reserve pending structures values body in
+          pending.header.* <- Some full.globals;
+          t.children.* <-
+            M.add String.compare t.children.* name.text (Box.make pending);
+          full.globals
+      in
+      Scope.define
+        current
+        name
+        {S.sharing = S.View; priority = S.Ordinary; api = api}
+  in
+  L.fold_left add scope items
+
+let preview t tree generating (scope : Scope.t) parents items =
+  let parent (api : S.t) =
+    L.find (fun (view : S.t) -> S.same view.identity api.identity) parents
+  in
+  let refresh api =
+    match parent api with
+    | None -> api
+    | Some view -> view
+  in
+  (* File views include active children in addition to the bindings in
+     lexical frames. Preserve those children, especially on rooted paths. *)
+  let active (api : S.t) =
+    match parent api with
+    | None -> api
+    | Some view ->
+      let child pair =
+        match pair with
+        | name, entry ->
+          let nested : S.child = entry in
+          (name, {nested with api = active nested.api})
+      in
+      let missing pair =
+        match pair with
+        | name, _ ->
+          match L.assoc String.equal name api.modules with
+          | Some _ -> false
+          | None -> true
+      in
+      {api with
+        modules =
+          L.append (L.map child api.modules) (L.filter missing view.modules);
+      }
+  in
+  let base = {scope with
+    parents = L.map refresh scope.parents;
+    file_view = fun current -> active (scope.file_view current);
+  } in
+  let env = reserve t tree base items in
+  let collect t (env : Scope.t) ds =
+    let nodes (d : D.t) =
+      match d.desc with
+      | D.Let b -> [(t, env, b)]
+      | _ ->
+        match structure d with
+        | None -> []
+        | Some (name, body) ->
+          let nested = child t name in
+          match nested.header.* with
+          | None -> raise (Failure "Missing forward structure")
+          | Some api ->
+            let local = Scope.structure_scope env name [] in
+            collect nested {local with globals = api} body
+    in
+    L.concat_map nodes ds
+  in
+  let later =
+    match generating with
+    | false -> env
+    | true -> {env with generating = Some env.globals.identity}
+  in
+  (env, collect t later items)

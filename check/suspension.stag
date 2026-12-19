@@ -1,0 +1,190 @@
+module E = Typed.Expr
+
+module L = Core.List
+
+module P = Typed.Pattern
+
+let bind live (p : P.t) =
+  match p.desc.* with
+  | P.Variable id -> Cons (Box.make ((id, None), live))
+  | P.Wildcard | P.Literal _ -> live
+  | P.Member (_, x) | P.Deref x | P.Poly_variant (_, x) | P.Or (x, _) ->
+    bind live x
+  | P.Array (xs, _) | P.Construct (_, xs) | P.Tuple xs ->
+    L.fold_left bind live xs
+  | P.Poly_record (fields, rest) ->
+    let nonrec fields =
+      L.fold_left
+        (fun acc pair -> match pair with _, x -> bind acc x)
+        live
+        fields
+    in
+    match rest with
+    | Some r -> bind fields r
+    | None -> fields
+
+(* At each suspension retain the binders in scope. A later read of one
+   requires its value to outlive the previous resume's region. Branches
+   start with the same incoming state, and join only at their successor. *)
+let liveness s active arg body =
+  let keep span (value : E.t) = Flow.global s span value.ty value.mode in
+  let either x y =
+    match x with
+    | Some _ -> x
+    | None -> y
+  in
+  let walk locals crossed (item : E.t) =
+    let before first =
+      match first with
+      | Some at -> Some (at, locals)
+      | None -> crossed
+    in
+    let read id =
+      match crossed with
+      | None -> ()
+      | Some (at, previous) ->
+        match L.assoc Names.Binder.equal id previous with
+        | None -> ()
+        | Some None -> keep at item
+        | Some (Some definition) -> keep at definition
+    in
+    let alternatives subject arms =
+      let first = walk locals crossed subject in
+      let arm state (a : E.arm) =
+        either state (walk (bind locals a.pattern) (before first) a.body)
+      in
+      L.fold_left arm first arms
+    in
+    let sequence _ =
+      let suspended = Ptr.make None in
+      let temporaries = Ptr.make [] in
+      let operand e =
+        (match walk locals (before suspended.*) e with
+         | Some at ->
+           L.iter (keep at) temporaries.*;
+           suspended.* <- Some at;
+           temporaries.* <- []
+         | None -> ());
+        temporaries.* <- Cons (Box.make (e, temporaries.*))
+      in
+      E.iter_children operand item;
+      suspended.*
+    in
+    match item.desc.* with
+    | E.Var id | E.Readonly_cell id ->
+      read id;
+      None
+    | E.Coroutine (_, _, _) ->
+      E.iter_references read item;
+      None
+    | E.Yield _ | E.Yield_from (_, _, _, _) ->
+      let _ = sequence () in
+      Some item.span
+    | E.Seq (x, y) ->
+      let first = walk locals crossed x in
+      either first (walk locals (before first) y)
+    | E.Match (x, arms) -> alternatives x arms
+    | E.Handle (x, arms, errors) -> alternatives x (L.append arms errors)
+    | E.Let (b, rhs) ->
+      let first = walk locals crossed b.value in
+      let inside =
+        match b.name with
+        | None -> locals
+        | Some id -> Cons (Box.make ((id, Some b.value), locals))
+      in
+      either first (walk inside (before first) rhs)
+    | E.Fun (args, rhs) ->
+      let add xs name =
+        match name with
+        | Some id -> Cons (Box.make ((id, None), xs))
+        | None -> xs
+      in
+      let _ = walk (L.fold_left add locals args) crossed rhs in
+      None
+    | E.Apply (fn, _) ->
+      (let target (f : E.t) =
+         match f.desc.* with
+         | E.Apply (x, _) | E.Reference (_, x) -> target x
+         | E.Var id -> active id
+         | _ -> false
+       in
+       let result = sequence () in
+       match target fn with
+       | true -> Some item.span
+       | false -> result)
+    | _ -> sequence ()
+  in
+  let _ = walk (bind [] arg) None body in
+  ()
+
+let check s arg body =
+  let functions = E.suspending body in
+  let active id = L.mem Names.Binder.equal id functions in
+  let visit allowed current tail params (item : E.t) =
+    let sub = visit allowed current false params in
+    let next = visit allowed current tail params in
+    let reject _ =
+      Solver.fail
+        item.span
+        "escaping-suspension"
+        "A yielding local function requires a direct saturated call"
+    in
+    let arm (a : E.arm) = next a.body in
+    match item.desc.* with
+    | E.Coroutine (_, _, _) -> ()
+    | E.Yield _ | E.Yield_from (_, _, _, _) ->
+      (match allowed with
+       | true -> E.iter_children sub item
+       | false -> reject ())
+    | E.Fun (_, rhs) -> visit false [] true params rhs
+    | E.Let (b, inner) ->
+      (match (b.name, b.value.desc.*) with
+       | Some id, E.Fun (args, rhs) ->
+         let more = Cons (Box.make ((id, L.length args), params)) in
+         visit (active id) (Cons (Box.make (id, current))) true more rhs;
+         visit allowed current tail more inner
+       | _ ->
+         sub b.value;
+         next inner)
+    | E.Seq (a, b) ->
+      sub a;
+      next b
+    | E.Match (x, arms) ->
+      sub x;
+      L.iter arm arms
+    | E.Handle (x, arms, errors) ->
+      sub x;
+      L.iter arm arms;
+      L.iter arm errors
+    | E.Reference (_, x) -> next x
+    | E.Var _ | E.Apply (_, _) ->
+      let call n (fn : E.t) =
+        match fn.desc.* with
+        | E.Apply (f, x) ->
+          sub x;
+          call (Core.Int.succ n) f
+        | E.Reference (_, f) -> call n f
+        | E.Var id ->
+          (match active id with
+           | false -> ()
+           | true ->
+             match (allowed, L.assoc Names.Binder.equal id params) with
+             | true, Some arity ->
+               ((match Int.equal arity n with
+                 | true -> ()
+                 | false -> reject ());
+                match (tail, L.mem Names.Binder.equal id current) with
+                | false, true ->
+                  Solver.fail
+                    item.span
+                    "recursive-suspension"
+                    "Recursive calls to a yielding function must be in tail position"
+                | _ -> ())
+             | _ -> reject ())
+        | _ -> sub fn
+      in
+      call 0 item
+    | _ -> E.iter_children sub item
+  in
+  visit true [] true [] body;
+  liveness s active arg body

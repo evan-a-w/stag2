@@ -1,0 +1,177 @@
+module D = Syntax.Ast.Declaration
+
+module T = Syntax.Ast.Type_expr
+
+module L = Core.List
+
+module V = Syntax.Traversal
+
+(* Module bodies needing applications, evidence or sealing introduce their
+   types only during elaboration. Keep them opaque even when they shadow a
+   sibling or import. Propagate this boundary to dependent structures. *)
+type view = Deferred | Visible of list[string * view]
+
+let lookup owner nested scopes (path : Syntax.Path.t) =
+  let descend entries names =
+    match names with
+    | [] -> Visible entries
+    | Cons *(n, rest) ->
+      match L.assoc String.equal n entries with
+      | None -> Visible []
+      | Some Deferred -> Deferred
+      | Some (Visible children) -> descend children rest
+  in
+  let rooted _ =
+    let enter prefix suffix =
+      match (prefix, suffix) with
+      | [], _ ->
+        (match L.rev scopes with
+         | [] -> Visible []
+         | Cons *(entries, _) -> descend entries suffix)
+      | Cons *(n, ns), Cons *(x, xs) ->
+        (match String.equal n x with
+         | true -> enter ns xs
+         | false -> Visible [])
+      | _ -> Visible []
+    in
+    match Module_lookup.find_prefix owner () path (fun _ -> None) with
+    | Some (_, suffix) -> enter nested suffix
+    | None -> Visible []
+  in
+  match (path.root, path.modules) with
+  | _, [] -> Visible []
+  | true, _ -> rooted ()
+  | false, Cons *(n, rest) ->
+    let find entries = L.assoc String.equal n.text entries in
+    match L.find_map find scopes with
+    | None -> rooted ()
+    | Some Deferred -> Deferred
+    | Some (Visible children) ->
+      descend children (L.map (fun (x : Syntax.Name.t) -> x.text) rest)
+
+let select owner nested items =
+  let nonrec lookup = lookup owner nested in
+  let deferred = Ptr.make [] in
+  let changed = Ptr.make false in
+  let blocked key = L.mem (L.equal String.equal) key deferred.* in
+  let defer key =
+    match blocked key with
+    | true -> ()
+    | false ->
+      changed.* <- true;
+      deferred.* <- Cons (Box.make (key, deferred.*))
+  in
+  let index path parents declarations =
+    let add entries (d : D.t) =
+      let local = Cons (Box.make (entries, parents)) in
+      let enter (n : Syntax.Name.t) value =
+        Cons (Box.make ((n.text, value), entries))
+      in
+      match d.desc with
+      | D.Implicit_module (h, _, _, _) -> enter h.module_name Deferred
+      | D.Module (n, annot, expr) ->
+        let key = Cons (Box.make (n.text, path)) in
+        let view =
+          match (blocked key, annot, expr.expr_desc.*) with
+          | false, None, D.Structure body -> Visible (index key local body)
+          | false, None, D.Module_path target ->
+            lookup local (Syntax.Path.as_module target)
+          | _ -> Deferred
+        in
+        enter n view
+      | _ -> entries
+    in
+    L.fold_left add [] declarations
+  in
+  let local_names declarations =
+    L.filter_map
+      (fun (d : D.t) ->
+         match d.desc with
+         | D.Type (_, name, _, _) -> Some name.text
+         | _ -> None)
+      declarations
+  in
+  let gather path scopes hidden declarations =
+    let own_types = local_names declarations in
+    let skip = blocked path in
+    let shadows name = L.mem String.equal name own_types in
+    let unavailable =
+      match skip with
+      | true -> L.append own_types hidden
+      | false -> L.filter (fun name -> Core.Bool.not (shadows name)) hidden
+    in
+    let own = index path scopes declarations in
+    let local = Cons (Box.make (own, scopes)) in
+    let ready = Ptr.make true in
+    let reference path =
+      match lookup local path with
+      | Deferred -> ready.* <- false
+      | Visible _ -> ()
+    in
+    let generated = Ptr.make false in
+    let type_node unavailable (t : T.t) =
+      match t.desc.* with
+      | T.Splice _ | T.Applied (_, _, _) -> ready.* <- false
+      | T.Named (p, _) ->
+        (match (p.modules, p.root) with
+         | [], false ->
+           (match L.mem String.equal p.name.text unavailable with
+            | true -> ready.* <- false
+            | false -> ())
+         | _ -> ())
+      | _ -> ()
+    in
+    let item (d : D.t) =
+      match d.desc with
+      | D.Module_type (_, _) -> Some d
+      | D.Type (recursion, n, _, _) ->
+        (match skip with
+         | true -> None
+         | false ->
+           let missing =
+             match recursion with
+             | D.Recursive -> unavailable
+             | D.Nonrecursive ->
+               L.append unavailable (L.filter (String.equal n.text) hidden)
+           in
+           V.iter_types (type_node missing) reference d;
+           Some d)
+      | D.Module (n, None, expr) ->
+        (let key = Cons (Box.make (n.text, path)) in
+         match (L.assoc_exn String.equal n.text own, expr.expr_desc.*) with
+         | Visible _, D.Structure body ->
+           (match gather key local unavailable (Macro_block.expand body) with
+            | None ->
+              defer key;
+              None
+            | Some children ->
+              let inner =
+                {expr with expr_desc = Box.make (D.Structure children)}
+              in
+              Some {d with desc = D.Module (n, None, inner)})
+         | Visible _, D.Module_path _ -> Some d
+         | _ -> None)
+      | _ ->
+        (match Macro_block.generates d with
+         | true -> generated.* <- true
+         | false -> ());
+        None
+    in
+    let kept = L.filter_map item declarations in
+    match (generated.*, ready.*) with
+    | true, _ -> None
+    | false, false ->
+      defer path;
+      Some kept
+    | false, true -> Some kept
+  in
+  let solve _ =
+    changed.* <- false;
+    match gather [] [] [] items with
+    | None -> []
+    | Some kept ->
+      match changed.* with
+      | true -> solve ()
+      | false -> kept
+  in
+  solve ()

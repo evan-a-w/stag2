@@ -11,18 +11,25 @@ module Registers = struct
   type global = Slot of int | External of Types.Foreign.t[Names.Binder.t]
 
   type t = {
+    storage : Storage.t;
+    sizes : list[int * int];
     staging : bool;
+    yielding : list[Names.Binder.t * int];
     next : ptr[int];
     labels : ptr[Core.Map.t[string, int, gc]];
     ids : ptr[slots];
+    tags : ptr[slots];
     globals : Core.Map.t[Names.Binder.t, global, gc];
   }
 
-  let create staging globals = {
+  let create staging storage globals = {
+    storage = storage; sizes = [];
     staging = staging;
+    yielding = [];
     next = Ptr.make 0;
     labels = Ptr.make Core.Map.empty;
     ids = Ptr.make Core.Map.empty;
+    tags = Ptr.make Core.Map.empty;
     globals = globals;
   }
 
@@ -36,26 +43,22 @@ module Registers = struct
   let bind (t : t) name slot =
     t.ids.* <- Core.Map.add Names.Binder.compare t.ids.* name slot
 
-  let resolve (t : t) name =
-    match find t.ids.* name with
+  let intern (t : t) slots compare key =
+    match Core.Map.find compare slots.* key with
     | Some slot -> slot
     | None ->
       let slot = fresh t in
-      bind t name slot;
+      slots.* <- Core.Map.add compare slots.* key slot;
       slot
 
-  let poly_tag t label =
-    match Core.Map.find String.compare t.labels.* label with
-    | Some slot -> slot
-    | None ->
-      let slot = fresh t in
-      t.labels.* <- Core.Map.add String.compare t.labels.* label slot;
-      slot
+  let resolve (t : t) name = intern t t.ids Names.Binder.compare name
 
-  let tag t (name : Names.Binder.t) =
+  let poly_tag (t : t) label = intern t t.labels String.compare label
+
+  let tag (t : t) (name : Names.Binder.t) =
     match Int.lt name.slot 0 with
     | true -> name.slot
-    | false -> resolve t name
+    | false -> intern t t.tags Names.Binder.compare name
 
   let param t name =
     match name with
@@ -124,6 +127,9 @@ let expr (b : Builder.t) (e : E.t) =
   let regs = b.regs in
   let emit op = Builder.emit b op in
   let sub x = expr b x in
+  (* A residual quote can reuse its defining binders at several depths.
+     Values are lexical, constructor tags belong to the entire program. *)
+  let scope _ = {b with regs = {regs with ids = Ptr.make regs.ids.*}} in
   let nested x =
     let child = Builder.create regs in
     let output = expr child x in
@@ -133,27 +139,101 @@ let expr (b : Builder.t) (e : E.t) =
     let tests = pattern regs arm.pattern in
     {B.tests = tests; body = nested arm.body}
   in
-  match e.desc.* with
-  | E.Var name ->
+  let fetch name =
     (match Registers.find regs.globals name with
      | Some (Registers.Slot index) -> emit (B.Global index)
      | Some (Registers.External item) ->
        emit (B.Foreign (Types.Foreign.relocate (Registers.tag regs) item))
      | None -> Registers.resolve regs name)
-  | E.Template q ->
-    (match q.slot, regs.staging, q.thunk with
-     | Typed.Template.Published _, false, Some fn -> sub fn
-     | _ -> emit (B.Template (Typed.Template.map sub q)))
+  in
+  match e.desc.* with
+  | E.Var name -> Storage.specialise regs.storage emit regs.sizes name e.ty (fetch name)
+  | E.Size_of ->
+    let arg = Registers.fresh regs in
+    let child = Builder.create regs in
+    let result = Storage.size regs.storage (Builder.emit child) regs.sizes e.ty in
+    let code = Builder.finish child result in
+    emit (B.Closure (None,arg,Capture.closure None arg code,Box.make code))
+  | E.Reference (id, payload) ->
+    let value = sub payload in
+    (match regs.staging with
+     | true -> emit (B.Reference (id, value))
+     | false -> value)
+  | E.Residual inner -> sub inner
+  | E.Describe ->
+    (match regs.staging with
+     | true -> emit B.Describe
+     | false ->
+       let inner = Builder.create regs in
+       let put = Builder.emit inner in
+       let arg = Registers.fresh regs in
+       let message = put (B.Literal (Syntax.Literal.String "Stag.Type.decl requires compile-time evaluation")) in
+       let exn = put (B.Construct (Names.Binder.failure.slot, Some Names.Binder.failure.name, [message])) in
+       let fail = put (B.Primitive Types.Primitive.Raise) in
+       let result = put (B.Call (fail, exn)) in
+       emit (B.Closure (None, arg, [], Box.make (Builder.finish inner result))))
+  | E.Code (id, q, syntax) ->
+    let thunk =
+      match q.slot, regs.staging, q.thunk with
+      | Typed.Template.Published _, false, Some fn -> sub fn
+      | _ -> emit (B.Template (Typed.Template.map sub q))
+    in
+    let child = scope () in
+    Registers.bind child.regs id thunk;
+    let erased = expr child syntax in
+    emit (B.Tuple (Typed.Template.pack_code thunk erased))
   | E.Hole _ -> raise (Failure "Unfilled splice hole")
   | E.Expect marker -> emit (B.Expect marker)
   | E.Offset path -> emit (B.Offset path)
   | E.Readonly_cell id ->
-    let base = Registers.resolve regs id in
+    let base = fetch id in
     let box = emit (B.Primitive Types.Primitive.Box_make) in
     emit (B.Call (box, base))
   | E.Literal l -> emit (B.Literal l)
   | E.Foreign item ->
     emit (B.Foreign (Types.Foreign.relocate (Registers.tag regs) item))
+  | E.Coroutine (_,param,body) ->
+    let active = E.suspending body in
+    let arities = Ptr.make [] in
+    let collect (v : E.t) =
+      match v.desc.* with
+      | E.Let (binding,_) ->
+        (match binding.name,binding.value.desc.* with
+         | Some id,E.Fun (params,_) ->
+           (match L.mem Names.Binder.equal id active with
+            | false -> ()
+            | true -> arities.* <- Cons (Box.make ((id,L.length params),arities.*)))
+         | _ -> ())
+      | _ -> ()
+    in
+    E.iter collect body;
+    let input = Registers.fresh regs in
+    let tests = pattern regs param in
+    let child = Builder.create {regs with yielding = arities.*} in
+    let output = expr child body in
+    let branch = {B.tests = tests; body = Builder.finish child output} in
+    let wrapper = Builder.create regs in
+    let result = Builder.emit wrapper (B.Select (input,[branch])) in
+    let code = Suspension.convert (fun _ -> Registers.fresh regs) (Builder.finish wrapper result) in
+    emit (B.Closure (None,input,Capture.closure None input code,Box.make code))
+  | E.Yield item -> emit (B.Suspend (sub item))
+  | E.Yield_from (child,through_pointer,initial,method_) ->
+    let value = sub child in
+    let pointer = match through_pointer with true -> value | false -> emit (B.Cell value) in
+    let arg = sub initial in
+    let method_id = sub method_ in
+    let fn = emit (Suspension.forward (fun _ -> Registers.fresh regs) method_id pointer) in
+    emit (B.Transfer (fn,arg))
+  | E.Primitive Types.Primitive.Coroutine_resume ->
+    emit (Suspension.resume (fun _ -> Registers.fresh regs))
+  | E.Primitive Types.Primitive.Code_run ->
+    let inner = Builder.create regs in
+    let code = Registers.fresh regs in
+    let project = B.Project (code, Typed.Template.field Typed.Template.Callable) in
+    let thunk = Builder.emit inner project in
+    let context = Builder.emit inner (B.Poly_record (None, [], [])) in
+    let result = Builder.emit inner (B.Call (thunk, context)) in
+    emit (B.Closure (None, code, [], Box.make (Builder.finish inner result)))
   | E.Primitive p -> emit (B.Primitive p)
   | E.Deref value | E.Load value -> emit (B.Load (sub value))
   | E.Store (pointer, value) ->
@@ -232,14 +312,27 @@ let expr (b : Builder.t) (e : E.t) =
   | E.Apply (f, arg) ->
     let fn = sub f in
     let x = sub arg in
-    emit (B.Call (fn, x))
+    let transfer n (callee : E.t) =
+      match callee.desc.* with
+      | E.Apply (g,_) -> transfer (Int.add n 1) g
+      | E.Reference (_,g) -> transfer n g
+      | E.Var id ->
+        (match L.assoc Names.Binder.equal id regs.yielding with
+         | Some arity -> Int.equal arity n
+         | None -> false)
+      | _ -> false
+    in
+    (match transfer 1 f with
+     | true -> emit (B.Transfer (fn,x))
+     | false -> emit (B.Call (fn,x)))
   | E.Seq (a, z) ->
     let _ = sub a in
     sub z
   | E.Let (binding, body) ->
-    lower_binding b binding;
-    sub body
-  | E.Fun (params, body) -> emit (function_op regs None params body)
+    let child = scope () in
+    lower_binding child binding;
+    expr child body
+  | E.Fun (params, body) -> emit (function_op regs false None params body)
   | E.Match (x, arms) ->
     let scrutinee = sub x in
     emit (B.Select (scrutinee, L.map branch arms))
@@ -249,7 +342,7 @@ let expr (b : Builder.t) (e : E.t) =
     let handlers = L.map branch raised in
     emit (B.Handle (Box.make protected, normal, handlers))
 
-let function_op regs self params body =
+let function_op regs yielding self params body =
   match params with
   | [] -> raise (Failure "empty parameter list")
   | Cons cell ->
@@ -260,30 +353,52 @@ let function_op regs self params body =
       let r =
         match rest with
         | [] -> expr child body
-        | _ -> Builder.emit child (function_op regs None rest body)
+        | _ -> Builder.emit child (function_op regs yielding None rest body)
       in
-      let code = Builder.finish child r in
+      let raw = Builder.finish child r in
+      let code = match yielding,rest with true,[] -> Suspension.convert (fun _ -> Registers.fresh regs) raw | _ -> raw in
       B.Closure (self, arg, Capture.closure self arg code, Box.make code)
 
 let initialise (b : Builder.t) (binding : E.binding) =
-  let value = expr b binding.value in
+  let wrap (builder : Builder.t) self keys =
+    match keys with
+    | [] -> expr builder binding.value
+    | Cons *(key,rest) ->
+      let regs = builder.regs in
+      let arg = Registers.fresh regs in
+      let child = Builder.create {regs with sizes = Cons (Box.make ((key,arg),regs.sizes))} in
+      let out = wrap child None rest in
+      let code = Builder.finish child out in
+      Builder.emit builder (B.Closure (self,arg,Capture.closure self arg code,Box.make code))
+  in
+  let self =
+    match binding.kind,binding.name with
+    | Syntax.Ast.Expr.Recursive,Some id ->
+      (match Registers.find b.regs.globals id with
+       | None -> Some (Registers.resolve b.regs id)
+       | Some _ -> None)
+    | _ -> None
+  in
+  let value = wrap b self (Storage.parameters b.regs.storage binding) in
   match binding.kind with
   | Syntax.Ast.Expr.Mutable -> Builder.emit b (B.Cell value)
   | Syntax.Ast.Expr.Recursive | Syntax.Ast.Expr.Nonrecursive -> value
 
 let lower_binding (b : Builder.t) (binding : E.binding) =
   let result =
-    match (binding.kind, binding.name, binding.value.desc.*) with
-    | Syntax.Ast.Expr.Recursive, Some name, E.Fun (params, body) ->
-      let id = Registers.resolve b.regs name in
-      Builder.emit b (function_op b.regs (Some id) params body)
+    match (binding.kind, binding.name, binding.value.desc.*,Storage.parameters b.regs.storage binding) with
+    | (Syntax.Ast.Expr.Recursive | Syntax.Ast.Expr.Nonrecursive), Some name, E.Fun (params, body), [] ->
+      let self = match binding.kind with Syntax.Ast.Expr.Recursive -> Some (Registers.resolve b.regs name) | _ -> None in
+      let yielding = match L.assoc Names.Binder.equal name b.regs.yielding with Some _ -> true | None -> false in
+      Builder.emit b (function_op b.regs yielding self params body)
     | _ -> initialise b binding
   in
   match binding.name with
   | None -> ()
   | Some name -> Registers.bind b.regs name result
 
-let prepare_bindings staging bindings =
+let prepare_bindings staging tables extra bindings =
+  let storage = Storage.analyse tables bindings extra in
   let slots = Ptr.make Core.Map.empty in
   let next = Ptr.make 0 in
   let bind name slot =
@@ -302,29 +417,58 @@ let prepare_bindings staging bindings =
       true
   in
   let nonrec bindings = L.filter register bindings in
-  let regs = Registers.create staging slots.* in
+  let regs = Registers.create staging storage slots.* in
   let lower (binding : E.binding) =
     let init = Builder.create regs in
     let output = initialise init binding in
     Builder.finish init output
   in
-  let globals = L.map lower bindings in
-  let b = Builder.create regs in
-  L.iteri (fun i _ -> let _ = Builder.emit b (B.Global i) in ()) globals;
-  let result = Builder.emit b (B.Literal Syntax.Literal.Unit) in
-  (regs, Program.verify_with_globals globals (Builder.finish b result))
+  (regs, L.map lower bindings)
 
-let prepare bodies = prepare_bindings false (Typed.Body.linked_bindings bodies)
+let prepare bodies extra =
+  match prepare_bindings false (Typed.Body.layouts bodies) extra (Typed.Body.linked_bindings bodies) with
+  | regs, globals ->
+    let b = Builder.create regs in
+    L.iteri (fun i _ -> let _ = Builder.emit b (B.Global i) in ()) globals;
+    let result = Builder.emit b (B.Literal Syntax.Literal.Unit) in
+    (regs, Program.verify_with_globals globals (Builder.finish b result))
 
-let fragment bindings count body =
-  match prepare_bindings true bindings with
-  | _, Error message -> Error message
-  | regs, Ok setup ->
+let fragment_inner table bindings count body =
+  match prepare_bindings true [table] [body] bindings with
+  | regs, globals ->
+    match Program.verify_stage_globals globals with
+    | Error message -> Error message
+    | Ok setup ->
     let b = Builder.create regs in
     let output = expr b body in
-    Program.verify_fragment setup count (Builder.finish b output)
+    let classify (binding : E.binding) =
+      let register id policy =
+        match Registers.find regs.globals id with
+        | Some (Registers.Slot i) -> Some (i, policy)
+        | _ -> raise (Failure "Missing stage global") in
+      match binding.kind, binding.name, Types.Ty.view binding.scheme.body with
+      | Syntax.Ast.Expr.Mutable, Some id, _ -> register id Program.Runtime_only
+      | _, Some id, Types.Ty.Code _ -> register id (Program.Code id)
+      | _ -> None
+    in
+    let access = L.filter_map classify bindings in
+    match Program.verify_fragment setup access count (Builder.finish b output) with
+    | Error message -> Error message
+    | Ok fragment ->
+      let lower item =
+        let builder = Builder.create regs in
+        let out = expr builder item in
+        Program.verify_fragment setup access 0 (Builder.finish builder out)
+      in
+      Ok (fragment, Registers.tag regs, lower)
 
-let program bodies = match prepare bodies with _, result -> result
+let protect f =
+  match f () with
+  | result -> result
+  | exception Storage.Unsupported msg -> Error msg
+
+let fragment table bindings count body = protect (fun _ -> fragment_inner table bindings count body)
+let program bodies = protect (fun _ -> match prepare bodies [] with _, result -> result)
 
 let ends_in_match (e : E.t) =
   match e.desc.* with
@@ -332,8 +476,9 @@ let ends_in_match (e : E.t) =
   | E.Let (_, tail) | E.Seq (_, tail) -> ends_in_match tail
   | _ -> false
 
-let suites bodies groups =
-  match prepare bodies with
+let suites_inner bodies groups =
+  let extra = L.map (fun (item : Typed.Expect_test.t) -> item.body) (L.concat groups) in
+  match prepare bodies extra with
   | _, Error message -> Error message
   | regs, Ok setup ->
     let lower (test : Typed.Expect_test.t) =
@@ -379,8 +524,10 @@ let argument_label span =
   | true -> String.append (String.sub label 0 37) "..."
   | false -> label
 
-let benchmarks bodies selected =
-  match prepare bodies with
+let suites bodies groups = protect (fun _ -> suites_inner bodies groups)
+let benchmarks_inner bodies selected =
+  let extra = L.map (fun (item : Typed.Benchmark.t) -> item.body) selected in
+  match prepare bodies extra with
   | _, Error msg -> Error msg
   | regs, Ok setup ->
     let block item =
@@ -404,3 +551,5 @@ let benchmarks bodies selected =
       {Program.entries = entries; iteration = block test.body}
     in
     Program.verify_series setup (L.map lower selected)
+
+let benchmarks bodies selected = protect (fun _ -> benchmarks_inner bodies selected)

@@ -1,0 +1,202 @@
+module T = Types.Ty
+
+module S = Types.Signature
+
+module E = Typed.Expr
+
+module P = Typed.Pattern
+
+module L = Core.List
+
+module V = Provider_view
+
+type implementation = Dispatch of E.t | Structural of V.shape[T.t * E.t]
+
+let invoke (env : Scope.t) span domain thunk =
+  let unit = Solver.make env.solver T.Unit in
+  let arg = Flow.expr env.solver span (E.Literal Syntax.Literal.Unit) unit in
+  Flow.application env.solver span thunk arg domain None
+
+(* The recursive binding is a function so constructing the dictionary
+   never forces itself. Only the forwarding methods invoke the thunk. *)
+let tie (env : Scope.t) span domain build =
+  let s = env.solver in
+  let name = Scope.binder env {Syntax.Name.text = "dictionary"; span = span} in
+  let unit = Solver.make s T.Unit in
+  let arrow = Solver.arrow s unit domain in
+  let allocation = Flow.fresh s in
+  let mode = Flow.closure s span allocation in
+  let reference = Flow.reference s span (E.Var name) arrow mode in
+  let body : E.t = build reference in
+  Flow.move s span Mode.Value.Same body.ty body.mode allocation;
+  (match T.view arrow with
+   | T.Arrow (_, modes) -> Flow.result s span modes body
+   | _ -> raise (Failure "Expected a function"));
+  let binding = {
+    E.name = Some name;
+    kind = Syntax.Ast.Expr.Recursive;
+    value = Flow.reference s span (E.Fun ([None], body)) arrow mode;
+    scheme = Solver.mono_at mode arrow;
+    binding_span = span;
+  } in
+  Flow.expr s span (E.Let (binding, invoke env span domain reference)) domain
+
+let build (env : Scope.t) span domain implementation =
+  let dictionaries =
+    match implementation with
+    | Dispatch fn -> [fn]
+    | Structural shape ->
+      L.map (fun p -> match p with _, dict -> dict) (V.parts shape)
+  in
+  let s = env.solver in
+  let make = Flow.expr s span in
+  let fresh text = Scope.binder env {Syntax.Name.text = text; span = span} in
+  match Solver.view s domain with
+  | T.Evidence (key, [target]) ->
+    let formal = Instances.contract env span key in
+    let ids = Instances.members span formal in
+    let field index (v : S.value) =
+      let method_type item =
+        let scheme = Solver.specialise s (L.zip_exn ids [item]) v.scheme in
+        match Solver.instance s scheme with ty, _ -> ty
+      in
+      let ty = method_type target in
+      let copying =
+        match (T.view v.scheme.body, ids) with
+        | T.Arrow (pair, _), [key] ->
+          (match pair.* with
+           | _, output ->
+             match T.view output with
+             | T.Unit -> false
+             | T.Named (id, []) ->
+               (match Names.Binder.equal id key with
+                | true -> true
+                | false -> Evidence.unsupported span)
+             | _ -> Evidence.unsupported span)
+        | _ -> Evidence.unsupported span
+      in
+      let unit = Solver.make s T.Unit in
+      let empty = make (E.Literal Syntax.Literal.Unit) unit in
+      let output item =
+        match copying with
+        | true -> item
+        | false -> unit
+      in
+      let call (dictionary : E.t) item value =
+        let fn =
+          make (E.Field (dictionary, Types.Step.Index index)) (method_type item)
+        in
+        Flow.application s span fn value (output item) None
+      in
+      let sequence calls =
+        L.fold_left
+          (fun rest action -> make (E.Seq (action, rest)) unit)
+          empty
+          (L.rev calls)
+      in
+      match Solver.view s ty with
+      | T.Arrow (pair, modes) ->
+        (match pair.* with
+         | arg, result ->
+           Solver.unify s span result (output arg);
+           let id = fresh "value" in
+           let argument_mode = Flow.parameter s span arg modes None in
+           let input = Flow.reference s span (E.Var id) arg argument_mode in
+           let product fields assemble =
+             let invoke pair =
+               match pair with
+               | step, (item, dict) ->
+                 call dict item (make (E.Field (input, step)) item)
+             in
+             let calls = L.map invoke fields in
+             match copying with
+             | false -> sequence calls
+             | true -> make (assemble calls) result
+           in
+           let body =
+             match implementation with
+             | Dispatch fn -> call (invoke env span domain fn) arg input
+             | Structural shape ->
+               match shape with
+               | V.Trivial ->
+                 (match copying with
+                  | true -> input
+                  | false -> empty)
+               | V.Boxed *(item, dict) ->
+                 (let x = call dict item (make (E.Deref input) item) in
+                  match copying with
+                  | false -> x
+                  | true ->
+                    let box =
+                      make
+                        (E.Primitive Types.Primitive.Box_make)
+                        (Solver.arrow s item result)
+                    in
+                    make (E.Apply (box, x)) result)
+               | V.Product elements ->
+                 product
+                   (L.mapi (fun i t -> (Types.Step.Index i, t)) elements)
+                   (fun xs -> E.Tuple xs)
+               | V.Record fields ->
+                 let step pair =
+                   match pair with label, info -> (Types.Step.Label label, info)
+                 in
+                 let entries = L.map step fields in
+                 let steps =
+                   L.map (fun p -> match p with label, _ -> label) entries
+                 in
+                 product
+                   entries
+                   (fun xs ->
+                      E.Record (None, E.Structural [], L.zip_exn steps xs))
+               | V.Variant tags ->
+                 let arm entry =
+                   match entry with
+                   | label, (item, dict) ->
+                     let binder = fresh "payload" in
+                     let payload = {
+                       P.desc = Box.make (P.Variable binder);
+                       ty = item;
+                       span = span;
+                     } in
+                     let pattern = {
+                       P.desc = Box.make (P.Poly_variant (label, payload));
+                       ty = arg;
+                       span = span;
+                     } in
+                     let value =
+                       call
+                         dict
+                         item
+                         (Flow.reference
+                            s
+                            span
+                            (E.Var binder)
+                            item
+                            argument_mode)
+                     in
+                     let action =
+                       match copying with
+                       | true -> make (E.Poly_variant (label, value)) result
+                       | false -> value
+                     in
+                     {E.pattern = pattern; body = action; arm_span = span}
+                 in
+                 make (E.Match (input, L.map arm tags)) result
+           in
+           Flow.result s span modes body;
+           let allocation = Flow.fresh s in
+           let capture (value : E.t) =
+             Flow.move s span Mode.Value.Same value.ty value.mode allocation
+           in
+           L.iter capture dictionaries;
+           Flow.reference
+             s
+             span
+             (E.Fun ([Some id], body))
+             ty
+             (Flow.closure s span allocation))
+      | _ -> Evidence.unsupported span
+    in
+    make (E.Tuple (L.mapi field (Evidence.fields span formal))) domain
+  | _ -> Evidence.unsupported span

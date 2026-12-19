@@ -2,16 +2,19 @@
 set -euo pipefail
 
 compiler=$1
+host=$(cd "$(dirname "$0")/.." && pwd)/bootstrap/node
 mkdir "$2"
 for name in places exceptions modes integers scalars implicits offsets variants records arrays; do
   cp "$(dirname "$0")/$name.stag.in" "$2/$name.stag"
 done
-for name in record_shadow code; do
+for name in record_shadow code structure contexts; do
   cp "$(dirname "$0")/stag2/$name.stag.in" "$2/$name.stag"
 done
 cd "$2"
-printf '8\n125\n43\n10\n0\n1\n2\n10\nyes\n7\n42\nraised\n' > code.expected
-printf '4\n4\n8\nempty\n24\nArray.make\nArray.make\n' > arrays.expected
+printf '42\n100\n6\n8\n125\n43\n10\n7\n5\n42\n23\n9\n48\n48\n5\n0\n1\n2\n10\nyes\n7\n42\nraised\n' > code.expected
+printf '2\n42\n9\n10\n' > structure.expected
+printf '84\n45\n45\n44\n5\n9\n84\n5\n' > contexts.expected
+printf '4\n4\n8\nempty\n24\nArray.make\nArray.make\n42\nindex out of bounds\nindex out of bounds\n' > arrays.expected
 printf '1500\n42\n0\n12\n' > variants.expected
 printf '274\n1234\nhello\n22\n' > records.expected
 printf 'hello\n22\n' > record_shadow.expected
@@ -72,7 +75,7 @@ STAG
 printf '0\n20000\n-9223372036854775808\n' > recursion.expected
 
 for name in bytes recursion; do
-  node "$compiler" compile --target=js -o "$name.mjs" "$name.stag"
+  "$host" "$compiler" compile --target=js -o "$name.mjs" "$name.stag"
   node "$name.mjs" > "$name.actual"
   cmp "$name.expected" "$name.actual"
 done
@@ -146,10 +149,10 @@ String.sub: invalid substring (position 0, length -1) of a string of length 4
 String.sub: invalid substring (position 2, length 9223372036854775807) of a string of length 4
 EXPECTED
 printf 'explicit 122explicit 12\n42\nexplicit 5\n7\n8\n999\nexplicit 10\ncopied\n17\ncustom 19\n11\n22\n14\n' > implicits.expected
-for name in exceptions places modes integers scalars implicits offsets variants records record_shadow arrays code either wide collections shortlist longlist; do
-  node "$compiler" run "$name.stag" > "$name.interpreted"
+for name in exceptions places modes integers scalars implicits offsets variants records record_shadow arrays code structure contexts either wide collections shortlist longlist; do
+  "$host" "$compiler" run "$name.stag" > "$name.interpreted"
   cmp "$name.expected" "$name.interpreted"
-  node "$compiler" compile --target=js -o "$name.mjs" "$name.stag"
+  "$host" "$compiler" compile --target=js -o "$name.mjs" "$name.stag"
   node "$name.mjs" > "$name.actual"
   cmp "$name.expected" "$name.actual"
 done
@@ -161,10 +164,10 @@ cat > uncaught.stag <<'STAG'
 module Custom = struct exception Stop of int end
 let main : unit = raise (Custom.Stop 42)
 STAG
-node "$compiler" compile --target=js -o uncaught.mjs uncaught.stag
+"$host" "$compiler" compile --target=js -o uncaught.mjs uncaught.stag
 for engine in interpreted compiled; do
   if [ "$engine" = interpreted ]; then
-    command=(node "$compiler" run uncaught.stag)
+    command=("$host" "$compiler" run uncaught.stag)
   else
     command=(node uncaught.mjs)
   fi
@@ -176,10 +179,10 @@ for engine in interpreted compiled; do
 done
 for i in -1 1 9223372036854775807; do
   printf 'let read i = [|7|].[i]\nlet _ = print_int (read (%s))\n' "$i" > bounds.stag
-  node "$compiler" compile --target=js -o bounds.mjs bounds.stag
+  "$host" "$compiler" compile --target=js -o bounds.mjs bounds.stag
   for engine in interpreted compiled; do
     if [ "$engine" = interpreted ]; then
-      command=(node "$compiler" run bounds.stag)
+      command=("$host" "$compiler" run bounds.stag)
     else
       command=(node bounds.mjs)
     fi
@@ -193,7 +196,7 @@ done
 check_integer_fault() {
   local expression=$1 message=$2
   printf 'let _ = match %s with _ -> () | exception _ -> ()\n' "$expression" > invalid.stag
-  node "$compiler" compile --target=js -o invalid.mjs invalid.stag
+  "$host" "$compiler" compile --target=js -o invalid.mjs invalid.stag
   if node invalid.mjs > invalid.out 2>invalid.err; then
     echo "JS accepted $expression" >&2
     exit 1

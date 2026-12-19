@@ -19,7 +19,7 @@ Use repeated `--backend` flags to select runners. With no selection the default 
 nix develop "$STAG_ROOT" -c bash bench/run.sh --quick --backend jit2 --backend llvm2 --jit _build/stag-jit
 ```
 
-Build the [worker](../native/jit/README.md) first. The [Stag 2 native emitter](../native_emit_test/README.md) retains allocations for the lifetime of the program. Multiple large batches can exceed the default memory limit.
+Build the [worker](../native/jit/README.md) first. The [Stag 2 native emitter](../native_emit_test/README.md) uses a conservative, nonmoving collector. Its timings include any collection work during each batch.
 
 | Runner | Execution |
 | --- | --- |
@@ -42,6 +42,6 @@ The host timestamps line-buffered markers on a pseudo-terminal with a monotonic 
 
 ## Coverage
 
-The suite contains 21 workloads. Three additional cases cover field updates through a pointer, dynamic array growth and a mutable local module captured by a closure. The harness extracts every pinned `let%bench` body and argument plus the standalone `calls` workload. It checks the last result of each batch after the stop marker, including warm-ups. The field workload checks both fields in order. The array workload hashes the length and every element after growth. It checks a preorder digest of the simplified expression including tags, payloads and evaluation result. It also hashes every concatenated byte and every list element in order against independent Python expectations, and executes the code built by `spower` outside the timed region. JS in Stag 1 erases runtime quotes. The ORC worker cannot run the code-generation library used to verify runtime quotes, which requires a linked executable. Stag 2 runs the classify workload with polymorphic variants. The harness separates ordinary power from definitions that need staging.
+The suite contains 21 workloads. Three additional cases cover field updates through a pointer, dynamic array growth and a mutable local module captured by a closure. The harness extracts every pinned `let%bench` body and argument plus the standalone `calls` workload. It checks the last result of each batch after the stop marker, including warm-ups. The field workload checks both fields in order. The array workload hashes the length and every element after growth. It checks a preorder digest of the simplified expression including tags, payloads and evaluation result. It also hashes every concatenated byte and every list element in order against independent Python expectations, and executes the code built by `spower` outside the timed region. JS in Stag 1 erases runtime quotes. The ORC worker cannot run the code-generation library used to verify runtime quotes, which requires a linked executable. Stag 2 runs the classify workload with polymorphic variants. Ordinary and staged powers use the same full source definitions. The Stag 2 emitters represent quoted code as callable closures.
 
 To reuse built runners, see `python3 -B bench/run.py --help` for runner options. Use the same pinned development shell and set `STAG_JIT_LIB` to the built `lib/jit/runner/stag_jit_runner.so` for native code verification.

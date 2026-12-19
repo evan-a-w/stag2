@@ -2,6 +2,7 @@
 set -euo pipefail
 
 compiler=$1
+host=$(cd "$(dirname "$0")/.." && pwd)/bootstrap/node
 out=$2
 mkdir "$out"
 cp "$(dirname "$0")/stdlib.stag.in" "$out/main.stag"
@@ -43,8 +44,8 @@ free 20
 line 1, column 0: no s-expression found in input
 EOF
 
-node "$compiler" run "${sources[@]}" > "$out/interpreted"
+"$host" "$compiler" run "${sources[@]}" > "$out/interpreted"
 cmp "$out/expected" "$out/interpreted"
-node "$compiler" compile --target=js -o "$out/main.mjs" "${sources[@]}"
+"$host" "$compiler" compile --target=js -o "$out/main.mjs" "${sources[@]}"
 node "$out/main.mjs" > "$out/generated"
 cmp "$out/expected" "$out/generated"

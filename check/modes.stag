@@ -38,13 +38,10 @@ let foreign g (scheme : Types.Scheme.t) =
 let relocate arena map ty =
   let value = V.relocate map in
   let node = G.relocate map in
-  let transport (m : T.arrow) =
-    {T.domain = value m.domain; result = value m.result; curry = value m.curry}
-  in
   let held (c : T.cell) =
     {T.stage = node c.stage; provenance = node c.provenance}
   in
-  T.remap arena transport held ty
+  T.remap arena value held ty
 
 let instance arena g (scheme : Types.Scheme.t) =
   match scheme.modes with
@@ -127,7 +124,9 @@ let named layouts =
         | Some t ->
           match T.view t with
           | T.Mode_argument m ->
-            (match G.same c.stage m.stage with true -> Some polarity | false -> None)
+            (match G.same c.stage m.stage with
+             | true -> Some polarity
+             | false -> None)
           | _ -> raise (Failure "Invalid mode parameter")
       in
       let node recur t =
@@ -138,26 +137,61 @@ let named layouts =
            | false -> None)
         | T.Fix (_, body) -> recur body
         | T.Self | T.Int | T.Bool | T.Char | T.String | T.Unit | T.Exn -> None
+        | T.Coroutine c ->
+          join
+            (compose (Some G.Contravariant) (recur c.arg_ty))
+            (join
+               (join (recur c.yield_ty) (recur c.ret_ty))
+               (compose (Some G.Invariant) (recur c.frame)))
+        | T.Frame (_, args) ->
+          compose
+            (Some G.Invariant)
+            (List.fold_left join None (List.map recur args))
         | T.Code x | T.List x | T.Box x -> recur x
+        | T.Presence _ -> None
+        | T.Context_join flags | T.Presence_join flags ->
+          List.fold_left join None (List.map recur flags)
+        | T.Maybe_present (p, value) ->
+          join (compose (Some G.Invariant) (recur p)) (recur value)
         | T.Mode_argument c -> occurrence c G.Covariant
-        | T.Ptr (x, c) -> join (occurrence c G.Invariant) (compose (Some G.Invariant) (recur x))
+        | T.Ptr (x, c) ->
+          join (occurrence c G.Invariant) (compose (Some G.Invariant) (recur x))
         | T.Array x -> compose (Some G.Invariant) (recur x)
         | T.Offset (a, b, c) ->
-          join (occurrence c G.Invariant) (compose (Some G.Invariant) (join (recur a) (recur b)))
+          join
+            (occurrence c G.Invariant)
+            (compose (Some G.Invariant) (join (recur a) (recur b)))
         | T.Arrow (pair, arrow) ->
           (let held value polarity =
              occurrence
-               {T.stage = Mode.Value.component value A.Stage; provenance = Mode.Value.component value A.Provenance}
+               {
+                 T.stage = Mode.Value.component value A.Stage;
+                 provenance = Mode.Value.component value A.Provenance;
+               }
                polarity
            in
-           let domain = join (held arrow.domain G.Contravariant) (held arrow.curry G.Contravariant) in
+           let domain =
+             join
+               (held arrow.domain G.Contravariant)
+               (held arrow.curry G.Contravariant)
+           in
            match pair.* with
            | x, y ->
-             join (join domain (held arrow.result G.Covariant))
+             join
+               (join domain (held arrow.result G.Covariant))
                (join (compose (Some G.Contravariant) (recur x)) (recur y)))
-        | T.Row (fields, tail) | T.Poly_record (fields, tail) | T.Variant (fields, tail) ->
+        | T.Row (fields, tail)
+        | T.Poly_record (fields, tail)
+        | T.Variant (fields, tail) ->
           List.fold_left join None (List.map recur (T.row_types fields tail))
         | T.Tuple xs -> List.fold_left join None (List.map recur xs)
+        | T.Package (_, fields) ->
+          compose
+            (Some G.Invariant)
+            (List.fold_left
+               join
+               None
+               (List.map recur (T.row_types fields None)))
         | T.Evidence (_, xs) ->
           compose
             (Some G.Invariant)
@@ -168,20 +202,26 @@ let named layouts =
           List.fold_left join None (List.map arg (List.zip_exn xs vars))
       in
       let walk = T.memoise node in
+      let member ty modality =
+        let held =
+          match modality with
+          | S.Parameter i ->
+            (match Int.equal parameter (List.nth_exn d.parameters i) with
+             | true -> Some G.Covariant
+             | false -> None)
+          | S.Fixed _ -> None
+        in
+        join held (walk ty)
+      in
       match d.definition with
-      | S.Abstract -> Some G.Invariant
+      | S.Abstract | S.Unsized -> Some G.Invariant
       | S.Alias ty -> walk ty
       | S.Record fs ->
-        List.fold_left
-          join
-          None
-          (List.map (fun (f : S.field) ->
-             let held = match f.modality with
-               | S.Parameter i -> (match Int.equal parameter (List.nth_exn d.parameters i) with true -> Some G.Covariant | false -> None)
-               | S.Fixed _ -> None in
-             join held (walk f.field_ty)) fs)
+        let field (f : S.field) = member f.field_ty f.modality in
+        List.fold_left join None (List.map field fs)
       | S.Variant cs ->
-        let fields (c : S.constructor) = List.map walk c.fields in
+        let argument (a : S.argument) = member a.argument_ty a.argument_mode in
+        let fields (c : S.constructor) = List.map argument c.fields in
         List.fold_left join None (List.concat_map fields cs)
     in
     let step key old =
@@ -251,14 +291,17 @@ let constraints span relations =
 let constrain g span relations = G.add g (constraints span relations)
 let probe g span relations = G.probe g (constraints span relations)
 
+(* A node shared by either side belongs to the ambient solver, never to
+   the quantifiers of the other side. Stop both traversals there. *)
 let subsumes g left right relations =
-  let actual = G.freeze g (List.map (fun r -> r.left) relations) left in
-  let required = G.freeze g (List.map (fun r -> r.right) relations) right in
+  let outer = List.append left right in
+  let actual = G.freeze g (List.map (fun r -> r.left) relations) outer in
+  let required = G.freeze g (List.map (fun r -> r.right) relations) outer in
   G.subsumes g (List.map (fun r -> r.polarity) relations) actual required
 
 (* A declaration can reach a cell unconditionally, or via a subset of
    its parameters. Iterate from no paths to handle recursive containers. *)
-let reaches layouts variable ty =
+let reaches_with lookup closures variable ty =
   let summaries = Ptr.make M.empty in
   let changed = Ptr.make false in
   let inspect id args =
@@ -274,22 +317,25 @@ let reaches layouts variable ty =
     let compute recur t =
       match T.view t with
       | T.Fix (_, body) -> recur body
-      | T.Self | T.Mode_argument _ -> false
+      | T.Maybe_present (_, value) -> recur value
+      | T.Presence _ | T.Presence_join _ | T.Self | T.Mode_argument _ -> false
       | T.Var i -> var i
-      | T.Offset (_, _, _)
-      | T.Int
-      | T.Bool
-      | T.Char
-      | T.String
-      | T.Unit
-      | T.Code _
-      | T.Arrow (_, _) ->
+      | T.Offset (_, _, _) | T.Int | T.Bool | T.Char | T.String | T.Unit ->
         false
-      | T.Exn | T.Evidence (_, _) | T.Array _ | T.Ptr (_, _) -> true
+      | T.Coroutine _ | T.Frame (_, _) -> true
+      | T.Code _ | T.Arrow (_, _) -> closures
+      | T.Exn
+      | T.Package (_, _)
+      | T.Evidence (_, _)
+      | T.Array _
+      | T.Ptr (_, _) ->
+        true
       | T.Box x | T.List x -> recur x
-      | T.Row (fields, tail) | T.Poly_record (fields, tail) | T.Variant (fields, tail) ->
+      | T.Row (fields, tail)
+      | T.Poly_record (fields, tail)
+      | T.Variant (fields, tail) ->
         List.exists recur (T.row_types fields tail)
-      | T.Tuple xs -> List.exists recur xs
+      | T.Context_join xs | T.Tuple xs -> List.exists recur xs
       | T.Named (id, args) ->
         match inspect id args with
         | true, _ -> true
@@ -307,15 +353,17 @@ let reaches layouts variable ty =
     let compute (d : S.declaration) var =
       let visit = walk var in
       match d.definition with
-      | S.Abstract -> true
+      | S.Abstract | S.Unsized -> true
       | S.Alias t -> visit t
       | S.Record fields ->
         List.exists (fun (f : S.field) -> visit f.field_ty) fields
       | S.Variant cs ->
-        List.exists (fun (c : S.constructor) -> List.exists visit c.fields) cs
+        List.exists
+          (fun (c : S.constructor) -> List.exists visit (S.argument_types c))
+          cs
     in
     let next =
-      match Layout.resolved layouts id with
+      match lookup id with
       | None -> (true, [])
       | Some d ->
         match compute d (fun _ -> false) with
@@ -345,3 +393,9 @@ let reaches layouts variable ty =
   in
   let _ = walk (fun _ -> false) ty in
   solve ()
+
+let reaches layouts = reaches_with (Layout.resolved layouts) false
+
+let trivial layouts copying ty =
+  Core.Bool.not
+    (reaches_with (Layout.declaration layouts) copying (fun _ -> true) ty)

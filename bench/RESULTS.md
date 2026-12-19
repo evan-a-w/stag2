@@ -4,7 +4,7 @@ Stag 2 generated JS ran 4.6–25 times faster than the same programs in its JS-h
 
 The two JS emitters also differ substantially. Stag 1 generated JS was about 30 times faster on sort and 130 times faster on Fibonacci. Stag 2 currently uses generator calls and an explicit trampoline even for many small operations. Profiling call overhead is a priority before switching the compiler itself to this path.
 
-The quick correctness runs covered all 21 workloads on the Stag 2 JS backend and both hosts of the Stag 2 interpreter. All three configurations passed 18 cases. Three cases require polymorphic variants, staging or runtime code generation and were reported as unsupported. The timing comparison below uses eight shared workloads.
+The earlier quick correctness runs covered all 21 workloads on the Stag 2 JS backend and both hosts of the Stag 2 interpreter. All three configurations passed 18 cases. That snapshot reported three unsupported cases involving polymorphic variants, staging or runtime code generation. The timing comparison below uses eight shared workloads.
 
 ## Warm execution
 
@@ -27,27 +27,30 @@ Each cell uses three warm-up batches followed by five timed batches. All batch r
 
 ## Stag 2 LLVM emission
 
-Both experimental backends passed the quick correctness check on 18 of 21 workloads. The other three require polymorphic variants, staging or runtime code generation. These runs used the Stag 2 emitter with the earlier frontend at `4f33e49` and an isolated CLI adapter while the parser was changing. The ORC worker and Clang compiled the same IR format. Both executables called libc and used the [private Stag 2 representation](../native_emit_test/README.md).
+On the current Stag 2 CLI both experimental backends passed all 21 quick checks, including the two staged power workloads. Each generated module used the [private Stag 2 representation](../native_emit_test/README.md) and the conservative collector. The ORC worker and Clang consumed the same LLVM IR format.
 
-Median milliseconds per operation on x86-64 Linux, with one warm-up batch and three measured batches. These runs shared the host with other builds. They used fewer samples and a different runtime than the earlier comparison, so small differences need another run.
+The table shows median milliseconds per operation on x86-64 Linux. Each row uses one warm-up batch and three measured batches with the full benchmark definitions. The quick mode targets verification. Short batches, automatic retries on coalesced output markers and concurrent builds make small timing differences unreliable.
 
 | Workload | ORC O0 (jit2) | Clang O2 (llvm2) |
 | --- | ---: | ---: |
-| fib/20 | 3.18 | 3.06 |
-| simplify | 0.0256 | 0.0355 |
-| sort 1000 | 5.84 | 5.43 |
-| concat_ints/100 | 0.0433 | 0.0397 |
-| count_char | 0.911 | 0.909 |
-| field updates | 0.239 | 0.212 |
-| array growth | 0.250 | 0.222 |
-| local counter | 0.186 | 0.162 |
+| fib/20 | 0.409 | 0.301 |
+| simplify | 0.0617 | 0.0404 |
+| sort 1000 | 45.1 | 40.6 |
+| concat_ints/100 | 0.0904 | 0.144 |
+| count_char | 0.326 | 0.437 |
+| field updates | 0.163 | 0.149 |
+| array growth | 0.0566 | 0.0835 |
+| local counter | 0.0358 | 0.0175 |
+| power 16 | 0.00114 | 0.00144 |
+| staged power 16 | 8.9e-05 | 3.03e-05 |
+| spower 16 | 0.00139 | 0.00248 |
 
-To repeat on the current frontend after building the worker, run
+To repeat the quick check after building the worker, run
 
 ```sh
 nix develop "$STAG_ROOT" -c env BENCH_KB=8000000 bash bench/run.sh \
   --jit "$PWD/_build/stag-jit" --backend jit2 --backend llvm2 \
-  --samples 3 --warmups 1 > warm-native2.jsonl
+  --quick > quick-native2.jsonl
 ```
 
 ## Test turnaround

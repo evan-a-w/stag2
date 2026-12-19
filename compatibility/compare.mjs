@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -13,6 +14,8 @@ if (!driver || !process.env.STAG_ROOT) throw Error('Set STAG_ROOT and pass inven
 const root = resolve(process.env.STAG_ROOT)
 const reference = join(root, '_build/default/bin/stag/main.exe')
 const candidate = resolve(driver)
+// Runs the JS-hosted compiler with a deep stack.
+const launcher = fileURLToPath(new URL('../bootstrap/node', import.meta.url))
 const inventory = JSON.parse(readFileSync(inventoryFile))
 const { tracked, stag, read } = sharedFixtures(root)
 if (inventory.pins.stag !== stag) throw Error('Expected pinned inventory')
@@ -54,7 +57,7 @@ function compare(file) {
   const declarations = inventory.expect.stag.filter(d => d.file === file)
   const stag1 = run(reference, ['test', '-fuel', fuel, '-time-limit', 'none',
     '-max-depth', '100000', name], inputs, name + '.corrected')
-  const stag2 = run(process.execPath, [candidate, 'test', ...(jit ? ['--jit'] : ['-fuel', fuel]), 'fixture'],
+  const stag2 = run(launcher, [candidate, 'test', ...(jit ? ['--jit'] : ['-fuel', fuel]), 'fixture'],
     inputs, '_stag/' + name + '.corrected')
   const result = disposition(stag1, stag2)
   console.error(file, declarations.length, result, (stag1.diagnostics || stag2.diagnostics || '').split('\n')[0])

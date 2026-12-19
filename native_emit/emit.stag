@@ -10,6 +10,20 @@ module A = Syntax.Literal
 
 exception Unsupported of string
 
+(* Keep a known partial as its argument and entry points. Only an escape
+   requires allocating a closure. The primitive body is shared by the
+   direct call and the closure trampoline. *)
+module Register = struct
+  type binary = {trampoline : string; direct : string}
+
+  type t =
+    | Word of string
+    | Binary of string * binary
+    | Partial of binary * string
+end
+
+module R = Register
+
 let cat xs = String.concat "" xs
 let num n = Int.to_string n
 let bind env id value = Core.Map.add Int.compare env id value
@@ -233,6 +247,22 @@ let lower verified cases =
     ret emit (aggregate emit (num Names.Binder.invalid_argument.slot) [error]);
     mark emit ok
   in
+  let array_cell emit propagate base key =
+    let size = load emit base 0 in
+    let ok = fresh "valid" in
+    let failed = fresh "bounds" in
+    branch emit (temp emit ["icmp ult i64 "; key; ", "; size]) ok failed;
+    mark emit failed;
+    emit ["store i1 true, ptr @raised"];
+    propagate
+      (aggregate
+         emit
+         (num Names.Binder.invalid_argument.slot)
+         [text "index out of bounds"]);
+    mark emit ok;
+    let first = address emit (load emit base 1) 0 in
+    temp emit ["getelementptr i64, ptr "; first; ", i64 "; key]
+  in
   let buffer emit length =
     let n = temp emit ["add i64 "; length; ", 8"] in
     let s = temp emit ["call i64 @allocate(i64 "; n; ")"] in
@@ -291,12 +321,22 @@ let lower verified cases =
   in
   let primitive outer p =
     let name = fresh "@primitive" in
+    let binary_entry = Ptr.make None in
     let binary second =
       let more = fresh "@second" in
+      let direct = fresh "@binary" in
+      binary_entry.* <- Some {R.trampoline = more; direct = direct};
       function_body name (fun emit -> ret emit (closure emit more ["%arg"]));
+      function_body direct (fun emit -> ret emit (second emit "%self"));
       function_body
         more
-        (fun emit -> let x = load emit "%self" 1 in ret emit (second emit x))
+        (fun emit ->
+           let x = load emit "%self" 1 in
+           ret
+             emit
+             (temp
+                emit
+                ["musttail call i64 "; direct; "(i64 "; x; ", i64 %arg)"]))
     in
     let unary first = function_body name (fun emit -> ret emit (first emit)) in
     (match p with
@@ -408,16 +448,7 @@ let lower verified cases =
        unary (fun emit -> pointer emit (pack emit ["%arg"]))
      | P.Raise ->
        unary (fun emit -> emit ["store i1 true, ptr @raised"]; "%arg")
-     | P.Code_run ->
-       unary
-         (fun emit ->
-            let fn =
-              temp emit ["inttoptr i64 "; load emit "%arg" 0; " to ptr"]
-            in
-            let context = aggregate emit "0" [] in
-            temp
-              emit
-              ["musttail call i64 "; fn; "(i64 %arg, i64 "; context; ")"])
+     | P.Coroutine_resume | P.Code_run -> raise (Unsupported "unlowered code invocation")
      | P.Array_capacity -> unary (fun emit -> load emit "%arg" 2)
      | P.Array_clear ->
        unary (fun emit -> store emit (address emit "%arg" 0) "0"; "0")
@@ -430,6 +461,22 @@ let lower verified cases =
             let used = temp emit ["select i1 "; empty; ", i64 0, i64 "; pred] in
             store emit (address emit "%arg" 0) used;
             "0")
+     | P.Array_get ->
+       binary
+         (fun emit base ->
+            let cell = array_cell emit (ret emit) base "%arg" in
+            temp emit ["load i64, ptr "; cell])
+     | P.Array_set ->
+       let last = fresh "@array_set" in
+       binary (fun emit base -> closure emit last [base; "%arg"]);
+       function_body
+         last
+         (fun emit ->
+            let base = load emit "%self" 1 in
+            let key = load emit "%self" 2 in
+            let cell = array_cell emit (ret emit) base key in
+            store emit cell "%arg";
+            ret emit "0")
      | P.Array_make ->
        binary
          (fun emit n ->
@@ -555,7 +602,10 @@ let lower verified cases =
             let dst = buffer emit "%arg" in
             copy emit (address emit dst 1) (byte emit s pos) "%arg";
             ret emit dst));
-    closure outer name []
+    let value = closure outer name [] in
+    match binary_entry.* with
+    | None -> R.Word value
+    | Some entry -> R.Binary (value, entry)
   in
   let tests emit slots failed root items =
     let check condition =
@@ -610,10 +660,72 @@ let lower verified cases =
            mark emit done_label)
       items
   in
+  (* SSA registers have one definition and guest loops are tail calls.
+     Each activation therefore needs at most one slot per definition.
+     Link a fully initialised frame only while a guest call is pending. *)
+  let managed name generate =
+    function_body
+      name
+      (fun output ->
+         let lines = [||] in
+         let emit parts = Array.push lines (false, parts) in
+         let count = Ptr.make 2 in
+         let needed = Ptr.make false in
+         let root parts = Array.push lines (true, parts) in
+         let save value =
+           let i = Int.add count.* 2 in
+           count.* <- Core.Int.succ count.*;
+           store
+             root
+             (temp root ["getelementptr i64, ptr %frame, i64 "; num i])
+             value
+         in
+         let invoke call =
+           needed.* <- true;
+           emit ["store ptr %frame, ptr @frames"];
+           let value = temp emit [call] in
+           emit ["store ptr %parent, ptr @frames"];
+           value
+         in
+         generate emit (save, invoke);
+         output ["call void @poll(i64 %self, i64 %arg)"];
+         (match needed.* with
+          | false -> ()
+          | true ->
+            let n = num (Int.add count.* 2) in
+            output ["%frame = alloca ["; n; " x i64]"];
+            output ["store ["; n; " x i64] zeroinitializer, ptr %frame"];
+            output ["%parent = load ptr, ptr @frames"];
+            output ["store ptr %parent, ptr %frame"];
+            let put i value =
+              store
+                output
+                (temp output ["getelementptr i64, ptr %frame, i64 "; num i])
+                value
+            in
+            put 1 (num count.*);
+            put 2 "%self";
+            put 3 "%arg");
+         let write pair =
+           match pair with
+           | true, parts ->
+             (match needed.* with
+              | true -> output parts
+              | false -> ())
+           | false, parts -> output parts
+         in
+         L.iter write (Array.to_list lines))
+  in
   let global index = String.append "@global" (num index) in
-  let block emit env handler destination (code : B.t) =
+  let block emit frame env handler destination (code : B.t) =
+    let save value = match frame with f, _ -> f value in
+    let invoke call = match frame with _, f -> f call in
     let t parts = temp emit parts in
-    let reg id = get env id in
+    let reg id =
+      match get env id with
+      | R.Word value | R.Binary (value, _) -> value
+      | R.Partial (entry, x) -> closure emit entry.trampoline [x]
+    in
     let finish target value =
       match target with
       | None -> ret emit value
@@ -644,9 +756,13 @@ let lower verified cases =
                  ids
              in
              tests emit slots failed root arm.tests;
-             let extend m id = bind m id (t ["load i64, ptr "; get slots id]) in
+             let extend m id =
+               let v = t ["load i64, ptr "; get slots id] in
+               save v;
+               bind m id (R.Word v)
+             in
              let inner = L.fold_left extend env ids in
-             block emit inner handler target arm.body;
+             block emit frame inner handler target arm.body;
              mark emit failed)
           branches
       in
@@ -681,8 +797,12 @@ let lower verified cases =
         | B.Return result -> Int.equal result id
         | B.Let (_, _, _) -> false
       in
+      let resume register =
+        block emit frame (bind env id register) handler destination rest.*
+      in
       let continue value =
-        block emit (bind env id value) handler destination rest.*
+        save value;
+        resume (R.Word value)
       in
       let control lower =
         match result with
@@ -696,13 +816,21 @@ let lower verified cases =
       in
       match op with
       | B.Call (fn, arg) ->
-        (let target = t ["inttoptr i64 "; load emit (reg fn) 0; " to ptr"] in
-         let call =
-           cat ["call i64 "; target; "(i64 "; reg fn; ", i64 "; reg arg; ")"]
+        (let argument = reg arg in
+         let apply target self =
+           let call =
+             cat ["call i64 "; target; "(i64 "; self; ", i64 "; argument; ")"]
+           in
+           match (result, handler, destination) with
+           | true, None, None -> ret emit (t ["musttail "; call])
+           | _ -> continue (checked (invoke call))
          in
-         match (result, handler, destination) with
-         | true, None, None -> ret emit (t ["musttail "; call])
-         | _ -> continue (checked (t [call])))
+         match get env fn with
+         | R.Binary (_, entry) ->
+           save argument;
+           resume (R.Partial (entry, argument))
+         | R.Partial (entry, x) -> apply entry.direct x
+         | R.Word f -> apply (t ["inttoptr i64 "; load emit f 0; " to ptr"]) f)
       | B.Select (root, arms) ->
         control (fun dest -> dispatch dest (reg root) arms None)
       | B.Handle (body, arms, raised) ->
@@ -714,6 +842,7 @@ let lower verified cases =
              let done_label = fresh "normal" in
              block
                emit
+               frame
                env
                (Some (caught, label))
                (Some (subject, done_label))
@@ -724,10 +853,12 @@ let lower verified cases =
                (t ["load i64, ptr "; subject])
                arms
                (Some (caught, label, raised)))
+      | B.Layout (n, _) -> continue (literal (Syntax.Literal.Int n))
       | B.Literal x -> continue (literal x)
-      | B.Primitive p -> continue (primitive emit p)
+      | B.Primitive p -> resume (primitive emit p)
       | B.Global i ->
-        continue (checked (t ["call i64 "; global i; "(i64 0, i64 0)"]))
+        continue
+          (checked (invoke (cat ["call i64 "; global i; "(i64 0, i64 0)"])))
       | B.Project (base, index) -> continue (lookup emit (reg base) index)
       | B.Poly_record (base, fields, removed) ->
         let put acc pair =
@@ -778,59 +909,49 @@ let lower verified cases =
         continue "0"
       | B.Index (base, key) | B.Array_cell (base, key) ->
         continue
-          (let size = load emit (reg base) 0 in
-           let ok = fresh "valid" in
-           let failed = fresh "bounds" in
-           branch emit (t ["icmp ult i64 "; reg key; ", "; size]) ok failed;
-           mark emit failed;
-           emit ["store i1 true, ptr @raised"];
-           propagate
-             (aggregate
-                emit
-                (num Names.Binder.invalid_argument.slot)
-                [literal (A.String "index out of bounds")]);
-           mark emit ok;
-           let first = address emit (load emit (reg base) 1) 0 in
-           let cell = t ["getelementptr i64, ptr "; first; ", i64 "; reg key] in
+          (let cell = array_cell emit propagate (reg base) (reg key) in
            match op with
            | B.Index (_, _) -> t ["load i64, ptr "; cell]
            | _ -> pointer emit (t ["ptrtoint ptr "; cell; " to i64"]))
       | B.Closure (self, arg, captures, body) ->
         let name = fresh "@fn" in
-        function_body
+        managed
           name
-          (fun inner ->
-             let scope = bind Core.Map.empty arg "%arg" in
+          (fun inner inner_frame ->
+             let scope = bind Core.Map.empty arg (R.Word "%arg") in
              let nonrec scope =
                match self with
                | None -> scope
-               | Some key -> bind scope key "%self"
+               | Some key -> bind scope key (R.Word "%self")
              in
              let capture pair key =
                match pair with
                | index, m ->
-                 (Core.Int.succ index, bind m key (load inner "%self" index))
+                 (Core.Int.succ index,
+                  bind m key (R.Word (load inner "%self" index)))
              in
              match L.fold_left capture (1, scope) captures with
-             | _, local -> block inner local None None body.*);
+             | _, local -> block inner inner_frame local None None body.*);
         continue (closure emit name (L.map reg captures))
       | B.Offset fields -> continue (offset emit fields)
       | B.Field_cell (base, index) ->
         continue (project emit (reg base) (offset emit [index]))
-      | B.Template _ -> raise (Unsupported "compile-time template")
+      | B.Suspend _ | B.Transfer (_, _) -> raise (Unsupported "Unconverted suspension")
+      | B.Reference (_, _) | B.Describe | B.Template _ -> raise (Unsupported "compile-time template")
       | B.Expect marker ->
         send emit (event (Hit marker));
         continue "0"
       | B.Foreign _ -> raise (Unsupported "external declaration")
   in
+  let globals = Executable.Program.globals verified in
+  let size = num (L.length globals) in
   let initialise i body =
     let state = fresh "@state" in
-    let slot = fresh "@slot" in
+    let slot = cat ["getelementptr (i64, ptr @slots, i64 "; num i; ")"] in
     define [state; " = internal global i8 0"];
-    define [slot; " = internal global i64 0"];
-    function_body
+    managed
       (global i)
-      (fun emit ->
+      (fun emit frame ->
          let current = temp emit ["load i8, ptr "; state] in
          emit
            [
@@ -844,6 +965,7 @@ let lower verified cases =
          emit ["store i8 1, ptr "; state];
          block
            emit
+           frame
            Core.Map.empty
            (Some (slot, "failed"))
            (Some (slot, "success"))
@@ -862,9 +984,17 @@ let lower verified cases =
     Core.Int.succ i
   in
   define [Runtime.source];
-  let _ = L.fold_left initialise 0 (Executable.Program.globals verified) in
+  define ["@slots = internal global ["; size; " x i64] zeroinitializer"];
+  define ["define internal void @mark_globals(ptr %index, i64 %count) {"];
+  define
+    ["  call void @scan(ptr %index, i64 %count, ptr @slots, i64 "; size; ")"];
+  define ["  ret void"];
+  define ["}"];
+  let _ = L.fold_left initialise 0 globals in
   let entry name body =
-    function_body name (fun emit -> block emit Core.Map.empty None None body)
+    managed
+      name
+      (fun emit frame -> block emit frame Core.Map.empty None None body)
   in
   (match cases with
    | None -> entry "@body" (Executable.Program.body verified)

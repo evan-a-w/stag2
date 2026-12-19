@@ -8,6 +8,8 @@ module L = Core.List
 
 module M = Core.Map
 
+module V = Provider_view
+
 let lexical (scope : Scope.t) = Cons (Box.make (scope.globals, scope.parents))
 
 (* Search public views by identity. An alias can make a declaration visible
@@ -42,8 +44,8 @@ let unsupported span =
 let members span (spec : S.t) =
   let abstract (d : S.declaration) =
     match (d.definition, d.parameters) with
-    | S.Abstract, [] -> Some d.id
-    | S.Abstract, _ -> unsupported span
+    | (S.Abstract | S.Unsized), [] -> Some d.id
+    | (S.Abstract | S.Unsized), _ -> unsupported span
     | _ -> None
   in
   match (spec.modules, spec.module_types, spec.exceptions) with
@@ -52,12 +54,12 @@ let members span (spec : S.t) =
     L.sort compare (L.filter_map abstract spec.declarations)
   | _ -> unsupported span
 
-let lookup scope span id =
+let by_identity key scope span id =
   let find (api : S.t) =
     let matches (pair : string * S.t) =
       match pair with
       | _, spec ->
-        match S.same spec.identity (S.Module id) with
+        match S.same (key spec) (S.Module id) with
         | true -> Some spec
         | false -> None
     in
@@ -69,7 +71,13 @@ let lookup scope span id =
     Solver.fail
       span
       "unbound-module-type"
-      (String.append "Unknown implicit signature " id.name)
+      (String.append "Unknown module type " id.name)
+
+let lookup scope span id =
+  by_identity (fun (api : S.t) -> api.identity) scope span id
+
+let package scope span id =
+  match by_identity S.package_key scope span id with _, api -> api
 
 let contract scope span id =
   match lookup scope span id with
@@ -89,6 +97,15 @@ let arguments solver span spec actual =
 let companions scope owner args =
   let add owners ty =
     match T.view ty with
+    | T.Array _ ->
+      (match Scope.foundation scope with
+       | Some base ->
+         (match L.assoc String.equal "Array" base.modules with
+          | None -> owners
+          | Some child ->
+            let api = S.view child in
+            M.add S.compare owners api.identity api)
+       | None -> owners)
     | T.Named (id, _) ->
       (let find (api : S.t) =
          L.find (fun (d : S.declaration) -> B.equal d.id id) api.declarations
@@ -109,110 +126,203 @@ exception Rejected of rejection
 
 (* Only the winning proof is elaborated into terms. Probing a head uses
    one-way matching and does not unify caller variables or pass evidence. *)
-let choose (scope : Scope.t) span stack domain =
+let automatic (scope : Scope.t) goal id args active select =
+  let key = S.Module id in
+  match (Scope.foundation scope, args) with
+  | Some foundation, [arg] ->
+    (let builtin name =
+       match L.assoc String.equal name foundation.module_types with
+       | Some spec -> S.same spec.identity key
+       | None -> false
+     in
+     let copying =
+       match (builtin "Copy", builtin "Free") with
+       | true, _ -> true
+       | _, true -> false
+       | _ -> raise (Rejected (Missing id))
+     in
+     let recursive =
+       match T.view arg with
+       | T.Fix (_, _) -> Some goal
+       | _ -> None
+     in
+     let frames =
+       match recursive with
+       | Some root -> Cons (Box.make (root, active))
+       | None -> active
+     in
+     let child ty =
+       let domain = Solver.make scope.solver (T.Evidence (id, [ty])) in
+       (domain, select frames domain)
+     in
+     let parts =
+       match Solver.declared_view scope.solver arg with
+       | T.Box elem -> V.Boxed (Box.make elem)
+       | T.Tuple elems -> V.Product elems
+       | T.Poly_record (fields, None) -> V.Record fields
+       | T.Variant (fields, None) -> V.Variant fields
+       | T.Poly_record (_, Some _) | T.Variant (_, Some _) ->
+         raise (Rejected (Missing id))
+       | _ ->
+         match Modes.trivial scope.layouts copying arg with
+         | true -> V.Trivial
+         | false -> raise (Rejected (Missing id))
+     in
+     let pending = V.map child parts in
+     fun _ ->
+       let force pair = match pair with domain, build -> (domain, build ()) in
+       let children = V.map force pending in
+       let trivial pair =
+         match pair with
+         | _, V.Automatic (_, V.Trivial) -> true
+         | _ -> false
+       in
+       match L.for_all trivial (V.parts children) with
+       | true -> V.Automatic (None, V.Trivial)
+       | false -> V.Automatic (recursive, children))
+  | _ -> raise (Rejected (Missing id))
+
+let choose (scope : Scope.t) span depth stack active domain =
   let solver = scope.solver in
   let goal = Solver.apply solver domain in
-  let repeated active =
-    match Solver.match_provider solver span [] goal active with
-    | None -> false
-    | Some _ -> true
+  (* Only a descent through a structural plan may tie a recursive knot.
+     Candidate prerequisites alone still use ordinary cycle detection. *)
+  let recursive parent =
+    match (T.view goal, T.view parent) with
+    | T.Evidence (a, [x]), T.Evidence (b, [y]) ->
+      (match B.equal a b with
+       | true -> T.same_node x y
+       | false -> false)
+    | _ -> false
   in
-  (match Int.lt 64 (L.length stack) with
+  (match Int.lt 64 depth with
    | true -> raise (Rejected Depth)
    | false -> ());
-  (match L.exists repeated stack with
-   | true -> raise (Rejected Cycle)
-   | false -> ());
-  let nested = Cons (Box.make (goal, stack)) in
-  match T.view goal with
-  | T.Evidence (id, args) ->
-    (let key = S.Module id in
-     let failure = Ptr.make (Missing id) in
-     let missing _ = raise (Rejected failure.*) in
-     let unknown ty =
-       match T.view ty with
-       | T.Var _ -> true
-       | _ -> false
-     in
-     (match L.exists unknown args with
-      | true -> missing ()
-      | false -> ());
-     match lookup scope span id with
-     | owner, spec ->
-       let ids = members span spec in
-       let candidate fallback (pair : string * S.child) =
-         match pair with
-         | _, child ->
-           let api = child.api in
-           match (fallback, child.priority) with
-           | false, S.Implicit | true, S.Fallback ->
-             (let direct =
-                match api.direct with
-                | None -> false
-                | Some id -> S.same key id
-              in
-              match (direct, L.mem S.same key api.inherited) with
-              | false, false -> None
-              | _ ->
-                let offered = extract solver span spec ids api in
-                let ty = Solver.make solver (T.Evidence (id, offered)) in
-                match
-                  Solver.match_provider solver span (S.variables api) goal ty
-                with
-                | None -> None
-                | Some bindings ->
-                  let provider = Provider_view.apply solver api bindings in
-                  match
-                    L.map (choose scope span nested) provider.prerequisites
-                  with
-                  | exception Rejected why ->
-                    failure.* <- why;
-                    None
-                  | children ->
-                    Some
-                      (direct,
-                       {
-                         Provider_view.provider = provider;
-                         children = children;
-                       }))
-           | _ -> None
+  let descend = choose scope span (Core.Int.succ depth) in
+  match L.find recursive active with
+  | Some root -> fun _ -> V.Self root
+  | None ->
+    let repeated active =
+      match Solver.match_provider solver span [] goal active with
+      | None -> false
+      | Some _ -> true
+    in
+    (match L.exists repeated stack with
+     | true -> raise (Rejected Cycle)
+     | false -> ());
+    let nested = Cons (Box.make (goal, stack)) in
+    match T.view goal with
+    | T.Evidence (id, args) ->
+      (let key = S.Module id in
+       let failure = Ptr.make (Missing id) in
+       let missing _ = raise (Rejected failure.*) in
+       let unknown ty =
+         match T.view ty with
+         | T.Var _ -> true
+         | _ -> false
        in
-       let level fallback entries =
-         let matches = L.filter_map (candidate fallback) entries in
-         let direct pair = match pair with flag, _ -> flag in
-         let best =
-           match L.partition direct matches with
-           | [], rest -> rest
-           | preferred, _ -> preferred
+       (match (args, L.for_all unknown args) with
+        | Cons _, true -> missing ()
+        | _ -> ());
+       (* A provider can determine associated types from the known parts
+          of the goal. Probe only those parts, then unify every member
+          with the selected instance in Argument.furnish. *)
+       let known items =
+         let keep pair =
+           match pair with
+           | arg, item ->
+             match unknown arg with
+             | true -> None
+             | false -> Some item
          in
-         match best with
-         | [] -> None
-         | [(_, chosen)] -> Some chosen
-         | _ -> raise (Rejected (Ambiguous id))
+         Solver.make
+           solver
+           (T.Evidence (id, L.filter_map keep (L.zip_exn args items)))
        in
-       let local fallback =
-         L.find_map
-           (fun (api : S.t) -> level fallback api.modules)
-           (lexical scope)
-       in
-       match local false with
-       | Some api -> api
-       | None ->
-         let nearby = companions scope owner args in
-         match level false nearby with
+       let query = known args in
+       match lookup scope span id with
+       | owner, spec ->
+         let ids = members span spec in
+         let candidate fallback (pair : string * S.child) =
+           match pair with
+           | _, child ->
+             let api = child.api in
+             match (fallback, child.priority) with
+             | false, S.Implicit | true, S.Fallback ->
+               (let direct =
+                  match api.direct with
+                  | None -> false
+                  | Some id -> S.same key id
+                in
+                match (direct, L.mem S.same key api.inherited) with
+                | false, false -> None
+                | _ ->
+                  let offered = extract solver span spec ids api in
+                  let ty = known offered in
+                  match
+                    Solver.match_provider solver span (S.variables api) query ty
+                  with
+                  | None -> None
+                  | Some bindings ->
+                    let inputs = V.prerequisites solver api bindings in
+                    match L.map (descend nested active) inputs with
+                    | exception Rejected why ->
+                      failure.* <- why;
+                      None
+                    | children ->
+                      let build _ =
+                        V.Selected
+                          {
+                            V.provider = V.apply solver api bindings;
+                            children = L.map (fun make -> make ()) children;
+                          }
+                      in
+                      Some (direct, build))
+             | _ -> None
+         in
+         let level fallback entries =
+           let matches = L.filter_map (candidate fallback) entries in
+           let direct pair = match pair with flag, _ -> flag in
+           let best =
+             match L.partition direct matches with
+             | [], rest -> rest
+             | preferred, _ -> preferred
+           in
+           match best with
+           | [] -> None
+           | [(_, chosen)] -> Some chosen
+           | _ -> raise (Rejected (Ambiguous id))
+         in
+         let local fallback =
+           L.find_map
+             (fun (api : S.t) -> level fallback api.modules)
+             (lexical scope)
+         in
+         match local false with
          | Some api -> api
          | None ->
-           match local true with
+           let nearby = companions scope owner args in
+           match level false nearby with
            | Some api -> api
            | None ->
-             match level true nearby with
+             match local true with
              | Some api -> api
-             | None -> missing ())
-  | _ -> raise (Failure "Expected an implicit domain")
+             | None ->
+               match level true nearby with
+               | Some api -> api
+               | None ->
+                 match
+                   (* A structural edge is a genuine descent even when
+                      its child is equi-recursive with a pending goal. *)
+                   automatic scope goal id args active (descend [])
+                 with
+                 | exception Rejected (Missing _) -> missing ()
+                 | chosen -> chosen)
+    | _ -> raise (Failure "Expected an implicit domain")
 
 let select scope span domain =
-  match choose scope span [] domain with
-  | chosen -> chosen
+  match choose scope span 0 [] [] domain with
+  | chosen -> chosen ()
   | exception Rejected why ->
     match why with
     | Missing id ->

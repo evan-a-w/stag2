@@ -1,20 +1,27 @@
 module A = Syntax.Ast.Type_expr
 
+module D = Syntax.Ast.Declaration
+
 module M = Annotation_mode
 
 module T = Types.Ty
 
 module List = Core.List
 
+(* [free] marks the module types of a binding's implicit parameters. A
+   type constraint there names the binding's own type variables. *)
 type t = {
   types : ptr[list[string * T.t]];
   rows : ptr[list[string * T.t]];
+  presences : ptr[list[string * T.t]];
   modes : M.t;
+  free : bool;
 }
 
 type reference =
   | Path of Syntax.Path.t
   | Applied of Syntax.Ast.Declaration.module_expr * Syntax.Name.t
+  | Package of Syntax.Path.t * list[string * Types.Ty.t]
 
 type named =
   Annotation_mode.context ->
@@ -23,7 +30,23 @@ type named =
   option[Syntax.Mode.t] ->
   Types.Ty.t
 
-let create _ = {types = Ptr.make []; rows = Ptr.make []; modes = M.create ()}
+let create _ = {
+  types = Ptr.make [];
+  rows = Ptr.make [];
+  presences = Ptr.make [];
+  modes = M.create ();
+  free = false;
+}
+
+let child (vars : t) = {
+  types = Ptr.make vars.types.*;
+  rows = Ptr.make vars.rows.*;
+  presences = Ptr.make vars.presences.*;
+  modes = M.child vars.modes;
+  free = false;
+}
+
+let parameters (vars : t) = {vars with free = true}
 
 let seed s ids vars =
   let add (id : Names.Binder.t) =
@@ -44,9 +67,23 @@ let modality (item : A.t) =
   | A.Modality (inner, m) -> (inner, Some m)
   | _ -> (item, None)
 
-let elaborate s (named : named) vars position =
-  let modes = M.context s position vars.modes vars.types vars.rows in
-  let variable table other (n : Syntax.Name.t) =
+let mode_argument (a : A.t) =
+  let mode desc = {Syntax.Mode.desc = Box.make desc; span = a.span} in
+  match a.desc.* with
+  | A.Mode_argument m -> m
+  | A.Infer -> mode (Syntax.Mode.Var (Syntax.Mode.Anonymous, []))
+  | A.Variable name -> mode (Syntax.Mode.Var (Syntax.Mode.Named name, []))
+  | A.Named (path, []) ->
+    (match (path.root, path.modules, Syntax.Mode.atom path.name.text) with
+     | false, [], Some p -> mode (Syntax.Mode.Atoms [p])
+     | _ -> misplaced a.span)
+  | _ -> misplaced a.span
+
+let elaborate s (named : named) splice vars position =
+  let modes =
+    M.context s position vars.modes vars.types vars.rows vars.presences
+  in
+  let get table other (n : Syntax.Name.t) =
     (match List.assoc String.equal n.text other.* with
      | None -> ()
      | Some _ ->
@@ -69,30 +106,73 @@ let elaborate s (named : named) vars position =
         table.* <- Cons (Box.make ((n.text, ty), table.*));
         ty
   in
+  let separate (n : Syntax.Name.t) table =
+    match List.assoc String.equal n.text table.* with
+    | Some _ ->
+      Solver.fail
+        n.span
+        "kind-mismatch"
+        "A presence variable cannot also name a type or row"
+    | None -> ()
+  in
+  let variable table other name =
+    separate name vars.presences;
+    get table other name
+  in
   let walk spine prefix (item : A.t) =
     let recur x = walk M.empty [] x in
     let argument (a : A.t) is_mode =
       match is_mode with
       | false -> recur a
       | true ->
-        let mode desc = {Syntax.Mode.desc = Box.make desc; span = a.span} in
-        let written =
-          match a.desc.* with
-          | A.Mode_argument m -> m
-          | A.Infer -> mode (Syntax.Mode.Var (Syntax.Mode.Anonymous, []))
-          | A.Variable name -> mode (Syntax.Mode.Var (Syntax.Mode.Named name, []))
-          | A.Named (path, []) ->
-            (match (path.root, path.modules, Syntax.Mode.atom path.name.text) with
-             | false, [], Some p -> mode (Syntax.Mode.Atoms [p])
-             | _ -> misplaced a.span)
-          | _ -> misplaced a.span
-        in
+        let written = mode_argument a in
         Solver.make s (T.Mode_argument (M.cell modes a.span (Some written)))
     in
     let side (a : A.t) =
       match a.desc.* with
       | A.Moded (Some inner, m) -> (recur inner, M.side modes m.span (Some m))
       | _ -> (recur a, M.side modes a.span None)
+    in
+    let coroutine (arg : A.t) (yielded : A.t) result (frame : option[A.frame]) =
+      let frame_error _ =
+        Solver.fail
+          item.span
+          "missing-frame"
+          "A coroutine type in a declaration must name its frame"
+      in
+      match (side arg, side yielded, result) with
+      | (a, input), (y, produced), (r, returned) ->
+        let key =
+          match frame with
+          | None ->
+            (match position with
+             | M.Declaration -> frame_error ()
+             | _ -> Solver.fresh s)
+          | Some f ->
+            match f.frame_desc with
+            | A.Concrete ty -> recur ty
+            | A.Wildcard ability ->
+              match (position, ability) with
+              | M.Declaration, _ -> frame_error ()
+              | _, A.Opaque -> Solver.fresh s
+              | _ ->
+                Solver.fail
+                  f.frame_span
+                  "unsupported-frame"
+                  "Expected a concrete frame"
+        in
+        Solver.make
+          s
+          (T.Coroutine
+             {
+               T.arg_ty = a;
+               yield_ty = y;
+               ret_ty = r;
+               frame = key;
+               arg_mode = input;
+               yield_mode = produced;
+               ret_mode = returned;
+             })
     in
     let arrow input written pending (b : A.t) =
       match input with
@@ -125,16 +205,11 @@ let elaborate s (named : named) vars position =
     | [] ->
       match item.desc.* with
       | A.Moded (_, _) | A.Modality (_, _) -> misplaced item.span
-      | A.Coroutine (_, _, _, _) ->
-        Solver.fail
-          item.span
-          "unsupported-coroutine"
-          "Coroutines are not supported yet"
-      | A.Unboxed_arrow (_, _, _) ->
-        Solver.fail
-          item.span
-          "unsupported-unboxed"
-          "Unboxed function types are not supported yet"
+      | A.Coroutine (arg, yielded, ret, frame) ->
+        coroutine arg yielded (side ret) frame
+      | A.Unboxed_arrow (arg, yielded, frame) ->
+        let result = Solver.make s (T.Named (Names.Binder.never, [])) in
+        coroutine arg yielded (result, M.side modes item.span None) frame
       | A.Poly_record row ->
         let names = Poly_record.labels row.fields in
         let fields =
@@ -146,12 +221,20 @@ let elaborate s (named : named) vars position =
           | Some name -> Some (variable vars.rows vars.types name)
         in
         Poly_record.make s (List.zip_exn names fields) tail
+      | A.Maybe_present (name, value) ->
+        separate name vars.types;
+        separate name vars.rows;
+        let flag = get vars.presences vars.types name in
+        Solver.make s (T.Maybe_present (flag, recur value))
       | A.Code (body, row) ->
         (match side body with
          | result, held ->
            let names = Poly_record.labels row.fields in
-           let fields = List.map (fun pair -> match pair with _, x -> recur x) row.fields in
-           let tail = match row.tail with
+           let fields =
+             List.map (fun pair -> match pair with _, x -> recur x) row.fields
+           in
+           let tail =
+             match row.tail with
              | None -> None
              | Some name -> Some (variable vars.rows vars.types name)
            in
@@ -159,13 +242,11 @@ let elaborate s (named : named) vars position =
            let arrow =
              M.arrow modes item.span false (M.side modes item.span None) held
            in
-           let fn = Solver.make s (T.Arrow (Box.make (context, result), arrow)) in
+           let fn =
+             Solver.make s (T.Arrow (Box.make (context, result), arrow))
+           in
            Solver.make s (T.Code fn))
-      | A.Splice _ ->
-        Solver.fail
-          item.span
-          "unsupported-staging"
-          "Staging is not supported yet"
+      | A.Splice source -> recur (splice item.span source)
       | A.Mode_argument _ ->
         Solver.fail
           item.span
@@ -195,12 +276,35 @@ let elaborate s (named : named) vars position =
           | None -> None
           | Some name -> Some (variable vars.rows vars.types name)
         in
-        Solver.make s (T.Variant (List.fold_left field [] tags, rest))
-      | A.Package _ ->
-        Solver.fail
-          item.span
-          "unsupported-package"
-          "First-class modules are not supported yet"
+        Solver.make
+          s
+          (T.Variant (List.rev (List.fold_left field [] tags), rest))
+      | A.Package spec ->
+        let invalid _ =
+          Solver.fail
+            item.span
+            "unsupported-package"
+            "Expected a named module type with simple type equations"
+        in
+        let package fields (base : D.module_type) =
+          match base.type_desc.* with
+          | D.Named source ->
+            (match source.expr_desc.* with
+             | D.Module_path path ->
+               named modes (Package (path, Core.Map.to_list fields)) [] None
+             | _ -> invalid ())
+          | D.With_type (inner, path, [], rhs) ->
+            (match
+               (path.modules, Core.Map.mem String.compare fields path.name.text)
+             with
+             | [], false ->
+               package
+                 (Core.Map.add String.compare fields path.name.text (recur rhs))
+                 inner
+             | _ -> invalid ())
+          | _ -> invalid ()
+        in
+        package Core.Map.empty spec
       | A.Infer ->
         (match position with
          | M.Declaration ->
@@ -229,7 +333,8 @@ let elaborate s (named : named) vars position =
         let path = Path ref in
         match args with
         | [arg] ->
-          (match modality arg with ty, held -> named modes path [argument ty] held)
+          (match modality arg with
+           | ty, held -> named modes path [argument ty] held)
         | [a; b] ->
           (match modality b with
            | body, held -> named modes path [argument a; argument body] held)
@@ -237,27 +342,68 @@ let elaborate s (named : named) vars position =
   in
   (modes, walk M.empty)
 
-let declaration s ids named types item =
+let declaration s ids named splice types item =
   match
     elaborate
       s
       named
-      (seed s ids {types = types; rows = Ptr.make []; modes = M.create ()})
+      splice
+      (seed
+         s
+         ids
+         {
+           types = types;
+           rows = Ptr.make [];
+           presences = Ptr.make [];
+           modes = M.create ();
+           free = false;
+         })
       M.Declaration
   with
   | _, walk -> walk [] item
 
-let signature s ids named bind env item =
+let constraint_ s ids named splice own (vars : t) item =
+  match vars.free with
+  | false -> declaration s ids named splice own item
+  | true ->
+    let local = {vars with types = Ptr.make (List.append own.* vars.types.*)} in
+    match elaborate s named splice (seed s ids local) M.Binding with
+    | _, walk ->
+      let ty = walk [] item in
+      let known pair =
+        match pair with
+        | name, _ ->
+          match List.assoc String.equal name own.* with
+          | Some _ -> true
+          | None ->
+            match List.assoc String.equal name vars.types.* with
+            | Some _ -> true
+            | None -> false
+      in
+      let introduced = List.filter (fun pair -> Core.Bool.not (known pair)) local.types.* in
+      vars.types.* <- List.append introduced vars.types.*;
+      ty
+
+let signature s ids named splice bind env item =
+  (* Implicit parameters and the rest of the annotation share variables. *)
+  let vars = create () in
   let leading scope rev (ty : A.t) =
     match ty.desc.* with
     | A.Implicit_arrow (param, body) ->
-      (match bind scope param with
+      (match bind scope (parameters vars) param with
        | nested, domain, abstract ->
          let arg = (param.parameter_span, domain) in
          match leading nested (Cons (Box.make (arg, rev))) body with
          | result, modes -> (abstract result, modes))
     | _ ->
-      match elaborate s (named scope) (seed s ids (create ())) M.Signature with
+      match
+        elaborate
+          s
+          (named scope)
+          (splice scope)
+          (seed s ids vars)
+          M.Signature
+      with
       | modes, walk -> (walk (List.rev rev) ty, modes)
   in
   let parts =
@@ -275,8 +421,8 @@ let signature s ids named bind env item =
         List.iter (M.relation modes) constraints;
         (ty, value)
 
-let binding s ids named vars (item : A.t) =
-  match elaborate s named (seed s ids vars) M.Binding with
+let binding s ids named splice vars (item : A.t) =
+  match elaborate s named splice (seed s ids vars) M.Binding with
   | modes, walk ->
     match item.desc.* with
     | A.Moded (body, m) ->

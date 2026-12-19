@@ -2,25 +2,26 @@
 set -euo pipefail
 
 compiler=$1
+host=$(cd "$(dirname "$0")/.." && pwd)/bootstrap/node
 worker=$2
 archive=$3
 dir=$4
 fixtures=$(dirname "$0")/../js_test
 mkdir "$dir"
-for name in append closures growth; do
+for name in append closures growth heap; do
   cp "$(dirname "$0")/$name.stag.in" "$dir/$name.stag"
 done
 for name in modes integers exceptions implicits places offsets scalars variants records arrays; do
   cp "$fixtures/$name.stag.in" "$dir/$name.stag"
 done
-for name in record_shadow code; do
+for name in record_shadow code structure contexts; do
   cp "$fixtures/stag2/$name.stag.in" "$dir/$name.stag"
 done
 modules=()
-cases=(modes integers exceptions closures append implicits growth places offsets scalars variants records arrays record_shadow code)
+cases=(modes integers exceptions closures append implicits growth heap places offsets scalars variants records arrays record_shadow code structure contexts)
 for name in "${cases[@]}"; do
-  node "$compiler" run "$dir/$name.stag" > "$dir/$name.expected"
-  node "$compiler" compile --target=llvm -o "$dir/$name.ll" "$dir/$name.stag"
+  "$host" "$compiler" run "$dir/$name.stag" > "$dir/$name.expected"
+  "$host" "$compiler" compile --target=llvm -o "$dir/$name.ll" "$dir/$name.stag"
   modules+=("$dir/$name.ll")
 done
 "$worker" --offsets "$archive" "${modules[@]}" "${modules[@]}" > "$dir/actual" 2> "$dir/log" || {
@@ -48,7 +49,7 @@ assert.equal(offset, actual.length);
 JS
 
 printf 'let main : unit = raise (Failure "stop")\n' > "$dir/uncaught.stag"
-node "$compiler" compile --target=llvm -o "$dir/uncaught.ll" "$dir/uncaught.stag"
+"$host" "$compiler" compile --target=llvm -o "$dir/uncaught.ll" "$dir/uncaught.stag"
 status=0
 "$worker" "$archive" "$dir/uncaught.ll" 2> "$dir/uncaught.log" || status=$?
 test "$status" -eq 1

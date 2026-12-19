@@ -85,9 +85,20 @@ let mode_cell ty =
   | T.Mode_argument held -> held
   | _ -> raise (Failure "Expected mode argument")
 
+let modality args spec =
+  match spec with
+  | Types.Signature.Fixed points ->
+    List.map (fun p -> Types.Modality.Fixed p) points
+  | Types.Signature.Parameter i ->
+    let c = mode_cell (List.nth_exn args i) in
+    [Types.Modality.Dynamic c.stage; Types.Modality.Dynamic c.provenance]
+
 let fresh_mode s =
   let v = V.fresh s.graph in
-  make s (T.Mode_argument {stage = V.component v A.Stage; provenance = V.component v A.Provenance})
+  make
+    s
+    (T.Mode_argument
+       {stage = V.component v A.Stage; provenance = V.component v A.Provenance})
 
 let formal_args s (d : Types.Signature.declaration) =
   let arg key =
@@ -152,13 +163,16 @@ let specialise_type s (d : Types.Signature.declaration) args =
           [(x.stage, y.stage); (x.provenance, y.provenance)]
     in
     let slots = List.concat_map bind params in
-    let replace n = match List.assoc G.same n slots with Some x -> x | None -> n in
-    let cell (c : T.cell) = {T.stage = replace c.stage; provenance = replace c.provenance} in
-    let value v = V.of_nodes s.graph (List.map replace (V.nodes v)) in
-    let arrow (a : T.arrow) =
-      {T.domain = value a.domain; result = value a.result; curry = value a.curry}
+    let replace n =
+      match List.assoc G.same n slots with
+      | Some x -> x
+      | None -> n
     in
-    fun ty -> substitute s subst (T.remap s.arena arrow cell ty)
+    let cell (c : T.cell) =
+      {T.stage = replace c.stage; provenance = replace c.provenance}
+    in
+    let value v = V.of_nodes s.graph (List.map replace (V.nodes v)) in
+    fun ty -> substitute s subst (T.remap s.arena value cell ty)
 
 let rename_evidence s contract ty = T.rename_evidence s.arena contract ty
 
@@ -242,13 +256,18 @@ let apply s ty =
   | [] -> ty
   | _ -> T.rewrite s.arena resolve ignore_node ignore_named ty
 
-let view s ty =
+let presence_join s a b = T.presence_join s.arena [apply s a; apply s b]
+
+let expose_head view s ty =
   let expose node =
-    match T.view node with
+    match view node with
     | T.Fix (_, _) -> expose (T.unfold s.arena node)
     | desc -> desc
   in
   expose (apply s ty)
+
+let view = expose_head T.view
+let declared_view = expose_head T.declared
 
 let ensure s span rules =
   let reason = {G.span = span; message = "Layout of the inferred type"} in
@@ -343,31 +362,50 @@ let cap s span i =
 
 let variables = T.variables
 
-let refresh s (scheme : S.t) =
-  match Modes.foreign s.graph scheme with
-  | true -> scheme
-  | false ->
-    let body = apply s scheme.body in
-    match (T.same_node scheme.body body, scheme.modes) with
-    | true, _ -> scheme
-    | _, None -> {scheme with body = body}
-    | false, Some snapshot ->
-      (* Modes exposed by solving a previously free outer variable belong
-         to that variable, not to the type scheme's quantified part. *)
-      let before = T.mode_nodes scheme.body in
-      let introduced =
-        List.filter
-          (fun n -> Core.Bool.not (List.mem G.same n before))
-          (T.mode_nodes body)
-      in
+let project s transform (scheme : S.t) =
+  (* Modes introduced by lexical substitutions are shared. *)
+  let introduced prior current =
+    let before = T.mode_nodes prior in
+    List.filter
+      (fun n -> Core.Bool.not (List.mem G.same n before))
+      (T.mode_nodes current)
+  in
+  let body = transform scheme.body in
+  match (T.same_node scheme.body body, Modes.foreign s.graph scheme) with
+  | true, _ -> scheme
+  | false, true ->
+    (match freshen_scheme s false scheme with
+     | ty, value, outer, quantified ->
+       let projected = transform ty in
+       let snapshot =
+         G.publish
+           s.graph
+           (Modes.ports quantified value projected)
+           (List.append outer (introduced ty projected))
+       in
+       {
+         S.body = projected;
+         value = value;
+         quantified = quantified;
+         modes = Some snapshot;
+       })
+  | false, false ->
+    match scheme.modes with
+    | None -> {scheme with body = body}
+    | Some snapshot ->
       let fresh =
         G.rebind
           s.graph
           (Modes.ports scheme.quantified scheme.value body)
-          introduced
+          (introduced scheme.body body)
           snapshot
       in
       {scheme with body = body; modes = Some fresh}
+
+let refresh s (scheme : S.t) =
+  match Modes.foreign s.graph scheme with
+  | true -> scheme
+  | false -> project s (apply s) scheme
 
 let export s (scheme : S.t) =
   match Modes.foreign s.graph scheme with
@@ -445,6 +483,72 @@ let generalise_at s env value ty =
 let generalise s env ty = generalise_at s env (V.fresh s.graph) ty
 
 let mismatch span = fail span "type-mismatch" "These types do not agree"
+
+(* Separate unknown code contexts need not have the same labels. Keep
+   their open tails independent until a use supplies or closes the row. *)
+let context_tail s rows = T.context_join s.arena (List.map (apply s) rows)
+
+let merge_context_fields s same fields =
+  let split ty =
+    match view s ty with
+    | T.Maybe_present (flag, payload) -> (flag, payload)
+    | _ -> (make s (T.Presence true), ty)
+  in
+  let combine a b =
+    match (split a, split b) with
+    | (p, x), (q, y) ->
+      same x y;
+      let flag = presence_join s p q in
+      match view s flag with
+      | T.Presence true -> x
+      | _ -> make s (T.Maybe_present (flag, x))
+  in
+  let add entries pair =
+    match pair with
+    | key, ty ->
+      let value =
+        match Core.Map.find String.compare entries key with
+        | Some prev -> combine prev ty
+        | None -> ty
+      in
+      Core.Map.add String.compare entries key value
+  in
+  Core.Map.to_list (List.fold_left add Core.Map.empty fields)
+
+let collect_context s span same ty =
+  let fields = Ptr.make [] in
+  let tails = Ptr.make [] in
+  let visit node =
+    let current = root s node in
+    match T.view current with
+    | T.Var _ -> tails.* <- Cons (Box.make (current, tails.*))
+    | T.Row (entries, rest) | T.Poly_record (entries, rest) ->
+      (fields.* <- List.rev_append entries fields.*;
+       match rest with
+       | None -> ()
+       | Some term -> visit term)
+    | T.Context_join rows -> List.iter visit rows
+    | _ -> mismatch span
+  in
+  visit ty;
+  let entries = merge_context_fields s same (List.rev fields.*) in
+  let tail =
+    match tails.* with
+    | [] -> None
+    | rows -> Some (context_tail s (List.rev rows))
+  in
+  match T.view (make s (T.Row (entries, tail))) with
+  | T.Row (items, rest) -> (items, rest)
+  | _ -> raise (Failure "Expected a context row")
+
+let require_sized s span ty =
+  match Layout.has_unsized s.layouts with
+  | false -> ()
+  | true ->
+    match Sized.unsized s.layouts (apply s ty) with
+    | false -> ()
+    | true ->
+      fail span "unsized-value" "This unsized type cannot be used by value"
 
 let require_pointer_free s span ty =
   let constrain i =
@@ -554,7 +658,22 @@ let tie s span i ty =
         | T.Tuple xs | T.Named (_, xs) -> List.for_all recur xs
         | _ -> Core.Bool.not (List.exists member (variables t))
       in
+      let residual terms =
+        let independent term =
+          match T.view term with
+          | T.Var id -> Core.Bool.not (member id)
+          | _ ->
+            match List.exists member (variables term) with
+            | true -> reject ()
+            | false -> true
+        in
+        List.filter independent terms
+      in
       match (T.view shape, T.memoise guarded shape) with
+      (* A recursive generator forwards its own requirements as well as its
+         inputs. The least fixed point of r = r + inputs is just inputs. *)
+      | T.Context_join terms, _ -> context_tail s (residual terms)
+      | T.Presence_join terms, _ -> T.presence_join s.arena (residual terms)
       | T.Row (_, _), _ | _, false -> reject ()
       | _, true ->
         let binder = make s T.Self in
@@ -690,7 +809,7 @@ let relate_using matching s defer span direction emit a b =
           let shape =
             T.remap
               s.arena
-              (fun _ -> fresh_arrow s)
+              (fun _ -> V.fresh s.graph)
               (fun _ -> fresh_cell s)
               (apply s ty)
           in
@@ -731,6 +850,21 @@ let relate_using matching s defer span direction emit a b =
       | _, T.Var i -> variable i x
       | T.Fix (_, _), _ -> loop p (T.unfold s.arena x) y
       | _, T.Fix (_, _) -> loop p x (T.unfold s.arena y)
+      | T.Frame (i, xs), T.Frame (j, ys) ->
+        (match Names.Binder.equal i j with
+         | true -> many (loop invariant) xs ys
+         | false -> mismatch span)
+      | T.Coroutine a, T.Coroutine b ->
+        (match p with
+         | None -> ()
+         | Some polarity ->
+           Modes.value emit (Modes.reverse polarity) a.arg_mode b.arg_mode;
+           Modes.value emit polarity a.yield_mode b.yield_mode;
+           Modes.value emit polarity a.ret_mode b.ret_mode);
+        loop reversed a.arg_ty b.arg_ty;
+        loop p a.yield_ty b.yield_ty;
+        loop p a.ret_ty b.ret_ty;
+        loop invariant a.frame b.frame
       | T.Arrow (left_pair, l), T.Arrow (right_pair, r) ->
         (match (left_pair.*, right_pair.*) with
          | (a, b), (c, d) ->
@@ -739,12 +873,47 @@ let relate_using matching s defer span direction emit a b =
             | Some polarity -> Modes.arrows emit polarity l r);
            loop reversed a c;
            loop p b d)
+      | T.Presence_join _, _ | _, T.Presence_join _ ->
+        (let lhs = apply s x in
+         let rhs = apply s y in
+         match (T.view lhs, T.view rhs) with
+         | T.Presence_join flags, T.Presence false ->
+           List.iter (fun flag -> loop invariant flag rhs) flags
+         | T.Presence false, T.Presence_join flags ->
+           List.iter (fun flag -> loop invariant lhs flag) flags
+         | T.Presence_join xs, T.Presence_join ys ->
+           let extras other flag =
+             Core.Bool.not (List.mem T.same_node flag other)
+           in
+           many
+             (loop invariant)
+             (List.filter (extras ys) xs)
+             (List.filter (extras xs) ys)
+         | T.Presence_join _, T.Presence true
+         | T.Presence true, T.Presence_join _ ->
+           mismatch span
+         | _ ->
+           match (T.same_node lhs x, T.same_node rhs y) with
+           | true, true -> mismatch span
+           | _ -> loop p lhs rhs)
+      | T.Presence a, T.Presence b ->
+        (match Core.Bool.equal a b with
+         | true -> ()
+         | false -> mismatch span)
+      | T.Maybe_present (a, t), T.Maybe_present (b, u) ->
+        loop invariant a b;
+        loop p t u
       | T.Mode_argument l, T.Mode_argument r ->
         (match p with
          | None -> ()
          | Some polarity ->
            emit {Modes.left = l.stage; right = r.stage; polarity = polarity};
-           emit {Modes.left = l.provenance; right = r.provenance; polarity = polarity})
+           emit
+             {
+               Modes.left = l.provenance;
+               right = r.provenance;
+               polarity = polarity;
+             })
       | T.Offset (a, b, l), T.Offset (x, y, r) ->
         (match p with
          | None -> ()
@@ -758,6 +927,18 @@ let relate_using matching s defer span direction emit a b =
         loop invariant a b
       | T.Code a, T.Code b | T.List a, T.List b | T.Box a, T.Box b -> loop p a b
       | T.Array a, T.Array b -> loop invariant a b
+      | T.Context_join left, T.Context_join right ->
+        let absent_from other node =
+          Core.Bool.not (List.mem T.same_node node other)
+        in
+        many
+          (loop invariant)
+          (List.filter (absent_from right) left)
+          (List.filter (absent_from left) right)
+      | T.Context_join rows, T.Row ([], None) ->
+        List.iter (fun term -> loop invariant term y) rows
+      | T.Row ([], None), T.Context_join rows ->
+        List.iter (fun term -> loop invariant x term) rows
       | T.Row (_, _), T.Row (_, _)
       | T.Poly_record (_, _), T.Poly_record (_, _)
       | T.Variant (_, _), T.Variant (_, _) ->
@@ -773,11 +954,38 @@ let relate_using matching s defer span direction emit a b =
                 match T.view rest with
                 | T.Var _ -> (fields, Some rest)
                 | T.Row (_, _) -> row (make s (T.Row (fields, Some rest)))
+                | T.Context_join _ ->
+                  collect_context s span (loop invariant) (apply s t)
                 | _ -> mismatch span)
            | _ -> raise (Failure "Expected a structural row")
          in
+         let presence flag state =
+           loop invariant flag (make s (T.Presence state))
+         in
+         let entry a b =
+           match (T.view a, T.view b) with
+           | T.Maybe_present (_, _), T.Maybe_present (_, _) -> loop p a b
+           | T.Maybe_present (flag, value), _ ->
+             (match p with
+              | Some G.Contravariant -> ()
+              | _ -> presence flag true);
+             loop p value b
+           | _, T.Maybe_present (flag, value) ->
+             (match p with
+              | Some G.Covariant -> ()
+              | _ -> presence flag true);
+             loop p a value
+           | _ -> loop p a b
+         in
+         let absent pair =
+           match pair with
+           | _, ty ->
+             match T.view ty with
+             | T.Maybe_present (flag, _) -> presence flag false
+             | _ -> mismatch span
+         in
          (* Rows are sorted stably by label. A field present on just one side
-            must be supplied by the other side's open tail. *)
+            must be supplied by the other side's open tail or proved absent. *)
          let split left right extra missing =
            match (left, right) with
            | [], _ -> (extra, List.rev_append right missing)
@@ -785,7 +993,7 @@ let relate_using matching s defer span direction emit a b =
            | Cons *((x, a), xs), Cons *((y, b), ys) ->
              match String.compare x y with
              | 0 ->
-               loop p a b;
+               entry a b;
                split xs ys extra missing
              | n ->
                match Int.lt n 0 with
@@ -802,22 +1010,46 @@ let relate_using matching s defer span direction emit a b =
              | _ -> loop invariant tail (make s (T.Row (List.rev fields, rest)))
            in
            match (split xs ys [] [], a, b) with
-           | ([], []), None, None -> ()
+           | (extra, missing), None, None ->
+             List.iter absent extra;
+             List.iter absent missing
            | ([], []), Some l, Some r -> loop invariant l r
-           | ([], missing), Some l, None -> extend l missing None
-           | (missing, []), None, Some r -> extend r missing None
+           | (extra, missing), Some l, None ->
+             List.iter absent extra;
+             extend l missing None
+           | (extra, missing), None, Some r ->
+             List.iter absent missing;
+             extend r extra None
            | (extra, missing), Some l, Some r ->
-             (match (T.view (root s l), T.view (root s r), matching) with
-              | T.Var i, T.Var j, Solve ->
-                (match Int.equal i j with
-                 | true -> mismatch span
-                 | false ->
-                   let tail = Some (fresh s) in
-                   extend l missing tail;
-                   extend r extra tail)
-              | _ -> mismatch span)
-           | _ -> mismatch span)
+             match (T.view (root s l), T.view (root s r), matching) with
+             | T.Context_join _, T.Var _, Solve ->
+               List.iter absent missing;
+               extend r extra (Some l)
+             | T.Var _, T.Context_join _, Solve ->
+               List.iter absent extra;
+               extend l missing (Some r)
+             | T.Var i, T.Var j, Solve ->
+               (match Int.equal i j with
+                | true ->
+                  List.iter absent extra;
+                  List.iter absent missing
+                | false ->
+                  let tail = Some (fresh s) in
+                  extend l missing tail;
+                  extend r extra tail)
+             | _ -> mismatch span)
       | T.Tuple xs, T.Tuple ys -> many (loop p) xs ys
+      | T.Package (id, xs), T.Package (other, ys) ->
+        (let field a b =
+           match (a, b) with
+           | (label, t), (name, u) ->
+             match String.equal label name with
+             | true -> loop invariant t u
+             | false -> mismatch span
+         in
+         match Names.Binder.equal id other with
+         | true -> many field xs ys
+         | false -> mismatch span)
       | T.Evidence (id, xs), T.Evidence (other, ys) ->
         (match Names.Binder.equal id other with
          | false -> mismatch span
@@ -901,6 +1133,25 @@ let compare_types s span direction a b =
 
 let unify s span a b = compare_types s span G.Invariant a b
 let use s span a b = compare_types s span G.Covariant a b
+let context s span ty = collect_context s span (unify s span) (apply s ty)
+
+(* An application may have supplied the final argument of a code generator.
+   Check colliding labels here, including results never subsequently run. *)
+let application_result s span ty =
+  match T.view (root s ty) with
+  | T.Code fn ->
+    (match view s fn with
+     | T.Arrow (pair, modes) ->
+       (match pair.* with
+        | domain, result ->
+          match context s span domain with
+          | fields, tail ->
+            let argument = make s (T.Poly_record (fields, tail)) in
+            make
+              s
+              (T.Code (make s (T.Arrow (Box.make (argument, result), modes)))))
+     | _ -> mismatch span)
+  | _ -> ty
 
 let compare_schemes direction s span actual expected reveal_left reveal_right =
   let pairs = Ptr.make [] in

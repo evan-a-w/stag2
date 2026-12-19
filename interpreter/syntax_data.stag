@@ -1,0 +1,297 @@
+module V = Value
+
+module M = Syntax.Mode
+
+module T = Syntax.Ast.Type_expr
+
+exception Invalid of string
+
+type t = {
+  span : Source.Span.t;
+  constructor : list[string] * int -> option[string];
+  load : V.t -> V.t;
+  remaining : ptr[int];
+  depth : int;
+}
+
+let create span constructor load = {
+  span = span;
+  constructor =
+    fun pair -> match pair with group, id -> constructor group id;
+  load = load;
+  remaining = Ptr.make 100000;
+  depth = 256;
+}
+
+let span ctx = ctx.span
+let load ctx value = ctx.load value
+
+let enter ctx =
+  match (ctx.remaining.*, ctx.depth) with
+  | 0, _ | _, 0 ->
+    raise (Invalid "Generated syntax exceeds the expansion limit")
+  | n, depth ->
+    ctx.remaining.* <- Int.sub n 1;
+    {ctx with depth = Int.sub depth 1}
+
+let variant ctx group id =
+  match ctx.constructor (group, id) with
+  | Some name -> name
+  | None -> raise (Invalid "Wrong constructor in generated syntax")
+
+let tag ctx group name actual = String.equal name (variant ctx group actual)
+
+let field value label =
+  match V.project value (Types.Step.Label label) with
+  | Some x -> x
+  | None -> raise (Invalid "Expected a syntax record")
+
+let text value =
+  match value with
+  | V.Literal (Syntax.Literal.String s) -> s
+  | _ -> raise (Invalid "Expected a string")
+
+let decode_list load convert first =
+  let loop remaining rev value =
+    match value with
+    | V.Construct (id, _, [||]) ->
+      (match Int.equal id Names.Binder.nil.slot with
+       | true -> Core.List.rev rev
+       | false -> raise (Invalid "Expected a list"))
+    | V.Construct (id, _, [|cell|]) ->
+      (match remaining with
+       | 0 ->
+         raise (Invalid "Generated syntax list exceeds the expansion limit")
+       | _ ->
+         match (Int.equal id Names.Binder.cons.slot, load cell) with
+         | true, V.Tuple [|head; tail|] ->
+           loop (Int.sub remaining 1) (Cons (Box.make (convert head, rev))) tail
+         | _ -> raise (Invalid "Expected a list"))
+    | _ -> raise (Invalid "Expected a list")
+  in
+  loop 100000 [] first
+
+let list ctx convert value =
+  let item x =
+    let _ = enter ctx in
+    convert x
+  in
+  decode_list ctx.load item value
+
+let optional convert value =
+  match value with
+  | V.Construct (_, _, [||]) -> None
+  | V.Construct (_, _, [|x|]) -> Some (convert x)
+  | _ -> raise (Invalid "Expected an option")
+
+let path ctx upper value =
+  let s = text value in
+  match Syntax.Parser.syntax_path ctx.span s with
+  | None -> raise (Invalid "Invalid generated path")
+  | Some (parsed, actual) ->
+    match Core.Bool.equal actual upper with
+    | true -> parsed
+    | false -> raise (Invalid "Wrong initial case in generated name")
+
+let name ctx upper value =
+  let parsed = path ctx upper value in
+  match
+    (parsed.root, parsed.modules, String.equal parsed.name.text (text value))
+  with
+  | false, [], true -> parsed.name
+  | _ -> raise (Invalid "Expected an unqualified generated name")
+
+let named_path ctx upper value =
+  match value with
+  | V.Construct (id, _, [|x|]) ->
+    (match tag ctx ["Path"] "Name" id with
+     | true -> path ctx upper x
+     | false ->
+       match tag ctx ["Path"] "Ref" id, x with
+       | true, V.Reference (reference, _) ->
+         let n = {Syntax.Name.text = Names.Reference.name reference; span = ctx.span} in
+         {Syntax.Path.reference = Some reference; root = false; name = n; modules = []; span = ctx.span}
+       | _ -> raise (Invalid "Cannot splice this declaration reference"))
+  | _ -> raise (Invalid "Expected a path")
+
+let atom ctx value =
+  match value with
+  | V.Construct (id, _, [||]) ->
+    (let matches n = tag ctx ["Mode_expr"; "Atom"] n id in
+     let atoms = M.constructors in
+     match
+       Core.List.find (fun entry -> match entry with n, _ -> matches n) atoms
+     with
+     | Some (_, point) -> point
+     | None -> raise (Invalid "Unknown generated mode"))
+  | _ -> raise (Invalid "Expected a mode atom")
+
+let variable ctx value =
+  match value with
+  | V.Construct (_, _, [||]) -> M.Anonymous
+  | V.Construct (_, _, [|x|]) -> M.Named (name ctx false x)
+  | _ -> raise (Invalid "Expected a mode variable")
+
+let mode ctx value =
+  let inner = enter ctx in
+  let make desc = {M.desc = Box.make desc; span = ctx.span} in
+  let invalid _ = raise (Invalid "Unsupported generated mode") in
+  match value with
+  | V.Construct (id, _, args) ->
+    (let matches n = tag ctx ["Mode_expr"] n id in
+     match args with
+     | [|x|] ->
+       (match (matches "Atoms", matches "Var", matches "Exclave") with
+        | true, _, _ -> make (M.Atoms (list ctx (atom ctx) x))
+        | _, true, _ -> make (M.Var (variable ctx x, []))
+        | _, _, true -> make (M.Exclave (mode inner (ctx.load x)))
+        | _ -> invalid ())
+     | [|x; y|] ->
+       (match (matches "Var_at", matches "Meet_vars") with
+        | true, _ -> make (M.Var_at (atom ctx x, variable ctx y))
+        | _, true -> make (M.Meet (variable ctx x, variable ctx y))
+        | _ -> invalid ())
+     | _ -> invalid ())
+  | _ -> invalid ()
+
+let ty ctx value =
+  let inner = enter ctx in
+  let make desc = {T.desc = Box.make desc; span = ctx.span} in
+  let invalid _ = raise (Invalid "Unsupported generated type expression") in
+  let row upper first =
+    let entry x =
+      match x with
+      | V.Construct (id, _, [|data|]) ->
+        (match tag ctx ["Type_expr"] "Maybe_present" id with
+         | false -> ty inner x
+         | true ->
+           match ctx.load data with
+           | V.Tuple [|n; v|] ->
+             make (T.Maybe_present (name ctx false n, ty inner v))
+           | _ -> invalid ())
+      | _ -> ty inner x
+    in
+    let loop rev x =
+      let _ = enter inner in
+      match x with
+      | V.Construct (id, _, args) ->
+        (let matches n = tag ctx ["Type_expr"; "Row"] n id in
+         match args with
+         | [||] ->
+           (match matches "Empty" with
+            | true -> {T.fields = Core.List.rev rev; tail = None}
+            | false -> invalid ())
+         | [|data|] ->
+           (match (matches "Var", matches "Extend") with
+            | true, _ ->
+              {T.fields = Core.List.rev rev; tail = Some (name ctx false data)}
+            | _, true ->
+              (match ctx.load data with
+               | V.Tuple [|label; item; rest|] ->
+                 let n = name ctx upper label in
+                 let field_ty = entry item in
+                 loop (Cons (Box.make ((n, field_ty), rev))) rest
+               | _ -> invalid ())
+            | _ -> invalid ())
+         | _ -> invalid ())
+      | _ -> invalid ()
+    in
+    loop [] first
+  in
+  let arg x =
+    match x with
+    | V.Construct (id, _, [|v|]) ->
+      (match
+         (tag ctx ["Type_expr"; "Arg"] "Ty" id,
+          tag ctx ["Type_expr"; "Arg"] "Mode" id)
+       with
+       | true, _ -> ty inner v
+       | _, true -> make (T.Mode_argument (mode inner v))
+       | _ -> invalid ())
+    | _ -> invalid ()
+  in
+  match value with
+  | V.Construct (id, _, args) ->
+    (let matches n = tag ctx ["Type_expr"] n id in
+     match args with
+     | [||] ->
+       (match matches "Wildcard" with
+        | true -> make T.Infer
+        | false -> invalid ())
+     | [|p; args|] ->
+       (match matches "Con" with
+        | true -> make (T.Named (named_path ctx false p, list ctx arg args))
+        | false -> invalid ())
+     | [|x|] ->
+       (match
+          (matches "Var",
+           matches "Tuple",
+           matches "Arrow",
+           matches "Moded",
+           matches "Modality")
+        with
+        | true, _, _, _, _ -> make (T.Variable (name ctx false x))
+        | _, true, _, _, _ ->
+          (match list ctx (ty inner) x with
+           | [] | [_] -> raise (Invalid "Expected at least two tuple fields")
+           | fields -> make (T.Tuple fields))
+        | _, _, true, _, _ ->
+          (match ctx.load x with
+           | V.Tuple [|a; b|] -> make (T.Arrow (ty inner a, ty inner b))
+           | _ -> invalid ())
+        | _, _, _, true, _ | _, _, _, _, true ->
+          (match ctx.load x with
+           | V.Tuple [|v; m|] ->
+             (match matches "Moded" with
+              | true -> make (T.Moded (Some (ty inner v), mode inner m))
+              | false -> make (T.Modality (ty inner v, mode inner m)))
+           | _ -> invalid ())
+        | _ ->
+          match
+            (matches "Record",
+             matches "Variant",
+             matches "Code",
+             matches "Curried_arrow")
+          with
+          | true, _, _, _ -> make (T.Poly_record (row false x))
+          | _, true, _, _ ->
+            let fields = row true x in
+            let payload pair = match pair with n, t -> (n, Some t) in
+            make
+              (T.Poly_variant
+                 (Core.List.map payload fields.fields, fields.tail))
+          | _, _, true, _ ->
+            let record = ctx.load x in
+            make
+              (T.Code
+                 (ty inner (field record "inner"),
+                  row false (field record "context")))
+          | _, _, _, true ->
+            (match ctx.load x with
+             | V.Tuple [|a; m; b|] ->
+               make (T.Curried_arrow (ty inner a, mode inner m, ty inner b))
+             | _ -> invalid ())
+          | _ -> invalid ())
+     | _ -> invalid ())
+  | _ -> invalid ()
+
+let annotation ctx value =
+  let signature = optional (ty ctx) (field value "ty") in
+  match optional (mode ctx) (field value "mode") with
+  | None -> signature
+  | Some m -> Some {T.desc = Box.make (T.Moded (signature, m)); span = ctx.span}
+
+let parameter ctx value =
+  match value with
+  | V.Tuple [|n; annot|] ->
+    let id =
+      match text n with
+      | "_" -> None
+      | _ -> Some (name ctx false n)
+    in
+    {
+      Syntax.Ast.Parameter.name = id;
+      annotation = annotation ctx annot;
+      span = ctx.span;
+    }
+  | _ -> raise (Invalid "Expected a parameter")

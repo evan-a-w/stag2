@@ -19,8 +19,65 @@ let hide (env : Scope.t) names =
     forgotten = L.append names env.forgotten;
   }
 
-let forget_names env names =
-  hide env (L.map (fun (n : Syntax.Name.t) -> n.text) names)
+let forget_names (env : Scope.t) names =
+  let labels = L.map (fun (n : Syntax.Name.t) -> n.text) names in
+  match env.replay_target with
+  | None -> hide env labels
+  | Some site ->
+    (* A forgotten label belongs to the splice site, even if its spelling
+       also occurs among the generator's lexical bindings. *)
+    let wanted (v : S.value) = L.mem String.equal v.binder.name labels in
+    let keep v = Core.Bool.not (wanted v) in
+    let replace old current =
+      L.append (L.filter wanted old) (L.filter keep current)
+    in
+    let globals = env.globals in
+    {env with
+      locals = replace site.*.locals env.locals;
+      globals = {globals with
+        values = replace (Scope.lexical site.*).values globals.values;
+      };
+      forgotten =
+        L.append
+          (L.filter (fun n -> L.mem String.equal n labels) site.*.forgotten)
+          (L.filter
+             (fun n -> Core.Bool.not (L.mem String.equal n labels))
+             env.forgotten);
+    }
+
+let available s span supplied pair =
+  match (supplied, pair) with
+  | None, _ -> true
+  | Some values, (label, ty) ->
+    let named (v : S.value) = String.equal label v.binder.name in
+    match L.exists named values with
+    | true -> true
+    | false ->
+      match Solver.view s ty with
+      | T.Maybe_present (flag, _) ->
+        Solver.unify s span flag (Solver.make s (T.Presence false));
+        false
+      | _ ->
+        Solver.fail
+          span
+          "missing-substitution"
+          (String.append "Missing splice substitution for " label)
+
+let close s span fn supplied =
+  match Solver.view s fn with
+  | T.Arrow (pair, _) ->
+    (match pair.* with
+     | context, _ ->
+       match Solver.context s span context with
+       | fields, tail ->
+         L.iter
+           (fun pair -> let _ = available s span supplied pair in ())
+           fields;
+         match tail with
+         | Some rest ->
+           Solver.unify s span rest (Solver.make s (T.Row ([], None)))
+         | None -> ())
+  | _ -> raise (Failure "Expected a code thunk")
 
 let fresh s =
   let domain = Poly_record.make s [] (Some (Solver.fresh s)) in
@@ -29,7 +86,18 @@ let fresh s =
 (* A code value is a thunk taking a structural record. Known names are
    supplied from the splice site and the rest of the context is forwarded
    unchanged through polymorphic generators. *)
-let invoke (infer : infer) (scope : Scope.t) span (value : E.t) incoming =
+exception Forward of Syntax.Name.t
+
+let invoke
+    (infer : infer)
+    (scope : Scope.t)
+    span
+    (value : E.t)
+    defer
+    context
+    supplied
+    locals
+    ambient =
   let s = scope.solver in
   let fn =
     match Solver.view s value.ty with
@@ -43,43 +111,140 @@ let invoke (infer : infer) (scope : Scope.t) span (value : E.t) incoming =
   in
   match signature with
   | domain, result ->
-    let field pair =
+    let field (site : Scope.t) pair =
       match pair with
       | label, ty ->
         let name = {Syntax.Name.text = label; span = span} in
-        let path =
-          {Syntax.Path.name = name; modules = []; root = false; span = span}
-        in
+        let path = {
+          Syntax.Path.name = name;
+          modules = [];
+          root = false;
+          reference = None;
+          span = span;
+        } in
         let source = {A.desc = Box.make (A.Var path); span = span} in
         (Types.Step.Label label,
          infer
-           {scope with closure = Closure.nontail scope.closure}
+           {site with closure = Closure.nontail site.closure}
            (Some ty)
            source)
     in
-    match Solver.view s domain with
-    | T.Poly_record (fields, tail) ->
-      let base =
-        match (incoming, tail) with
-        | _, None -> None
-        | None, Some r ->
-          Solver.unify s span r (Solver.make s (T.Row ([], None)));
-          None
-        | Some (row, context), Some r ->
-          Solver.unify s span r row;
-          Some (Scope.context scope span context)
+    match Solver.context s span domain with
+    | fields, tail ->
+      let forwarded = Ptr.make false in
+      let optional pair =
+        match pair with
+        | label, ty ->
+          match Solver.view s ty with
+          | T.Maybe_present (_, item) ->
+            (match supplied with
+             | Some _ -> Some (field scope (label, item))
+             | None ->
+               let unresolved name = raise (Forward name) in
+               match
+                 field {scope with free_names = Some unresolved} (label, item)
+               with
+               | result -> Some result
+               | exception Forward name ->
+                 forwarded.* <- true;
+                 ambient name ty;
+                 None)
+          | _ -> Some (field scope pair)
       in
-      let argument =
-        Flow.expr
+      let provided =
+        L.filter_map optional (L.filter (available s span supplied) fields)
+      in
+      let supply acc label =
+        match L.assoc String.equal label acc with
+        | Some _ -> acc
+        | None -> Cons (Box.make ((label, Solver.fresh s), acc))
+      in
+      let additions =
+        match tail with
+        | None -> []
+        | Some _ ->
+          let missing acc label =
+            match L.assoc String.equal label fields with
+            | Some _ -> acc
+            | None -> supply acc label
+          in
+          L.rev (L.fold_left missing [] locals)
+      in
+      let candidate pair =
+        match pair with
+        | label, ty ->
+          (label, Solver.make s (T.Maybe_present (Solver.fresh s, ty)))
+      in
+      let supply_tail r =
+        match (additions, supplied) with
+        | [], None -> Some r
+        | _ ->
+          let rest =
+            match supplied with
+            | None -> Some (Solver.fresh s)
+            | Some _ -> None
+          in
+          Solver.unify
+            s
+            span
+            r
+            (Solver.make s (T.Row (L.map candidate additions, rest)));
+          rest
+      in
+      let remainder =
+        match tail with
+        | None -> None
+        | Some r ->
+          match Solver.view s r with
+          | T.Context_join terms ->
+            (match L.filter_map supply_tail terms with
+             | [] -> None
+             | rest -> Some (Solver.context_tail s rest))
+          | _ -> supply_tail r
+      in
+      let base =
+        match (remainder, forwarded.*) with
+        | None, false -> None
+        | _ ->
+          match context with
+          | Some value -> Some (Scope.context scope span value)
+          | None ->
+            Solver.fail span "splice-context" "Expected a closed code context"
+      in
+      let initial = L.append provided (L.map (field scope) additions) in
+      let make fields =
+        Flow.expr s span (E.Record (base, E.Structural [], fields)) domain
+      in
+      let argument = make initial in
+      let nonrec argument =
+        match remainder with
+        | None -> argument
+        | Some rest ->
+          let finish fields =
+            match L.filter_map optional fields with
+            | [] -> argument.desc.*
+            | added ->
+              let complete = make (L.append initial added) in
+              Flow.equal s span argument.mode complete.mode;
+              complete.desc.*
+          in
+          {argument with desc = Box.make (E.Hole (defer rest finish))}
+      in
+      let thunk =
+        Flow.reference
           s
           span
-          (E.Record (base, E.Structural [], L.map field fields))
-          domain
+          (E.Field (value, Typed.Template.field Typed.Template.Callable))
+          fn
+          value.mode
       in
-      Flow.application s span {value with ty = fn} argument result None
-    | _ -> raise (Failure "Expected a code context")
+      Flow.application s span thunk argument result None
 
-let apply infer env span value = invoke infer env span value None
+let closed infer env span value supplied =
+  let invalid _ _ =
+    Solver.fail span "splice-context" "Unexpected open code context"
+  in
+  invoke infer env span value invalid None supplied [] invalid
 
 let quote (infer : infer) (env : Scope.t) expected span body =
   let s = env.solver in
@@ -95,18 +260,40 @@ let quote (infer : infer) (env : Scope.t) expected span body =
   let boundary = Closure.quote (Closure.enter s env.closure outside) outside in
   let dictionary = Scope.binder env {Syntax.Name.text = ""; span = span} in
   let held = Flow.parameter s span domain modes None in
-  let context = {S.binder = dictionary; access = S.Immutable; scheme = Solver.mono_at held domain} in
-  let tail = Solver.fresh s in
+  let context = {
+    S.binder = dictionary;
+    access = S.Immutable;
+    scheme = Solver.mono_at held domain;
+  } in
+  let tails = Ptr.make [] in
   let captures = Ptr.make [] in
   let names = Ptr.make [] in
-  let hole (here : Scope.t) at_ nested =
+  let optional = Ptr.make [] in
+  let ambient name ty =
+    optional.* <- Cons (Box.make ((name, ty), optional.*))
+  in
+  (* A later splice of the same code can reveal fields of an earlier
+     splice's open tail. Collect those fields before sharing the remainder. *)
+  let pending = [||] in
+  let hole (here : Scope.t) at_ nested lexical =
     let introduced (v : S.value) =
       let same (old : S.value) = Names.Binder.equal v.binder old.binder in
       match L.exists same env.locals with
       | true -> None
       | false -> Some v.binder.name
     in
-    let generator = hide env (L.filter_map introduced here.locals) in
+    let locals = L.filter_map introduced here.locals in
+    let source =
+      match lexical with
+      | None -> locals
+      | Some before -> L.filter_map introduced before
+    in
+    let supplied =
+      match lexical with
+      | None -> None
+      | Some _ -> Some here.locals
+    in
+    let generator = hide env source in
     let param = fresh s in
     let value = infer generator (Some param) nested in
     let id = Scope.binder env {Syntax.Name.text = ""; span = at_} in
@@ -119,21 +306,60 @@ let quote (infer : infer) (env : Scope.t) expected span body =
     } in
     captures.* <- Cons (Box.make (binding, captures.*));
     let argument = Flow.reference s at_ (E.Var id) param value.mode in
-    invoke infer here at_ argument (Some (tail, context))
+    let defer rest finish =
+      let index = Array.length pending in
+      Array.push pending (at_, rest, finish);
+      index
+    in
+    invoke infer here at_ argument defer (Some context) supplied locals ambient
+  in
+  let symbols = Ptr.make Core.Map.empty in
+  let observe id =
+    symbols.* <- Core.Map.add Names.Binder.compare symbols.* id ()
   in
   let quoted = {env with
+    observe_global = Some observe;
     components = Components.empty ();
     in_expect_test = false;
     hole = Some hole;
-    free_names = Some names;
+    free_names = Some (Scope.free_name env names);
     code_parameter = Some context;
+    replay_target = None;
     module_locals = Cons (Box.make (context, env.module_locals));
     closure = Closure.returning boundary modes;
   } in
   let checked = infer quoted (Some result) body in
+  let forward entry =
+    match entry with
+    | at_, rest, finish ->
+      match Solver.context s at_ rest with
+      | fields, suffix ->
+        (match suffix with
+         | None -> ()
+         | Some remaining -> tails.* <- Cons (Box.make (remaining, tails.*)));
+        finish fields
+  in
+  let filled = Array.of_list (L.map forward (Array.to_list pending)) in
+  let nonrec checked = Freeze.fill filled checked in
   let field pair = match pair with label, (_, ty) -> (label, ty) in
-  let row = Poly_record.make s (L.map field names.*) (Some tail) in
-  Solver.unify s span domain row;
+  let tail =
+    match tails.* with
+    | [] -> Solver.fresh s
+    | rows -> Solver.context_tail s (L.rev rows)
+  in
+  let member pair =
+    match pair with
+    | name, ty ->
+      let n : Syntax.Name.t = name in
+      (n.text, ty)
+  in
+  let all = L.append (L.map field names.*) (L.map member (L.rev optional.*)) in
+  let fields =
+    match Solver.context s span (Solver.make s (T.Row (all, None))) with
+    | merged, _ -> merged
+  in
+  let row = Poly_record.make s fields (Some tail) in
+  Solver.use s span domain row;
   Closure.validate_quote s boundary;
   Flow.result s span modes checked;
   let mode = Closure.finish s span boundary [(domain, modes)] in
@@ -150,7 +376,40 @@ let quote (infer : infer) (env : Scope.t) expected span body =
       mode;
     Flow.expr s span (E.Let (binding, inner)) code
   in
-  let code_value = {fn with desc = Box.make (E.Template {
-    slot = Typed.Template.Published body; children = []; captures = []; thunk = Some fn
-  })} in
-  L.fold_left capture code_value captures.*
+  let used = Ptr.make Core.Map.empty in
+  let note id = used.* <- Core.Map.add Names.Binder.compare used.* id () in
+  E.iter_references note checked;
+  let referenced (v : S.value) =
+    Core.Map.mem Names.Binder.compare used.* v.binder
+  in
+  let id (v : S.value) = v.binder in
+  let lexical = L.map id (L.filter referenced (Scope.lexical env).values) in
+  let values = L.filter referenced outside in
+  let persist (v : S.value) =
+    Flow.reference s span (E.Var v.binder) v.scheme.body v.scheme.value
+  in
+  let child (b : E.binding) =
+    match b.name with
+    | None -> raise (Failure "Expected a splice binding")
+    | Some id ->
+      Flow.reference s b.binding_span (E.Var id) b.scheme.body b.scheme.value
+  in
+  let origin = {
+    Typed.Template.source = body;
+    viewpoint = L.hd_exn env.viewpoints;
+    executable = Some dictionary;
+    exported = None;
+    lexical = lexical;
+    symbols =
+      L.map
+        (fun pair -> match pair with id, _ -> id)
+        (Core.Map.to_list symbols.*);
+    captured = L.map id values;
+  } in
+  let template = {
+    Typed.Template.slot = Typed.Template.Published origin;
+    children = L.map child (L.rev captures.*);
+    captures = L.map persist values;
+    thunk = Some fn;
+  } in
+  L.fold_left capture (Reify.code env body checked template code (Some mode)) captures.*

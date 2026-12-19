@@ -18,6 +18,10 @@ MODULES = (
     "string",
     "nonempty_list",
     "seq",
+    "copy_free_derive",
+    "copy",
+    "free",
+    "sexp_derive",
     "sexp",
     "sexp_parser",
     "sexp_printer",
@@ -65,15 +69,24 @@ def generate():
         section("type option[", "type never =")
         + section("type step[", "let absurd ")
         + section("module type Free =", "(* Raised by prims")
+        + section("module type Coroutine =", "implicit module Coroutine_frame")
+        + (ROOT / "bootstrap/coroutine.stag.in").read_text()
         + "module Unsafe = struct\n"
         + section("  module Int = struct\n    let lsl =", "  module Raw_ptr =")
         + "end\n"
         + (ROOT / "bootstrap/int_of_string.stag.in").read_text()
         + (ROOT / "bootstrap/array.stag.in").read_text()
-        + section("  let empty (_ : unit) = [| |]", "  implicit module Free {E : Free}")
+        + section("  let empty (_ : unit) = [| |]", "  implicit module Eq {E : Eq}")
         + "end\n"
-        + section("implicit module Unit_ord :", "implicit module Option_free {")
+        + section("module Shared = struct", "module Offset = struct")
+        + section("implicit module Unit_ord :", "implicit module Option_eq {")
         + section("implicit module List_free {", "implicit module List_eq {")
+        + section("implicit module Result_free {", "implicit module Result_eq {")
+        + section("module Stag = struct\n", "  module Internal = struct")
+        + section("  module Lit = struct", "  module Code = struct")
+        + section("  module Type = struct", "  module Layout = struct")
+        + section("  module Internal = struct", "  module Lit = struct")
+        + "end\n"
     )
 
     def literal(source):
@@ -88,11 +101,6 @@ def generate():
     ]
     for name in MODULES:
         source = pinned(f"core/{name}")
-        if name == "sexp":
-            # Exclude the Stag 1 compile-time deriving macros.
-            start = source.index("(* As ppx_sexp_conv's [[@@deriving sexp]]")
-            stop = source.index("(* What the code [derive] generates uses.", start)
-            source = source[:start] + source[stop:]
         if name == "int":
             if source.count("Prim.Int.of_string_exn") != 2:
                 raise ValueError("review the Int.of_string_exn bootstrap implementation")

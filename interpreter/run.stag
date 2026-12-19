@@ -24,7 +24,7 @@ module Registers = struct
 end
 
 module Global = struct
-  type t = Pending of B.t | Running | Ready of V.t | Failed of V.t
+  type t = Runtime_only | Pending of B.t * option[Names.Binder.t] | Running | Ready of V.t | Failed of V.t
 end
 
 module Frame = struct
@@ -32,7 +32,7 @@ module Frame = struct
     env : Registers.t;
     result : int;
     next : box[B.t];
-    initialising : option[int];
+    initialising : option[int * option[Names.Binder.t]];
   }
 
   type t = Resume of resume | Handler of Registers.t * list[B.arm] * list[B.arm]
@@ -235,6 +235,19 @@ let primitive output fn arg =
      | false, false ->
        V.Array (Ptr.make {V.items = Array.make n item; capacity = n; used = n})
      | _ -> invalid "Array.make")
+  | V.Primitive P.Array_get, V.Array a -> V.Array_get a
+  | V.Array_get a, index ->
+    (match element (V.Array a) index with
+     | Some (items, i) -> items.[i]
+     | None -> invalid "index out of bounds")
+  | V.Primitive P.Array_set, V.Array a -> V.Array_set a
+  | V.Array_set a, V.Literal (L.Int i) -> V.Array_write (a, i)
+  | V.Array_write (a, index), item ->
+    (match element (V.Array a) (V.Literal (L.Int index)) with
+     | Some (items, i) ->
+       items.[i] <- item;
+       V.Literal L.Unit
+     | None -> invalid "index out of bounds")
   | V.Primitive P.Array_push, V.Array a -> V.Push a
   | V.Push a, item ->
     let buffer = a.* in
@@ -377,9 +390,10 @@ module Program = Executable.Program
 
 exception Limit
 
-let initialise program =
-  Array.of_list
-    (Core.List.map (fun code -> Global.Pending code) (Program.globals program))
+let pending_globals globals =
+  Array.of_list (Core.List.map (fun code -> Global.Pending (code, None)) globals)
+
+let initialise program = pending_globals (Program.globals program)
 
 type transition = Continue of Registers.t * B.t * list[Frame.t] | Done of V.t
 
@@ -389,7 +403,7 @@ let unwind globals value frames =
   | Cons *(Frame.Resume f, rest) ->
     (match f.initialising with
      | None -> ()
-     | Some index -> globals.[index] <- Global.Failed value);
+     | Some (index, _) -> globals.[index] <- Global.Failed value);
     unwind globals value rest
   | Cons *(Frame.Handler (scope, _, arms), rest) ->
     match select value scope arms with
@@ -401,7 +415,19 @@ let drive advance state =
   | Done value -> value
   | Continue (env, block, stack) -> drive advance (advance env block stack)
 
-let evaluate_in fuel output expect globals initial body =
+let exported_code id value =
+  let project part = V.project value (Typed.Template.field part) in
+  match project Typed.Template.Callable, project Typed.Template.Erased with
+  | Some (V.Template (tree, thunk)), Some erased ->
+    (match tree.slot with
+     | Typed.Template.Published origin ->
+       let slot = Typed.Template.Published {origin with exported = Some id} in
+       let callable = V.Template ({tree with slot = slot}, thunk) in
+       V.Tuple (Array.of_list (Typed.Template.pack_code callable erased))
+     | Typed.Template.Local _ -> value)
+  | _ -> raise (Runtime_error "Expected a code global")
+
+let evaluate_in reflect fuel output expect globals initial body =
   let spend =
     match fuel with
     | None -> fun _ -> ()
@@ -429,10 +455,15 @@ let evaluate_in fuel output expect globals initial body =
        | Cons *(Frame.Handler (scope, arms, _), rest) ->
          dispatch value scope arms rest
        | Cons *(Frame.Resume f, rest) ->
-         (match f.initialising with
-          | None -> ()
-          | Some index -> globals.[index] <- Global.Ready value);
-         step (Registers.bind f.env f.result value) f.next.* rest)
+         let result = match f.initialising with
+          | None -> value
+          | Some (index, owner) ->
+            let result = match owner with
+              | None -> value
+              | Some id -> exported_code id value in
+            globals.[index] <- Global.Ready result;
+            result in
+         step (Registers.bind f.env f.result result) f.next.* rest)
     | B.Let (id, op, next) ->
       let resume value = step (Registers.bind env id value) next.* stack in
       let indexed id key action =
@@ -449,23 +480,28 @@ let evaluate_in fuel output expect globals initial body =
       match op with
       | B.Global index ->
         (match globals.[index] with
+         | Global.Runtime_only ->
+           raise (Runtime_error "A mutable toplevel is only available at runtime")
          | Global.Ready value -> resume value
          | Global.Failed value -> unwind globals value stack
          | Global.Running ->
            raise (Runtime_error "Cyclic global initialisation")
-         | Global.Pending code ->
+         | Global.Pending (code, owner) ->
            globals.[index] <- Global.Running;
            let frame = {
              Frame.env = env;
              result = id;
              next = next;
-             initialising = Some index;
+             initialising = Some (index, owner);
            } in
            step M.empty code (Cons (Box.make (Frame.Resume frame, stack))))
+      | B.Reference (reference, payload) ->
+        resume (V.Reference (reference, Box.make (get payload)))
+      | B.Describe -> resume V.Describe
       | B.Template q ->
         let child r =
-          match get r with
-          | V.Template (tree, _) -> tree
+          match V.project (get r) (Typed.Template.field Typed.Template.Callable) with
+          | Some (V.Template (tree, _)) -> tree
           | _ -> raise (Runtime_error "Expected a quote in nested splice")
         in
         let capture r =
@@ -479,6 +515,8 @@ let evaluate_in fuel output expect globals initial body =
         expect marker;
         resume (V.Literal L.Unit)
       | B.Offset fields -> resume (V.Offset fields)
+      | B.Suspend _ | B.Transfer (_, _) -> raise (Runtime_error "Unconverted suspension")
+      | B.Layout (n, _) -> resume (V.Literal (L.Int n))
       | B.Literal x -> resume (V.Literal x)
       | B.Foreign item ->
         raise
@@ -543,21 +581,22 @@ let evaluate_in fuel output expect globals initial body =
         let handler = Frame.Handler (env, values, raised) in
         step env subject.* (Cons (Box.make (handler, push env id next stack)))
       | B.Call (fn, arg) ->
-        let target =
+        let callee =
           match get fn with
-          | V.Primitive P.Code_run ->
-            let fn = match get arg with
-              | V.Template (_, Some thunk) -> thunk.*
-              | V.Template (_, None) -> raise (Runtime_error "Cannot run an open template")
-              | closed -> closed
-            in
-            (fn, V.Poly_record M.empty)
-          | V.Template (_, Some thunk) -> (thunk.*, get arg)
-          | callee -> (callee, get arg)
+          | V.Template (_, Some thunk) -> thunk.*
+          | V.Template (_, None) -> raise (Runtime_error "Cannot run an open template")
+          | target -> target
         in
-        match target with
-        | callee, value ->
-          match callee with
+        let value = get arg in
+        match callee with
+          | V.Describe ->
+            (match reflect, value with
+             | Some describe, V.Reference (reference, _) ->
+               (match describe reference with
+                | Error message -> raise (Runtime_error message)
+                | Ok fragment ->
+                  step M.empty (Program.entry fragment) (push env id next stack))
+             | _ -> raise (Runtime_error "Expected a reflected type"))
           | V.Primitive P.Raise -> unwind globals value stack
           | V.Closure (self, parameter, captured, code) ->
             let scope =
@@ -577,59 +616,46 @@ let evaluate_in fuel output expect globals initial body =
   drive advance (step initial body [])
 
 let evaluate fuel output expect globals body =
-  let _ = evaluate_in fuel output expect globals M.empty body in
+  let _ = evaluate_in None fuel output expect globals M.empty body in
   ()
 
 type report = {output : string; error : option[string]}
 
 let unexpected _ = raise (Failure "Checkpoint in verified application")
 
-let list_values convert first =
-  let loop rev value =
-    match value with
-    | V.Construct (tag, _, [||]) ->
-      (match Int.equal tag Names.Binder.nil.slot with
-       | true -> Core.List.rev rev
-       | false -> raise (Runtime_error "Expected a list"))
-    | V.Construct (tag, _, [|cell|]) ->
-      (match Int.equal tag Names.Binder.cons.slot, load cell with
-       | true, V.Tuple [|head; tail|] ->
-         loop (Cons (Box.make (convert head, rev))) tail
-       | _ -> raise (Runtime_error "Expected a list"))
-    | _ -> raise (Runtime_error "Expected a list")
-  in
-  loop [] first
+let stage_output target span constructor value =
+  let ctx = Syntax_data.create span constructor load in
+  match target with
+  | Typed.Splice.Type -> Typed.Splice.Type_expression (Syntax_data.ty ctx value)
+  | Typed.Splice.Signature -> Typed.Splice.Signature_items (Syntax_declaration.signature ctx value)
+  | Typed.Splice.Structure ->
+    Typed.Splice.Declarations (Syntax_declaration.decode ctx Reflect.expression value)
+  | Typed.Splice.Code -> Typed.Splice.Expression (Reflect.expression ctx value)
 
-let stage_output value =
-  let name x =
-    match x with
-    | V.Literal (L.String text) -> text
-    | _ -> raise (Runtime_error "Expected a parameter name")
-  in
-  let declaration x =
-    match x with
-    | V.Tuple [|n; ps; V.Template (body, _)|] -> (name n, list_values name ps, body)
-    | _ -> raise (Runtime_error "Expected a generated binding")
-  in
-  match value with
-  | V.Template (i, _) -> Typed.Splice.Expression i
-  | _ -> Typed.Splice.Declarations (list_values declaration value)
-
-let splice fuel p =
+let splice fuel target span constructor describe p =
   let output _ =
     raise (Runtime_error "Compile-time output requires an output sink")
   in
+  let globals = pending_globals (Program.environment p) in
+  let configure pair = match pair with
+    | index, Program.Runtime_only -> globals.[index] <- Global.Runtime_only
+    | index, Program.Code id ->
+      (match globals.[index] with
+       | Global.Pending (code, _) -> globals.[index] <- Global.Pending (code, Some id)
+       | _ -> raise (Runtime_error "Invalid code global")) in
+  Core.List.iter configure (Program.access p);
   match
-    stage_output (evaluate_in
+    stage_output target span constructor (evaluate_in (Some describe)
       (Some fuel)
       output
       unexpected
-      (initialise (Program.environment p))
+      globals
       M.empty
       (Program.entry p))
   with
   | result -> Ok result
   | exception Runtime_error message -> Error message
+  | exception Syntax_data.Invalid message -> Error message
   | exception Limit -> Error "Splice instruction limit exceeded"
 
 let stream output p =
@@ -672,7 +698,7 @@ let tests fuel print suite begin_test =
 let benchmarks output series selected measure fail =
   let setup = Program.initialisers series in
   let globals = initialise setup in
-  let run = evaluate_in None output unexpected globals in
+  let run = evaluate_in None None output unexpected globals in
   let one label argument body =
     let env =
       match argument with

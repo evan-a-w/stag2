@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 tool=$1
+host=$(cd "$(dirname "$0")/.." && pwd)/bootstrap/node
 mkdir "$2"
 cd "$2"
 touch stag-project
 mkdir bin
 echo '(executable (name hello))' > bin/stag
 printf '%s\n' 'let main = print_string "A\000B\255"' > bin/main.stag
-node "$tool" exec hello > reference
-node "$tool" exec --jit hello > native
+"$host" "$tool" exec hello > reference
+"$host" "$tool" exec --jit hello > native
 cmp reference native
 echo '(test (name demo))' > stag
 cat > state.stag <<'EOF'
@@ -27,7 +28,7 @@ let%expect_test "isolated" = State.bump (); [%expect {| 1 |}]
 EOF
 echo setup > expected
 run_tests() {
-  node "$tool" test --jit demo demo > actual
+  "$host" "$tool" test --jit demo demo > actual
   cmp expected actual
 }
 run_tests
@@ -36,13 +37,13 @@ let%expect_test "correct" = print_int 123; [%expect {| 9 |}]
 EOF
 reject() {
   local status=0
-  node "$tool" test --jit demo > actual 2>err || status=$?
+  "$host" "$tool" test --jit demo > actual 2>err || status=$?
   test "$status" = 1
   grep -F "$1" err
 }
 reject expect-mismatch
 grep -F 123 _stag/b.stag.corrected
-node "$tool" promote
+"$host" "$tool" promote
 run_tests
 cat >> a.stag <<'EOF'
 exception E
@@ -53,7 +54,7 @@ reject 'Uncaught exception A.E'
 grep -F '1 of 6 test(s) failed' err
 test ! -e _stag/a.stag.corrected
 echo '(test (name demo) (compiled_only))' > stag
-node "$tool" test demo | grep -F 'tests skipped'
+"$host" "$tool" test demo | grep -F 'tests skipped'
 reject 'Uncaught exception A.E'
 cat > a.stag <<'EOF'
 let%expect_test "invalid shift bypasses handlers" =

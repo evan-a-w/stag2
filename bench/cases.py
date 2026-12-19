@@ -10,14 +10,12 @@ class Plan:
     expected: int
     batch: int | None
     observe: str = "x"
-    requires: str | None = None
+    runs_code: bool = False
     native_factor: int = 1
     llvm_batch: int | None = None
 
     def unsupported(self, backend):
-        if backend in ("interp2", "native2", "js2", "llvm2", "jit2"):
-            return self.requires
-        if self.requires == "runtime codegen" and backend in ("jit", "js1"):
+        if self.runs_code and backend in ("jit", "js1"):
             return "Stag.Code.run requires a linked executable"
         return None
 
@@ -117,8 +115,8 @@ def cases(root):
         "eval": Plan(96, 60),
         "classify 1000": Plan(1500, 5),
         "power 16": Plan(43046721, 500, native_factor=20),
-        "staged power 16": Plan(43046721, 5000, requires="staging"),
-        "spower 16": Plan(43046721, 50, "Stag.Code.run x", requires="runtime codegen"),
+        "staged power 16": Plan(43046721, 5000),
+        "spower 16": Plan(43046721, 50, "Stag.Code.run x", runs_code=True),
         "count_char": Plan(300, 3),
         "field updates": Plan(
             checksum([sum(range(1001)), 1000]),
@@ -181,8 +179,6 @@ let digest l h =
                     prefix += STRING_DIGEST + TREE_DIGEST
                 if name == "concat_ints":
                     prefix += STRING_DIGEST
-                if label == "power 16":
-                    prefix = defs[: defs.index("let spower ")]
                 if label in seen:
                     raise ValueError(f"duplicate benchmark {label}")
                 seen.add(label)
