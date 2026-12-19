@@ -163,6 +163,12 @@ let primitive output fn arg =
     V.Literal L.Unit
   in
   match (fn, arg) with
+  | V.Primitive (P.Offset (P.Ptr_at | P.Box_at)), V.Pointer ptr -> V.At ptr
+  | V.At p, V.Offset fields ->
+    V.Pointer {p with path = Core.List.rev_append fields p.path}
+  | V.Primitive (P.Offset P.Compose), V.Offset fields -> V.Compose fields
+  | V.Compose prefix, V.Offset suffix ->
+    V.Offset (Core.List.append prefix suffix)
   | V.Primitive P.Ptr_make, x -> cell x
   | V.Primitive P.Box_make, x -> address [|x|] 0 false
   | V.Primitive P.Array_length, V.Array a ->
@@ -305,7 +311,27 @@ let initialise program =
   Array.of_list
     (Core.List.map (fun code -> Global.Pending code) (Program.globals program))
 
-let evaluate fuel output expect globals body =
+type transition = Continue of Registers.t * B.t * list[Frame.t] | Done of V.t
+
+let unwind globals value frames =
+  match frames with
+  | [] -> raise (Runtime_error (uncaught value))
+  | Cons *(Frame.Resume f, rest) ->
+    (match f.initialising with
+     | None -> ()
+     | Some index -> globals.[index] <- Global.Failed value);
+    unwind globals value rest
+  | Cons *(Frame.Handler (scope, _, arms), rest) ->
+    match select value scope arms with
+    | None -> unwind globals value rest
+    | Some (inner, branch) -> Continue (inner, branch, rest)
+
+let drive advance state =
+  match state with
+  | Done value -> value
+  | Continue (env, block, stack) -> drive advance (advance env block stack)
+
+let evaluate_in fuel output expect globals initial body =
   let spend =
     match fuel with
     | None -> fun _ -> ()
@@ -316,7 +342,8 @@ let evaluate fuel output expect globals body =
         | true -> left.* <- Int.sub left.* 1
         | false -> raise Limit
   in
-  let step (env : Registers.t) (block : B.t) (stack : list[Frame.t]) =
+  let step env block stack = Continue (env, block, stack) in
+  let advance (env : Registers.t) (block : B.t) (stack : list[Frame.t]) =
     spend ();
     let get id = Registers.lookup env id in
     let dispatch value scope arms rest =
@@ -324,24 +351,11 @@ let evaluate fuel output expect globals body =
       | None -> raise (Runtime_error "Match failure")
       | Some (inner, branch) -> step inner branch rest
     in
-    let unwind value frames =
-      match frames with
-      | [] -> raise (Runtime_error (uncaught value))
-      | Cons *(Frame.Resume f, rest) ->
-        (match f.initialising with
-         | None -> ()
-         | Some index -> globals.[index] <- Global.Failed value);
-        unwind value rest
-      | Cons *(Frame.Handler (scope, _, arms), rest) ->
-        match select value scope arms with
-        | None -> unwind value rest
-        | Some (inner, branch) -> step inner branch rest
-    in
     match block with
     | B.Return id ->
       (let value = get id in
        match stack with
-       | Nil -> ()
+       | Nil -> Done value
        | Cons *(Frame.Handler (scope, arms, _), rest) ->
          dispatch value scope arms rest
        | Cons *(Frame.Resume f, rest) ->
@@ -357,6 +371,7 @@ let evaluate fuel output expect globals body =
         | None ->
           let message = V.Literal (L.String "index out of bounds") in
           unwind
+            globals
             (V.Construct
                (Names.Binder.invalid_argument.slot, None, [|message|]))
             stack
@@ -365,7 +380,7 @@ let evaluate fuel output expect globals body =
       | B.Global index ->
         (match globals.[index] with
          | Global.Ready value -> resume value
-         | Global.Failed value -> unwind value stack
+         | Global.Failed value -> unwind globals value stack
          | Global.Running ->
            raise (Runtime_error "Cyclic global initialisation")
          | Global.Pending code ->
@@ -380,6 +395,7 @@ let evaluate fuel output expect globals body =
       | B.Expect marker ->
         expect marker;
         resume (V.Literal L.Unit)
+      | B.Offset fields -> resume (V.Offset fields)
       | B.Literal x -> resume (V.Literal x)
       | B.Primitive p -> resume (V.Primitive p)
       | B.Project (record, index) ->
@@ -423,7 +439,7 @@ let evaluate fuel output expect globals body =
         let callee = get fn in
         let value = get arg in
         match callee with
-        | V.Primitive P.Raise -> unwind value stack
+        | V.Primitive P.Raise -> unwind globals value stack
         | V.Closure (self, parameter, captured, code) ->
           let scope =
             match self with
@@ -436,29 +452,27 @@ let evaluate fuel output expect globals body =
             (push env id next stack)
         | _ ->
           match primitive output callee value with
-          | exception Guest raised -> unwind raised stack
+          | exception Guest raised -> unwind globals raised stack
           | result -> resume result
   in
-  step M.empty body []
+  drive advance (step initial body [])
+
+let evaluate fuel output expect globals body =
+  let _ = evaluate_in fuel output expect globals M.empty body in
+  ()
 
 type report = {output : string; error : option[string]}
 
 let unexpected _ = raise (Failure "Checkpoint in verified application")
 
+let stream output p =
+  match evaluate None output unexpected (initialise p) (Program.body p) with
+  | exception Runtime_error message -> Some message
+  | () -> None
+
 let execute p =
   let output = [||] in
-  let error =
-    match
-      evaluate
-        None
-        (Array.push output)
-        unexpected
-        (initialise p)
-        (Program.body p)
-    with
-    | exception Runtime_error message -> Some message
-    | () -> None
-  in
+  let error = stream (Array.push output) p in
   {output = String.concat "" (Array.to_list output); error = error}
 
 type issue = Failed of string | Exhausted
@@ -487,3 +501,48 @@ let tests fuel print suite begin_test =
     in
     Core.List.iter test (Program.cases suite);
     None
+
+let benchmarks output series selected measure fail =
+  let setup = Program.initialisers series in
+  let globals = initialise setup in
+  let run = evaluate_in None output unexpected globals in
+  let one label argument body =
+    let env =
+      match argument with
+      | None -> M.empty
+      | Some (id, arg) -> Registers.bind M.empty id (run M.empty arg)
+    in
+    let iteration _ =
+      let _ = run env body in
+      ()
+    in
+    measure label iteration
+  in
+  let select (item : Program.benchmark) =
+    let entry label argument =
+      match selected label with
+      | false -> None
+      | true ->
+        let execute _ =
+          match one label argument item.iteration with
+          | exception Runtime_error error -> fail label error
+          | () -> ()
+        in
+        Some execute
+    in
+    match item.entries with
+    | Program.Single label ->
+      (match entry label None with
+       | None -> []
+       | Some f -> [f])
+    | Program.Arguments (id, args) ->
+      Core.List.filter_map
+        (fun pair -> match pair with label, arg -> entry label (Some (id, arg)))
+        args
+  in
+  match Core.List.concat_map select (Program.benchmarks series) with
+  | [] -> ()
+  | cases ->
+    match run M.empty (Program.body setup) with
+    | exception Runtime_error error -> fail "initialisation" error
+    | _ -> Core.List.iter (fun execute -> execute ()) cases

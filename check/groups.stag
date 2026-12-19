@@ -32,6 +32,11 @@ end
 type plan =
   | Binding of Node.t
   | Test of Scope.t * Syntax.Name.t * Source.Span.t * A.t
+  | Bench of Scope.t *
+             Syntax.Name.t *
+             Source.Span.t *
+             option[Syntax.Name.t * list[A.t]] *
+             A.t
 
 let find nodes (v : S.value) =
   let member (n : Node.t) =
@@ -65,13 +70,22 @@ let prepare defer (scope : Scope.t) declarations =
       rev
       rest
       priority
+      parameters
       name
       (annot : option[D.module_type])
       (expr : D.module_expr) =
+    (match (parameters, annot, expr.expr_desc.*) with
+     | [], _, _ -> ()
+     | _, Some _, D.Structure _ -> ()
+     | _ ->
+       Solver.fail
+         name.Syntax.Name.span
+         "unsupported-implicit"
+         "A type provider requires a named signature and a structure");
     let result =
       match expr.expr_desc.* with
       | D.Structure body ->
-        (match prepare defer (Scope.child env name) body with
+        (match prepare defer (Scope.provider env name parameters) body with
          | api, nodes -> (S.View, api, nodes))
       | _ -> (S.Alias_of, Template.alias env expr, [])
     in
@@ -81,7 +95,7 @@ let prepare defer (scope : Scope.t) declarations =
         match annot with
         | None -> {S.sharing = sharing; priority = priority; api = api}
         | Some spec ->
-          let required = Template.elaborate (Scope.child env name) spec in
+          let required = Template.provider env name parameters spec in
           let view =
             Seal.prepare env.solver spec.type_span defer api required
           in
@@ -100,6 +114,14 @@ let prepare defer (scope : Scope.t) declarations =
       (env.globals, nodes)
     | Cons *(d, rest) ->
       match d.desc with
+      | D.External x ->
+        Solver.fail
+          x.external_name.span
+          "unsupported-external"
+          "External declarations are not supported yet"
+      | D.Bench (name, parameter, body) ->
+        let plan final = [Bench (final, name, d.span, parameter, body)] in
+        loop env (Cons (Box.make (plan, rev))) rest
       | D.Expect_test (name, body) ->
         let plan final = [Test (final, name, d.span, body)] in
         loop env (Cons (Box.make (plan, rev))) rest
@@ -131,6 +153,7 @@ let prepare defer (scope : Scope.t) declarations =
           rev
           rest
           (Template.priority h fallback)
+          h.type_params
           h.module_name
           annot
           expr
@@ -146,9 +169,22 @@ let prepare defer (scope : Scope.t) declarations =
         let api = Template.elaborate (Scope.child env name) spec in
         loop (Scope.define_type env name api) rev rest
       | D.Module (name, annot, expr) ->
-        add_module loop env rev rest S.Ordinary name annot expr
+        add_module loop env rev rest S.Ordinary [] name annot expr
       | _ -> Solver.fail d.span "invalid-declaration" "Invalid implementation"
   in
+  (match scope.globals.provider_params with
+   | [] -> ()
+   | _ ->
+     let flat (d : D.t) =
+       match d.desc with
+       | D.Type (_, _, _, _) | D.Let _ -> ()
+       | _ ->
+         Solver.fail
+           d.span
+           "unsupported-implicit"
+           "Expected a flat type provider"
+     in
+     List.iter flat declarations);
   loop (List.fold_left register scope declarations) [] declarations
 
 let entry (n : Node.t) scheme =
@@ -187,6 +223,13 @@ let check_component solver shared nodes =
       let scheme = Infer.scheme solver shared.* n.source.kind value in
       (* A mutable or expansive value can share mode constraints even
          when its type contains no unresolved type variables. *)
+      (match (n.scope.globals.provider_params, scheme.modes) with
+       | Cons _, None ->
+         Solver.fail
+           n.source.binding_span
+           "effectful-provider"
+           "Type providers require immutable, non-expansive bindings"
+       | _ -> ());
       (match scheme.modes with
        | None ->
          Mode.Graph.retain
@@ -217,7 +260,7 @@ let check (env : Scope.t) declarations interface =
     let node item =
       match item with
       | Binding n -> Some n
-      | Test (_, _, _, _) -> None
+      | Test (_, _, _, _) | Bench (_, _, _, _, _) -> None
     in
     let nodes = List.filter_map node plans in
     let public =
@@ -340,22 +383,73 @@ let check (env : Scope.t) declarations interface =
           {v with scheme = Solver.refresh env.solver scheme}
     in
     List.iter (fun check -> check resolve) (List.rev deferred.*);
-    (* Tests run in the implementation scope after all bindings have
-       been inferred. Like any other use, they can refine a weak cell. *)
-    let test item =
+    (* Tests and benchmarks can refine the same weak cell. Freeze both
+       only after checking all of them in declaration order. *)
+    let local (scope : Scope.t) =
+      {scope with demand = fun v -> Some (resolve v); pending = pending}
+    in
+    let tests = Ptr.make [] in
+    let benchmarks = Ptr.make [] in
+    let check item =
       match item with
-      | Binding _ -> None
+      | Binding _ -> ()
       | Test (scope, name, span, body) ->
-        let local =
-          {scope with demand = fun v -> Some (resolve v); pending = pending}
-        in
-        Some (Infer.expect_test local name span body)
+        let test = Infer.expect_test (local scope) name span body in
+        tests.* <- Cons (Box.make (test, tests.*))
+      | Bench (scope, name, span, parameter, body) ->
+        let bench = Infer.benchmark (local scope) name span parameter body in
+        benchmarks.* <- Cons (Box.make (bench, benchmarks.*))
     in
-    let checked = List.filter_map test plans in
-    let freeze (test : Typed.Expect_test.t) =
-      {test with body = Freeze.expr env.solver test.body}
+    List.iter check plans;
+    let freeze = Freeze.expr env.solver in
+    let test (t : Typed.Expect_test.t) = {t with body = freeze t.body} in
+    let benchmark (b : Typed.Benchmark.t) =
+      let parameter =
+        match b.parameter with
+        | None -> None
+        | Some (id, args) -> Some (id, List.map freeze args)
+      in
+      {b with parameter = parameter; body = freeze b.body}
     in
-    let tests = List.map freeze checked in
+    let nonrec tests = List.map test (List.rev tests.*) in
+    let nonrec benchmarks = List.map benchmark (List.rev benchmarks.*) in
+    (* A shared weak cell outside a provider must not be specialised to
+       a provider's parameter, even behind a private nominal wrapper. *)
+    let register index (n : Node.t) =
+      let own = n.scope.globals in
+      let add map id = Core.Map.add Names.Binder.compare map id own.identity in
+      match own.provider_params with
+      | [] -> index
+      | params ->
+        let declare map (d : S.declaration) = add map d.id in
+        List.fold_left
+          declare
+          (List.fold_left add index params)
+          own.declarations
+    in
+    let owners = List.fold_left register Core.Map.empty nodes in
+    (match Core.Map.is_empty owners with
+     | true -> ()
+     | false ->
+       let check (node : Node.t) =
+         let visit ty =
+           match Types.Ty.view ty with
+           | Types.Ty.Named (id, _) ->
+             (match Core.Map.find Names.Binder.compare owners id with
+              | None -> ()
+              | Some owner ->
+                match S.same owner node.scope.globals.identity with
+                | true -> ()
+                | false ->
+                  Solver.fail
+                    node.source.binding_span
+                    "escaping-type"
+                    "A provider type escapes its scope")
+           | _ -> ()
+         in
+         Types.Ty.iter visit (Solver.apply env.solver (force node).scheme.body)
+       in
+       List.iter check nodes);
     let bindings = List.map (Freeze.binding env.solver) inferred in
     List.iter validate bindings;
     let finish item =
@@ -363,4 +457,4 @@ let check (env : Scope.t) declarations interface =
       {v with scheme = Solver.export env.solver v.scheme}
     in
     let keep x = x in
-    (Signature_map.apply keep keep finish public, bindings, tests)
+    (Signature_map.apply keep keep finish public, bindings, tests, benchmarks)

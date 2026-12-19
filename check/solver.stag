@@ -84,7 +84,7 @@ let rename_evidence s contract ty = T.rename_evidence s.arena contract ty
 
 let reveal s named ty = T.rewrite s.arena ignore_node ignore_node named ty
 
-let open_scheme s rigid (scheme : S.t) =
+let freshen_scheme s rigid (scheme : S.t) =
   let pair (p : S.parameter) =
     let state =
       match rigid with
@@ -95,11 +95,33 @@ let open_scheme s rigid (scheme : S.t) =
     (match p.guards with
      | None -> ()
      | Some g -> s.guards.* <- Core.Map.add Int.compare s.guards.* i g);
-    (p.id, make s (T.Var i))
+    ((p.id, make s (T.Var i)), {p with id = i})
   in
   match Modes.instance s.arena s.graph scheme with
   | body, value, outer, parameters ->
-    (substitute s (List.map pair parameters) body, value, outer)
+    let fresh = List.map pair parameters in
+    let subst item = match item with xy, _ -> xy in
+    let param item = match item with _, p -> p in
+    (substitute s (List.map subst fresh) body,
+     value,
+     outer,
+     List.map param fresh)
+
+let open_scheme s rigid scheme =
+  match freshen_scheme s rigid scheme with
+  | body, value, outer, _ -> (body, value, outer)
+
+(* Substitution can introduce caller-owned type variables and modes.
+   Keep only the method's original quantifiers, relocated into this solver. *)
+let specialise s arguments scheme =
+  match freshen_scheme s false scheme with
+  | ty, value, outer, quantified ->
+    let named id _ = List.assoc Names.Binder.equal id arguments in
+    let body = reveal s named ty in
+    let nodes pair = match pair with _, arg -> T.mode_nodes arg in
+    let shared = List.append outer (List.concat_map nodes arguments) in
+    let modes = G.publish s.graph (Modes.ports quantified value body) shared in
+    {S.body = body; value = value; quantified = quantified; modes = Some modes}
 
 let instance s scheme =
   match open_scheme s false scheme with body, value, _ -> (body, value)
@@ -482,7 +504,11 @@ let delay s i j p span =
   attach i;
   attach j
 
-let relate s defer span direction emit a b =
+type matching =
+  | Solve
+  | Probe of list[Names.Binder.t] * ptr[list[Names.Binder.t * T.t]]
+
+let relate_using matching s defer span direction emit a b =
   let assign =
     bind
       s
@@ -504,7 +530,19 @@ let relate s defer span direction emit a b =
   in
   let loop p left right =
     let x = root s left in
-    let y = root s right in
+    let y =
+      match (matching, T.view right) with
+      | Probe (params, bindings), T.Named (id, []) ->
+        (match List.mem Names.Binder.equal id params with
+         | false -> right
+         | true ->
+           match List.assoc Names.Binder.equal id bindings.* with
+           | Some bound -> bound
+           | None ->
+             bindings.* <- Cons (Box.make ((id, x), bindings.*));
+             x)
+      | _ -> root s right
+    in
     let already pair =
       match pair with
       | a1, b1, previous ->
@@ -522,6 +560,9 @@ let relate s defer span direction emit a b =
         | Some () -> ()
       in
       let variable i ty =
+        (match matching with
+         | Probe (_, _) -> mismatch span
+         | Solve -> ());
         match p with
         | Some G.Invariant | None -> assign i ty
         | _ ->
@@ -557,14 +598,17 @@ let relate s defer span direction emit a b =
       | T.Bool, T.Bool ->
         ()
       | T.Var i, T.Var j ->
-        (match (Int.equal i j, s.cells.[i], s.cells.[j], defer, p) with
-         | true, _, _, _, _ -> ()
-         | false, Rigid _, _, _, _ -> assign j x
-         | false, Free (_, _), Free (_, _), true, Some G.Covariant ->
-           delay s i j G.Covariant span
-         | false, Free (_, _), Free (_, _), true, Some G.Contravariant ->
-           delay s i j G.Contravariant span
-         | _ -> assign i y)
+        (match (Int.equal i j, matching) with
+         | true, _ -> ()
+         | false, Probe (_, _) -> mismatch span
+         | false, Solve ->
+           match (s.cells.[i], s.cells.[j], defer, p) with
+           | Rigid _, _, _, _ -> assign j x
+           | Free (_, _), Free (_, _), true, Some G.Covariant ->
+             delay s i j G.Covariant span
+           | Free (_, _), Free (_, _), true, Some G.Contravariant ->
+             delay s i j G.Contravariant span
+           | _ -> assign i y)
       | T.Var i, _ -> variable i y
       | _, T.Var i -> variable i x
       | T.Arrow (left_pair, l), T.Arrow (right_pair, r) ->
@@ -575,6 +619,12 @@ let relate s defer span direction emit a b =
             | Some polarity -> Modes.arrows emit polarity l r);
            loop reversed a c;
            loop p b d)
+      | T.Offset (a, b, l), T.Offset (x, y, r) ->
+        (match p with
+         | None -> ()
+         | Some _ -> Modes.cells emit l r);
+        loop invariant a x;
+        loop invariant b y
       | T.Ptr (a, l), T.Ptr (b, r) ->
         (match p with
          | None -> ()
@@ -603,6 +653,8 @@ let relate s defer span direction emit a b =
   in
   loop (Some direction) a b
 
+let relate s = relate_using Solve s
+
 let drain s =
   let loop (_ : unit) =
     match Array.pop s.ready with
@@ -627,20 +679,31 @@ let drain s =
   in
   loop ()
 
-(* Ground inputs cannot reach the binding or delayed-use branches of
-   relate. Probe all the resulting mode equalities in a single transaction. *)
-let matches_ground s span a b =
-  match (T.variables a, T.variables b) with
-  | [], [] ->
-    (let pairs = Ptr.make [] in
-     let emit pair = pairs.* <- Cons (Box.make (pair, pairs.*)) in
-     match relate s true span G.Invariant emit a b with
-     | exception Failed _ -> false
-     | () ->
-       match Modes.probe s.graph span pairs.* with
-       | Ok () -> true
-       | Error _ -> false)
-  | _ -> false
+(* Only provider parameters can be bound here. Repeated occurrences are
+   compared using the same invariant relation, including mode constraints. *)
+let match_provider s span params goal offered =
+  let bindings = Ptr.make [] in
+  let pairs = Ptr.make [] in
+  let emit pair = pairs.* <- Cons (Box.make (pair, pairs.*)) in
+  match
+    relate_using
+      (Probe (params, bindings))
+      s
+      true
+      span
+      G.Invariant
+      emit
+      goal
+      offered
+  with
+  | exception Failed _ -> None
+  | () ->
+    match Int.equal (List.length params) (List.length bindings.*) with
+    | false -> None
+    | true ->
+      match Modes.probe s.graph span pairs.* with
+      | Ok () -> Some bindings.*
+      | Error _ -> None
 
 let compare_types s span direction a b =
   let pairs = Ptr.make [] in
@@ -656,7 +719,14 @@ let use s span a b = compare_types s span G.Covariant a b
 
 let compare_schemes direction s span actual expected reveal_left reveal_right =
   let pairs = Ptr.make [] in
-  let emit pair = pairs.* <- Cons (Box.make (pair, pairs.*)) in
+  (* The two schemes have already been freshened independently. A shared
+     mode can reappear through an abstract type's definition. Its relation
+     to itself holds for every assignment, even when its bounds differ. *)
+  let emit (pair : Modes.relation) =
+    match G.same pair.left pair.right with
+    | true -> ()
+    | false -> pairs.* <- Cons (Box.make (pair, pairs.*))
+  in
   match (open_scheme s false actual, open_scheme s true expected) with
   | (lhs, left, weak_left), (rhs, right, weak_right) ->
     let nonrec lhs = reveal_left lhs in
@@ -670,6 +740,15 @@ let compare_schemes direction s span actual expected reveal_left reveal_right =
     relate s false span direction emit lhs rhs;
     drain s;
     let shared (r : Modes.relation) = List.mem G.same r.right weak_right in
+    (* Fixed obligations may restrict ambient captures of a local module.
+       They do not depend on any choice of the required quantifiers. *)
+    (match (weak_left, weak_right) with
+     | Cons _, [] ->
+       let fixed (r : Modes.relation) =
+         A.same (G.lower s.graph r.right) (G.upper s.graph r.right)
+       in
+       ordinary (List.filter fixed pairs.*)
+     | _ -> ());
     match List.for_all shared pairs.* with
     | true -> ordinary pairs.*
     | false ->

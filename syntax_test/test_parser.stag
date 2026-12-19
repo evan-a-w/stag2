@@ -39,8 +39,32 @@ let lit (l : L.t) =
   | L.Unit -> "()"
   | L.Bool b -> Core.Bool.to_string b
 
+let frame (f : option[T.frame]) =
+  match f with
+  | None -> "-"
+  | Some v ->
+    match v.frame_desc with
+    | T.Concrete t -> ty t
+    | T.Wildcard T.Opaque -> "_"
+    | T.Wildcard T.Copyable -> "Copy"
+    | T.Wildcard T.Freeable -> "Free"
+
+let tagged render label payload =
+  let args =
+    match payload with
+    | None -> []
+    | Some x -> [render x]
+  in
+  node (String.append "`" (name label)) args
+
 let ty (t : T.t) =
   match t.desc.* with
+  | T.Coroutine (a, y, r, f) -> node "coroutine" [ty a; ty y; ty r; frame f]
+  | T.Unboxed_arrow (a, r, f) -> node "unboxed" [ty a; ty r; frame f]
+  | T.Closed_variant tags ->
+    node
+      "variants"
+      (List.map (fun pair -> match pair with n, arg -> tagged ty n arg) tags)
   | T.Package spec -> node "package" [mty spec]
   | T.Infer -> "_"
   | T.Variable n -> String.append "'" n.text
@@ -61,6 +85,7 @@ let fields show entries =
 
 let pat (p : P.t) =
   match p.desc.* with
+  | P.Poly_variant (n, payload) -> tagged pat n payload
   | P.Exception inner -> node "exception" [pat inner]
   | P.Wildcard -> "_"
   | P.Variable n -> n.text
@@ -120,6 +145,29 @@ let arm (a : E.arm) = node "arm" [pat a.pattern; expr a.body]
 
 let expr (e : E.t) =
   match e.desc.* with
+  | E.Poly_variant (n, payload) -> tagged expr n payload
+  | E.Type_witness t -> node "witness" [ty t]
+  | E.Yield x -> node "yield" [expr x]
+  | E.Yield_from (co, arg) -> node "yield-from" [expr co; expr arg]
+  | E.Coroutine c ->
+    let tag =
+      match c.unboxed_closure with
+      | true -> "=>>"
+      | false -> "=>"
+    in
+    let annot opt =
+      match opt with
+      | None -> "-"
+      | Some t -> ty t
+    in
+    node
+      tag
+      [
+        pat c.arg;
+        annot c.arg_annotation;
+        annot c.return_annotation;
+        expr c.coroutine_body;
+      ]
   | E.Expect m -> node "expect" [m.text]
   | E.Literal v -> lit v
   | E.Var ref -> path ref
@@ -212,8 +260,18 @@ let header (h : D.implicit_header) =
 
 let declaration (d : D.t) : string =
   match d.desc with
+  | D.External x ->
+    let attribute a = match a with D.Js span -> S.text span in
+    node
+      "external"
+      (List.append
+         [x.external_name.text; ty x.external_type; x.symbol.text]
+         (List.map attribute x.attributes))
   | D.Exception c -> node "exception" [ctor c]
   | D.Expect_test (name, body) -> node "test" [name.text; expr body]
+  | D.Bench (label, None, body) -> node "bench" [label.text; expr body]
+  | D.Bench (label, Some (n, args), body) ->
+    node "bench" [label.text; node n.text (List.map expr args); expr body]
   | D.Let b -> binding b
   | D.Val_mut (n, t) -> node "val-mut" [n.text; ty t]
   | D.Val (n, t) -> node "val" [n.text; ty t]
@@ -267,6 +325,74 @@ let show parse s =
 
 let program s = show Syntax.Parser.parse s
 let interface s = show Syntax.Parser.parse_interface s
+
+let%expect_test "benchmark arguments, declarations and recovery" =
+  program "let%bench \"fib\" = fib 20";
+  program
+    "module M = struct let%bench \"sort\" n in [10; size 2;] = sort n end";
+  program "let%bench \"a\" x in [] = x let%bench \"b\" = 1";
+  program "let%bench \"a\" x in [|2|] = x";
+  program "let%bench \"a\" x [2] = x";
+  program "let%bench x = 2";
+  interface "let%bench \"a\" = 0 val n : int";
+  [%expect {|
+    (bench fib (app local.fib 20))
+    (module M (struct (bench sort (n 10 (app local.size 2)) (app local.sort local.n))))
+    (error let%bench "a" x in [] = x)
+    (bench b 1)
+    19: A parameterised benchmark needs an argument
+    (error let%bench "a" x in [|2|] = x)
+    19: Expected a list of benchmark arguments
+    (error let%bench "a" x [2] = x)
+    16: Expected 'in'
+    (error let%bench x = 2)
+    10: Expected the name of the benchmark, a string
+    (error let%bench "a" = 0)
+    (val n local.int)
+    0: Expected a signature item
+    |}]
+
+let%expect_test "traversal visits each sibling in tuple types, patterns and expressions" =
+  let file = Source.File_id.create "root" "input.stag" in
+  let source =
+    "type pair = A.t * B.t let f x = match x with C.X, D.Y -> (E.x, F.y)"
+  in
+  let parsed = Syntax.Parser.parse (Source.Snapshot.create file source) in
+  let visit (pair : Syntax.Traversal.demand * Syntax.Path.t) =
+    match pair with
+    | _, p ->
+      print_endline (S.text p.span);
+      Syntax.Traversal.empty
+  in
+  let _ = Syntax.Traversal.collect visit parsed.declarations in
+  [%expect {|
+    A.t
+    B.t
+    C.X
+    D.Y
+    E.x
+    F.y
+    |}]
+
+let%expect_test "benchmark dependencies" =
+  let file = Source.File_id.create "root" "input.stag" in
+  let source =
+    "let%bench \"a\" n in [A.x; B.y] = C.f n let%bench \"b\" = D.z"
+  in
+  let parsed = Syntax.Parser.parse (Source.Snapshot.create file source) in
+  let visit (pair : Syntax.Traversal.demand * Syntax.Path.t) =
+    match pair with
+    | _, p ->
+      print_endline (S.text p.span);
+      Syntax.Traversal.empty
+  in
+  let _ = Syntax.Traversal.collect visit parsed.declarations in
+  [%expect {|
+    A.x
+    B.y
+    C.f
+    D.z
+    |}]
 
 let%expect_test "signature includes, refinements and recovery" =
   interface "include A.S with type t = int include sig include S val x : t end";
@@ -1091,4 +1217,155 @@ let%expect_test "ordinary module definitions are restricted to paths and structu
     (error module A = F(M : S))
     (let y (params) 3)
     15: Expected ')'
+    |}]
+
+let%expect_test "witness expressions, coroutine yields and frame forms" =
+  program
+    "let bytes = Stag.Layout.size_of (type ptr[M.t] : Stag.Type.t[ptr[M.t]])";
+  program
+    "let c = fun (r : Reader.t @ local) : int => yield Req.Need (meta x); yield_from (read n) r";
+  program
+    "let c = fun ((x,y) : int * int) =>> x let d = fun () => yield_from a.b c";
+  program "let f = fun (x : int => int) -> x let ys : list[int] = [1;2]";
+  interface
+    "val f : (M.t @ local =[list[Y.t]]=> int * int)[_ : Copy] -> (int => int)[_ : Free]";
+  interface
+    "type yield val g : (unit =[A.yield]=> int)['k] val h : (a => b)[F.Frame[int]]";
+  [%expect {|
+    (let bytes (params) (app local.Stag.Layout.size_of (: (witness (local.ptr local.M.t)) (local.Stag.Type.t (local.ptr local.M.t)))))
+    (let c (params) (=> r (@ local.Reader.t local) local.int (; (yield (local.Req.Need (app local.meta local.x))) (yield-from (app local.read local.n) local.r))))
+    (let c (params) (=>> (, x y) (* local.int local.int) - local.x))
+    (let d (params) (=> () - - (yield-from (field local.a local.b) local.c)))
+    (let f (params) (fun (params (: x (unboxed local.int local.int -))) local.x))
+    (let (: ys (local.list local.int)) (params) (list 1 2))
+    (val f (-> (coroutine (@ local.M.t local) (local.list local.Y.t) (* local.int local.int) Copy) (unboxed local.int local.int Free)))
+    (type (yield) abstract)
+    (val g (coroutine local.unit local.A.yield local.int 'k))
+    (val h (unboxed local.a local.b (local.F.Frame local.int)))
+    |}]
+
+let%expect_test "coroutine delimiters and parameter recovery" =
+  program "let x = fun a b => b let y = fun {M : S} a => a let z = 1";
+  program
+    "type bad = a =[]=> r type bad2 = (a =[y]=> r)[] type bad3 = ((a => b)[k])[t] type good = int";
+  interface "val f : (int => int)[_ : Show] val ok : int";
+  [%expect {|
+    (error let x = fun a b => b)
+    (error let y = fun {M : S} a => a)
+    (let z (params) 1)
+    14: A coroutine takes one argument. Use a tuple pattern for multiple inputs
+    33: A coroutine cannot take implicit module parameters
+    (error type bad = a =[]=> r)
+    (error type bad2 = (a =[y]=> r)[])
+    (error type bad3 = ((a => b)[k])[t])
+    (type (good) local.int)
+    15: Expected a yield type inside '=[...]=>'
+    46: Expected a frame type or '_'
+    73: A coroutine frame is written once
+    (error val f : (int => int)[_ : Show])
+    (val ok local.int)
+    25: Expected 'Copy' or 'Free'
+    |}]
+
+let%expect_test "coroutine and witness paths" =
+  let file = Source.File_id.create "root" "input.stag" in
+  let source =
+    "let c : (A.t =[B.t]=> C.t)[F.Frame] = fun (x : D.t) : E.t => yield_from G.child H.arg; yield I.Tag (type J.t)"
+  in
+  let parsed = Syntax.Parser.parse (Source.Snapshot.create file source) in
+  let visit (pair : Syntax.Traversal.demand * Syntax.Path.t) =
+    match pair with
+    | _, p ->
+      print_endline (S.text p.span);
+      Syntax.Traversal.empty
+  in
+  let _ = Syntax.Traversal.collect visit parsed.declarations in
+  [%expect {|
+    A.t
+    B.t
+    C.t
+    F.Frame
+    D.t
+    E.t
+    G.child
+    H.arg
+    I.Tag
+    J.t
+    |}]
+
+let%expect_test "closed variant rows, patterns, applications and tuple payloads" =
+  interface
+    "val at : t -> Handle.t[[`Before | `After]] val k : unit =[[`A | `B of int]]=> int";
+  program "type t = [| `A | `B of int * int] type empty = []";
+  program "let f v = match v with `A -> `Before | `B (x, y) -> `Pair (x, y)";
+  program "let x = `Some f v let y = g `Tag x let z = C `A";
+  program "type t = [`A | ] let ok = 1";
+  [%expect {|
+    (val at (-> local.t (local.Handle.t (variants (`Before) (`After)))))
+    (val k (coroutine local.unit (variants (`A) (`B local.int)) local.int -))
+    (type (t) (variants (`A) (`B (* local.int local.int))))
+    (type (empty) (variants))
+    (let f (params v) (match local.v (arm (`A) (`Before)) (arm (`B (, x y)) (`Pair (, local.x local.y)))))
+    (let x (params) (`Some (app local.f local.v)))
+    (let y (params) (app (app local.g (`Tag)) local.x))
+    (let z (params) (local.C (`A)))
+    (error type t = [`A | ])
+    (let ok (params) 1)
+    15: Expected a polymorphic variant tag
+    |}]
+
+let%expect_test "native and JavaScript external declarations retain names and attributes" =
+  program
+    "external add : int -> int -> int = \"add\" external id : 'a -> 'a = \"polyId\" [@@js]";
+  program
+    "module X = struct external x : string = \"greeting\" [@@js] [@@js] end";
+  program "type f = int -> int @ external external next : int = \"v\" [@@js]";
+  program "external f : ptr[string @@ external] -> int = \"f\"";
+  interface "external h : string = \"x\" val y : int";
+  [%expect {|
+    (external add (-> local.int (-> local.int local.int)) add)
+    (external id (-> 'a 'a) polyId [@@js])
+    (module X (struct (external x local.string greeting [@@js] [@@js])))
+    (type (f) (-> local.int (@ local.int external)))
+    (external next local.int v [@@js])
+    (external f (-> (local.ptr (@@ local.string external)) local.int) f)
+    (error external h : string = "x")
+    (val y local.int)
+    0: Expected a signature item
+    |}]
+
+let%expect_test "external recovery keeps the next declaration" =
+  program "external x : int = bad external y : string = \"y\" [@@js]";
+  program "external x : int = \"x\" [@@js \"payload\"] let y = 2";
+  program "external x : int = \"x\" [@@js external y : int = \"y\"";
+  [%expect {|
+    (error external x : int = bad)
+    (external y local.string y [@@js])
+    19: Expected a string naming the external symbol
+    (error external x : int = "x" [@@js "payload"])
+    (let y (params) 2)
+    29: '[@@js]' takes no payload
+    (error external x : int = "x" [@@js)
+    (external y local.int y)
+    29: Expected ']' after 'js'
+    |}]
+
+let%expect_test "external signature dependencies and symbol spans" =
+  let file = Source.File_id.create "root" "input.stag" in
+  let source = "external f : A.t -> B.t = \"jsName\" [@@js]" in
+  let parsed = Syntax.Parser.parse (Source.Snapshot.create file source) in
+  let visit (pair : Syntax.Traversal.demand * Syntax.Path.t) =
+    match pair with
+    | _, p ->
+      print_endline (S.text p.span);
+      Syntax.Traversal.empty
+  in
+  let _ = Syntax.Traversal.collect visit parsed.declarations in
+  (match (List.hd_exn parsed.declarations).desc with
+   | D.External x -> print_endline (S.text x.symbol.span)
+   | _ -> print_endline "invalid");
+  [%expect {|
+    A.t
+    B.t
+    "jsName"
     |}]

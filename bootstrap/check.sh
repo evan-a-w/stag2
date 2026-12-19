@@ -15,6 +15,9 @@ if [[ -n ${SINK_ROOT:-} ]]; then
 fi
 "$exe" compile --target=js check_layers -o "$out/layers.mjs"
 node "$out/layers.mjs" */stag vendor/sink/stag
+"$exe" compile --target=js syntax_corpus -o "$out/corpus.mjs"
+node syntax_test/corpus/run.mjs "$out/corpus.mjs" > "$out/corpus.json"
+echo 'All Stag 2 sources and interfaces parsed cleanly'
 "$exe" compile --target=js probe -o "$out/a.mjs"
 "$exe" compile --target=js probe -o "$out/b.mjs"
 cmp "$out/a.mjs" "$out/b.mjs"
@@ -34,7 +37,7 @@ bash js_test/run.sh "$out/stag2.mjs" "$out/js_test"
   cd reference
   touch stag-project
   printf '(executable (name main))\n' > stag
-  for name in places exceptions modes integers scalars implicits; do
+  for name in places exceptions modes integers scalars implicits offsets; do
     cp "../$name.stag" main.stag
     "$exe" compile --target=js main -o "$PWD/main.mjs"
     node main.mjs > reference.out

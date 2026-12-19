@@ -58,6 +58,56 @@ reject 'is an executable' test demo
 run_build promote
 
 source_file=../test/check.stag
+cat > "$source_file" <<'STAG'
+let mut count = 0
+let arg x =
+  count <- Int.add count 1;
+  match Int.equal count 1 with
+  | true -> x
+  | false -> raise (Failure "repeated argument")
+let%bench "addition" n in [arg
+    2; raise (Failure "unselected")] =
+  print_endline "discarded";
+  Math.Ops.add n 1
+let%bench "arg-error" n in [raise (Failure "argument error")] = Int.add n 1
+let%bench "label" n in [let module M = struct end in 1; 1] = n
+let%bench "long" s in ["1234567890123456789012345678901234567890"] = s
+let%bench "failure" = raise (Failure "benchmark error")
+let%bench "after" = 3
+STAG
+run_build test checks >out
+test ! -s out
+run_build bench 'addition/arg 2' >out
+grep -Eq '^checks/addition/arg 2 [0-9]+ ns/op' out
+test "$(wc -l <out)" -eq 1
+run_build bench 'label/let module M' long >out
+grep -Fq 'checks/label/let module M = struct end in 1 ' out
+grep -Fq 'checks/long/"123456789012345678901234567890123456... ' out
+test "$(wc -l <out)" -eq 2
+reject 'argument error' bench arg-error after
+grep -Fq 'checks/after ' out
+reject 'benchmark error' bench failure after
+grep -Fq 'checks/after ' out
+printf 'let bad = missing_value\n' > bad.stag
+reject 'unbound-value' bench after
+grep -Fq 'checks/after ' out
+rm bad.stag
+printf 'let%%bench "duplicate" n in [1;1] = n\n' > "$source_file"
+reject 'Duplicate benchmark name' bench unrelated
+test ! -s out
+cat > "$source_file" <<'STAG'
+let%bench "plain" = 1
+module Other = struct let%bench "plain" = 2 end
+STAG
+run_build build
+run_build test checks
+reject 'Duplicate benchmark name' bench
+test ! -s out
+printf 'let%%bench "plain" = 1\n' > "$source_file"
+printf 'let%%bench "plain" = 2\n' > ../test/second.stag
+reject 'Duplicate benchmark name' bench
+test ! -s out
+rm ../test/second.stag
 printf 'exception E let main : unit = raise E\n' > "$source_file"
 reject 'Uncaught exception' test checks
 cat > "$source_file" <<'STAG'

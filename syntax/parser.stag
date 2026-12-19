@@ -113,7 +113,12 @@ let binder p =
     None
   | _ -> Some (lower p)
 
-let path p =
+let type_name p =
+  match peek p with
+  | K.Yield -> name p "yield"
+  | _ -> lower p
+
+let path_with p terminal =
   let first = start p in
   let root =
     match peek p with
@@ -140,9 +145,12 @@ let path p =
          advance p;
          loop (Cons (Box.make (item, rev)))
        | _ -> finish item true)
-    | _ -> finish (lower p) false
+    | _ -> finish (terminal p) false
   in
   loop []
+
+let path p = path_with p lower
+let type_path p = path_with p type_name
 
 let separated p separator parse_one =
   let loop rev =
@@ -184,6 +192,16 @@ let bracket_args p parse_one =
      | _ -> fail p "Expected ']'")
   | _ -> []
 
+(* A following declaration can begin with the same token as a
+   provenance mode. The name and colon disambiguate it. *)
+let starts_external (p : Cursor.t) =
+  match p.rest.* with
+  | Cons *(a, Cons *(b, Cons *(c, _))) ->
+    (match (a.kind, b.kind, c.kind) with
+     | K.External, K.Lident _, K.Colon -> true
+     | _ -> false)
+  | _ -> false
+
 let mode_atoms p =
   let same_axis a b =
     match (Mode.axis a, Mode.axis b) with
@@ -204,7 +222,11 @@ let mode_atoms p =
     in
     match (peek p, rev) with
     | K.Lident ("and" | "where" | "under" | "as"), Cons _ -> List.rev rev
-    | K.External, _ -> add Mode.External
+    | K.External, Cons _ ->
+      (match starts_external p with
+       | true -> List.rev rev
+       | false -> add Mode.External)
+    | K.External, [] -> add Mode.External
     | K.Lident text, _ ->
       (match Mode.atom text with
        | Some atom -> add atom
@@ -327,6 +349,105 @@ let mode p : Mode.t =
 
 let ty p first desc = {Type_expr.desc = Box.make desc; span = since p first}
 
+let frame_type p =
+  match peek p with
+  | K.Uident _ | K.Root ->
+    (let q = Cursor.fork p in
+     match type_path q with
+     | _, false -> type_expr p
+     | ref, true ->
+       p.rest.* <- q.rest.*;
+       p.previous.* <- q.previous.*;
+       let args = bracket_args p (fun q -> modality q type_expr) in
+       ty p (Span.start ref.span) (Type_expr.Named (ref, args)))
+  | _ -> type_expr p
+
+let frame p =
+  let first = start p in
+  advance p;
+  let desc =
+    match peek p with
+    | K.Rbracket -> fail p "Expected a frame type or '_'"
+    | K.Underscore ->
+      advance p;
+      let ability =
+        match peek p with
+        | K.Colon ->
+          (advance p;
+           match peek p with
+           | K.Uident "Copy" ->
+             advance p;
+             Type_expr.Copyable
+           | K.Uident "Free" ->
+             advance p;
+             Type_expr.Freeable
+           | _ -> fail p "Expected 'Copy' or 'Free'")
+        | _ -> Type_expr.Opaque
+      in
+      Type_expr.Wildcard ability
+    | _ -> Type_expr.Concrete (frame_type p)
+  in
+  (match peek p with
+   | K.Rbracket -> advance p
+   | _ -> fail p "Expected ']'");
+  {Type_expr.frame_desc = desc; frame_span = since p first}
+
+let framed p desc =
+  match (peek p, Cursor.next p) with
+  | K.Lbracket, (K.At | K.At_at) -> desc
+  | K.Lbracket, _ ->
+    (match desc with
+     | Type_expr.Coroutine (a, y, r, None) ->
+       Type_expr.Coroutine (a, y, r, Some (frame p))
+     | Type_expr.Unboxed_arrow (a, r, None) ->
+       Type_expr.Unboxed_arrow (a, r, Some (frame p))
+     | Type_expr.Coroutine (_, _, _, Some _)
+     | Type_expr.Unboxed_arrow (_, _, Some _) ->
+       fail p "A coroutine frame is written once"
+     | _ -> desc)
+  | _ -> desc
+
+let tag p =
+  match peek p with
+  | K.Label label -> name p label
+  | _ -> fail p "Expected a polymorphic variant tag"
+
+let closed_variant p =
+  let leading_bar =
+    match peek p with
+    | K.Lbracket_bar ->
+      advance p;
+      true
+    | _ ->
+      advance p;
+      match peek p with
+      | K.Bar ->
+        advance p;
+        true
+      | _ -> false
+  in
+  let entry q =
+    let label = tag q in
+    let payload =
+      match peek q with
+      | K.Of ->
+        advance q;
+        Some (type_expr q)
+      | _ -> None
+    in
+    (label, payload)
+  in
+  let items =
+    match (leading_bar, peek p) with
+    | false, K.Rbracket -> []
+    | _ -> separated p bar entry
+  in
+  (match peek p with
+   | K.Rbracket -> advance p
+   | K.Semi -> fail p "Open variant rows are not supported yet"
+   | _ -> fail p "Expected ']' after variant tags");
+  Type_expr.Closed_variant items
+
 let type_atom p =
   let first = start p in
   match peek p with
@@ -346,9 +467,13 @@ let type_atom p =
       | _ -> (type_expr p).desc.*
     in
     close p;
+    let body = framed p desc in
+    ty p first body
+  | K.Lbracket | K.Lbracket_bar ->
+    let desc = closed_variant p in
     ty p first desc
-  | K.Lident _ | K.Uident _ | K.Root ->
-    (match path p with
+  | K.Lident _ | K.Uident _ | K.Root | K.Yield ->
+    (match type_path p with
      | ref, false ->
        let args = bracket_args p (fun q -> modality q type_expr) in
        ty p first (Type_expr.Named (ref, args))
@@ -413,21 +538,76 @@ let moded_type p : Type_expr.t =
     ty p first (Type_expr.Implicit_arrow (param, result))
   | false -> value_type p
 
-let value_type p =
+(* An equals sign followed by a list often starts a value binding.
+   It is part of a type only if the matching bracket is followed by =>. *)
+let coroutine_bracket p =
+  match (peek p, Cursor.next p) with
+  | K.Equal, K.Lbracket ->
+    (let q = Cursor.fork p in
+     let next_to_left = Span.stop (Cursor.token q).span in
+     advance q;
+     let left = start q in
+     advance q;
+     let scan depth =
+       let token = peek q in
+       advance q;
+       match token with
+       | K.Eof -> false
+       | K.Lbracket
+       | K.Lbracket_bar
+       | K.Expect_open
+       | K.Generated_open
+       | K.Dot_lbracket ->
+         scan (Int.add depth 1)
+       | K.Rbracket | K.Bar_rbracket ->
+         (match (depth, token, peek q) with
+          | 1, K.Rbracket, K.Fat_arrow -> true
+          | 1, _, _ -> false
+          | _ -> scan (Int.sub depth 1))
+       | _ -> scan depth
+     in
+     match peek q with
+     | K.Rbracket ->
+       (let right = Span.stop (Cursor.token q).span in
+        advance q;
+        match
+          (Int.equal next_to_left left, Int.equal right (start q), peek q)
+        with
+        | true, true, K.Fat_arrow -> true
+        | _ -> false)
+     | K.Lident _
+     | K.Uident _
+     | K.Root
+     | K.Yield
+     | K.Tyvar _
+     | K.Underscore
+     | K.Lparen
+     | K.Lbrace
+     | K.Lbracket
+     | K.Lbracket_bar ->
+       scan 1
+     | _ -> false)
+  | _ -> false
+
+let arrow_operand p =
   let first = start p in
   let arg =
     match separated p star type_atom with
     | [single] -> single
     | items -> ty p first (Type_expr.Tuple items)
   in
-  let domain =
-    match peek p with
-    | K.At ->
-      advance p;
-      let m = mode p in
-      ty p first (Type_expr.Moded (Some arg, m))
-    | _ -> arg
-  in
+  match peek p with
+  | K.At ->
+    (advance p;
+     let m = mode p in
+     match peek p with
+     | K.At -> fail p "A type has only one mode"
+     | _ -> ty p first (Type_expr.Moded (Some arg, m)))
+  | _ -> arg
+
+let value_type p =
+  let first = start p in
+  let domain = arrow_operand p in
   match peek p with
   | K.Arrow ->
     (advance p;
@@ -440,8 +620,28 @@ let value_type p =
      | _ ->
        let result = moded_type p in
        ty p first (Type_expr.Arrow (domain, result)))
-  | K.At -> fail p "A type has only one mode"
-  | _ -> domain
+  | K.Fat_arrow ->
+    advance p;
+    let result = moded_type p in
+    ty p first (Type_expr.Unboxed_arrow (domain, result, None))
+  | _ ->
+    match coroutine_bracket p with
+    | false -> domain
+    | true ->
+      advance p;
+      advance p;
+      (match peek p with
+       | K.Rbracket -> fail p "Expected a yield type inside '=[...]=>'"
+       | _ -> ());
+      let yielded = moded_type p in
+      (match peek p with
+       | K.Rbracket -> advance p
+       | _ -> fail p "Expected ']'");
+      (match peek p with
+       | K.Fat_arrow -> advance p
+       | _ -> fail p "Expected '=>'");
+      let result = moded_type p in
+      ty p first (Type_expr.Coroutine (domain, yielded, result, None))
 
 let annotation p =
   match peek p with
@@ -570,6 +770,7 @@ let collection p item allow_rest =
 
 let starts_atom k =
   match k with
+  | K.Label _
   | K.Int _
   | K.String _
   | K.Char _
@@ -591,6 +792,17 @@ let pat p first desc = {Pattern.desc = Box.make desc; span = since p first}
 let pattern_atom p : Pattern.t =
   let first = start p in
   match peek p with
+  | K.Label _ ->
+    let label = tag p in
+    let payload =
+      match peek p with
+      | K.Underscore -> Some (pattern_atom p)
+      | k ->
+        match starts_atom k with
+        | true -> Some (pattern_atom p)
+        | false -> None
+    in
+    pat p first (Pattern.Poly_variant (label, payload))
   | K.Exception ->
     advance p;
     let item = pattern_atom p in
@@ -780,6 +992,7 @@ let atom p : Expr.t * list[Expr.t] =
   let first = start p in
   let single desc = (expr p first desc, []) in
   match peek p with
+  | K.Label _ -> single (Expr.Poly_variant (tag p, None))
   | K.Expect_open -> single (Expr.Expect (expectation p))
   | K.Lbracket | K.Lbracket_bar ->
     (let opener = peek p in
@@ -921,24 +1134,49 @@ let application p : Expr.t * list[Expr.t] =
     | K.Uident _ | K.Root -> true
     | _ -> false
   in
-  match prefix p with
-  | head, items ->
-    match (constructor, head.desc.*, starts_expression_atom (peek p)) with
-    | true, Expr.Construct (ref, []), true ->
-      (match application p with
-       | arg, args ->
-         let fields =
-           match args with
-           | [] -> [arg]
-           | _ -> args
-         in
-         (expr p first (Expr.Construct (ref, fields)), []))
-    | _ -> loop head items
+  match peek p with
+  | K.Label _ ->
+    let label = tag p in
+    let payload =
+      match starts_expression_atom (peek p) with
+      | false -> None
+      | true -> match application p with arg, _ -> Some arg
+    in
+    (expr p first (Expr.Poly_variant (label, payload)), [])
+  | _ ->
+    match prefix p with
+    | head, items ->
+      match (constructor, head.desc.*, starts_expression_atom (peek p)) with
+      | true, Expr.Construct (ref, []), true ->
+        (match application p with
+         | arg, args ->
+           let fields =
+             match args with
+             | [] -> [arg]
+             | _ -> args
+           in
+           (expr p first (Expr.Construct (ref, fields)), []))
+      | _ -> loop head items
 
 let tuple p seq =
   let first = start p in
   let item q =
+    let at = start q in
     match peek q with
+    | K.Type ->
+      advance q;
+      let witness = type_atom q in
+      expr q at (Expr.Type_witness witness)
+    | K.Yield ->
+      advance q;
+      let value = item q in
+      expr q at (Expr.Yield value)
+    | K.Yield_from ->
+      advance q;
+      let operand _ = match prefix q with value, _ -> value in
+      let co = operand () in
+      let arg = operand () in
+      expr q at (Expr.Yield_from (co, arg))
     | K.Let | K.Match | K.Fun -> expression_mode q seq
     | _ -> match application q with e, _ -> e
   in
@@ -1066,6 +1304,108 @@ let expression p = expression_mode p true
 
 let expression_mode p seq = match expression_parts p seq with value, _ -> value
 
+(* Arrows inside a pattern annotation belong to its type. *)
+let coroutine_ahead p =
+  let q = Cursor.fork p in
+  let scan depth =
+    let token = peek q in
+    advance q;
+    match (depth, token) with
+    | _, K.Eof -> false
+    | 0, (K.Fat_arrow | K.Fat_arrow_gt) -> true
+    | 0,
+      (K.Arrow
+       | K.Semi
+       | K.In
+       | K.End
+       | K.End_inline
+       | K.Bar
+       | K.With
+       | K.Let
+       | K.Match
+       | K.Fun
+       | K.Type
+       | K.Module
+       | K.Val
+       | K.Exception
+       | K.Include
+       | K.Struct
+       | K.Sig
+       | K.Functor
+       | K.Yield_from) ->
+      false
+    | _,
+      (K.Lparen
+       | K.Lbrace
+       | K.Lbracket
+       | K.Lbracket_bar
+       | K.Expect_open
+       | K.Generated_open
+       | K.Dot_lbracket
+       | K.Dot_lbrace
+       | K.Quote_open) ->
+      scan (Int.add depth 1)
+    | _, (K.Rparen | K.Rbrace | K.Rbracket | K.Bar_rbracket | K.Quote_close) ->
+      (match depth with
+       | 0 -> false
+       | _ -> scan (Int.sub depth 1))
+    | _ -> scan depth
+  in
+  scan 0
+
+let coroutine p seq =
+  let arg =
+    match peek p with
+    | K.Underscore | K.Lident _ -> (pattern_atom p, None)
+    | K.Lparen ->
+      (let first = start p in
+       advance p;
+       match peek p with
+       | K.Rparen ->
+         advance p;
+         (pat p first (Pattern.Literal Literal.Unit), None)
+       | _ ->
+         let value = pattern p in
+         let annot = annotation p in
+         close p;
+         (value, annot))
+    | K.Lbrace -> fail p "A coroutine cannot take implicit module parameters"
+    | _ -> fail p "Expected a coroutine argument"
+  in
+  let result =
+    match peek p with
+    | K.Colon ->
+      advance p;
+      Some (arrow_operand p)
+    | _ -> None
+  in
+  let unboxed =
+    match peek p with
+    | K.Fat_arrow ->
+      advance p;
+      false
+    | K.Fat_arrow_gt ->
+      advance p;
+      true
+    | K.Lbrace -> fail p "A coroutine cannot take implicit module parameters"
+    | K.Lident _ | K.Lparen | K.Underscore ->
+      fail
+        p
+        "A coroutine takes one argument. Use a tuple pattern for multiple inputs"
+    | _ -> fail p "Expected '=>' or '=>>'"
+  in
+  let body = expression_mode p seq in
+  match arg with
+  | value, annot ->
+    Expr.Coroutine
+      {
+        Expr.arg = value;
+        arg_annotation = annot;
+        return_annotation = result;
+        unboxed_closure = unboxed;
+        coroutine_body = body;
+      }
+
 let expression_parts p seq : Expr.t * list[Expr.t] =
   let first = start p in
   match peek p with
@@ -1105,15 +1445,20 @@ let expression_parts p seq : Expr.t * list[Expr.t] =
     let cases = arms p seq in
     (expr p first (Expr.Match (value, cases)), [])
   | K.Fun ->
-    advance p;
-    let ips = implicit_params p in
-    let params = parameters p in
-    (match (ips, params) with
-     | [], [] -> fail p "Expected a parameter"
-     | _ -> ());
-    arrow p;
-    let body = expression_mode p seq in
-    (expr p first (Expr.Fun (ips, params, body)), [])
+    (advance p;
+     match coroutine_ahead p with
+     | true ->
+       let desc = coroutine p seq in
+       (expr p first desc, [])
+     | false ->
+       let ips = implicit_params p in
+       let params = parameters p in
+       (match (ips, params) with
+        | [], [] -> fail p "Expected a parameter"
+        | _ -> ());
+       arrow p;
+       let body = expression_mode p seq in
+       (expr p first (Expr.Fun (ips, params, body)), []))
   | _ ->
     match assignment p seq with
     | left, items ->
@@ -1327,7 +1672,7 @@ let module_type p : Declaration.module_type =
        match peek p with
        | K.Type ->
          (advance p;
-          match path p with
+          match type_path p with
           | target, uppercase ->
             (match (target.root, uppercase) with
              | false, false -> ()
@@ -1489,8 +1834,44 @@ let implicit_declaration p interface =
     let rhs = module_rhs p in
     Declaration.Implicit_module (header, seal, rhs, fallback p)
 
+let external_declaration p =
+  advance p;
+  let n = lower p in
+  colon p;
+  let t = type_expr p in
+  equal p;
+  let symbol =
+    match peek p with
+    | K.String text -> name p text
+    | _ -> fail p "Expected a string naming the external symbol"
+  in
+  let attributes rev =
+    match (peek p, Cursor.next p) with
+    | K.Lbracket, K.At_at ->
+      let first = start p in
+      advance p;
+      advance p;
+      (match peek p with
+       | K.Lident "js" -> advance p
+       | _ -> fail p "Expected '[@@js]' on an external declaration");
+      (match peek p with
+       | K.Rbracket -> advance p
+       | K.String _ -> fail p "'[@@js]' takes no payload"
+       | _ -> fail p "Expected ']' after 'js'");
+      attributes (Cons (Box.make (Declaration.Js (since p first), rev)))
+    | _ -> List.rev rev
+  in
+  Declaration.External
+    {
+      Declaration.external_name = n;
+      external_type = t;
+      symbol = symbol;
+      attributes = attributes [];
+    }
+
 let declaration p interface =
   match (peek p, interface) with
+  | K.External, false -> external_declaration p
   | K.Exception, _ ->
     advance p;
     Declaration.Exception (constructor true p)
@@ -1508,7 +1889,7 @@ let declaration p interface =
         Declaration.Nonrecursive
       | _ -> Declaration.Recursive
     in
-    let n = lower p in
+    let n = type_name p in
     let vars = bracket_args p tyvar in
     let def =
       match (peek p, interface) with
@@ -1526,6 +1907,32 @@ let declaration p interface =
       | _ -> fail p "Expected '='"
     in
     Declaration.Type (recursion, n, vars, def)
+  | K.Let_bench, false ->
+    advance p;
+    let label =
+      match peek p with
+      | K.String text -> name p text
+      | _ -> fail p "Expected the name of the benchmark, a string"
+    in
+    let parameter =
+      match peek p with
+      | K.Lident _ ->
+        let n = lower p in
+        (match peek p with
+         | K.In -> advance p
+         | _ -> fail p "Expected 'in'");
+        (match peek p with
+         | K.Lbracket -> ()
+         | _ -> fail p "Expected a list of benchmark arguments");
+        let opener = Cursor.token p in
+        (match collection p (fun q -> expression_mode q false) false with
+         | [], _ ->
+           fail_at opener.span "A parameterised benchmark needs an argument"
+         | args, _ -> Some (n, args))
+      | _ -> None
+    in
+    equal p;
+    Declaration.Bench (label, parameter, expression p)
   | K.Let_expect_test, false ->
     advance p;
     let name =
@@ -1586,6 +1993,8 @@ let recover p first nested =
      | None -> ())
   | (K.Let
      | K.Let_expect_test
+     | K.Let_bench
+     | K.External
      | K.Type
      | K.Val
      | K.Module

@@ -162,6 +162,14 @@ Lower typed expressions to functions with explicit blocks, parameters, ordered o
 
 Interpreter uses explicit call and handler frames over that representation. JS may recover structured control flow or use a dispatch loop for irreducible blocks. Keep its existing runtime conventions and JS AST printer approach. Native specialises the same high-level program, computes layout and roots, then verifies low-level operations before LLVM emission. A single target description supplies layout facts to checking and emission. JS host object size and native guest ABI size answer different questions.
 
+### Native execution for tests
+
+Feed the same verified LLVM modules to either the ahead-of-time driver or a batch JIT host. Use LLVM ORC for ordinary terminating cases. Keep a worker for a batch, give each program its own symbol namespace and runtime, and release both before the next case. The host owns compilation and execution only. Stag owns test selection, expected results and reporting. Keep LLVM optional for the Node bootstrap.
+
+Exercise cold and repeated runs in different orders. Check both runtime archives against the same reference outputs. Keep tests for optimisation, linking, process effects, exit, timeouts and crashes on the isolated executable path. Record the number of programs and processes, compilation latency, execution time and memory for both paths. The JIT worker handles trusted test programs only.
+
+### Extension points
+
 | Change | Expected edits | Guard |
 | --- | --- | --- |
 | New syntactic sugar | Syntax and desugaring, origins, parser and formatter tests | Lower to an existing form only when evaluation order and diagnostics agree. |

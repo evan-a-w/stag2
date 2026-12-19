@@ -1,19 +1,26 @@
 // Run from the repository root with the path to the compiled syntax_corpus executable.
-import { readdirSync } from 'node:fs'
-import { spawnSync } from 'node:child_process'
+import { existsSync, readdirSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 
-function sources(directory) {
+// In an archive there is no index. Use the project's source directories
+// and stop at nested projects, including temporary build fixtures.
+function archiveSources(directory) {
+  if (directory !== '.' && existsSync(join(directory, 'stag-project'))) return []
+  const sourceDir = existsSync(join(directory, 'stag'))
   return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
     const path = join(directory, entry.name)
-    if (entry.isDirectory() && !/^[._]/.test(entry.name)) return sources(path)
-    return entry.isFile() && /\.stagi?$/.test(entry.name) ? [path] : []
+    if (entry.isDirectory() && !/^[._]/.test(entry.name)) return archiveSources(path)
+    return sourceDir && entry.isFile() && /\.stagi?$/.test(entry.name) ? [path] : []
   })
 }
 
 const [compiler] = process.argv.slice(2)
 if (!compiler) throw new Error('Expected path to syntax_corpus.mjs')
-const paths = sources('.').sort()
+const paths = (existsSync('.git')
+  ? execFileSync('git', ['ls-files', '-z', '--', '*.stag', '*.stagi'], { encoding: 'utf8' })
+      .split('\0').filter(Boolean)
+  : archiveSources('.')).sort()
 const files = []
 const items = {}
 const diagnostics = {}
@@ -39,5 +46,13 @@ for (let i = 0; i < paths.length; i += 32) {
   }
 }
 if (!paths.length || files.length !== paths.length) throw new Error('Incomplete corpus')
-const clean = files.filter(file => !file.diagnostics.length).length
+const failed = files.filter(file => file.diagnostics.length || file.items.recovery)
+const clean = files.length - failed.length
+for (const file of failed) {
+  for (const { from, to, message } of file.diagnostics) {
+    console.error(`${file.path} [${from},${to}): ${message}`)
+  }
+  if (!file.diagnostics.length) console.error(`${file.path}: unexpected recovery node`)
+}
+if (failed.length) process.exitCode = 1
 console.log(JSON.stringify({ total: paths.length, clean, items, diagnostics, files }, null, 2))

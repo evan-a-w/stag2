@@ -1,0 +1,81 @@
+// Batch host for trusted, terminating Stag programs. Each module and its
+// runtime live in their own ORC symbol table and are unloaded together.
+#include <llvm/ExecutionEngine/Orc/ExecutionUtils.h>
+#include <llvm/ExecutionEngine/Orc/LLJIT.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/IRReader/IRReader.h>
+#include <llvm/Support/SourceMgr.h>
+#include <llvm/Support/TargetSelect.h>
+#include <chrono>
+#include <cstdio>
+
+using namespace llvm;
+using namespace llvm::orc;
+using Clock = std::chrono::steady_clock;
+
+static auto micros(Clock::time_point start) {
+  return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+}
+
+static int run(LLJIT &jit, const char *archive, char *path, unsigned index) {
+  auto start = Clock::now();
+  ExitOnError check(std::string(path) + ": ");
+  auto context = std::make_unique<LLVMContext>();
+  SMDiagnostic diagnostic;
+  auto module = parseIRFile(path, diagnostic, *context);
+  if (!module) {
+    diagnostic.print("stag-jit", errs());
+    return 1;
+  }
+  if (verifyModule(*module, &errs()))
+    return 1;
+  // The differential harness registers process-wide exit callbacks whose
+  // lifetime exceeds this module. It requires the executable runner.
+  for (const char *symbol : {"stag_test_init", "atexit", "at_quick_exit", "stag_exit", "stag_jit_run"}) {
+    if (auto *fn = module->getFunction(symbol); fn && !fn->use_empty()) {
+      errs() << path << ": " << symbol << " requires an isolated executable\n";
+      return 1;
+    }
+  }
+  auto *entry = module->getFunction("main");
+  auto *i32 = Type::getInt32Ty(*context);
+  auto *signature = FunctionType::get(i32, {i32, PointerType::getUnqual(*context)}, false);
+  if (!entry || entry->isDeclaration() || entry->getFunctionType() != signature ||
+      entry->getCallingConv() != CallingConv::C || !entry->hasExternalLinkage()) {
+    errs() << path << ": expected a definition of i32 @main(i32, ptr)\n";
+    return 1;
+  }
+  auto &scope = check(jit.createJITDylib("case-" + std::to_string(index)));
+  scope.addGenerator(check(StaticLibraryDefinitionGenerator::Load(jit.getObjLinkingLayer(), archive)));
+  check(jit.addIRModule(scope, ThreadSafeModule(std::move(module), std::move(context))));
+  auto mainFn = check(jit.lookup(scope, "main")).toPtr<int(int, char **)>();
+  check(jit.initialize(scope));
+  auto compile = micros(start);
+  char *args[] = {path, nullptr};
+  start = Clock::now();
+  int result = mainFn(1, args);
+  std::fflush(stdout);
+  auto execute = micros(start);
+  check(jit.deinitialize(scope));
+  check(jit.getExecutionSession().removeJITDylib(scope));
+  errs() << "case " << index << " compile_us " << compile << " run_us " << execute
+         << " status " << result << "\n";
+  return result;
+}
+
+int main(int argc, char **argv) {
+  if (argc < 3) {
+    errs() << "usage: stag-jit RUNTIME.a PROGRAM.ll...\n";
+    return 1;
+  }
+  if (InitializeNativeTarget() || InitializeNativeTargetAsmPrinter() || InitializeNativeTargetAsmParser())
+    return 1;
+  ExitOnError check("stag-jit: ");
+  auto target = check(JITTargetMachineBuilder::detectHost());
+  target.setCodeGenOptLevel(CodeGenOptLevel::None);
+  auto jit = check(LLJITBuilder().setJITTargetMachineBuilder(std::move(target)).create());
+  for (int i = 2; i < argc; ++i)
+    if (int status = run(*jit, argv[1], argv[i], i - 2))
+      return status;
+  return 0;
+}

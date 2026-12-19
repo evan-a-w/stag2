@@ -74,3 +74,7 @@ export function pathKind(path) {
     return { $tag: 'Other' }
   })
 }
+
+export function monotonicNs() {
+  return process.hrtime.bigint()
+}

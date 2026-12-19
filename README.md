@@ -21,11 +21,32 @@ node _build/example.mjs
 
 Commands accept explicit .stag and .stagi files. The parse command reports syntax errors without typechecking. The current subset supports functions, tuples, records, variants, pattern matching, lists, arrays, boxes, mutable bindings, writable pointers, exceptions, nested modules, aliases and signatures. The checker tracks stage, provenance, locality and access, including across module interfaces. Mode inference and layout checking are still under development. The parser accepts functors which the checker cannot yet elaborate. Keep Stag 1 as the reference for program validity. Both execution paths consume the same verified IR. The interpreter and JS emitter initialise globals on first demand and force the remaining bindings in source order.
 
-Build the project driver with `"$build" compile --target=js stag2_build -o _build/stag2_build.mjs`. Run it with Node from a directory in a Stag project. It accepts `build`, `test [-fuel N] [NAME ...]`, `promote`, `exec NAME` and `compile --target=js -o OUT NAME`. It currently uses a Node adapter for filesystem discovery. Per-file interfaces work. Whole-library interfaces and JS external linking are diagnosed as unsupported.
+Build the project driver with `"$build" compile --target=js stag2_build -o _build/stag2_build.mjs`. Run it with Node from a directory in a Stag project. It accepts `build`, `bench [FILTER ...]`, `test [-fuel N] [NAME ...]`, `promote`, `exec NAME` and `compile --target=js -o OUT NAME`. It currently uses a Node adapter for filesystem discovery. Per-file interfaces work. Whole-library interfaces and JS external linking are diagnosed as unsupported.
 
 Run `test` without names for all libraries and test targets, or give specific target names. Each file starts with fresh globals. Tests in that file share state in source order. Use `-fuel N` to limit interpreter steps separately for initialisation and each test. A mismatch writes a proposed source file under `_stag/` with the suffix `.corrected`. Review the changes before running `promote`, which verifies both the original source and the proposed correction against their saved digests before replacing each file. Rerunning tests clears old proposals for the selected files.
 
 The in-memory project planner and incremental workspace are also available as libraries. The CLI currently constructs a fresh workspace per invocation. Staging, the full mode and module systems, native emission and editor tooling remain future milestones.
+
+## Benchmarks
+
+Use `node _build/stag2_build.mjs bench [FILTER ...]` in a Stag project. It selects `let%bench` cases by substring, evaluates each selected argument once and reports the median of five timed batches. The runner initialises targets with selected cases and discards program output during benchmarking. These timings measure the Stag 2 interpreter. See [the comparison harness](bench/README.md) to compare the same workloads across interpreters, generated JS and LLVM.
+
+Parameter labels use the argument's source text with whitespace collapsed and a 40-byte limit, following the Stag 1 compiled convention. Stag 2 validates all labels in each target before filtering, so a duplicate can fail a target even when the filter excludes it. Stag 1 detects parameter collisions while preparing matching groups.
+
+## LLVM JIT test host
+
+With the pinned runtime archives built, run the optional batch comparison from the repository root. It uses LLVM 21 and Node 24.
+
+```sh
+mkdir -p _build
+nix shell nixpkgs#llvmPackages.llvm.dev nixpkgs#llvmPackages.llvm nixpkgs#llvmPackages.clang -c bash native/jit/build.sh _build/stag-jit
+nix develop "$STAG_ROOT" -c bash bench/build-host.sh _build/reference
+node native/jit/test.mjs _build/stag-jit _build/reference/_build/default/measure/measure.exe
+```
+
+`_build/stag-jit RUNTIME.a PROGRAM.ll...` executes trusted, normally returning programs sequentially at code generation level O0. It writes guest output to stdout and per-program compilation time, execution time and status to stderr. A nonzero return stops the batch. Use the standalone executable path for process effects, callbacks that outlive a program, timeouts and crashes. JIT symbol isolation does not isolate process state.
+
+The [JIT fixture suite](native/jit/README.md) uses Stag 1 to emit IR directly until Stag 2 can emit it. It checks both runtime archives and repeats programs in reverse order. Add `--aot` with Clang on PATH to compare against linked executables and time both paths.
 
 ## Verification
 
