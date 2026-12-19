@@ -24,25 +24,41 @@ module Registers = struct
 end
 
 module Global = struct
-  type t = Pending of B.t | Running | Ready of V.t
+  type t = Pending of B.t | Running | Ready of V.t | Failed of V.t
 end
 
 module Frame = struct
-  type t = {
+  type resume = {
     env : Registers.t;
     result : int;
     next : box[B.t];
     initialising : option[int];
   }
+
+  type t = Resume of resume | Handler of Registers.t * list[B.arm] * list[B.arm]
 end
+
+let uncaught value =
+  match value with
+  | V.Construct (tag, label, fields) ->
+    (match
+       (Core.List.mem Int.equal tag Names.Binder.message_tags,
+        Array.to_list fields)
+     with
+     | true, [V.Literal (L.String message)] -> message
+     | _ ->
+       match label with
+       | Some name -> String.append "Uncaught exception " name
+       | None -> "Uncaught exception")
+  | _ -> "Uncaught exception"
 
 let element value key =
   match (value, key) with
   | V.Array a, V.Literal (L.Int i) ->
     (let items = a.*.items in
      match (Int.lt i 0, Int.ge i (Array.length items)) with
-     | false, false -> (items, i)
-     | _ -> raise (Runtime_error "index out of bounds"))
+     | false, false -> Some (items, i)
+     | _ -> None)
   | _ -> raise (Runtime_error "Invalid array index")
 
 let pointer value =
@@ -161,10 +177,10 @@ let select value env arms =
   in
   let choose (rest : list[B.arm]) =
     match rest with
-    | Nil -> raise (Runtime_error "Match failure")
+    | Nil -> None
     | Cons *(arm, tail) ->
       match check value env arm.tests with
-      | Some bound -> (bound, arm.body)
+      | Some bound -> Some (bound, arm.body)
       | None -> choose tail
   in
   choose arms
@@ -177,8 +193,8 @@ let push env id (next : box[B.t]) stack =
   | B.Return register ->
     (match Int.equal register id with
      | true -> stack
-     | false -> Cons (Box.make (frame, stack)))
-  | B.Let (_, _, _) -> Cons (Box.make (frame, stack))
+     | false -> Cons (Box.make (Frame.Resume frame, stack)))
+  | B.Let (_, _, _) -> Cons (Box.make (Frame.Resume frame, stack))
 
 let evaluate output definitions body =
   let globals =
@@ -186,22 +202,53 @@ let evaluate output definitions body =
   in
   let step (env : Registers.t) (block : B.t) (stack : list[Frame.t]) =
     let get id = Registers.lookup env id in
+    let dispatch value scope arms rest =
+      match select value scope arms with
+      | None -> raise (Runtime_error "Match failure")
+      | Some (inner, branch) -> step inner branch rest
+    in
+    let unwind value frames =
+      match frames with
+      | [] -> raise (Runtime_error (uncaught value))
+      | Cons *(Frame.Resume f, rest) ->
+        (match f.initialising with
+         | None -> ()
+         | Some index -> globals.[index] <- Global.Failed value);
+        unwind value rest
+      | Cons *(Frame.Handler (scope, _, arms), rest) ->
+        match select value scope arms with
+        | None -> unwind value rest
+        | Some (inner, branch) -> step inner branch rest
+    in
     match block with
     | B.Return id ->
       (let value = get id in
        match stack with
        | Nil -> ()
-       | Cons *(f, rest) ->
+       | Cons *(Frame.Handler (scope, arms, _), rest) ->
+         dispatch value scope arms rest
+       | Cons *(Frame.Resume f, rest) ->
          (match f.initialising with
           | None -> ()
           | Some index -> globals.[index] <- Global.Ready value);
          step (Registers.bind f.env f.result value) f.next.* rest)
     | B.Let (id, op, next) ->
       let resume value = step (Registers.bind env id value) next.* stack in
+      let indexed id key action =
+        match element (get id) (get key) with
+        | Some (items, i) -> resume (action items i)
+        | None ->
+          let message = V.Literal (L.String "index out of bounds") in
+          unwind
+            (V.Construct
+               (Names.Binder.invalid_argument.slot, None, [|message|]))
+            stack
+      in
       match op with
       | B.Global index ->
         (match globals.[index] with
          | Global.Ready value -> resume value
+         | Global.Failed value -> unwind value stack
          | Global.Running ->
            raise (Runtime_error "Cyclic global initialisation")
          | Global.Pending code ->
@@ -212,7 +259,7 @@ let evaluate output definitions body =
              next = next;
              initialising = Some index;
            } in
-           step M.empty code (Cons (Box.make (frame, stack))))
+           step M.empty code (Cons (Box.make (Frame.Resume frame, stack))))
       | B.Literal x -> resume (V.Literal x)
       | B.Primitive p -> resume (V.Primitive p)
       | B.Project (record, index) ->
@@ -223,12 +270,10 @@ let evaluate output definitions body =
         let items = Array.of_list (Core.List.map get fields) in
         resume
           (V.Array (Ptr.make {V.items = items; capacity = Array.length items}))
-      | B.Index (id, key) ->
-        (match element (get id) (get key) with items, i -> resume items.[i])
+      | B.Index (id, key) -> indexed id key (fun items i -> items.[i])
       | B.Cell x -> resume (cell (get x))
       | B.Array_cell (id, key) ->
-        (match element (get id) (get key) with
-         | items, i -> resume (address items i true))
+        indexed id key (fun items i -> address items i true)
       | B.Field_cell (id, index) ->
         let p = pointer (get id) in
         resume (V.Pointer {p with path = Cons (Box.make (index, p.path))})
@@ -238,8 +283,9 @@ let evaluate output definitions body =
         resume (V.Literal L.Unit)
       | B.Tuple fields ->
         resume (V.Tuple (Array.of_list (Core.List.map get fields)))
-      | B.Construct (tag, fields) ->
-        resume (V.Construct (tag, Array.of_list (Core.List.map get fields)))
+      | B.Construct (tag, label, fields) ->
+        resume
+          (V.Construct (tag, label, Array.of_list (Core.List.map get fields)))
       | B.Closure (self, arg, captures, code) ->
         let captured =
           Core.List.fold_left
@@ -249,12 +295,15 @@ let evaluate output definitions body =
         in
         resume (V.Closure (self, arg, captured, code))
       | B.Select (source, arms) ->
-        (match select (get source) env arms with
-         | inner, branch -> step inner branch (push env id next stack))
+        dispatch (get source) env arms (push env id next stack)
+      | B.Handle (subject, values, raised) ->
+        let handler = Frame.Handler (env, values, raised) in
+        step env subject.* (Cons (Box.make (handler, push env id next stack)))
       | B.Call (fn, arg) ->
         let callee = get fn in
         let value = get arg in
         match callee with
+        | V.Primitive P.Raise -> unwind value stack
         | V.Closure (self, parameter, captured, code) ->
           let scope =
             match self with

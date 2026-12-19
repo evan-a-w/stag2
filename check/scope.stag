@@ -43,8 +43,10 @@ let export (env : t) access (id : Names.Binder.t) scheme span =
 
 let empty key = {
   S.identity = key;
+  sealed_at = None;
   values = [];
   declarations = [];
+  exceptions = [];
   modules = [];
   module_types = [];
 }
@@ -71,11 +73,19 @@ let define_type env name api = {env with
     {env.globals with module_types = insert name api env.globals.module_types};
 }
 
+let never = {
+  S.id = Names.Binder.never;
+  parameters = [];
+  by_value = [];
+  has_pointers = false;
+  definition = S.Variant [];
+}
+
 let create owner imports =
   let layouts =
     List.fold_left
       (fun index body -> Layout.expose index (Typed.Body.exports body))
-      (Layout.empty ())
+      (Layout.add (Layout.empty ()) never)
       imports
   in
   {
@@ -116,7 +126,9 @@ let prefix (path : Syntax.Path.t) =
 let lexical env =
   let merge (inner : S.t) (outer : S.t) = {
     S.identity = inner.identity;
+    sealed_at = inner.sealed_at;
     values = List.append inner.values outer.values;
+    exceptions = List.append inner.exceptions outer.exceptions;
     declarations = List.append inner.declarations outer.declarations;
     modules = List.append inner.modules outer.modules;
     module_types = List.append inner.module_types outer.module_types;
@@ -181,6 +193,8 @@ let primitive s path =
   let binary a b = Solver.arrow s (Solver.make s a) (arrow a b) in
   match (prefix path, path.name.text) with
   | [], "print_endline" -> (E.Primitive P.Print_endline, arrow T.String T.Unit)
+  | [], "raise" ->
+    (E.Primitive P.Raise, Solver.arrow s (Solver.make s T.Exn) (Solver.fresh s))
   | [], "print_int" -> (E.Primitive P.Print_int, arrow T.Int T.Unit)
   | ["Ptr"], "make" ->
     let item = Solver.fresh s in
@@ -255,51 +269,111 @@ let list_shape s =
     payload = Solver.make s (T.Box pair);
   }
 
-let constructor env (path : Syntax.Path.t) =
-  let search (d : S.declaration) =
-    match d.definition with
-    | S.Variant cs ->
-      (match
-         List.find
-           (fun (c : S.constructor) -> String.equal c.tag.name path.name.text)
-           cs
-       with
-       | None -> None
-       | Some c ->
-         let args = List.map (fun _ -> Solver.fresh env.solver) d.parameters in
-         let subst = List.zip_exn d.parameters args in
-         Some
-           ((c.tag,
-             List.map (Solver.substitute env.solver subst) c.fields,
-             Solver.make env.solver (T.Named (d.id, args)))))
-    | _ -> None
-  in
-  let fail (_ : unit) =
+let tag_named name (c : S.constructor) = String.equal c.tag.name name
+
+let variant_tag name (d : S.declaration) =
+  match d.definition with
+  | S.Variant cs ->
+    (match List.find (tag_named name) cs with
+     | None -> None
+     | Some c -> Some (c, Some d))
+  | _ -> None
+
+let find_tag name (api : S.t) =
+  match List.find (tag_named name) api.exceptions with
+  | Some c -> Some (c, None)
+  | None -> List.find_map (variant_tag name) api.declarations
+
+let check_tag env (name : Syntax.Name.t) =
+  match find_tag name.text env.globals with
+  | None -> ()
+  | Some _ ->
+    Solver.fail name.span "duplicate-constructor" "Duplicate constructor"
+
+let constructor env expected (path : Syntax.Path.t) =
+  let s = env.solver in
+  let fail _ =
     Solver.fail path.span "unbound-constructor" "Unknown constructor"
   in
-  match signature env path with
-  | None -> fail ()
-  | Some api ->
-    match List.find_map search api.declarations with
+  let named (id : Names.Binder.t) = String.equal path.name.text id.name in
+  let list_tag _ =
+    match (named Names.Binder.nil, named Names.Binder.cons) with
+    | true, _ -> Some (Names.Binder.nil, [], (list_shape s).spine)
+    | _, true ->
+      let shape = list_shape s in
+      Some (Names.Binder.cons, [shape.payload], shape.spine)
+    | _ -> None
+  in
+  let builtin _ =
+    let matches pair = match pair with id, _ -> named id in
+    match List.find matches Names.Binder.builtin_exceptions with
+    | Some (id, payload) ->
+      let fields =
+        match payload with
+        | Names.Binder.Nullary -> []
+        | Names.Binder.Message -> [Solver.make s T.String]
+      in
+      (id, fields, Solver.make s T.Exn)
     | None ->
-      (match
-         (path.modules,
-          String.equal path.name.text Names.Binder.nil.name,
-          String.equal path.name.text Names.Binder.cons.name)
-       with
-       | [], true, _ -> (Names.Binder.nil, [], (list_shape env.solver).spine)
-       | [], _, true ->
-         let shape = list_shape env.solver in
-         (Names.Binder.cons, [shape.payload], shape.spine)
-       | _ -> fail ())
-    | Some found -> found
+      match list_tag () with
+      | Some tag -> tag
+      | None -> fail ()
+  in
+  let instantiate (choice : option[S.constructor * option[S.declaration]]) =
+    match choice with
+    | Some (c, None) -> Some (c.tag, c.fields, Solver.make s T.Exn)
+    | Some (c, Some d) ->
+      let args = List.map (fun _ -> Solver.fresh s) d.parameters in
+      let subst = List.zip_exn d.parameters args in
+      Some
+        (c.tag,
+         List.map (Solver.substitute s subst) c.fields,
+         Solver.make s (T.Named (d.id, args)))
+    | None -> None
+  in
+  let expected_tag _ =
+    match expected with
+    | None -> None
+    | Some ty ->
+      match T.view (Solver.apply s ty) with
+      | T.List _ -> list_tag ()
+      | T.Named (id, _) ->
+        (match declaration env id with
+         | None -> None
+         | Some d -> instantiate (variant_tag path.name.text d))
+      | _ -> None
+  in
+  let find = find_tag path.name.text in
+  let found =
+    match (path.root, path.modules) with
+    | false, [] ->
+      (match expected_tag () with
+       | Some tag -> Some tag
+       | None ->
+         instantiate
+           (List.find_map find (Cons (Box.make (env.globals, env.parents)))))
+    | _ ->
+      match signature env path with
+      | None -> None
+      | Some api -> instantiate (find api)
+  in
+  match (found, path.modules) with
+  | Some tag, _ -> tag
+  | None, [] -> builtin ()
+  | None, _ -> fail ()
 
 let named_type env (path : Syntax.Path.t) args =
   let lookup (d : S.declaration) = String.equal d.id.name path.name.text in
   let found =
     match signature env path with
     | None -> None
-    | Some api -> List.find lookup api.declarations
+    | Some api ->
+      match List.find lookup api.declarations with
+      | Some d -> Some d
+      | None ->
+        match (path.modules, lookup never) with
+        | [], true -> Some never
+        | _ -> None
   in
   let arity (_ : unit) =
     Solver.fail path.span "type-arity" "Wrong number of type arguments"
@@ -330,6 +404,7 @@ let named_type env (path : Syntax.Path.t) args =
     | [], "array" -> unary (fun x -> T.Array x)
     | [], "int" -> base T.Int
     | [], "unit" -> base T.Unit
+    | [], "exn" -> base T.Exn
     | [], "bool" -> base T.Bool
     | [], "string" -> base T.String
     | [], "char" -> base T.Char
@@ -379,6 +454,13 @@ let contributes env definition target =
     List.exists (fun (f : S.field) -> field f.field_ty) fields
   | S.Variant cs ->
     List.exists (fun (c : S.constructor) -> List.exists field c.fields) cs
+
+let declare_exception env (c : D.constructor) =
+  check_tag env c.name;
+  let fields = List.map (elaborate env (Ptr.make []) true) c.arguments in
+  let item = {S.tag = binder env c.name; fields = fields} in
+  let exceptions = Cons (Box.make (item, env.globals.exceptions)) in
+  {env with globals = {env.globals with exceptions = exceptions}}
 
 let declare_as env id (name : Syntax.Name.t) parameters definition =
   let existing (d : S.declaration) = String.equal d.id.name name.text in
@@ -438,6 +520,7 @@ let declare_as env id (name : Syntax.Name.t) parameters definition =
     let recursive = extend S.Abstract in
     let tags = Ptr.make [] in
     let make (c : D.constructor) =
+      check_tag env c.name;
       (match List.mem String.equal c.name.text tags.* with
        | true ->
          Solver.fail c.name.span "duplicate-constructor" "Duplicate constructor"

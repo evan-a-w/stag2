@@ -31,13 +31,15 @@ bash js_test/run.sh "$out/stag2.mjs" "$out/js_test"
 (
   cd "$out/js_test"
   mkdir reference
-  cp places.stag reference/main.stag
   cd reference
   touch stag-project
   printf '(executable (name main))\n' > stag
-  "$exe" compile --target=js main -o "$PWD/main.mjs"
-  node main.mjs > reference.out
-  cmp reference.out ../places.actual
+  for name in places exceptions; do
+    cp "../$name.stag" main.stag
+    "$exe" compile --target=js main -o "$PWD/main.mjs"
+    node main.mjs > reference.out
+    cmp reference.out "../$name.actual"
+  done
 )
 cd "$out"
 printf 'let id x = x\n' > example.stag
@@ -159,4 +161,40 @@ diff -u expected interpreted
 node stag2.mjs compile --target=js -o use.mjs views.stag use.stag
 node use.mjs > compiled
 diff -u expected compiled
-echo 'Stag 2 sealed imports, nested modules, initialisation, records, interpretation and JS emission passed'
+cat > signals.stag <<'STAG'
+module Source = struct
+  exception Change of int
+  let emit n = raise (Change n)
+end
+module Alias = Source
+let mut count = 0
+let bump n = count <- Int.add count n
+STAG
+cat > signals.stagi <<'STAG'
+module Source : sig
+  exception Change of int
+  val emit : int -> unit
+end
+module Alias = Source
+val count : int
+val bump : int -> unit
+STAG
+cat > receive.stag <<'STAG'
+exception Change of int
+let main =
+  match Signals.Source.emit 42 with
+  | () -> print_int 0
+  | exception Change _ -> print_int 1
+  | exception Signals.Alias.Change n -> Signals.bump n; print_int Signals.count
+STAG
+node stag2.mjs run receive.stag signals.stagi signals.stag > interpreted
+diff -u expected interpreted
+node stag2.mjs compile --target=js -o receive.mjs signals.stagi receive.stag signals.stag
+node receive.mjs > compiled
+diff -u expected compiled
+printf 'let bad = Signals.count <- 1\n' > write.stag
+status=0
+node stag2.mjs check signals.stag signals.stagi write.stag 2>actual || status=$?
+test "$status" = 1
+grep -Fq 'read-only' actual
+echo 'Stag 2 sealed imports, nested modules, initialisation, exceptions, mutation and JS emission passed'

@@ -3,8 +3,11 @@ set -euo pipefail
 
 compiler=$1
 mkdir "$2"
-cp "$(dirname "$0")/places.stag.in" "$2/places.stag"
+for name in places exceptions; do
+  cp "$(dirname "$0")/$name.stag.in" "$2/$name.stag"
+done
 cd "$2"
+printf '8\n8\n11\n21\n31\n41\n5\n42\n51\n52\n' > exceptions.expected
 printf '42\n1\n9\n4\n3\n7\n0\n8\n8\n2\n1\n3\n3\n9\n9\n8\n5\n2\n' > places.expected
 
 node --input-type=module <<'JS'
@@ -96,7 +99,7 @@ let three = print_endline (Int.to_string (pair [1; 2; 3]))
 STAG
 printf '21\n5\n0\n11\n0\n' > collections.expected
 
-for name in places either wide collections shortlist longlist; do
+for name in exceptions places either wide collections shortlist longlist; do
   node "$compiler" run "$name.stag" > "$name.interpreted"
   cmp "$name.expected" "$name.interpreted"
   node "$compiler" compile --target=js -o "$name.mjs" "$name.stag"
@@ -107,6 +110,23 @@ if (( $(wc -c < longlist.mjs) >= 3 * $(wc -c < shortlist.mjs) )); then
   echo 'Doubling list pattern length tripled the generated JS size' >&2
   exit 1
 fi
+cat > uncaught.stag <<'STAG'
+module Custom = struct exception Stop of int end
+let main : unit = raise (Custom.Stop 42)
+STAG
+node "$compiler" compile --target=js -o uncaught.mjs uncaught.stag
+for engine in interpreted compiled; do
+  if [ "$engine" = interpreted ]; then
+    command=(node "$compiler" run uncaught.stag)
+  else
+    command=(node uncaught.mjs)
+  fi
+  if "${command[@]}" > uncaught.out 2> uncaught.err; then
+    echo "$engine swallowed an unhandled exception" >&2
+    exit 1
+  fi
+  grep -Fq 'Uncaught exception Uncaught.Custom.Stop' uncaught.err
+done
 for i in -1 1 9223372036854775807; do
   printf 'let read i = [|7|].[i]\nlet _ = print_int (read (%s))\n' "$i" > bounds.stag
   node "$compiler" compile --target=js -o bounds.mjs bounds.stag
