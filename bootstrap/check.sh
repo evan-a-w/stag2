@@ -23,6 +23,7 @@ test "$(node "$out/output.mjs")" = 42
 echo 'JS node, layout, reproducible emission, arguments and file I/O passed'
 
 "$exe" compile --target=js stag2 -o "$out/stag2.mjs"
+bash js_test/run.sh "$out/stag2.mjs" "$out/js_test"
 cd "$out"
 printf 'let id x = x\n' > example.stag
 printf "val id : 'a -> 'a\n" > example.stagi

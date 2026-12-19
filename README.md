@@ -1,0 +1,37 @@
+# Stag 2
+
+A compiler written in Stag, under development. See [the plan](PLAN.md) and [the code design](DESIGN.md). Stag 1 currently builds the compiler. The checked-in JS seed and the self-hosting fixed point are still to come.
+
+## Running the compiler
+
+Use a clean checkout of [Stag](https://github.com/evan-a-w/stag) at the revision in [bootstrap/pins](bootstrap/pins). The commands below assume the compiler repository is the current directory and Node is on PATH.
+
+```sh
+export STAG_ROOT=/absolute/path/to/stag
+(cd "$STAG_ROOT" && nix develop -c dune build bin/stag_build/main.exe)
+build="$STAG_ROOT/_build/default/bin/stag_build/main.exe"
+mkdir -p _build
+"$build" compile --target=js stag2 -o _build/stag2.mjs
+printf 'let twice f x = f (f x)\nlet _ = print_int (twice (Int.add 1) 40)\n' > _build/example.stag
+node _build/stag2.mjs check _build/example.stag
+node _build/stag2.mjs run _build/example.stag
+node _build/stag2.mjs compile --target=js -o _build/example.mjs _build/example.stag
+node _build/example.mjs
+```
+
+Commands accept explicit .stag and .stagi files. The parse command reports syntax errors without typechecking. The first subset supports functions, applications, tuples, simple variants, pattern matching, sealed imports, recursive functions and a small set of primitives. Both execution paths consume the same verified IR. The interpreter and JS emitter initialise globals on first demand and force the remaining bindings in source order.
+
+The in-memory project planner and incremental workspace are available as libraries. The CLI currently constructs a fresh workspace per invocation. Staging, the full mode and module systems, native emission and editor tooling remain future milestones.
+
+## Verification
+
+```sh
+"$build" build
+"$build" test
+"$build" test -js
+bootstrap/check.sh
+```
+
+The shell check builds the compiler under Stag 1, runs it under Node and executes the JS it generates for sample programs. It also tests diagnostics, sealing, byte strings, initialisation, recursion and or-patterns. Running tests under both Stag 1 backends helps distinguish compiler errors from host differences.
+
+[Sink](https://github.com/evan-a-w/sink) is vendored unchanged under vendor/sink. Set SINK_ROOT to a local clone when running bootstrap/check.sh to compare it with the pinned Git tree. Only the library sources are needed to build. To refresh, import the sink directory from the new commit into a clean staging directory, review the entire tree difference including removals, and update bootstrap/pins together with the sources.
