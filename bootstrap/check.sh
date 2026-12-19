@@ -23,6 +23,8 @@ test "$(node "$out/output.mjs")" = 42
 echo 'JS node, layout, reproducible emission, arguments and file I/O passed'
 
 "$exe" compile --target=js stag2 -o "$out/stag2.mjs"
+"$exe" compile --target=js stag2_build -o "$out/stag2_build.mjs"
+bash build_app/test.sh "$out/stag2_build.mjs" "$out/build-project"
 bash js_test/run.sh "$out/stag2.mjs" "$out/js_test"
 cd "$out"
 printf 'let id x = x\n' > example.stag
@@ -68,4 +70,19 @@ status=0
 node stag2.mjs check math.stag math.stagi hidden.stag 2>actual || status=$?
 test "$status" = 1
 grep -F 'unbound-value' actual
-echo 'Stag 2 sealed imports, initialisation, interpretation and JS emission passed'
+cat > records.stag <<'STAG'
+type pair = {left : int; right : int}
+let mark n = print_int n; n
+let original = {right = mark 2; left = mark 1}
+let changed = {original with left = mark 3}
+let sum pair = match pair with {left = x; right = y} -> Int.add x y
+let _ = print_int original.left
+let _ = print_int (sum changed)
+STAG
+printf '21315' > expected
+node stag2.mjs run records.stag > interpreted
+diff -u expected interpreted
+node stag2.mjs compile --target=js -o records.mjs records.stag
+node records.mjs > compiled
+diff -u expected compiled
+echo 'Stag 2 sealed imports, initialisation, records, interpretation and JS emission passed'

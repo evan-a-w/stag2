@@ -71,6 +71,24 @@ let pattern (env : Scope.t) expected p =
       let fields = List.map (fun _ -> Solver.fresh s) xs in
       Solver.unify s p.span expected (Solver.make s (T.Tuple fields));
       make (Q.Tuple (children xs fields))
+    | P.Record entries ->
+      let paths =
+        List.map (fun pair -> match pair with name, _ -> name) entries
+      in
+      let record = Record.resolve env p.span None (Some expected) paths in
+      let child (field : Record.field) =
+        let find pair =
+          match pair with
+          | path, x ->
+            match Int.equal (Record.field record path).index field.index with
+            | true -> Some x
+            | false -> None
+        in
+        match List.find_map find entries with
+        | None -> {Q.desc = Box.make Q.Wildcard; ty = field.ty; span = p.span}
+        | Some x -> loop field.ty x names reuse
+      in
+      make (Q.Tuple (List.map child record.fields))
     | P.Construct (path, xs) ->
       (match Scope.constructor env path with
        | tag, fields, result ->
@@ -107,14 +125,65 @@ let pattern (env : Scope.t) expected p =
   let result = loop expected p names [] in
   (result, {env with locals = List.append names.* env.locals})
 
-let expr (env : Scope.t) (a : A.t) : E.t =
+let expr env a = infer env None a
+
+let infer (env : Scope.t) expected (a : A.t) : E.t =
+  let value = infer_node env expected a in
+  (match expected with
+   | None -> ()
+   | Some ty -> Solver.unify env.solver a.span value.ty ty);
+  value
+
+let infer_node (env : Scope.t) expected (a : A.t) : E.t =
   let s = env.solver in
   let make desc ty = {E.desc = Box.make desc; ty = ty; span = a.span} in
   match a.desc.* with
   | A.Literal v -> make (E.Literal v) (Solver.make s (literal v))
   | A.Var ref -> (match Scope.value env ref with desc, ty -> make desc ty)
+  | A.Field (base, path) ->
+    let receiver = expr env base in
+    let record = Record.resolve env a.span None (Some receiver.ty) [path] in
+    let field = Record.field record path in
+    make (E.Field (receiver, field.index)) field.ty
+  | A.Record (base, entries) ->
+    let paths =
+      List.map (fun pair -> match pair with name, _ -> name) entries
+    in
+    let previous =
+      match base with
+      | None -> None
+      | Some e -> Some (expr env e)
+    in
+    let old =
+      match previous with
+      | None -> None
+      | Some e -> Some e.ty
+    in
+    let record = Record.resolve env a.span old expected paths in
+    (match previous with
+     | None -> Record.literal a.span record paths
+     | Some _ -> ());
+    let check pair =
+      match pair with
+      | path, value ->
+        let field = Record.field record path in
+        (field.index, infer env (Some field.ty) value)
+    in
+    let fields = List.map check entries in
+    make (E.Record (previous, List.length record.fields, fields)) record.result
   | A.Tuple items ->
-    let xs = List.map (expr env) items in
+    let xs =
+      match expected with
+      | None -> List.map (expr env) items
+      | Some ty ->
+        match T.view (Solver.apply s ty) with
+        | T.Tuple fields ->
+          (match List.map2 (fun e t -> infer env (Some t) e) items fields with
+           | Some xs -> xs
+           | None ->
+             Solver.fail a.span "tuple-arity" "Wrong number of tuple elements")
+        | _ -> List.map (expr env) items
+    in
     make
       (E.Tuple xs)
       (Solver.make s (T.Tuple (List.map (fun (e : E.t) -> e.ty) xs)))
@@ -127,17 +196,18 @@ let expr (env : Scope.t) (a : A.t) : E.t =
            [{A.desc = Box.make (A.Tuple args); span = a.span}]
          | _ -> args
        in
-       let check arg ty =
-         let e = expr env arg in
-         Solver.unify s e.span e.ty ty;
-         e
-       in
+       let check arg ty = infer env (Some ty) arg in
        match List.map2 check items fields with
        | Some values -> make (E.Construct (id, values)) result
        | None -> arity a.span)
   | A.Apply (f, x) ->
     let fn = expr env f in
-    let arg = expr env x in
+    let argument =
+      match T.view (Solver.apply s fn.ty) with
+      | T.Arrow *(ty, _) -> Some ty
+      | _ -> None
+    in
+    let arg = infer env argument x in
     let result = Solver.fresh s in
     Solver.unify s a.span fn.ty (Solver.arrow s arg.ty result);
     make (E.Apply (fn, arg)) result
@@ -149,7 +219,7 @@ let expr (env : Scope.t) (a : A.t) : E.t =
       | None -> env
       | Some id -> Scope.add env id item.scheme
     in
-    let body = expr scope inner in
+    let body = infer scope expected inner in
     make (E.Let (item, body)) body.ty
   | A.Match (x, arms) ->
     let value = expr env x in
@@ -157,7 +227,7 @@ let expr (env : Scope.t) (a : A.t) : E.t =
     let case (arm : A.arm) =
       match pattern env value.ty arm.pattern with
       | pat, scope ->
-        let body = expr scope arm.body in
+        let body = infer scope expected arm.body in
         Solver.unify s body.span body.ty result;
         {E.pattern = pat; body = body; arm_span = arm.arm_span}
     in
@@ -167,11 +237,11 @@ let expr (env : Scope.t) (a : A.t) : E.t =
   | A.Seq (x, y) ->
     let first = expr env x in
     Solver.unify s first.span first.ty (Solver.make s T.Unit);
-    let second = expr env y in
+    let second = infer env expected y in
     make (E.Seq (first, second)) second.ty
   | A.Annotated (x, ty) ->
-    let value = expr env x in
-    annotate env (Ptr.make []) (Some ty) value.ty;
+    let wanted = Scope.annotation env (Ptr.make []) ty in
+    let value = infer env (Some wanted) x in
     {value with span = a.span}
 
 let function_body (env : Scope.t) params annot body span : E.t =
@@ -179,8 +249,12 @@ let function_body (env : Scope.t) params annot body span : E.t =
   let loop scope (ps : list[Syntax.Parameter.t]) ids types =
     match ps with
     | [] ->
-      (let value = expr scope body in
-       annotate env vars annot value.ty;
+      (let expected =
+         match annot with
+         | None -> None
+         | Some item -> Some (Scope.annotation env vars item)
+       in
+       let value = infer scope expected body in
        match ids with
        | [] -> value
        | _ ->
