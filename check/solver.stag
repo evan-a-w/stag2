@@ -11,62 +11,65 @@ let fail span code message =
     (Failed (Source.Diagnostic.error code (Source.Origin.direct span) message))
 
 type cell = Free | Rigid | Link of T.t
-type t = array[cell]
+type t = {cells : array[cell]; arena : T.arena}
 
-let create (_ : unit) : t = [||]
+let create owner = {cells = [||]; arena = T.arena owner}
+let make s desc = T.make s.arena desc
+let arrow s a b = make s (T.Arrow (Box.make (a, b)))
 
 let allocate s cell =
-  let id = Array.length s in
-  Array.push s cell;
+  let id = Array.length s.cells in
+  Array.push s.cells cell;
   id
 
 let fresh_id s = allocate s Free
-let fresh s = T.Var (fresh_id s)
+let fresh s = make s (T.Var (fresh_id s))
 
-let map_children f (ty : T.t) =
-  match ty with
-  | T.Arrow *(a, b) -> T.arrow (f a) (f b)
-  | T.Tuple xs -> T.Tuple (List.map f xs)
-  | T.Named (id, xs) -> T.Named (id, List.map f xs)
-  | T.Int | T.String | T.Char | T.Unit | T.Bool | T.Var _ -> ty
+let ignore_node _ = None
+let ignore_named _ _ = None
 
-let substitute pairs ty =
-  match ty with
-  | T.Var id ->
-    (match List.assoc Int.equal id pairs with
-     | Some t -> t
-     | None -> ty)
-  | _ -> map_children (substitute pairs) ty
+let substitute s pairs ty =
+  match (pairs, T.variables ty) with
+  | [], _ | _, [] -> ty
+  | _ ->
+    T.rewrite
+      s.arena
+      ignore_node
+      (fun i -> List.assoc Int.equal i pairs)
+      ignore_named
+      ty
+
+let reveal s named ty = T.rewrite s.arena ignore_node ignore_node named ty
 
 let instantiate s (scheme : S.t) =
   let pair id = (id, fresh s) in
-  substitute (List.map pair scheme.quantified) scheme.body
+  substitute s (List.map pair scheme.quantified) scheme.body
 
-let root (s : t) ty =
-  match ty with
+let root s ty =
+  match T.view ty with
   | T.Var id ->
-    (match s.[id] with
+    (match s.cells.[id] with
      | Link next ->
        let t = root s next in
-       s.[id] <- Link t;
+       s.cells.[id] <- Link t;
        t
      | _ -> ty)
   | _ -> ty
 
-let apply s ty = map_children (apply s) (root s ty)
-
-let variables ty =
-  let loop acc item =
-    match item with
-    | T.Var i ->
-      (match List.mem Int.equal i acc with
-       | true -> acc
-       | false -> Cons (Box.make (i, acc)))
-    | T.Tuple xs | T.Named (_, xs) -> List.fold_left loop acc xs
-    | T.Arrow *(a, b) -> loop (loop acc a) b
-    | T.Int | T.String | T.Char | T.Unit | T.Bool -> acc
+let apply s ty =
+  let resolve t =
+    match T.view t with
+    | T.Var id ->
+      (match s.cells.[id] with
+       | Link _ -> Some (root s t)
+       | _ -> None)
+    | _ -> None
   in
-  List.rev (loop [] ty)
+  match T.variables ty with
+  | [] -> ty
+  | _ -> T.rewrite s.arena resolve ignore_node ignore_named ty
+
+let variables = T.variables
 
 let generalise s env ty =
   let body = apply s ty in
@@ -85,47 +88,64 @@ let generalise s env ty =
 let mismatch span = fail span "type-mismatch" "These types do not agree"
 
 let bind (s : t) span i ty =
-  match s.[i] with
+  match s.cells.[i] with
   | Rigid -> mismatch span
   | Link _ -> raise (Failure "Expected an unbound variable")
   | Free ->
     match List.mem Int.equal i (variables (apply s ty)) with
     | true -> fail span "occurs-check" "This variable would contain itself"
-    | false -> s.[i] <- Link ty
+    | false -> s.cells.[i] <- Link ty
 
 let unify s span a b =
-  let many xs ys =
-    match List.iter2 (unify s span) xs ys with
-    | None -> mismatch span
-    | Some () -> ()
+  let seen = Ptr.make [] in
+  let loop left right =
+    let x = root s left in
+    let y = root s right in
+    let already pair =
+      match pair with
+      | a1, b1 ->
+        match T.same_node a1 x with
+        | false -> false
+        | true -> T.same_node b1 y
+    in
+    match (T.same_node x y, List.exists already seen.*) with
+    | true, _ | _, true -> ()
+    | _ ->
+      seen.* <- Cons (Box.make ((x, y), seen.*));
+      let many xs ys =
+        match List.iter2 loop xs ys with
+        | None -> mismatch span
+        | Some () -> ()
+      in
+      match (T.view x, T.view y) with
+      | T.Int, T.Int
+      | T.String, T.String
+      | T.Char, T.Char
+      | T.Unit, T.Unit
+      | T.Bool, T.Bool ->
+        ()
+      | T.Var i, T.Var j ->
+        (match (Int.equal i j, s.cells.[i]) with
+         | true, _ -> ()
+         | false, Rigid -> bind s span j x
+         | _ -> bind s span i y)
+      | T.Var i, _ -> bind s span i y
+      | _, T.Var i -> bind s span i x
+      | T.Arrow *(a1, a2), T.Arrow *(b1, b2) ->
+        loop a1 b1;
+        loop a2 b2
+      | T.Tuple xs, T.Tuple ys -> many xs ys
+      | T.Named (id, xs), T.Named (other, ys) ->
+        (match Names.Binder.equal id other with
+         | true -> many xs ys
+         | false -> mismatch span)
+      | _ -> mismatch span
   in
-  match (root s a, root s b) with
-  | T.Int, T.Int
-  | T.String, T.String
-  | T.Char, T.Char
-  | T.Unit, T.Unit
-  | T.Bool, T.Bool ->
-    ()
-  | T.Var i, T.Var j ->
-    (match (Int.equal i j, s.[i]) with
-     | true, _ -> ()
-     | false, Rigid -> bind s span j (T.Var i)
-     | _ -> bind s span i (T.Var j))
-  | T.Var i, ty | ty, T.Var i -> bind s span i ty
-  | T.Arrow *(a1, a2), T.Arrow *(b1, b2) ->
-    unify s span a1 b1;
-    unify s span a2 b2
-  | T.Tuple xs, T.Tuple ys -> many xs ys
-  | T.Named (id, xs), T.Named (other, ys) ->
-    (match Names.Binder.equal id other with
-     | true -> many xs ys
-     | false -> mismatch span)
-  | _ -> mismatch span
+  loop a b
 
-let subsumes span actual (expected : S.t) =
-  let s = create () in
-  let rigid id = (id, T.Var (allocate s Rigid)) in
+let subsumes s span actual (expected : S.t) =
+  let rigid id = (id, make s (T.Var (allocate s Rigid))) in
   let signature =
-    substitute (List.map rigid expected.quantified) expected.body
+    substitute s (List.map rigid expected.quantified) expected.body
   in
   unify s span (instantiate s actual) signature
