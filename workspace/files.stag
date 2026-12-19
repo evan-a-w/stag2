@@ -1,0 +1,107 @@
+module I = Sink.Incr
+
+module H = Core.Hashtbl
+
+type edit = Disk of string * option[string] | Overlay of string * option[string]
+type progress = Stable | Paused
+type observation = Pending | Current of int * option[Source.Snapshot.t] | Closed
+
+module Entry = struct
+  type t = {disk : I.Var.t[option[string]]; overlay : I.Var.t[option[string]]}
+
+  let create st =
+    let make (_ : unit) =
+      I.Var.create_with_cutoff
+        st
+        (I.Cutoff.equal : I.Cutoff.t[option[string]])
+        None
+    in
+    {disk = make (); overlay = make ()}
+end
+
+type t = {
+  state : I.State.t;
+  files : H.t[string, Entry.t];
+  visible : Sink.Memo.t[string, option[Source.Snapshot.t]];
+  revision : ptr[int];
+  pending : ptr[bool];
+}
+
+type subscription = {
+  owner : t;
+  observer : ptr[option[I.Observer.t[option[Source.Snapshot.t]]]];
+}
+
+let create (root : string) =
+  let state = I.State.create () in
+  let files : H.t[string, Entry.t] = H.create 16 in
+  let visible =
+    Sink.Memo.create
+      state
+      {Sink.Memo.Config.warm = 32}
+      (fun (path : string) ->
+         let entry : Entry.t = H.find_exn files path in
+         let overlay = I.Var.watch entry.overlay in
+         let disk = I.Var.watch entry.disk in
+         let id = Source.File_id.create root path in
+         fun (reader : I.Reader.t) =>
+           let current = yield_from (I.read overlay) reader in
+           let contents =
+             match current with
+             | Some _ -> current
+             | None -> yield_from (I.read disk) reader
+           in
+           match contents with
+           | None -> None
+           | Some bytes -> Some (Source.Snapshot.create id bytes))
+  in
+  {
+    state = state;
+    files = files;
+    visible = visible;
+    revision = Ptr.make 0;
+    pending = Ptr.make false;
+  }
+
+let entry (t : t) path =
+  H.find_or_add t.files path (fun (_ : unit) -> Entry.create t.state)
+
+let apply (t : t) edits =
+  I.State.cancel t.state;
+  Core.List.iter
+    (fun edit ->
+       match edit with
+       | Disk (path, bytes) -> I.Var.set (entry t path).disk bytes
+       | Overlay (path, bytes) -> I.Var.set (entry t path).overlay bytes)
+    edits;
+  t.revision.* <- Int.add t.revision.* 1;
+  t.pending.* <- true
+
+let subscribe (t : t) path =
+  let _ = entry t path in
+  let node = Sink.Memo.get t.visible path in
+  t.pending.* <- true;
+  {owner = t; observer = Ptr.make (Some (I.Observer.create node))}
+
+let advance (t : t) fuel =
+  match I.State.stabilize_with_fuel t.state fuel with
+  | I.State.Outcome.Done ->
+    t.pending.* <- false;
+    Stable
+  | I.State.Outcome.Cancelled -> Paused
+  | I.State.Outcome.Incomplete -> Paused
+
+let observe (s : subscription) =
+  match s.observer.* with
+  | None -> Closed
+  | Some o ->
+    match s.owner.pending.* with
+    | true -> Pending
+    | false -> Current (s.owner.revision.*, I.Observer.value_exn o)
+
+let close (s : subscription) =
+  match s.observer.* with
+  | None -> ()
+  | Some o ->
+    I.Observer.disallow_future_use o;
+    s.observer.* <- None

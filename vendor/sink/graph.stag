@@ -1,0 +1,745 @@
+(* The graph's representation, shared by the scheduler and the surface API.
+   Types are mutually recursive: a node's metadata holds its runner, whose
+   steps name the metadata of the nodes it needs. *)
+
+(* Misuses of the API: raised (or a node's error) as [Raised]. *)
+module Usage_error = struct
+  type t =
+    (* A node read by, or made to depend on, a node of another state. *)
+    | Foreign_state
+    (* A read not from a node's body. *)
+    | Outside_computation
+    | Stabilize_during_stabilization
+    | Observer_disallowed
+    (* An observer's value read while a stabilization is paused or after
+       one was cancelled. *)
+    | Observer_read_during_stabilization
+    (* The value of a node never computed (not yet observed and
+       stabilized). *)
+    | Not_computed
+    | Clock_backwards
+    (* [Signal.emit] not from the operator its emitter was given to. *)
+    | Emit_outside_operator
+    | Dependency_read_outside_node
+    | Dependency_added_twice
+    | Dependency_not_added
+    (* A [Config.t] with [min_checkpoint_work < 1] or a negative bound. *)
+    | Invalid_config
+
+  exception Raised of t
+
+  let to_string (u : t) : string =
+    match u with
+    | Foreign_state -> "Foreign_state"
+    | Outside_computation -> "Outside_computation"
+    | Stabilize_during_stabilization -> "Stabilize_during_stabilization"
+    | Observer_disallowed -> "Observer_disallowed"
+    | Observer_read_during_stabilization -> "Observer_read_during_stabilization"
+    | Not_computed -> "Not_computed"
+    | Clock_backwards -> "Clock_backwards"
+    | Emit_outside_operator -> "Emit_outside_operator"
+    | Dependency_read_outside_node -> "Dependency_read_outside_node"
+    | Dependency_added_twice -> "Dependency_added_twice"
+    | Dependency_not_added -> "Dependency_not_added"
+    | Invalid_config -> "Invalid_config"
+end
+
+exception Cycle_error
+
+module Node_value = struct
+  type t['a] = Unset | Value of 'a | Error of exn | Cycle
+end
+
+module Cutoff = struct
+  (* [true] when the new value is equal to the old one, so dependents need not
+     be recomputed. *)
+  type t['a] = 'a @ local read_only -> 'a @ local read_only -> bool
+end
+
+(* What a node's body yields to the scheduler. [Poisoned d]: the body can't
+   go on, as its dependency [d] is on a cycle: its node is [Cycle] until
+   [d] recovers, and then computes again (a scan: its epoch, from where it
+   started). *)
+module Req = struct
+  type t =
+    | Need of ptr[Node_meta.t]
+    | Poisoned of ptr[Node_meta.t]
+    | Checkpoint
+    | Poll
+    | Emit
+end
+
+(* What a node's body is resumed with: the capability to read for that
+   node, checked (by [Running.reader]) to be the node running a step. *)
+module Reader = struct
+  type t = {node : ptr[Node_meta.t]}
+
+  implicit module Copy : Copy with type t = t = struct
+    type nonrec t = t
+
+    let free (_ : t @ local) = ()
+    let copy (r : t) = r
+  end
+end
+
+(* What a runner's step reports to the scheduler. *)
+module Run = struct
+  type t = Need of ptr[Node_meta.t] | Checkpoint | Poll | Done of bool
+end
+
+(* How a [Need] was answered: [Cycle] when the needed node is on the stack,
+   below the node needing it, so is itself waiting on it. *)
+module Answer = struct
+  type t = Ready | Cycle
+end
+
+(* Where a (re)computation starts: from the body's start (a scan's: its
+   epoch's start), or from a checkpoint taken when [prefix] reads had been
+   made, its body suspended on [Need pending] (or on an explicit
+   checkpoint, [None]). *)
+module Start = struct
+  type t = Fresh | Restored of int * option[ptr[Node_meta.t]]
+end
+
+(* Why a computation starts. [Continue]: something it read changed, or its
+   last computation was abandoned or is its first. [Redo]: its last
+   computation's result is invalid though no read changed (a cycle formed
+   or broke around it, or its runner was replaced), so a scan redoes its
+   last epoch rather than starting another. *)
+module Restart = struct
+  type t = Continue | Redo
+end
+
+(* The [Need] a checkpointed body is suspended on, if any. *)
+module Pending = struct
+  type t = option[ptr[Node_meta.t]]
+end
+
+(* Where a node's computation may be resumed from instead of its start:
+   nowhere, at its body's explicit [checkpoint ()]s, or also where the
+   scheduler finds it worth it. *)
+module Checkpoint_mode = struct
+  type t = Off | Explicit | Adaptive
+end
+
+(* A node's computation, type-erased. The frame [co] is held inline; its
+   checkpoints are kept by the runner itself, as their type is [k]. Every
+   computation can restart from its start (or a checkpoint): a scan's start
+   is its epoch's. *)
+module type RUNNER = sig
+  type k : unsized
+  val mut co : k
+  val frame_bytes : int
+
+  (* Starts from the latest snapshot taken at or before the [k]th read, or
+     from the start, dropping the snapshots after it. *)
+  val start : ptr[k] @ local -> int -> Restart.t -> Start.t
+  val step : ptr[k] @ local -> Run.t
+
+  (* Ends the computation, which asked for something it can't have, with
+     the error, returning whether its value changed. *)
+  val fail : ptr[k] @ local -> exn -> bool
+  (* Whether the snapshot was kept. *)
+  val snapshot : ptr[k] @ local -> int -> Pending.t -> int -> bool
+
+  (* The read index of the latest snapshot kept (-1: none). *)
+  val last_snapshot : ptr[k] @ local -> int
+
+  (* A scan's current restart point: how many epochs emitted before it
+     (None: not a scan). *)
+  val scan_point : unit -> option[int]
+
+  (* Frees its snapshots: its node is unnecessary, and its next
+     computation (if it is ever needed again) may start from scratch. A
+     scan keeps its state. *)
+  val release : ptr[k] @ local -> unit
+
+  (* Frees the frame and snapshots of a runner being replaced: it is not used
+     again. *)
+  val dispose : ptr[k] @ local -> unit
+end
+
+module Node_state = struct
+  type t = Clean | Stale | Verifying | Running
+end
+
+(* An edge from a node to one of its dependencies, [parent_index] being the
+   node's position in the dependency's [parents] while linked (-1 when not). *)
+module Dep = struct
+  type t = {node : ptr[Node_meta.t]; parent_index : int}
+end
+
+(* An edge from a dependency to a node reading it, [dep_index] being the
+   dependency's position in the node's [deps]. *)
+module Parent = struct
+  type t = {node : ptr[Node_meta.t]; dep_index : int}
+end
+
+(* What only a cycle needs (a single node's component has none). *)
+module Cycle_data = struct
+  type t = {
+    (* When it last became busy (a member went on the stack), or was
+       formed: a member is up to date for the others only if found so
+       since. *)
+    busy_since : int;
+    (* Its members not [Clean]. A member's value holds for readers outside
+       the cycle only once it is 0: a member may be computed (answered
+       [Cycle]) over another's edges before that one is brought up to
+       date and drops them. *)
+    unsettled : int;
+    (* An edge between members was dropped while one was on the stack: it
+       is split into its strongly connected components once none is, or
+       before a read relies on it being one. *)
+    needs_split : bool;
+    (* When [out_valid]: the dependencies of its members (in it or not,
+       possibly repeated), running members' new reads included. Edges are
+       added as they're read; dropping one invalidates it. It is compacted
+       (deduplicated, pruned of edges within the cycle) by each search, and
+       once it is twice [out_compacted] (its length after the last
+       compaction), so it stays within a constant factor of the cycle's
+       distinct edges out. *)
+    out : array[ptr[Node_meta.t]];
+    out_valid : bool;
+    out_compacted : int;
+  }
+end
+
+(* A strongly connected component of the dependency graph: a single node, or
+   the nodes of a cycle. Its members share its height, and it is necessary
+   when [support], the number of observers of its members plus the linked
+   edges into its members from other components, is positive. *)
+module Component = struct
+  type t = {
+    id : int;
+    members : array[ptr[Node_meta.t]];
+    height : int;
+    support : int;
+    (* How many members are on the stack. *)
+    on_stack : int;
+    (* The position in the adjust-heights heap's bucket, -1 when absent. *)
+    adjust_index : int;
+    mark : int;
+    (* Scratch for finding cycles. *)
+    scc_stamp : int;
+    scc_index : int;
+    scc_low : int;
+    scc_on_stack : bool;
+    (* A cycle's (allocated on its own, never a node's [own]); [None] for a
+       single node's. *)
+    cycle : option[ptr[Cycle_data.t]];
+  }
+end
+
+(* What only a computed node needs (a leaf has none). *)
+module Computed = struct
+  type t = {
+    recomputed_at : int;
+    verified_at : int;
+    (* A dependency it read changed while it was on the stack: it runs again
+       once done. *)
+    rerun : bool;
+    (* Its current or last computation was answered [Cycle]: its value
+       assumed it is on a cycle. *)
+    cycle_answered : bool;
+    (* It runs at its next step from its start, without verifying its
+       reads, as a [Restart.Redo]. *)
+    forced : bool;
+    (* It runs again from its [owed]th read at the latest, even if no read
+       changed (none owed: max): a computation from there was abandoned. *)
+    owed : int;
+    (* The reads of its last abandoned computation, up to its last
+       snapshot, while that snapshot may be resumed from: valid while none
+       changed after [started_at]. *)
+    tentative : option[array[ptr[Node_meta.t]]];
+    (* It is in its state's [released] list. *)
+    release_queued : bool;
+    (* Runs when it is released (unnecessary at the end of a completed
+       stabilization). *)
+    on_release : option[ptr[unit -> unit]];
+    (* Its running computation was restarted by [Config.replay_every]. *)
+    replayed : bool;
+    (* The read the current (or last) computation started from (-1: its
+       start). *)
+    started_from : int;
+    (* The stamp its running computation started at. *)
+    started_at : int;
+    (* Its running computation is suspended at a poll: a snapshot there
+       needs nothing pending. *)
+    at_poll : bool;
+    verify_index : int;
+    work : int;
+    (* The last stabilization in which a node outside its cycle read it. *)
+    read_out_at : int;
+    (* Tarjan's algorithm, valid while [scc_stamp] is the current search's. *)
+    scc_stamp : int;
+    scc_index : int;
+    scc_low : int;
+    scc_on_stack : bool;
+    reads : array[ptr[Node_meta.t]];
+    (* The reads of its computation in progress, not yet committed: only a
+       running node has them (from [Scratch.logs]). *)
+    new_reads : option[array[ptr[Node_meta.t]]];
+    deps : array[Dep.t];
+    runner : (module RUNNER);
+    checkpoint : Checkpoint_mode.t;
+  }
+end
+
+module Node_meta = struct
+  type t = {
+    id : int;
+    st : ptr[State_data.t];
+    (* [own] (at [Ptr.at m (.own)]) unless on a cycle. *)
+    comp : ptr[Component.t];
+    own : Component.t;
+    changed_at : int;
+    (* When it was last found up to date (on leaving the stack). *)
+    checked_at : int;
+    observers : int;
+    (* Allocated with its first observer. *)
+    observer_entries : option[array[ptr[Observer_entry.t]]];
+    (* The position in the recompute heap's bucket, -1 when absent. *)
+    heap_index : int;
+    on_stack : bool;
+    state : Node_state.t;
+    mark : int;
+    (* The [changed] list this node was last put in. *)
+    changed_mark : int;
+    (* Scratch for [commit]: the node's position in the committing node's
+       old [deps], valid while [mark] is that commit's. *)
+    slot : int;
+    (* Scratch for compacting a cycle's [out]. *)
+    out_mark : int;
+    parents : array[Parent.t];
+    (* [None] for a leaf (and for a computed node until it gets a runner). *)
+    computed : option[ptr[Computed.t]];
+  }
+end
+
+module Node_cell = struct
+  type t['a] = {
+    meta : Node_meta.t;
+    cache : Node_value.t['a];
+    cutoff : Cutoff.t['a];
+  }
+end
+
+module Config = struct
+  type t = {
+    (* Work (reads and polls) a body does between automatic checkpoints: at
+       least 1. *)
+    min_checkpoint_work : int;
+    (* Larger frames aren't snapshotted. *)
+    max_checkpoint_frame_bytes : int;
+    (* Snapshots kept per node, the oldest dropped first (0: none). *)
+    max_checkpoints_per_node : int;
+    (* For tests of bodies (0: off): every [replay_every]th suspension of
+       a body restarts its computation from its start, at most once per
+       computation, as a cancel or a cycle can. A body that follows the
+       body contract gives the same results; one with effects a restart
+       doesn't undo shows them twice. *)
+    replay_every : int;
+  }
+
+  let default : t = {
+    min_checkpoint_work = 8;
+    max_checkpoint_frame_bytes = 4096;
+    max_checkpoints_per_node = 4;
+    replay_every = 0;
+  }
+
+  let is_valid (c : t) =
+    match Int.ge c.min_checkpoint_work 1 with
+    | false -> false
+    | true ->
+      match Int.ge c.max_checkpoint_frame_bytes 0 with
+      | false -> false
+      | true ->
+        match Int.ge c.max_checkpoints_per_node 0 with
+        | false -> false
+        | true -> Int.ge c.replay_every 0
+end
+
+(* How a slice of a stabilization ended: finished, out of fuel (paused), or
+   abandoned by [Incr.State.cancel]. *)
+module Outcome = struct
+  type t = Done | Incomplete | Cancelled
+end
+
+module Stats = struct
+  type t = {
+    recomputes : int;
+    verifications : int;
+    restores : int;
+    snapshots : int;
+    cycles : int;
+    (* Elementary operations of the graph's maintenance (edges linked and
+       unlinked, nodes visited by traversals, heap moves, height raises):
+       what the scaling tests count. *)
+    ops : int;
+  }
+end
+
+module Status = struct
+  (* [Cancelled]: a stabilization was abandoned; the next one starts
+     afresh. *)
+  type t = Idle | Stabilizing | Cancelled | Running_handlers
+end
+
+module Handler = struct
+  (* [fire] runs the handler on the node's value, returning whether it did
+     (not before the node has a value). *)
+  type t = {fire : unit -> bool; fired : bool}
+end
+
+module Observer_entry = struct
+  type t = {
+    id : int;
+    meta : ptr[Node_meta.t];
+    active : bool;
+    handlers : array[Handler.t];
+    (* Positions in the state's [observers] and the node's
+       [observer_entries]. *)
+    index : int;
+    node_index : int;
+  }
+end
+
+(* Work lists of the graph traversals, kept to avoid allocating. Each belongs
+   to one traversal, none of which runs inside itself. *)
+module Scratch = struct
+  type t = {
+    comps : array[ptr[Component.t]];
+    dropped : array[ptr[Component.t]];
+    unlink : array[int];
+    scc_stack : array[ptr[Node_meta.t]];
+    scc_work : array[ptr[Node_meta.t]];
+    scc_pos : array[int];
+    (* Empty read logs, for running nodes' [new_reads]. *)
+    logs : array[array[ptr[Node_meta.t]]];
+  }
+
+  let create (_ : unit) : t = {
+    comps = [||];
+    dropped = [||];
+    unlink = [||];
+    scc_stack = [||];
+    scc_work = [||];
+    scc_pos = [||];
+    logs = [||];
+  }
+end
+
+module State_data = struct
+  type t = {
+    (* Unique among states: edges only join nodes of the same state. *)
+    id : int;
+    config : Config.t;
+    stabilization : int;
+    (* Logical time: [next_stamp] orders changes, recomputations and
+       verifications ([changed_at], [recomputed_at], [verified_at]).
+       [started_at]: the current (or last) stabilization's start. An
+       unnecessary node is known up to date if verified at [verify_epoch],
+       which moves when nodes may have become out of date within a
+       stabilization. *)
+    started_at : int;
+    verify_epoch : int;
+    status : Status.t;
+    (* When a change was last queued, or an observer added or removed. *)
+    mutated_at : int;
+    (* When the last finished stabilization took the changes queued: the
+       state is settled if none was made since. *)
+    settled_from : int;
+    (* When the last finished stabilization committed: handlers run for the
+       values changed since the one before. *)
+    committed_at : int;
+    (* [Incr.State.cancel] was called while a body ran: the stabilization is
+       abandoned once its step is done. *)
+    cancel_requested : bool;
+    (* A [stabilize_with_fuel] call is running. *)
+    in_slice : bool;
+    (* The node whose body (or function) is running a step. *)
+    current : option[ptr[Node_meta.t]];
+    next_id : int;
+    next_stamp : int;
+    (* The recompute heap: necessary stale nodes, bucketed by height. *)
+    heap : array[array[ptr[Node_meta.t]]];
+    heap_size : int;
+    heap_min : int;
+    (* The adjust-heights heap: components whose height was raised, whose
+       parents are still to be raised above them. *)
+    adjust : array[array[ptr[Component.t]]];
+    stack : array[ptr[Node_meta.t]];
+    (* When a node's value last stopped holding: a value changed, or a node
+       was forced to recompute. A node checked since is still up to date. *)
+    stale_at : int;
+    (* [stack_min.[i]]: the least height of the necessary nodes of
+       [stack.[0..i]] (or less). *)
+    stack_min : array[int];
+    (* The component of a node being made, until it is registered. *)
+    unregistered : ptr[Component.t];
+    pending : array[unit -> unit];
+    observers : array[ptr[Observer_entry.t]];
+    (* The nodes with observers whose value changed (or with a new handler),
+       for the handlers to run at the end of the stabilization. *)
+    changed : array[ptr[Node_meta.t]];
+    changed_epoch : int;
+    (* Nodes made unnecessary, whose snapshots are freed at the end of the
+       stabilization if they still are. *)
+    released : array[ptr[Node_meta.t]];
+    (* Run (once) after the released nodes' [on_release]s. *)
+    after_release : array[unit -> unit];
+    (* Completed stabilizations. *)
+    completed : int;
+    (* Suspensions of bodies, for [Config.replay_every]. *)
+    suspensions : int;
+    scratch : Scratch.t;
+    stats : Stats.t;
+  }
+end
+
+let fresh_stamp (st : ptr[State_data.t]) : int =
+  let s = st.*.next_stamp in
+  st.*.next_stamp <- Int.add s 1;
+  s
+
+let tick (st : ptr[State_data.t]) = st.*.stats.ops <- Int.add st.*.stats.ops 1
+
+(* A leaf (a variable or constant) has no runner and is always clean; a
+   computed node gets its runner once its cell exists, as the runner holds
+   it. The node is in a component of its own, which [register] fills once
+   the node's metadata has its final address. *)
+(* The component of nodes being made, until registered: no node's. *)
+let unregistered (_ : unit) : ptr[Component.t] =
+  Ptr.make
+    {
+      Component.id = -1;
+      members = [||];
+      height = 0;
+      support = 0;
+      on_stack = 0;
+      adjust_index = -1;
+      mark = -1;
+      scc_stamp = -1;
+      scc_index = 0;
+      scc_low = 0;
+      scc_on_stack = false;
+      cycle = None;
+    }
+
+let singleton (st : ptr[State_data.t]) : Component.t = {
+  id = fresh_stamp st;
+  members = [||];
+  height = 0;
+  support = 0;
+  on_stack = 0;
+  adjust_index = -1;
+  mark = -1;
+  scc_stamp = -1;
+  scc_index = 0;
+  scc_low = 0;
+  scc_on_stack = false;
+  cycle = None;
+}
+
+let new_meta (st : ptr[State_data.t]) (leaf : bool) : Node_meta.t =
+  let id = st.*.next_id in
+  st.*.next_id <- Int.add id 1;
+  {
+    Node_meta.id = id;
+    st = st;
+    comp = st.*.unregistered;
+    own = singleton st;
+    changed_at = 0;
+    checked_at = -1;
+    observers = 0;
+    observer_entries = None;
+    heap_index = -1;
+    on_stack = false;
+    state =
+      match leaf with
+      | true -> Node_state.Clean
+      | false -> Node_state.Stale;
+    mark = -1;
+    changed_mark = -1;
+    slot = -1;
+    out_mark = -1;
+    parents = [||];
+    computed = None;
+  }
+
+(* Once the node is in place: its component is its own. *)
+let register (m : ptr[Node_meta.t]) =
+  let c = Ptr.at m (.own) in
+  Array.push c.*.members m;
+  m.*.comp <- c
+
+(* Makes [c] the component of the single node [x], afresh. *)
+let reset_own
+    (st : ptr[State_data.t])
+    (x : ptr[Node_meta.t]) : ptr[Component.t] =
+  let c = Ptr.at x (.own) in
+  let members = c.*.members in
+  Array.clear members;
+  Array.push members x;
+  c.* <- {(singleton st) with members = members};
+  c
+
+let computed_exn (m : ptr[Node_meta.t]) : ptr[Computed.t] =
+  match m.*.computed with
+  | Some c -> c
+  | None -> raise (Failure "Incr: internal error: a leaf has no computation")
+
+let no_deps : array[Dep.t] = [||]
+let no_reads : array[ptr[Node_meta.t]] = [||]
+let no_entries : array[ptr[Observer_entry.t]] = [||]
+
+(* A node's dependencies, for reading (written only through
+   [computed_exn]). *)
+let deps (m : ptr[Node_meta.t]) : View.t[Dep.t] =
+  match m.*.computed with
+  | Some c -> View.of_array c.*.deps
+  | None -> View.of_array no_deps
+
+let reads (m : ptr[Node_meta.t]) : View.t[ptr[Node_meta.t]] =
+  match m.*.computed with
+  | Some c -> View.of_array c.*.reads
+  | None -> View.of_array no_reads
+
+let new_reads (m : ptr[Node_meta.t]) : View.t[ptr[Node_meta.t]] =
+  match m.*.computed with
+  | Some c ->
+    (match c.*.new_reads with
+     | Some a -> View.of_array a
+     | None -> View.of_array no_reads)
+  | None -> View.of_array no_reads
+
+let observer_entries (m : ptr[Node_meta.t]) : View.t[ptr[Observer_entry.t]] =
+  match m.*.observer_entries with
+  | Some es -> View.of_array es
+  | None -> View.of_array no_entries
+
+let cycle_exn (c : ptr[Component.t]) : ptr[Cycle_data.t] =
+  match c.*.cycle with
+  | Some y -> y
+  | None -> raise (Failure "Incr: internal error: not a cycle")
+
+let set_needs_split (c : ptr[Component.t]) (b : bool) =
+  match c.*.cycle with
+  | Some y -> y.*.needs_split <- b
+  | None -> ()
+
+let needs_split (c : ptr[Component.t]) =
+  match c.*.cycle with
+  | Some y -> y.*.needs_split
+  | None -> false
+
+(* A dependency of a member of [c] was dropped or read anew: a cycle's
+   [out] is to be rebuilt. *)
+let invalidate_out (c : ptr[Component.t]) =
+  match c.*.cycle with
+  | Some y -> y.*.out_valid <- false
+  | None -> ()
+
+let new_cycle_data (st : ptr[State_data.t]) : ptr[Cycle_data.t] =
+  Ptr.make
+    {
+      Cycle_data.busy_since = fresh_stamp st;
+      unsettled = 0;
+      needs_split = false;
+      out = [||];
+      out_valid = false;
+      out_compacted = 0;
+    }
+
+(* A violation of the graph's invariants, found by
+   [Scheduler.invariant_violations]; nodes by id. *)
+module Violation = struct
+  type t =
+    | Not_necessary of int
+    | Wrongly_necessary of int
+    | Support of int
+    | Unsettled of int
+    | Component_not_scc of int
+    | Height of int * int
+    | Unlinked of int * int
+    | Stray_parent of int * int
+    | Deps_not_reads of int
+    | Heap of int
+    | Stack of int
+    | Changed_under_clean of int * int
+    | Not_clean_when_settled of int
+    | Not_computed_on_cycle of int
+    | Pending_when_settled
+    | Observers of int
+
+  let to_string (v : t) : string =
+    let node (what : string) (i : int) =
+      Core.String.concat "" ["node "; Int.to_string i; ": "; what]
+    in
+    let edge (what : string) (i : int) (j : int) =
+      Core.String.concat
+        ""
+        ["node "; Int.to_string i; " -> "; Int.to_string j; ": "; what]
+    in
+    match v with
+    | Not_necessary i -> node "observed (transitively) but not necessary" i
+    | Wrongly_necessary i -> node "necessary but not observed (transitively)" i
+    | Support i -> node "its component's support is miscounted" i
+    | Unsettled i -> node "its cycle's unsettled members are miscounted" i
+    | Component_not_scc i ->
+      node "its component is not its strongly connected component" i
+    | Height (i, j) -> edge "not above its dependency" i j
+    | Unlinked (i, j) ->
+      edge "necessary but not in its dependency's parents" i j
+    | Stray_parent (i, j) -> edge "a parent that is not a linked reader" i j
+    | Deps_not_reads i -> node "deps are not its distinct reads" i
+    | Heap i -> node "in the heap iff necessary, stale and off the stack: no" i
+    | Stack i ->
+      node
+        "the stack, its flags and the verifying and running states disagree"
+        i
+    | Changed_under_clean (i, j) ->
+      edge "clean, over a dependency changed since it was checked" i j
+    | Not_clean_when_settled i -> node "not clean, though settled" i
+    | Not_computed_on_cycle i ->
+      node "clean on a cycle, but not computed as on one" i
+    | Pending_when_settled -> "changes pending, though settled"
+    | Observers i -> node "observer lists and counts disagree" i
+end
+
+(* The one way a node gets a runner. *)
+let set_runner (m : ptr[Node_meta.t]) (r : (module RUNNER)) =
+  match m.*.computed with
+  | Some c -> c.*.runner <- r
+  | None ->
+    m.*.computed <-
+      Some
+        (Ptr.make
+           {
+             Computed.recomputed_at = -1;
+             verified_at = -1;
+             rerun = false;
+             cycle_answered = false;
+             forced = false;
+             owed = Core.Int.max_value;
+             tentative = None;
+             release_queued = false;
+             on_release = None;
+             replayed = false;
+             started_from = -1;
+             started_at = -1;
+             at_poll = false;
+             verify_index = 0;
+             work = 0;
+             read_out_at = -1;
+             scc_stamp = -1;
+             scc_index = 0;
+             scc_low = 0;
+             scc_on_stack = false;
+             reads = [||];
+             new_reads = None;
+             deps = [||];
+             runner = r;
+             checkpoint = Checkpoint_mode.Off;
+           })

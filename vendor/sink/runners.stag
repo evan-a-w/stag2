@@ -1,0 +1,733 @@
+module Node_meta = Graph.Node_meta
+
+module Node_cell = Graph.Node_cell
+
+module Node_value = Graph.Node_value
+
+module Req = Graph.Req
+
+module Run = Graph.Run
+
+module Start = Graph.Start
+
+module Pending = Graph.Pending
+
+module type RUNNER = Graph.RUNNER
+
+module Answer = Graph.Answer
+
+module Restart = Graph.Restart
+
+(* [mark]: what else the runner restores with the frame (a scan's trail
+   mark). *)
+module Snap = struct
+  type t['k, 'm] = {
+    index : int;
+    pending : option[ptr[Node_meta.t]];
+    mark : 'm;
+    frame : box['k];
+  }
+end
+
+(* Replaces the frame [p] with [next] (already a copy, so a raising copy
+   changes nothing): the old one is freed, and [next] in place, even if
+   freeing raises. *)
+let replace {F : Free with type t = 'k} (p : ptr['k] @ local) (next : 'k) =
+  match F.free p.* with
+  | () -> p.* <- next
+  | exception e ->
+    p.* <- next;
+    raise e
+
+(* Frees [trash]'s frames, each unreachable before it is freed. *)
+let empty {F : Free with type t = 'k} (trash : array['k]) =
+  match Array.pop trash with
+  | Some f ->
+    F.free f;
+    empty {F} trash
+  | None -> ()
+
+(* A runner's snapshots, oldest first, from [items.[first.*]] (those
+   before were evicted, and are compacted away once they're half). *)
+module Snaps = struct
+  type t['k, 'm] = {items : array[Snap.t['k, 'm]]; first : ptr[int]}
+
+  let create (_ : unit) : t['k, 'm] = {items = [||]; first = Ptr.make 0}
+
+  (* Drops the snapshots from position [n] on, each unreachable before it
+     is freed; all are, even if one's free raises (the first exception is
+     raised after). *)
+  let drop_from {F : Free with type t = 'k} (s : t['k, 'm]) (n : int) =
+    let first = First_exn.create () in
+    let loop _ =
+      match Int.gt (Array.length s.items) (Core.Int.max n s.first.*) with
+      | false -> ()
+      | true ->
+        (match Array.pop s.items with
+         | Some x -> First_exn.protect first (fun _ -> F.free x.frame.*)
+         | None -> ());
+        loop ()
+    in
+    loop ();
+    (match Int.equal (Array.length s.items) s.first.* with
+     | true ->
+       Array.clear s.items;
+       s.first.* <- 0
+     | false -> ());
+    First_exn.reraise first
+
+  (* Unreachable before it is freed, even if freeing raises. *)
+  let evict_oldest {F : Free with type t = 'k} (s : t['k, 'm]) =
+    let oldest = s.items.[s.first.*] in
+    s.first.* <- Int.add s.first.* 1;
+    F.free oldest.frame.*;
+    let n = Array.length s.items in
+    match Int.ge (Int.mul s.first.* 2) n with
+    | false -> ()
+    | true ->
+      let k = s.first.* in
+      let loop i =
+        match Int.lt (Int.add i k) n with
+        | true ->
+          s.items.[i] <- s.items.[Int.add i k];
+          loop (Int.add i 1)
+        | false -> ()
+      in
+      loop 0;
+      let trim _ =
+        match Int.gt (Array.length s.items) (Int.sub n k) with
+        | false -> ()
+        | true ->
+          let _ = Array.pop s.items in
+          trim ()
+      in
+      trim ();
+      s.first.* <- 0
+
+  let latest_at_most (s : t['k, 'm]) (k : int) : int =
+    let loop i =
+      match Int.lt i s.first.* with
+      | true -> -1
+      | false ->
+        match Int.le s.items.[i].index k with
+        | true -> i
+        | false -> loop (Int.sub i 1)
+    in
+    loop (Int.sub (Array.length s.items) 1)
+
+  let last_mark (s : t['k, 'm]) : option['m] =
+    match Int.gt (Array.length s.items) s.first.* with
+    | true -> Some s.items.[Int.sub (Array.length s.items) 1].mark
+    | false -> None
+
+  let last (s : t['k, 'm]) : int =
+    match Int.gt (Array.length s.items) s.first.* with
+    | true -> s.items.[Int.sub (Array.length s.items) 1].index
+    | false -> -1
+
+  (* Restarts the frame [p] from the latest snapshot at or before the [k]th
+     read, or else by [fresh], dropping the snapshots after it. *)
+  let restart
+      {C : Copy with type t = 'k}
+      (s : t['k, 'm])
+      (p : ptr['k] @ local)
+      (k : int)
+      (fresh : ptr['k] @ local -> unit) : Start.t =
+    match latest_at_most s k with
+    | -1 ->
+      fresh p;
+      drop_from {C} s 0;
+      Start.Fresh
+    | i ->
+      let x = s.items.[i] in
+      replace {C} p (C.copy x.frame.*);
+      drop_from {C} s (Int.add i 1);
+      Start.Restored (x.index, x.pending)
+
+  (* Keeps a copy of the frame [p], evicting the oldest snapshots first to
+     keep at most [max]. *)
+  let take
+      {C : Copy with type t = 'k}
+      (s : t['k, 'm])
+      (p : ptr['k] @ local)
+      (index : int)
+      (pending : option[ptr[Node_meta.t]])
+      (mark : 'm)
+      (max : int) : bool =
+    match Int.le max 0 with
+    | true -> false
+    | false ->
+      let evict _ =
+        match Int.ge (Int.sub (Array.length s.items) s.first.*) max with
+        | true ->
+          evict_oldest {C} s;
+          evict ()
+        | false -> ()
+      in
+      evict ();
+      let frame = Box.make (C.copy p.*) in
+      Array.push
+        s.items
+        {Snap.index = index; pending = pending; mark = mark; frame = frame};
+      true
+end
+
+(* The result of a step of a body returning [v] through [cell]. *)
+let step_value (cell : ptr[Node_cell.t['a]]) (r : step[Req.t, 'a]) : Run.t =
+  match r with
+  | Yield (Req.Need m) -> Run.Need m
+  | Yield (Req.Poisoned _) -> Run.Done (Handle.set_cache cell Node_value.Cycle)
+  | Yield Req.Checkpoint -> Run.Checkpoint
+  | Yield Req.Poll -> Run.Poll
+  | Yield Req.Emit ->
+    Run.Done
+      (Handle.set_cache
+         cell
+         (Node_value.Error (Graph.Usage_error.Raised
+            Graph.Usage_error.Emit_outside_operator)))
+  | Return v -> Run.Done (Handle.set_cache cell (Node_value.Value v))
+
+let failure (e : exn) : Node_value.t['a] =
+  match e with
+  | Graph.Cycle_error -> Node_value.Cycle
+  | _ -> Node_value.Error e
+
+let failed (cell : ptr[Node_cell.t['a]]) (e : exn) : Run.t =
+  Run.Done (Handle.set_cache cell (failure e))
+
+(* The runner of a node whose body is a coroutine returning its value: each
+   recomputation restarts the body from a copy of its initial frame, or from
+   a checkpoint. *)
+let value_runner
+    {C : Copy with type t = (Graph.Reader.t =[Req.t]=> 'a)['k]}
+    (cell : ptr[Node_cell.t['a]])
+    (body : C.t) : (module RUNNER) =
+  (module struct
+            type k = C.t
+
+            let mut co = C.copy body
+            let reader = {Graph.Reader.node = Ptr.at cell (.meta)}
+            let frame_bytes = Handle.size_behind &co
+            let snaps : Snaps.t[C.t, unit] = Snaps.create ()
+
+            let start (p : ptr[C.t] @ local) (k : int) (_ : Restart.t) =
+              Snaps.restart
+                {C}
+                snaps
+                p
+                k
+                (fun (p : ptr[C.t] @ local) -> replace {C} p (C.copy body))
+
+            let step (p : ptr[C.t] @ local) : Run.t =
+              match resume p reader with
+              | r -> step_value cell r
+              | exception e -> failed cell e
+
+            let fail (_ : ptr[C.t] @ local) (e : exn) : bool =
+              Handle.set_cache cell (Node_value.Error e)
+
+            let snapshot
+                (p : ptr[C.t] @ local)
+                (index : int)
+                (pending : option[ptr[Node_meta.t]])
+                (max : int) =
+              Snaps.take {C} snaps p index pending () max
+
+            let last_snapshot (_ : ptr[C.t] @ local) = Snaps.last snaps
+            let scan_point (_ : unit) : option[int] = None
+            let release (_ : ptr[C.t] @ local) = Snaps.drop_from {C} snaps 0
+
+            let dispose (p : ptr[C.t] @ local) =
+              let first = First_exn.create () in
+              First_exn.protect first (fun _ -> Snaps.drop_from {C} snaps 0);
+              First_exn.protect first (fun _ -> C.free p.*);
+              First_exn.protect first (fun _ -> C.free body);
+              First_exn.reraise first
+          end : RUNNER)
+
+(* The Handle.state of a runner with a fixed sequence of dependencies: how many it
+   has asked for, and whether one was found to be a cycle. *)
+module Static = struct
+  type t = {stage : int; cycle : bool}
+
+  let initial : t = {stage = 0; cycle = false}
+
+  (* After asking for [d], notes the scheduler's answer. *)
+  let note (p : ptr[t] @ local) (r : Graph.Reader.t) (d : ptr[Node_meta.t]) =
+    match Scheduler.answer r d with
+    | Answer.Cycle -> p.*.cycle <- true
+    | Answer.Ready -> ()
+
+  (* Reads the dependencies from the current stage on: those already up to
+     date in place, suspending on the first that isn't. *)
+  let advance
+      (p : ptr[t] @ local)
+      (r : Graph.Reader.t)
+      (n : int)
+      (dep : int -> ptr[Node_meta.t])
+      (compute : bool -> bool) : Run.t =
+    let stage = p.*.stage in
+    match Int.lt stage n with
+    | false -> Run.Done (compute p.*.cycle)
+    | true ->
+      let d = dep stage in
+      p.*.stage <- Int.add stage 1;
+      match Scheduler.try_read_now r d with
+      | true -> advance p r n dep compute
+      | false -> Run.Need d
+end
+
+let static_runner
+    (cell : ptr[Node_cell.t['b]])
+    (count : unit -> int)
+    (dep : int -> ptr[Node_meta.t])
+    (compute : bool -> bool) : (module RUNNER) =
+  (module struct
+            type k = Static.t
+
+            let mut co = Static.initial
+            let reader = {Graph.Reader.node = Ptr.at cell (.meta)}
+            let frame_bytes = 0
+
+            let start
+                (p : ptr[Static.t] @ local)
+                (_ : int)
+                (_ : Restart.t) : Start.t =
+              p.* <- Static.initial;
+              Start.Fresh
+
+            let step (p : ptr[Static.t] @ local) : Run.t =
+              (match Int.gt p.*.stage 0 with
+               | true -> Static.note p reader (dep (Int.sub p.*.stage 1))
+               | false -> ());
+              Static.advance p reader (count ()) dep compute
+
+            let fail (_ : ptr[Static.t] @ local) (e : exn) : bool =
+              Handle.set_cache cell (Node_value.Error e)
+
+            let snapshot
+                (_ : ptr[Static.t] @ local)
+                (_ : int)
+                (_ : option[ptr[Node_meta.t]])
+                (_ : int) =
+              false
+
+            let last_snapshot (_ : ptr[Static.t] @ local) = -1
+            let scan_point (_ : unit) : option[int] = None
+            let release (_ : ptr[Static.t] @ local) = ()
+
+            let dispose (_ : ptr[Static.t] @ local) = ()
+          end : RUNNER)
+
+let lift_value (f : unit -> 'b) : Node_value.t['b] =
+  match f () with
+  | v -> Node_value.Value v
+  | exception Graph.Cycle_error -> Node_value.Cycle
+  | exception e -> Node_value.Error e
+
+let cell_rhs (f : unit -> 'r) : result['r, Node_value.t['b]] =
+  match f () with
+  | r -> Ok r
+  | exception Graph.Cycle_error -> Error Node_value.Cycle
+  | exception e -> Error (Node_value.Error e)
+
+module Bind_frame = struct
+  (* [stage] as in [Static]; [rhs] is the node the last [f] gave, from the
+     left-hand side's value of [lhs_at] (its [changed_at]). *)
+  type t['b] = {
+    stage : int;
+    cycle : bool;
+    rhs : option[Handle.t['b]];
+    lhs_at : int;
+  }
+
+  implicit module Free ['b] : Free with type t = t['b] = struct
+    type nonrec t = t['b]
+
+    let free (_ : t @ local) = ()
+  end
+end
+
+(* [f]'s result is read as a dynamic dependency, so the nodes of the result
+   of an earlier [f] are no longer needed once it changes. *)
+let bind_runner
+    {B : Free with type t = Bind_frame.t['b]}
+    (cell : ptr[Node_cell.t['b]])
+    (a : Handle.t['a])
+    (f : 'a -> Handle.t['b]) : (module RUNNER) =
+  (module struct
+            type k = B.t
+
+            let mut co =
+              {Bind_frame.stage = 0; cycle = false; rhs = None; lhs_at = -1}
+            let reader = {Graph.Reader.node = Ptr.at cell (.meta)}
+            let frame_bytes = 0
+
+            (* Unless its left-hand side changed since [f] made the
+               right-hand side, that is kept, and only re-read: a forced
+               rerun (from the start) must not make a new one. *)
+            let start (p : ptr[k] @ local) (k : int) (_ : Restart.t) : Start.t =
+              p.*.cycle <- false;
+              match p.*.rhs with
+              | Some r ->
+                (match Int.ge k 1 with
+                 | true ->
+                   p.*.stage <- 2;
+                   Start.Restored (1, Some (Handle.meta r))
+                 | false ->
+                   p.*.stage <- 0;
+                   Start.Fresh)
+              | None ->
+                p.*.stage <- 0;
+                Start.Fresh
+
+            let note (p : ptr[k] @ local) (d : ptr[Node_meta.t]) =
+              match Scheduler.answer reader d with
+              | Answer.Cycle -> p.*.cycle <- true
+              | Answer.Ready -> ()
+
+            let step (p : ptr[k] @ local) : Run.t =
+              match p.*.stage with
+              | 0 ->
+                p.*.stage <- 1;
+                Run.Need (Handle.meta a)
+              | 1 ->
+                (note p (Handle.meta a);
+                 match p.*.cycle with
+                 | true -> Run.Done (Handle.set_cache cell Node_value.Cycle)
+                 | false ->
+                   let lhs_at = (Handle.meta a).*.changed_at in
+                   let kept =
+                     match p.*.rhs with
+                     | Some r ->
+                       (match Int.equal lhs_at p.*.lhs_at with
+                        | true -> Some (Handle.meta r)
+                        | false -> None)
+                     | None -> None
+                   in
+                   match kept with
+                   | Some r ->
+                     p.*.stage <- 2;
+                     Run.Need r
+                   | None ->
+                     p.*.lhs_at <- lhs_at;
+                     match cell_rhs (fun _ -> f (Handle.cache_exn a.cell)) with
+                     | Ok r ->
+                       p.*.rhs <- Some r;
+                       p.*.stage <- 2;
+                       Run.Need (Handle.meta r)
+                     | Error v ->
+                       p.*.rhs <- None;
+                       Run.Done (Handle.set_cache cell v))
+              | _ ->
+                match p.*.rhs with
+                | None ->
+                  Run.Done
+                    (Handle.set_cache
+                       cell
+                       (Node_value.Error (Failure
+                          "Incr: internal error: bind without a right-hand side")))
+                | Some r ->
+                  note p (Handle.meta r);
+                  match p.*.cycle with
+                  | true -> Run.Done (Handle.set_cache cell Node_value.Cycle)
+                  | false -> Run.Done (Handle.set_cache cell r.cell.*.cache)
+
+            let fail (_ : ptr[k] @ local) (e : exn) : bool =
+              Handle.set_cache cell (Node_value.Error e)
+
+            let snapshot
+                (_ : ptr[k] @ local)
+                (_ : int)
+                (_ : option[ptr[Node_meta.t]])
+                (_ : int) =
+              false
+
+            let last_snapshot (_ : ptr[k] @ local) = -1
+            let scan_point (_ : unit) : option[int] = None
+            let release (_ : ptr[k] @ local) = ()
+
+            let dispose (p : ptr[k] @ local) = B.free p.*
+          end : RUNNER)
+
+(* What a scan's runner does whatever its frames ['k] and points ['p]: the
+   points are kept by [points], a fresh start starts from a frame [build]
+   makes from a copy of the current one, and snapshots record the trail's
+   mark, which restarting from them rewinds to. An epoch that ends without
+   emitting (failed, or answered a cycle) undoes its trail entries at once,
+   as releasing the scan does. *)
+module Scan_core = struct
+  type t['k, 'p, 'u] = {
+    points : Restart_points.t['p, 'u];
+    snaps : Snaps.t['k, Restart_points.Mark.t];
+    build : 'p -> 'k;
+    (* The id of the point the frame is an untouched build of (-1: none).
+       The first run builds its own (not using the runner's initial
+       frame), as a node's body copies its own. *)
+    built_from : ptr[int];
+  }
+
+  let create
+      (trail : Trail.t['u])
+      (init : 'p)
+      (build : 'p -> 'k) : t['k, 'p, 'u] = {
+    points = Restart_points.create trail init;
+    snaps = Snaps.create ();
+    build = build;
+    built_from = Ptr.make (-1);
+  }
+
+  let at_point (t : t['k, 'p, 'u]) =
+    Int.equal t.built_from.* (Restart_points.current_id t.points)
+
+  let fresh
+      {C : Copy with type t = 'k}
+      (t : t['k, 'p, 'u])
+      (p : ptr['k] @ local) =
+    (* End the attempt before undoing its effects. If an undo or a
+       frame operation raises, snapshots from before the rewind may
+       still be present, but their trail marks are no longer valid. *)
+    Restart_points.abandon t.points;
+    match at_point t with
+    | true -> ()
+    | false ->
+      replace {C} p (t.build (Restart_points.current t.points));
+      t.built_from.* <- Restart_points.current_id t.points
+
+  let current (t : t['k, 'p, 'u]) (m : option[Restart_points.Mark.t]) =
+    match m with
+    | Some m -> Restart_points.is_current t.points m
+    | None -> false
+
+  let start
+      {C : Copy with type t = 'k}
+      {P : Free with type t = 'p}
+      (t : t['k, 'p, 'u])
+      (p : ptr['k] @ local)
+      (k : int)
+      (why : Restart.t) : Start.t =
+    Restart_points.start t.points why;
+    let stale =
+      match current t (Snaps.last_mark t.snaps) with
+      | true -> false
+      | false -> true
+    in
+    Restart_points.empty_trash {P} t.points;
+    (match stale with
+     | true -> Snaps.drop_from {C} t.snaps 0
+     | false -> ());
+    let started =
+      Snaps.restart {C} t.snaps p k (fun (p : ptr['k] @ local) -> fresh {C} t p)
+    in
+    (match (started, Snaps.last_mark t.snaps) with
+     | Start.Restored (_, _), Some m ->
+       t.built_from.* <- -1;
+       Restart_points.resume_at t.points m
+     | _ -> ());
+    started
+
+  (* Runs the frame to its next suspension. *)
+  let run
+      (t : t[(Graph.Reader.t =[Req.t]=> 'r)['c], 'p, 'u])
+      (p : ptr[(Graph.Reader.t =[Req.t]=> 'r)['c]] @ local)
+      (reader : Graph.Reader.t) : step[Req.t, 'r] =
+    t.built_from.* <- -1;
+    resume p reader
+
+  (* The epoch emitted, and the frame is the point after it (a copy of it
+     is kept: if the copy raises, nothing changed). *)
+  let emit_frame
+      {C : Copy with type t = 'k}
+      (t : t['k, 'k, 'u])
+      (p : ptr['k] @ local) =
+    let next = C.copy p.* in
+    Restart_points.emit t.points next;
+    t.built_from.* <- Restart_points.current_id t.points
+
+  (* The epoch emitted, and [next] is the point after it. *)
+  let emit_state (t : t['k, 'p, 'u]) (next : 'p) =
+    Restart_points.emit t.points next
+
+  let epoch (t : t['k, 'p, 'u]) = Restart_points.current_epoch t.points
+
+  (* The epoch ended with [v], without emitting: its trail entries are
+     undone, and an undo that raises makes [v] an [Error]. *)
+  let end_epoch
+      (t : t['k, 'p, 'u])
+      (cell : ptr[Node_cell.t['d]])
+      (v : Node_value.t['d]) : bool =
+    let nonrec v =
+      match Restart_points.abandon t.points with
+      | () -> v
+      | exception e ->
+        match v with
+        | Node_value.Error _ -> v
+        | _ -> Node_value.Error e
+    in
+    Handle.set_cache cell v
+
+  let snapshot
+      {C : Copy with type t = 'k}
+      (t : t['k, 'p, 'u])
+      (p : ptr['k] @ local)
+      (index : int)
+      (pending : Pending.t)
+      (max : int) =
+    Snaps.take {C} t.snaps p index pending (Restart_points.mark t.points) max
+
+  let last_snapshot (t : t['k, 'p, 'u]) =
+    match current t (Snaps.last_mark t.snaps) with
+    | true -> Snaps.last t.snaps
+    | false -> -1
+
+  (* No restart point after the current one is kept: the trail goes back to
+     it at once. A frame at the point is kept, else the next start builds
+     one. *)
+  let release
+      {C : Copy with type t = 'k}
+      {P : Free with type t = 'p}
+      (t : t['k, 'p, 'u]) =
+    let first = First_exn.create () in
+    First_exn.protect first (fun _ -> Restart_points.abandon t.points);
+    First_exn.protect first (fun _ -> Snaps.drop_from {C} t.snaps 0);
+    First_exn.protect first (fun _ -> Restart_points.empty_trash {P} t.points);
+    First_exn.reraise first
+
+  let dispose
+      {C : Copy with type t = 'k}
+      {P : Free with type t = 'p}
+      (t : t['k, 'p, 'u])
+      (p : ptr['k] @ local) =
+    let first = First_exn.create () in
+    First_exn.protect first (fun _ -> Restart_points.abandon t.points);
+    First_exn.protect first (fun _ -> Snaps.drop_from {C} t.snaps 0);
+    First_exn.protect first (fun _ -> C.free p.*);
+    First_exn.protect first (fun _ -> Restart_points.dispose {P} t.points);
+    First_exn.reraise first
+end
+
+(* A scan whose state is its frame, run each epoch until it emits. *)
+let scan_runner
+    {C : Copy with type t = (Graph.Reader.t =[Req.t]=> never)['k]}
+    (cell : ptr[Node_cell.t['d]])
+    (slot : ptr[option['d]])
+    (trail : Trail.t['u])
+    (body : C.t) : (module RUNNER) =
+  (module struct
+            type k = C.t
+
+            let mut co = C.copy body
+            let reader = {Graph.Reader.node = Ptr.at cell (.meta)}
+            let frame_bytes = Handle.size_behind &co
+
+            let core : Scan_core.t[C.t, C.t, 'u] =
+              Scan_core.create trail body (fun (f : C.t) -> C.copy f)
+
+            let start (p : ptr[k] @ local) (k : int) (why : Restart.t) =
+              Scan_core.start {C} {C} core p k why
+
+            let step (p : ptr[k] @ local) : Run.t =
+              match Scan_core.run core p reader with
+              | Yield Req.Emit ->
+                (match slot.* with
+                 | Some d ->
+                   (match Scan_core.emit_frame {C} core p with
+                    | () ->
+                      slot.* <- None;
+                      Run.Done (Handle.set_cache cell (Node_value.Value d))
+                    | exception e ->
+                      slot.* <- None;
+                      Run.Done
+                        (Scan_core.end_epoch core cell (Node_value.Error e)))
+                 | None ->
+                   Run.Done
+                     (Scan_core.end_epoch
+                        core
+                        cell
+                        (Node_value.Error (Graph.Usage_error.Raised
+                           Graph.Usage_error.Emit_outside_operator))))
+              | Yield (Req.Poisoned _) ->
+                Run.Done (Scan_core.end_epoch core cell Node_value.Cycle)
+              | Yield (Req.Need m) -> Run.Need m
+              | Yield Req.Checkpoint -> Run.Checkpoint
+              | Yield Req.Poll -> Run.Poll
+              | exception e ->
+                Run.Done (Scan_core.end_epoch core cell (failure e))
+
+            let fail (_ : ptr[k] @ local) (e : exn) : bool =
+              Scan_core.end_epoch core cell (Node_value.Error e)
+
+            let snapshot
+                (p : ptr[k] @ local)
+                (index : int)
+                (pending : Pending.t)
+                (max : int) =
+              Scan_core.snapshot {C} core p index pending max
+
+            let last_snapshot (_ : ptr[k] @ local) =
+              Scan_core.last_snapshot core
+            let scan_point (_ : unit) = Some (Scan_core.epoch core)
+            let release (_ : ptr[k] @ local) = Scan_core.release {C} {C} core
+
+            let dispose (p : ptr[k] @ local) = Scan_core.dispose {C} {C} core p
+          end : RUNNER)
+
+(* A scan whose state is a value: each epoch is a body made by [epoch]
+   from a copy of the state, returning the next state and the output. It
+   restarts like a node's body; its restart points are states, as
+   [scan_runner]'s are frames. *)
+let fold_runner
+    {S : Copy with type t = 's}
+    {C : Copy with type t = (Graph.Reader.t =[Req.t]=> 's * 'd)['k]}
+    (cell : ptr[Node_cell.t['d]])
+    (trail : Trail.t['u])
+    (init : 's)
+    (epoch : 's -> C.t) : (module RUNNER) =
+  (module struct
+            type k = C.t
+
+            let mut co = epoch (S.copy init)
+            let reader = {Graph.Reader.node = Ptr.at cell (.meta)}
+            let frame_bytes = Handle.size_behind &co
+
+            let core : Scan_core.t[C.t, 's, 'u] =
+              Scan_core.create trail init (fun (s : 's) -> epoch (S.copy s))
+
+            let start (p : ptr[k] @ local) (k : int) (why : Restart.t) =
+              Scan_core.start {C} {S} core p k why
+
+            let step (p : ptr[k] @ local) : Run.t =
+              match Scan_core.run core p reader with
+              | Return (next, d) ->
+                Scan_core.emit_state core next;
+                Run.Done (Handle.set_cache cell (Node_value.Value d))
+              | Yield (Req.Poisoned _) ->
+                Run.Done (Scan_core.end_epoch core cell Node_value.Cycle)
+              | Yield Req.Emit ->
+                Run.Done
+                  (Scan_core.end_epoch
+                     core
+                     cell
+                     (Node_value.Error (Graph.Usage_error.Raised
+                        Graph.Usage_error.Emit_outside_operator)))
+              | Yield r -> step_value cell (Yield r)
+              | exception e ->
+                Run.Done (Scan_core.end_epoch core cell (failure e))
+
+            let fail (_ : ptr[k] @ local) (e : exn) : bool =
+              Scan_core.end_epoch core cell (Node_value.Error e)
+
+            let snapshot
+                (p : ptr[k] @ local)
+                (index : int)
+                (pending : Pending.t)
+                (max : int) =
+              Scan_core.snapshot {C} core p index pending max
+
+            let last_snapshot (_ : ptr[k] @ local) =
+              Scan_core.last_snapshot core
+            let scan_point (_ : unit) = Some (Scan_core.epoch core)
+            let release (_ : ptr[k] @ local) = Scan_core.release {C} {S} core
+
+            let dispose (p : ptr[k] @ local) = Scan_core.dispose {C} {S} core p
+          end : RUNNER)
