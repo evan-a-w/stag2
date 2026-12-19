@@ -4,6 +4,8 @@ module Declaration = Ast.Declaration
 
 module Expr = Ast.Expr
 
+module Macro = Ast.Macro
+
 module Parameter = Ast.Parameter
 
 module Type_expr = Ast.Type_expr
@@ -193,13 +195,18 @@ let bracket_args p parse_one =
   | _ -> []
 
 (* A following declaration can begin with the same token as a
-   provenance mode. The name and colon disambiguate it. *)
+   provenance mode. Look for a macro or a name followed by a colon. *)
 let starts_external (p : Cursor.t) =
   match p.rest.* with
   | Cons *(a, Cons *(b, Cons *(c, _))) ->
     (match (a.kind, b.kind, c.kind) with
-     | K.External, K.Lident _, K.Colon -> true
+     | K.External, K.Percent_apply, _ | K.External, K.Lident _, K.Colon -> true
      | _ -> false)
+  | _ -> false
+
+let default_apply p =
+  match (peek p, Cursor.next p) with
+  | K.Lident "default", K.Percent_apply -> true
   | _ -> false
 
 let mode_atoms p =
@@ -228,9 +235,12 @@ let mode_atoms p =
        | false -> add Mode.External)
     | K.External, [] -> add Mode.External
     | K.Lident text, _ ->
-      (match Mode.atom text with
-       | Some atom -> add atom
-       | None -> fail p "Unknown mode")
+      (match (default_apply p, rev) with
+       | true, Cons _ -> List.rev rev
+       | _ ->
+         match Mode.atom text with
+         | Some atom -> add atom
+         | None -> fail p "Unknown mode")
     | _, [] -> fail p "Expected a mode"
     | _ -> List.rev rev
   in
@@ -993,6 +1003,13 @@ let atom p : Expr.t * list[Expr.t] =
   let single desc = (expr p first desc, []) in
   match peek p with
   | K.Label _ -> single (Expr.Poly_variant (tag p, None))
+  | K.Quote_open ->
+    advance p;
+    let body = expression p in
+    (match peek p with
+     | K.Quote_close -> advance p
+     | _ -> fail p "Expected '>.'");
+    single (Expr.Quote body)
   | K.Expect_open -> single (Expr.Expect (expectation p))
   | K.Lbracket | K.Lbracket_bar ->
     (let opener = peek p in
@@ -1075,18 +1092,32 @@ let postfix p : Expr.t * list[Expr.t] =
       advance p;
       let field =
         match peek p with
-        | K.Lparen -> rooted_field p
-        | _ -> field_path p
+        | K.Label _ -> Expr.Poly_field (value, tag p)
+        | K.Lparen -> Expr.Field (value, rooted_field p)
+        | _ -> Expr.Field (value, field_path p)
       in
-      loop (expr p first (Expr.Field (value, field))) []
+      loop (expr p first field) []
     | _ -> (value, items)
   in
   match atom p with value, items -> loop value items
 
-let starts_expression_atom k =
-  match k with
-  | K.Amp | K.Expect_open -> true
-  | _ -> starts_atom k
+let starts_expression_atom p =
+  match peek p with
+  | K.Amp | K.Expect_open | K.Quote_open | K.Splice -> true
+  | k ->
+    match default_apply p with
+    | true -> false
+    | false -> starts_atom k
+
+let splice p =
+  let first = start p in
+  advance p;
+  let body =
+    match peek p with
+    | K.Splice -> splice p
+    | _ -> match postfix p with e, _ -> e
+  in
+  expr p first (Expr.Splice body)
 
 let prefix p : Expr.t * list[Expr.t] =
   let first = start p in
@@ -1094,6 +1125,7 @@ let prefix p : Expr.t * list[Expr.t] =
   | K.Star ->
     (advance p;
      match prefix p with inner, _ -> (expr p first (Expr.Deref inner), []))
+  | K.Splice -> (splice p, [])
   | K.Amp ->
     (advance p;
      match postfix p with inner, _ -> (expr p first (Expr.Addr inner), []))
@@ -1123,7 +1155,7 @@ let application p : Expr.t * list[Expr.t] =
     match implicit_argument p with
     | Some arg -> loop (expr p first (Expr.Implicit_apply (fn, arg))) []
     | None ->
-      match starts_expression_atom (peek p) with
+      match starts_expression_atom p with
       | false -> (fn, items)
       | true ->
         match prefix p with
@@ -1138,7 +1170,7 @@ let application p : Expr.t * list[Expr.t] =
   | K.Label _ ->
     let label = tag p in
     let payload =
-      match starts_expression_atom (peek p) with
+      match starts_expression_atom p with
       | false -> None
       | true -> match application p with arg, _ -> Some arg
     in
@@ -1146,7 +1178,7 @@ let application p : Expr.t * list[Expr.t] =
   | _ ->
     match prefix p with
     | head, items ->
-      match (constructor, head.desc.*, starts_expression_atom (peek p)) with
+      match (constructor, head.desc.*, starts_expression_atom p) with
       | true, Expr.Construct (ref, []), true ->
         (match application p with
          | arg, args ->
@@ -1220,9 +1252,49 @@ let declaration_name p =
   | K.Underscore -> Some (name p "_")
   | _ -> Some (lower p)
 
-let binding p parse_name : Expr.binding =
+let macro_target p =
   let first = start p in
   advance p;
+  let named root =
+    let ref =
+      match path p with
+      | ref, false -> ref
+      | ref, true -> fail_at ref.span "Expected a lowercase macro name"
+    in
+    match root with
+    | None -> Macro.Path ref
+    | Some dot -> Macro.Path {ref with root = true; span = since p dot}
+  in
+  let target =
+    match peek p with
+    | K.Dotdot ->
+      let dot = Int.add (start p) 1 in
+      advance p;
+      named (Some dot)
+    | K.Dot ->
+      (advance p;
+       match peek p with
+       | K.Lparen ->
+         advance p;
+         let body = expression p in
+         close p;
+         Macro.Expr body
+       | _ -> named None)
+    | _ -> fail p "Expected '.' after '%apply'"
+  in
+  {Macro.target = target; span = since p first}
+
+let reversed_macros p =
+  let loop acc =
+    match peek p with
+    | K.Percent_apply ->
+      let m = macro_target p in
+      loop (Cons (Box.make (m, acc)))
+    | _ -> acc
+  in
+  loop []
+
+let binding p first parse_name : Expr.binding =
   let kind =
     match (peek p, Cursor.next p) with
     | K.Nonrec, K.Mut | K.Mut, K.Nonrec ->
@@ -1296,9 +1368,9 @@ let arms p seq =
      | None -> [])
   | K.Underscore -> loop [] (pattern p)
   | k ->
-    match starts_atom k with
-    | true -> loop [] (pattern p)
-    | false -> []
+    match (default_apply p, starts_atom k) with
+    | false, true -> loop [] (pattern p)
+    | _ -> []
 
 let expression p = expression_mode p true
 
@@ -1410,10 +1482,11 @@ let expression_parts p seq : Expr.t * list[Expr.t] =
   let first = start p in
   match peek p with
   | K.Let ->
+    advance p;
+    let macros = reversed_macros p in
     let wrap =
-      match Cursor.next p with
+      match peek p with
       | K.Implicit | K.Module ->
-        advance p;
         let implicit_ =
           match peek p with
           | K.Implicit ->
@@ -1428,14 +1501,15 @@ let expression_parts p seq : Expr.t * list[Expr.t] =
         let rhs = local_module p in
         fun body -> Expr.Let_module (implicit_, n, seal, rhs, body)
       | _ ->
-        let item = binding p binder in
+        let item = binding p first binder in
         fun body -> Expr.Let (item, body)
     in
     (match peek p with
      | K.In -> advance p
      | _ -> fail p "Expected 'in'");
     let body = expression_mode p seq in
-    (expr p first (wrap body), [])
+    let apply inner m = expr p first (Expr.Apply_macro (m, inner)) in
+    (List.fold_left apply (expr p first (wrap body)) macros, [])
   | K.Match ->
     advance p;
     let value = expression p in
@@ -1769,18 +1843,10 @@ let module_binding p n =
     | _ -> Declaration.Module (n, seal, module_rhs p)
 
 let module_declaration p interface =
-  advance p;
-  match peek p with
-  | K.Type ->
-    advance p;
-    let n = upper p in
-    equal p;
-    Declaration.Module_type (n, module_type p)
-  | _ ->
-    let n = upper p in
-    match interface with
-    | true -> module_signature p n
-    | false -> module_binding p n
+  let n = upper p in
+  match interface with
+  | true -> module_signature p n
+  | false -> module_binding p n
 
 let module_keyword p =
   match peek p with
@@ -1809,8 +1875,6 @@ let fallback p =
   | _ -> false
 
 let implicit_declaration p interface =
-  advance p;
-  module_keyword p;
   let n = upper p in
   let vars = bracket_args p tyvar in
   let ips = implicit_params p in
@@ -1835,7 +1899,6 @@ let implicit_declaration p interface =
     Declaration.Implicit_module (header, seal, rhs, fallback p)
 
 let external_declaration p =
-  advance p;
   let n = lower p in
   colon p;
   let t = type_expr p in
@@ -1869,102 +1932,159 @@ let external_declaration p =
       attributes = attributes [];
     }
 
-let declaration p interface =
-  match (peek p, interface) with
-  | K.External, false -> external_declaration p
-  | K.Exception, _ ->
-    advance p;
-    Declaration.Exception (constructor true p)
-  | K.Module, _ -> module_declaration p interface
-  | K.Implicit, _ -> implicit_declaration p interface
-  | K.Include, true ->
-    advance p;
-    Declaration.Include (module_type p)
-  | K.Type, _ ->
-    advance p;
-    let recursion =
-      match peek p with
-      | K.Nonrec ->
-        advance p;
-        Declaration.Nonrecursive
-      | _ -> Declaration.Recursive
-    in
-    let n = type_name p in
-    let vars = bracket_args p tyvar in
-    let def =
-      match (peek p, interface) with
-      | K.Equal, _ ->
-        advance p;
-        definition p
-      | K.Colon, _ ->
-        (advance p;
-         match peek p with
-         | K.Lident "unsized" ->
-           advance p;
-           Declaration.Abstract_unsized
-         | _ -> fail p "Expected 'unsized'")
-      | _, true -> Declaration.Abstract
-      | _ -> fail p "Expected '='"
-    in
-    Declaration.Type (recursion, n, vars, def)
-  | K.Let_bench, false ->
-    advance p;
-    let label =
-      match peek p with
-      | K.String text -> name p text
-      | _ -> fail p "Expected the name of the benchmark, a string"
-    in
-    let parameter =
-      match peek p with
-      | K.Lident _ ->
-        let n = lower p in
-        (match peek p with
-         | K.In -> advance p
-         | _ -> fail p "Expected 'in'");
-        (match peek p with
-         | K.Lbracket -> ()
-         | _ -> fail p "Expected a list of benchmark arguments");
-        let opener = Cursor.token p in
-        (match collection p (fun q -> expression_mode q false) false with
-         | [], _ ->
-           fail_at opener.span "A parameterised benchmark needs an argument"
-         | args, _ -> Some (n, args))
-      | _ -> None
-    in
-    equal p;
-    Declaration.Bench (label, parameter, expression p)
-  | K.Let_expect_test, false ->
-    advance p;
-    let name =
-      match peek p with
-      | K.String text ->
-        let token = Cursor.token p in
-        advance p;
-        {Name.text = text; span = token.span}
-      | K.Percent_apply ->
-        fail p "Expect-test macro applications are not supported yet"
-      | _ -> fail p "Expected the name of the test, a string"
-    in
-    equal p;
-    Declaration.Expect_test (name, expression p)
-  | K.Let, false -> Declaration.Let (binding p declaration_name)
-  | K.Val, true ->
-    (advance p;
-     let mutable_ =
+let type_declaration p interface =
+  let recursion =
+    match peek p with
+    | K.Nonrec ->
+      advance p;
+      Declaration.Nonrecursive
+    | _ -> Declaration.Recursive
+  in
+  let n = type_name p in
+  let vars = bracket_args p tyvar in
+  let def =
+    match (peek p, interface) with
+    | K.Equal, _ ->
+      advance p;
+      definition p
+    | K.Colon, _ ->
+      (advance p;
        match peek p with
-       | K.Mut ->
+       | K.Lident "unsized" ->
          advance p;
-         true
-       | _ -> false
-     in
-     let n = lower p in
-     colon p;
-     let sig_ty = modality p type_expr in
-     match mutable_ with
-     | true -> Declaration.Val_mut (n, sig_ty)
-     | false -> Declaration.Val (n, sig_ty))
-  | _, true -> fail p "Expected a signature item"
-  | _, false -> fail p "Expected a declaration"
+         Declaration.Abstract_unsized
+       | _ -> fail p "Expected 'unsized'")
+    | _, true -> Declaration.Abstract
+    | _ -> fail p "Expected '='"
+  in
+  Declaration.Type (recursion, n, vars, def)
+
+let bench_declaration p =
+  let label =
+    match peek p with
+    | K.String text -> name p text
+    | _ -> fail p "Expected the name of the benchmark, a string"
+  in
+  let parameter =
+    match peek p with
+    | K.Lident _ ->
+      (let n = lower p in
+       (match peek p with
+        | K.In -> advance p
+        | _ -> fail p "Expected 'in'");
+       (match peek p with
+        | K.Lbracket -> ()
+        | _ -> fail p "Expected a list of benchmark arguments");
+       let opener = Cursor.token p in
+       match collection p (fun q -> expression_mode q false) false with
+       | [], _ ->
+         fail_at opener.span "A parameterised benchmark needs an argument"
+       | args, _ -> Some (n, args))
+    | _ -> None
+  in
+  equal p;
+  Declaration.Bench (label, parameter, expression p)
+
+let expect_declaration p =
+  let name =
+    match peek p with
+    | K.String text ->
+      let token = Cursor.token p in
+      advance p;
+      {Name.text = text; span = token.span}
+    | _ -> fail p "Expected the name of the test, a string"
+  in
+  equal p;
+  Declaration.Expect_test (name, expression p)
+
+let value_spec p =
+  let mutable_ =
+    match peek p with
+    | K.Mut ->
+      advance p;
+      true
+    | _ -> false
+  in
+  let n = lower p in
+  colon p;
+  let sig_ty = modality p type_expr in
+  match mutable_ with
+  | true -> Declaration.Val_mut (n, sig_ty)
+  | false -> Declaration.Val (n, sig_ty)
+
+let declaration p interface =
+  let first = start p in
+  let wrap macros inner =
+    let span = since p first in
+    let apply desc m =
+      Declaration.Apply_macro
+        (m, Box.make {Declaration.desc = desc; span = span})
+    in
+    List.fold_left apply inner macros
+  in
+  let annotated parse =
+    let macros = reversed_macros p in
+    wrap macros (parse ())
+  in
+  let expected _ =
+    match interface with
+    | true -> fail p "Expected a signature item"
+    | false -> fail p "Expected a declaration"
+  in
+  let simple parse =
+    advance p;
+    annotated (fun _ -> parse p)
+  in
+  match (peek p, interface) with
+  | K.Lident "default", _ ->
+    (match default_apply p with
+     | true ->
+       advance p;
+       Declaration.Default_apply (macro_target p)
+     | false -> expected ())
+  | K.Percent_percent_apply, _ -> Declaration.Apply_rest (macro_target p)
+  | K.Include, _ ->
+    (advance p;
+     let macros = reversed_macros p in
+     match (macros, peek p, Cursor.next p, interface) with
+     | Cons *(last, outer), K.Lparen, K.Struct, false
+     | Cons *(last, outer), K.Lparen, K.Sig, true ->
+       advance p;
+       advance p;
+       let items = declarations p interface true in
+       close p;
+       wrap outer (Declaration.Include_apply (last, items))
+     | _, K.Splice, _, _ ->
+       advance p;
+       let body = match postfix p with e, _ -> e in
+       wrap macros (Declaration.Include_splice body)
+     | _, _, _, true -> wrap macros (Declaration.Include (module_type p))
+     | _, _, _, false -> fail p "Expected a structure block or a splice")
+  | K.Module, _ ->
+    (advance p;
+     match peek p with
+     | K.Type ->
+       advance p;
+       annotated
+         (fun _ ->
+            let n = upper p in
+            equal p;
+            Declaration.Module_type (n, module_type p))
+     | _ -> annotated (fun _ -> module_declaration p interface))
+  | K.Implicit, _ ->
+    advance p;
+    module_keyword p;
+    annotated (fun _ -> implicit_declaration p interface)
+  | K.External, false -> simple external_declaration
+  | K.Exception, _ ->
+    simple (fun q -> Declaration.Exception (constructor true q))
+  | K.Type, _ -> simple (fun q -> type_declaration q interface)
+  | K.Let_bench, false -> simple bench_declaration
+  | K.Let_expect_test, false -> simple expect_declaration
+  | K.Let, false ->
+    simple (fun q -> Declaration.Let (binding q first declaration_name))
+  | K.Val, true -> simple value_spec
+  | _, _ -> expected ()
 
 let skip_scope p =
   advance p;
@@ -1991,7 +2111,14 @@ let recover p first nested =
     (match take_exception_pattern p with
      | Some _ -> recover p first nested
      | None -> ())
+  | K.Lident "default", _ ->
+    (match default_apply p with
+     | true -> ()
+     | false ->
+       advance p;
+       recover p first nested)
   | (K.Let
+     | K.Percent_percent_apply
      | K.Let_expect_test
      | K.Let_bench
      | K.External

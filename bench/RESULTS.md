@@ -4,6 +4,8 @@ Stag 2 generated JS ran 4.6–25 times faster than the same programs in its JS-h
 
 The two JS emitters also differ substantially. Stag 1 generated JS was about 30 times faster on sort and 130 times faster on Fibonacci. Stag 2 currently uses generator calls and an explicit trampoline even for many small operations. Profiling call overhead is a priority before switching the compiler itself to this path.
 
+The quick correctness runs covered all 21 workloads on the Stag 2 JS backend and both hosts of the Stag 2 interpreter. All three configurations passed 18 cases. Three cases require polymorphic variants, staging or runtime code generation and were reported as unsupported. The timing comparison below uses eight shared workloads.
+
 ## Warm execution
 
 Median milliseconds per operation, lower is better. The first three columns cover Stag 2. The interpreter runs the same verified IR in both host configurations. The native host is an interpreter binary built by Stag 1. The remaining columns use the Stag 1 frontend, including for ORC. All LLVM columns use the C runtime.

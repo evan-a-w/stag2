@@ -2,6 +2,12 @@
 
 Proposed implementation for the [rewrite plan](PLAN.md). The names below describe Stag libraries, files and contracts. Examples are interface sketches, not compiled sources. Start with the files needed by the first example. Create separate libraries at dependency boundaries, not one library per type.
 
+## Macros in compiler sources
+
+Use macros when one declaration can replace several tables or a binding can express repeated control flow. For example, Mode.Axis derives exhaustive matches from one ordered list of chains. Macros.Bind propagates failures from option and result bindings. Sink.Let_syntax builds incremental nodes directly, preserving dependency order and avoiding intermediate tuple nodes.
+
+Keep caller expressions intact, evaluate inputs once, and anchor generated references in the defining module. Reject unsupported annotations explicitly. Test expansions under shadowing and exercise the generated code on each backend. Change Sink macros upstream and refresh the pinned tree together with their callers.
+
 ## Dependency direction
 
 Each row lists direct compiler dependencies. Every library may use Core. Keep public types and operations in .stagi files. Use explicit library signatures to hide internal modules. Applications assemble the libraries. Compiler libraries never import an application.

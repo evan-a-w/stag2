@@ -14,7 +14,7 @@ Assumptions for planning
 
 ## Bootstrap baseline
 
-The exact merged revisions are recorded in [bootstrap/pins](bootstrap/pins). Stag 355ac33a and Sink 5e700384 supersede the investigation builds below. The Incr session confirmed the full Sink suite on the interpreter, LLVM and JS. The regression with the sealed Reader and request types is resolved on this pair. [bootstrap/check.sh](bootstrap/check.sh) builds the probe twice and checks the generated JS for reproducibility, layout consistency, file I/O and the expected result of 3. The Stag 2 sources still require Stag 1 to build.
+The current revisions are recorded in [bootstrap/pins](bootstrap/pins). Sink e751897 adds incremental binding macros on the `stag2-macros` branch. The original merged baseline was Stag 355ac33a and Sink 5e700384. The Incr session confirmed the full Sink suite on the interpreter, LLVM and JS. The regression with the sealed Reader and request types is resolved on this pair. [bootstrap/check.sh](bootstrap/check.sh) builds the probe twice and checks the generated JS for reproducibility, layout consistency, file I/O and the expected result of 3. The Stag 2 sources still require Stag 1 to build.
 
 ## Historical evidence and dependencies
 

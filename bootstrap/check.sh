@@ -11,7 +11,7 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 if [[ -n ${SINK_ROOT:-} ]]; then
   git -C "$SINK_ROOT" archive "$sink" sink | tar -x -C "$out"
-  diff -ru "$out/sink" vendor/sink
+  git -c core.fileMode=true diff --no-index --exit-code --no-ext-diff --no-textconv "$out/sink" vendor/sink
 fi
 "$exe" compile --target=js check_layers -o "$out/layers.mjs"
 node "$out/layers.mjs" */stag vendor/sink/stag
