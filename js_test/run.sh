@@ -3,7 +3,7 @@ set -euo pipefail
 
 compiler=$1
 mkdir "$2"
-for name in places exceptions modes integers; do
+for name in places exceptions modes integers scalars; do
   cp "$(dirname "$0")/$name.stag.in" "$2/$name.stag"
 done
 cd "$2"
@@ -14,7 +14,13 @@ node --input-type=module <<'JS'
 import {writeFileSync} from 'node:fs';
 const bytes = Buffer.from(Array.from({length: 256}, (_, i) => i));
 const literal = Array.from(bytes, b => '\\x' + b.toString(16).padStart(2, '0')).join('');
-writeFileSync('bytes.stag', 'let _ = print_endline "' + literal + '"\n');
+writeFileSync('bytes.stag', [
+  'let bytes = "' + literal + '"',
+  'let loop i = match Int.equal i (String.length bytes) with',
+  "  | true -> print_char '\\n'",
+  '  | false -> print_char (Char.of_code (Char.code (String.get bytes i))); loop (Int.add i 1)',
+  'let _ = loop 0',
+].join('\n'));
 writeFileSync('bytes.expected', Buffer.concat([bytes, Buffer.from('\n')]));
 const tuple = f => '(' + Array.from({length: 25}, (_, i) => f(i)).join(', ') + ')';
 const pattern = tuple(() => '(0 | 1)');
@@ -101,7 +107,25 @@ printf '21\n5\n0\n11\n0\n' > collections.expected
 
 printf '42\n' > modes.expected
 printf '%b' '-9223372036854775808\n9223372036854775807\n-2\n-9223372036854775808\n-9223372036854775808\n0\n-2\n-1\n-2\n1\n42\n42\n-9223372036854775808\n-1\n-9223372036854775808\n9223372036854775807\n1\n-1\n0\n011000011\n000111100\n101010101\n011001100\n000110011\n0\n' > integers.expected
-for name in exceptions places modes integers either wide collections shortlist longlist; do
+printf '\000\177\200\377\n' > scalars.expected
+cat >> scalars.expected <<'EXPECTED'
+4
+255
+1
+-1
+0
+11110
+A//C
+0
+Char.of_code: invalid character code -1
+Char.of_code: invalid character code 256
+String.get: index 4 out of bounds of a string of length 4
+String.get: index -9223372036854775808 out of bounds of a string of length 4
+String.sub: invalid substring (position -1, length 1) of a string of length 4
+String.sub: invalid substring (position 0, length -1) of a string of length 4
+String.sub: invalid substring (position 2, length 9223372036854775807) of a string of length 4
+EXPECTED
+for name in exceptions places modes integers scalars either wide collections shortlist longlist; do
   node "$compiler" run "$name.stag" > "$name.interpreted"
   cmp "$name.expected" "$name.interpreted"
   node "$compiler" compile --target=js -o "$name.mjs" "$name.stag"

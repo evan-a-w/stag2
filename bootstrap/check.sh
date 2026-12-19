@@ -34,7 +34,7 @@ bash js_test/run.sh "$out/stag2.mjs" "$out/js_test"
   cd reference
   touch stag-project
   printf '(executable (name main))\n' > stag
-  for name in places exceptions modes integers; do
+  for name in places exceptions modes integers scalars; do
     cp "../$name.stag" main.stag
     "$exe" compile --target=js main -o "$PWD/main.mjs"
     node main.mjs > reference.out
