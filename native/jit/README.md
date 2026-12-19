@@ -22,4 +22,16 @@ This also checks each fixture against a native executable compiled by Stag 1 at 
 
 Both modes run fixtures in sorted order followed by reverse order in one worker per archive. They compare the combined output byte for byte and verify each program's timing record and exit status. Additional cases check an invalid entry point, a process-wide callback and a nonzero return. The reported wall times include launching the worker or compiling and running the Clang executables. Fixture preparation and reference runs are excluded.
 
+## Stag 1 native differential corpus
+
+Run the following from the same shell after building the worker and helper above. This needs the development shell for cases that require a linked executable.
+
+```sh
+nix develop "$STAG_ROOT" -c node native/jit/corpus.mjs _build/stag-jit "$measure"
+```
+
+The runner reads the pinned revision's tracked `tests/*.stag` and `bench/programs/*.stag` programs with their sibling interfaces. The reference tree walker checks each expectation, including repeated checkpoints and trailing output, and records the byte stream for each file. The helper lowers the same sources with their test bodies to verified Stag 1 Core IR. Process-dependent operations, runtime code generation and external declarations select a standalone executable. Ordinary files share one worker per runtime archive. The suite checks that a majority of the expect tests take the ORC path.
+
+Each native program must exit successfully with no unexpected stderr and match the entire reference file's output. The worker's `--offsets` mode records the stdout file position after each module so one file cannot make up for missing output in another. Native output comparison has file granularity. Only the reference run checks individual checkpoint boundaries. This suite covers the Stag fixture corpus, a subset of the LLVM suite. Separate OCaml inline tests, command-line tests and ABI checks remain independent.
+
 Use the worker only for trusted programs that return normally. Separate ORC symbol tables share process state. Run programs with process-wide side effects or callbacks that outlive the module in standalone executables.

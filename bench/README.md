@@ -1,6 +1,6 @@
 # Cross-backend benchmarks
 
-See [measured performance across eight backends](RESULTS.md) for warm execution and LLVM test turnaround.
+See [measured performance across nine configurations](RESULTS.md) for warm execution and LLVM test turnaround.
 
 Use the clean, built Stag 1 checkout named in [the bootstrap instructions](../README.md).
 Run from the Stag 2 root on Linux or macOS with Python 3.10+, Node, GNU `timeout` (from `nixpkgs#coreutils`) and the Stag 1 development shell.
@@ -11,7 +11,7 @@ nix develop "$STAG_ROOT" -c bash bench/run.sh --quick > smoke.jsonl
 nix develop "$STAG_ROOT" -c bash bench/run.sh --case fib/20 --case "sort 1000" --case count_char > times.jsonl
 ```
 
-The wrapper verifies the pin, builds a small OCaml driver in an archive of Stag 1, and compiles the Stag 2 CLI and interpreter driver. The pinned repository remains unchanged. Set `BENCH_NATIVE=1` to include the experimental native interpreter host. The pinned compiler currently produces binaries that crash on some workloads. These failures are reported as errors. Set `BENCH_KB`, `BENCH_JOBS` or `BENCH_SECONDS` to change the virtual memory limit, Dune job count or suite timeout. Each compilation and execution has a separate `--limit` in seconds. Long interpreted cases can require `--limit 1800` and a larger suite timeout when fully warmed.
+The wrapper verifies the pin, builds a small OCaml driver in an archive of Stag 1, and compiles the Stag 2 CLI and interpreter driver. The pinned repository remains unchanged. Set `BENCH_NATIVE=1` to include the experimental native interpreter host. Building the native host takes several minutes. It is slower than the JS host in the measured workloads. Set `BENCH_KB`, `BENCH_JOBS` or `BENCH_SECONDS` to change the virtual memory limit, Dune job count or suite timeout. Each compilation and execution has a separate `--limit` in seconds. Long interpreted cases can require `--limit 1800` and a larger suite timeout when fully warmed.
 
 Use repeated `--backend` flags to select runners. With no selection all enabled runners are included.
 

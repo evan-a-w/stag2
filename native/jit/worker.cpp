@@ -8,6 +8,7 @@
 #include <llvm/Support/TargetSelect.h>
 #include <chrono>
 #include <cstdio>
+#include <unistd.h>
 
 using namespace llvm;
 using namespace llvm::orc;
@@ -17,7 +18,7 @@ static auto micros(Clock::time_point start) {
   return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
 }
 
-static int run(LLJIT &jit, const char *archive, char *path, unsigned index) {
+static int run(LLJIT &jit, const char *archive, char *path, unsigned index, bool offsets) {
   auto start = Clock::now();
   ExitOnError check(std::string(path) + ": ");
   auto context = std::make_unique<LLVMContext>();
@@ -54,18 +55,35 @@ static int run(LLJIT &jit, const char *archive, char *path, unsigned index) {
   char *args[] = {path, nullptr};
   start = Clock::now();
   int result = mainFn(1, args);
-  std::fflush(stdout);
+  if (std::fflush(stdout) != 0 || std::ferror(stdout)) {
+    errs() << path << ": guest stdout write failed\n";
+    return 1;
+  }
   auto execute = micros(start);
   check(jit.deinitialize(scope));
   check(jit.getExecutionSession().removeJITDylib(scope));
   errs() << "case " << index << " compile_us " << compile << " run_us " << execute
-         << " status " << result << "\n";
+         << " status " << result;
+  if (offsets) {
+    auto end = lseek(STDOUT_FILENO, 0, SEEK_CUR);
+    if (end < 0) {
+      errs() << ": cannot read guest stdout offset\n";
+      return 1;
+    }
+    errs() << " stdout_end " << end;
+  }
+  errs() << "\n";
   return result;
 }
 
 int main(int argc, char **argv) {
-  if (argc < 3) {
-    errs() << "usage: stag-jit RUNTIME.a PROGRAM.ll...\n";
+  bool offsets = argc > 1 && StringRef(argv[1]) == "--offsets";
+  if (offsets) {
+    ++argv;
+    --argc;
+  }
+  if (argc < 3 || (offsets && lseek(STDOUT_FILENO, 0, SEEK_CUR) < 0)) {
+    errs() << "usage: stag-jit [--offsets] RUNTIME.a PROGRAM.ll... (offsets require seekable stdout)\n";
     return 1;
   }
   if (InitializeNativeTarget() || InitializeNativeTargetAsmPrinter() || InitializeNativeTargetAsmParser())
@@ -75,7 +93,7 @@ int main(int argc, char **argv) {
   target.setCodeGenOptLevel(CodeGenOptLevel::None);
   auto jit = check(LLJITBuilder().setJITTargetMachineBuilder(std::move(target)).create());
   for (int i = 2; i < argc; ++i)
-    if (int status = run(*jit, argv[1], argv[i], i - 2))
+    if (int status = run(*jit, argv[1], argv[i], i - 2, offsets))
       return status;
   return 0;
 }

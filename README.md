@@ -41,7 +41,9 @@ With the pinned runtime archives built, run the optional batch comparison from t
 mkdir -p _build
 nix shell nixpkgs#llvmPackages.llvm.dev nixpkgs#llvmPackages.llvm nixpkgs#llvmPackages.clang -c bash native/jit/build.sh _build/stag-jit
 nix develop "$STAG_ROOT" -c bash bench/build-host.sh _build/reference
-node native/jit/test.mjs _build/stag-jit _build/reference/_build/default/measure/measure.exe
+measure=_build/reference/_build/default/measure/measure.exe
+node native/jit/test.mjs _build/stag-jit "$measure"
+nix develop "$STAG_ROOT" -c node native/jit/corpus.mjs _build/stag-jit "$measure"
 ```
 
 `_build/stag-jit RUNTIME.a PROGRAM.ll...` executes trusted, normally returning programs sequentially at code generation level O0. It writes guest output to stdout and per-program compilation time, execution time and status to stderr. A nonzero return stops the batch. Use the standalone executable path for process effects, callbacks that outlive a program, timeouts and crashes. JIT symbol isolation does not isolate process state.

@@ -25,6 +25,13 @@ const run = (cmd, args, status = 0) => {
 }
 
 try {
+  const lib = resolve(driver, '../../lib/jit/runner/stag_jit_runner.so')
+  writeFileSync(join(directory, 'main.stag'), 'let%expect_test "bad" = print_int 42; [%expect "0"]')
+  assert.match(run(measure, ['corpus', 'main.stag', lib], 2).stderr.toString(), /actual 42/)
+  writeFileSync(join(directory, 'main.stag'), 'let a = 42')
+  writeFileSync(join(directory, 'main.stagi'), 'val a : bool')
+  assert.match(run(measure, ['corpus', 'main.stag', lib, 'main.stagi'], 1).stderr.toString(), /Signature_value_mismatch/)
+  rmSync(join(directory, 'main.stagi'))
   const fixtures = readdirSync('js_test').filter(p => p.endsWith('.stag.in')).sort()
   assert.ok(fixtures.length > 0)
   const programs = fixtures.map(file => {
