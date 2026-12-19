@@ -1,0 +1,586 @@
+module K = Token.Kind
+
+module List = Core.List
+
+module Span = Source.Span
+
+module D = Source.Diagnostic
+
+type t = {
+  tokens : list[Token.t];
+  declarations : list[Declaration.t];
+  diagnostics : list[D.t];
+}
+
+module Cursor = struct
+  type t = {
+    snapshot : Source.Snapshot.t;
+    rest : ptr[list[Token.t]];
+    previous_end : ptr[int];
+  }
+
+  let create snapshot tokens =
+    let keep (tok : Token.t) =
+      match tok.kind with
+      | K.Invalid -> false
+      | _ -> Core.Bool.not (K.is_trivia tok.kind)
+    in
+    {
+      snapshot = snapshot;
+      rest = Ptr.make (List.filter keep tokens);
+      previous_end = Ptr.make 0;
+    }
+
+  let token (p : t) = List.hd_exn p.rest.*
+
+  let advance p =
+    let tok = token p in
+    match tok.kind with
+    | K.Eof -> ()
+    | _ ->
+      p.previous_end.* <- Span.stop tok.span;
+      p.rest.* <- List.tl_exn p.rest.*
+
+  let peek p = (token p).kind
+  let start p = Span.start (token p).span
+  let since (p : t) first = Span.create p.snapshot first p.previous_end.*
+
+  let next (p : t) =
+    match List.tl_exn p.rest.* with
+    | [] -> K.Eof
+    | Cons *(tok, _) -> tok.kind
+end
+
+exception Failed of D.t
+
+let peek p = Cursor.peek p
+let advance p = Cursor.advance p
+let start p = Cursor.start p
+let since p first = Cursor.since p first
+
+let fail p message =
+  let origin = Source.Origin.direct (Cursor.token p).span in
+  raise (Failed (D.error "syntax" origin message))
+
+let close p =
+  match peek p with
+  | K.Rparen -> advance p
+  | _ -> fail p "Expected ')'"
+
+let name p text =
+  let span = (Cursor.token p).span in
+  advance p;
+  {Name.text = text; span = span}
+
+let lower p =
+  match peek p with
+  | K.Lident s -> name p s
+  | _ -> fail p "Expected a lowercase name"
+
+let tyvar p =
+  match peek p with
+  | K.Tyvar s -> name p s
+  | _ -> fail p "Expected a type variable"
+
+let binder p =
+  match peek p with
+  | K.Underscore ->
+    advance p;
+    None
+  | _ -> Some (lower p)
+
+let path p =
+  let first = start p in
+  let root =
+    match peek p with
+    | K.Root ->
+      advance p;
+      true
+    | _ -> false
+  in
+  let loop rev =
+    let finish item upper =
+      ({
+         Path.root = root;
+         modules = List.rev rev;
+         name = item;
+         span = since p first;
+       },
+       upper)
+    in
+    match peek p with
+    | K.Uident s ->
+      (let item = name p s in
+       match peek p with
+       | K.Dot ->
+         advance p;
+         loop (Cons (Box.make (item, rev)))
+       | _ -> finish item true)
+    | _ -> finish (lower p) false
+  in
+  loop []
+
+let separated p separator parse_one =
+  let loop rev =
+    let item = parse_one p in
+    let items = Cons (Box.make (item, rev)) in
+    match separator (peek p) with
+    | true ->
+      advance p;
+      loop items
+    | false -> List.rev items
+  in
+  loop []
+
+let comma k =
+  match k with
+  | K.Comma -> true
+  | _ -> false
+
+let star k =
+  match k with
+  | K.Star -> true
+  | _ -> false
+
+let bar k =
+  match k with
+  | K.Bar -> true
+  | _ -> false
+
+let bracket_args p parse_one =
+  match peek p with
+  | K.Lbracket ->
+    (advance p;
+     let items = separated p comma parse_one in
+     match peek p with
+     | K.Rbracket ->
+       advance p;
+       items
+     | _ -> fail p "Expected ']'")
+  | _ -> []
+
+let ty p first desc = {Type_expr.desc = Box.make desc; span = since p first}
+
+let type_atom p =
+  let first = start p in
+  match peek p with
+  | K.Underscore ->
+    advance p;
+    ty p first Type_expr.Infer
+  | K.Tyvar _ ->
+    let var = tyvar p in
+    ty p first (Type_expr.Variable var)
+  | K.Lparen ->
+    advance p;
+    let inner = type_expr p in
+    close p;
+    ty p first inner.desc.*
+  | K.Lident _ | K.Uident _ | K.Root ->
+    (match path p with
+     | ref, false ->
+       let args = bracket_args p type_expr in
+       ty p first (Type_expr.Named (ref, args))
+     | _, true -> fail p "Expected a lowercase type name")
+  | _ -> fail p "Expected a type"
+
+let type_expr p : Type_expr.t =
+  let first = start p in
+  let arg =
+    match separated p star type_atom with
+    | [single] -> single
+    | items -> ty p first (Type_expr.Tuple items)
+  in
+  match peek p with
+  | K.Arrow ->
+    advance p;
+    let result = type_expr p in
+    ty p first (Type_expr.Arrow (arg, result))
+  | _ -> arg
+
+let annotation p =
+  match peek p with
+  | K.Colon ->
+    advance p;
+    Some (type_expr p)
+  | _ -> None
+
+let parameters p =
+  let loop rev =
+    let first = start p in
+    let add item annot =
+      let param =
+        {Parameter.name = item; annotation = annot; span = since p first}
+      in
+      loop (Cons (Box.make (param, rev)))
+    in
+    match peek p with
+    | K.Lident _ | K.Underscore -> add (binder p) None
+    | K.Lparen ->
+      advance p;
+      let item = binder p in
+      let annot = annotation p in
+      close p;
+      add item annot
+    | _ -> List.rev rev
+  in
+  loop []
+
+let literal p =
+  let item =
+    match peek p with
+    | K.Int n -> Literal.Int n
+    | K.String s -> Literal.String s
+    | K.Char c -> Literal.Char c
+    | K.True -> Literal.Bool true
+    | K.False -> Literal.Bool false
+    | _ -> fail p "Expected a literal"
+  in
+  advance p;
+  item
+
+let starts_atom k =
+  match k with
+  | K.Int _
+  | K.String _
+  | K.Char _
+  | K.True
+  | K.False
+  | K.Lparen
+  | K.Lident _
+  | K.Uident _
+  | K.Root ->
+    true
+  | _ -> false
+
+let pat p first desc = {Pattern.desc = Box.make desc; span = since p first}
+
+let pattern_atom p : Pattern.t =
+  let first = start p in
+  match peek p with
+  | K.Underscore ->
+    advance p;
+    pat p first Pattern.Wildcard
+  | K.Lident _ ->
+    let n = lower p in
+    pat p first (Pattern.Variable n)
+  | K.Uident _ | K.Root ->
+    (match path p with
+     | ref, true ->
+       let args =
+         match peek p with
+         | K.Lparen ->
+           (let paren = start p in
+            advance p;
+            match peek p with
+            | K.Rparen ->
+              advance p;
+              [pat p paren (Pattern.Literal Literal.Unit)]
+            | _ ->
+              let inner = pattern p in
+              close p;
+              match inner.desc.* with
+              | Pattern.Tuple items ->
+                (match
+                   Int.equal
+                     (Span.start (List.hd_exn items).span)
+                     (Span.start inner.span)
+                 with
+                 | true -> items
+                 | false -> [pat p paren inner.desc.*])
+              | _ -> [pat p paren inner.desc.*])
+         | K.Underscore -> [pattern_atom p]
+         | k ->
+           match starts_atom k with
+           | true -> [pattern_atom p]
+           | false -> []
+       in
+       pat p first (Pattern.Construct (ref, args))
+     | _, false -> fail p "Expected a constructor")
+  | K.Lparen ->
+    (advance p;
+     match peek p with
+     | K.Rparen ->
+       advance p;
+       pat p first (Pattern.Literal Literal.Unit)
+     | _ ->
+       let inner = pattern p in
+       close p;
+       pat p first inner.desc.*)
+  | K.Int _ | K.String _ | K.Char _ | K.True | K.False ->
+    let value = literal p in
+    pat p first (Pattern.Literal value)
+  | _ -> fail p "Expected a pattern"
+
+let pattern_tuple p =
+  let first = start p in
+  match separated p comma pattern_atom with
+  | [single] -> single
+  | items -> pat p first (Pattern.Tuple items)
+
+let pattern p : Pattern.t =
+  let first = start p in
+  let loop left =
+    match peek p with
+    | K.Bar ->
+      advance p;
+      let right = pattern_tuple p in
+      loop (pat p first (Pattern.Or (left, right)))
+    | _ -> left
+  in
+  loop (pattern_tuple p)
+
+let expr p first desc = {Expr.desc = Box.make desc; span = since p first}
+
+let atom p : Expr.t * list[Expr.t] =
+  let first = start p in
+  let single desc = (expr p first desc, []) in
+  match peek p with
+  | K.Int _ | K.String _ | K.Char _ | K.True | K.False ->
+    let value = literal p in
+    single (Expr.Literal value)
+  | K.Lident _ | K.Uident _ | K.Root ->
+    (match path p with
+     | ref, false -> single (Expr.Var ref)
+     | ref, true -> single (Expr.Construct (ref, [])))
+  | K.Lparen ->
+    (advance p;
+     match peek p with
+     | K.Rparen ->
+       advance p;
+       single (Expr.Literal Literal.Unit)
+     | _ ->
+       let inner = expression p in
+       let annot = annotation p in
+       close p;
+       match annot with
+       | Some a -> single (Expr.Annotated (inner, a))
+       | None ->
+         (* C (x, y) supplies two arguments, C ((x, y)) supplies one. *)
+         let items =
+           match inner.desc.* with
+           | Expr.Tuple xs ->
+             (match
+                Int.equal
+                  (Span.start (List.hd_exn xs).span)
+                  (Span.start inner.span)
+              with
+              | true -> xs
+              | false -> [])
+           | _ -> []
+         in
+         (expr p first inner.desc.*, items))
+  | _ -> fail p "Expected an expression"
+
+let application p : Expr.t * list[Expr.t] =
+  let first = start p in
+  let loop fn items =
+    match starts_atom (peek p) with
+    | false -> (fn, items)
+    | true ->
+      match atom p with arg, _ -> loop (expr p first (Expr.Apply (fn, arg))) []
+  in
+  let constructor =
+    match peek p with
+    | K.Uident _ | K.Root -> true
+    | _ -> false
+  in
+  match atom p with
+  | head, items ->
+    match (constructor, head.desc.*, starts_atom (peek p)) with
+    | true, Expr.Construct (ref, []), true ->
+      (match application p with
+       | arg, args ->
+         let fields =
+           match args with
+           | [] -> [arg]
+           | _ -> args
+         in
+         (expr p first (Expr.Construct (ref, fields)), []))
+    | _ -> loop head items
+
+let tuple p =
+  let first = start p in
+  let item q = match application q with e, _ -> e in
+  match separated p comma item with
+  | [single] -> single
+  | items -> expr p first (Expr.Tuple items)
+
+let arrow p =
+  match peek p with
+  | K.Arrow -> advance p
+  | _ -> fail p "Expected '->'"
+
+let binding p : Expr.binding =
+  let first = start p in
+  advance p;
+  let recursive =
+    match peek p with
+    | K.Nonrec ->
+      advance p;
+      false
+    | K.Rec -> fail p "Lets are recursive by default. Remove 'rec'"
+    | _ -> true
+  in
+  let n = binder p in
+  let params = parameters p in
+  let annot = annotation p in
+  (match peek p with
+   | K.Equal -> advance p
+   | _ -> fail p "Expected '='");
+  let value = expression p in
+  {
+    Expr.name = n;
+    recursive = recursive;
+    parameters = params;
+    annotation = annot;
+    value = value;
+    binding_span = since p first;
+  }
+
+let arms p =
+  let loop rev =
+    let first = start p in
+    let lhs = pattern p in
+    arrow p;
+    let body = expression p in
+    let arm = {Expr.pattern = lhs; body = body; arm_span = since p first} in
+    let items = Cons (Box.make (arm, rev)) in
+    match peek p with
+    | K.Bar ->
+      advance p;
+      loop items
+    | _ -> List.rev items
+  in
+  (match peek p with
+   | K.Bar -> advance p
+   | _ -> ());
+  loop []
+
+let expression p : Expr.t =
+  let first = start p in
+  match peek p with
+  | K.Let ->
+    let item = binding p in
+    (match peek p with
+     | K.In -> advance p
+     | _ -> fail p "Expected 'in'");
+    let body = expression p in
+    expr p first (Expr.Let (item, body))
+  | K.Match ->
+    advance p;
+    let value = expression p in
+    (match peek p with
+     | K.With -> advance p
+     | _ -> fail p "Expected 'with'");
+    let cases = arms p in
+    expr p first (Expr.Match (value, cases))
+  | K.Fun ->
+    advance p;
+    let params = parameters p in
+    (match params with
+     | [] -> fail p "Expected a parameter"
+     | _ -> ());
+    arrow p;
+    let body = expression p in
+    expr p first (Expr.Fun (params, body))
+  | _ ->
+    let left = tuple p in
+    match peek p with
+    | K.Semi ->
+      advance p;
+      let right = expression p in
+      expr p first (Expr.Seq (left, right))
+    | _ -> left
+
+let constructor p =
+  let first = start p in
+  let n =
+    match peek p with
+    | K.Uident s -> name p s
+    | _ -> fail p "Expected a constructor name"
+  in
+  let args =
+    match peek p with
+    | K.Of ->
+      advance p;
+      separated p star type_atom
+    | _ -> []
+  in
+  {Declaration.name = n; arguments = args; constructor_span = since p first}
+
+let definition p =
+  match (peek p, Cursor.next p) with
+  | K.Bar, _ ->
+    advance p;
+    Declaration.Variant (separated p bar constructor)
+  | K.Uident _, K.Dot -> Declaration.Alias (type_expr p)
+  | K.Uident _, _ -> Declaration.Variant (separated p bar constructor)
+  | _ -> Declaration.Alias (type_expr p)
+
+let declaration p interface =
+  match (peek p, interface) with
+  | K.Type, _ ->
+    advance p;
+    let n = lower p in
+    let vars = bracket_args p tyvar in
+    let def =
+      match (peek p, interface) with
+      | K.Equal, _ ->
+        advance p;
+        definition p
+      | _, true -> Declaration.Abstract
+      | _ -> fail p "Expected '='"
+    in
+    Declaration.Type (n, vars, def)
+  | K.Let, false -> Declaration.Let (binding p)
+  | K.Val, true ->
+    advance p;
+    let n = lower p in
+    (match peek p with
+     | K.Colon -> advance p
+     | _ -> fail p "Expected ':'");
+    let sig_ty = type_expr p in
+    Declaration.Val (n, sig_ty)
+  | _, true -> fail p "Expected a signature item"
+  | _, false -> fail p "Expected a declaration"
+
+let recover p first =
+  match peek p with
+  | K.Eof -> ()
+  | K.Let | K.Type | K.Val ->
+    (match Int.equal (start p) first with
+     | false -> ()
+     | true ->
+       advance p;
+       recover p first)
+  | _ ->
+    advance p;
+    recover p first
+
+let parse_file snapshot interface =
+  let scanned = Lexer.lex snapshot in
+  let p = Cursor.create snapshot scanned.tokens in
+  let loop rev errors =
+    match peek p with
+    | K.Eof ->
+      {
+        tokens = scanned.tokens;
+        declarations = List.rev rev;
+        diagnostics = List.append scanned.diagnostics (List.rev errors);
+      }
+    | _ ->
+      let first = start p in
+      let add desc ds =
+        let decl = {Declaration.desc = desc; span = since p first} in
+        loop (Cons (Box.make (decl, rev))) ds
+      in
+      match declaration p interface with
+      | desc -> add desc errors
+      | exception Failed d ->
+        recover p first;
+        add Declaration.Error (Cons (Box.make (d, errors)))
+  in
+  loop [] []
+
+let parse snapshot = parse_file snapshot false
+let parse_interface snapshot = parse_file snapshot true
