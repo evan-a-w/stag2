@@ -22,6 +22,18 @@ writeFileSync('wide.stag', [
   ''
 ].join('\n'));
 writeFileSync('wide.expected', '42\n0\n');
+const list = xs => '[' + xs.join('; ') + ']';
+for (const [name, size] of [['shortlist', 128], ['longlist', 256]]) {
+  const prefix = Array(size).fill('_');
+  const values = list([...prefix.map(() => 1), 42]);
+  writeFileSync(name + '.stag', [
+    'let last xs = match xs with ' + list([...prefix, 'x']) + ' -> x | _ -> -1',
+    'let _ = print_endline (Int.to_string (last ' + values + '))',
+    'let _ = print_endline (Int.to_string (last [1; 2]))',
+    ''
+  ].join('\n'));
+  writeFileSync(name + '.expected', '42\n-1\n');
+}
 JS
 
 cat > recursion.stag <<'STAG'
@@ -82,13 +94,17 @@ let _ = print_endline (Int.to_string (pair [1; 2; 3]))
 STAG
 printf '21\n5\n0\n11\n0\n' > collections.expected
 
-for name in either wide collections; do
+for name in either wide collections shortlist longlist; do
   node "$compiler" run "$name.stag" > "$name.interpreted"
   cmp "$name.expected" "$name.interpreted"
   node "$compiler" compile --target=js -o "$name.mjs" "$name.stag"
   node "$name.mjs" > "$name.actual"
   cmp "$name.expected" "$name.actual"
 done
+if (( $(wc -c < longlist.mjs) >= 3 * $(wc -c < shortlist.mjs) )); then
+  echo 'Doubling list pattern length tripled the generated JS size' >&2
+  exit 1
+fi
 for i in -1 1 9223372036854775807; do
   printf 'let read i = [|7|].[i]\nlet _ = print_int (read (%s))\n' "$i" > bounds.stag
   node "$compiler" compile --target=js -o bounds.mjs bounds.stag
