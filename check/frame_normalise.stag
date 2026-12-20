@@ -1,0 +1,699 @@
+module E = Typed.Expr
+module P = Typed.Pattern
+module B = Names.Binder
+module L = Core.List
+module T = Types.Ty
+
+let node (e : E.t) desc = {e with desc = Box.make desc}
+
+(* Capture-avoiding binder refresh for inlining a local suspending
+   function at each non-recursive call site so every call site has
+   distinct local binders, loop ids, suspension keys, and inner frames. *)
+let refresh (env : Scope.t) (active_set : ptr[list[B.t]]) =
+  let fresh_like span (id : B.t) =
+    let renamed = Scope.binder env {Syntax.Name.text = id.name; span = span} in
+    (match L.mem B.equal id active_set.* with
+     | true -> active_set.* <- Cons (Box.make (renamed, active_set.*))
+     | false -> ());
+    renamed
+  in
+  let lookup subst id =
+    match L.assoc B.equal id subst with
+    | Some renamed -> renamed
+    | None -> id
+  in
+  let collect_pat_ids acc (p : P.t) =
+    match p.desc.* with
+    | P.Variable (id, _) ->
+      (match L.mem B.equal id acc with
+       | true -> acc
+       | false -> Cons (Box.make (id, acc)))
+    | P.Wildcard | P.Literal _ -> acc
+    | P.Member (_, x) | P.Deref x | P.Poly_variant (_, x) | P.Or (x, _) ->
+      collect_pat_ids acc x
+    | P.Array (xs, _) | P.Construct (_, xs) | P.Tuple xs ->
+      L.fold_left collect_pat_ids acc xs
+    | P.Poly_record (fields, rest) ->
+      let bound =
+        L.fold_left (fun s pair -> match pair with _, x -> collect_pat_ids s x) acc fields
+      in
+      match rest with
+      | Some r -> collect_pat_ids bound r
+      | None -> bound
+  in
+  let rename_pat subst (p : P.t) =
+    let recur = rename_pat subst in
+    let desc =
+      match p.desc.* with
+      | P.Wildcard | P.Literal _ -> p.desc.*
+      | P.Variable (id, mode) -> P.Variable (lookup subst id, mode)
+      | P.Member (m, x) -> P.Member (m, recur x)
+      | P.Deref x -> P.Deref (recur x)
+      | P.Poly_variant (l, x) -> P.Poly_variant (l, recur x)
+      | P.Array (xs, open_) -> P.Array (L.map recur xs, open_)
+      | P.Construct (c, xs) -> P.Construct (c, L.map recur xs)
+      | P.Tuple xs -> P.Tuple (L.map recur xs)
+      | P.Poly_record (fields, rest) ->
+        P.Poly_record
+          (L.map (fun pair -> match pair with l, x -> (l, recur x)) fields,
+           Core.Option.map recur rest)
+      | P.Or (a, b) -> P.Or (recur a, recur b)
+    in
+    {p with desc = Box.make desc}
+  in
+  let rename_root initial_subst (root : E.t) =
+    let all_binders = Ptr.make initial_subst in
+    let all_keys = Ptr.make [] in
+    let fresh_binder span id =
+      let renamed = fresh_like span id in
+      all_binders.* <- Cons (Box.make ((id, renamed), all_binders.*));
+      renamed
+    in
+    let fresh_key span key =
+      let renamed = Scope.binder env {Syntax.Name.text = ""; span = span} in
+      all_keys.* <- Cons (Box.make ((key, renamed), all_keys.*));
+      renamed
+    in
+    let extend_pat subst (pat : P.t) =
+      let ids = collect_pat_ids [] pat in
+      let next =
+        L.fold_left
+          (fun acc id -> Cons (Box.make ((id, fresh_binder pat.span id), acc)))
+          subst
+          ids
+      in
+      (next, rename_pat next pat)
+    in
+    let rename_expr subst (e : E.t) =
+      match e.desc.* with
+      | E.Coroutine (cid, pat, body) ->
+        (match extend_pat subst pat with
+         | next, renamed_pat ->
+           let new_cid = fresh_binder e.span cid in
+           let renamed_body = rename_expr next body in
+           let new_ty =
+             match Solver.view env.solver e.ty with
+             | T.Coroutine c ->
+               (match Solver.view env.solver c.frame with
+                | T.Frame (_, layout) ->
+                  let map_slot (slot : T.slot) =
+                    {slot with binder = lookup all_binders.* slot.binder}
+                  in
+                  let map_live pair =
+                    match pair with
+                    | k, slots -> (lookup all_keys.* k, slots)
+                  in
+                  let new_layout = {layout with
+                    held = L.map map_slot layout.held;
+                    live = L.map map_live layout.live;
+                  } in
+                  let new_frame =
+                    Solver.make env.solver (T.Frame (new_cid, new_layout))
+                  in
+                  Solver.make env.solver (T.Coroutine {c with frame = new_frame})
+                | _ -> e.ty)
+             | _ -> e.ty
+           in
+           {e with
+             desc = Box.make (E.Coroutine (new_cid, renamed_pat, renamed_body));
+             ty = new_ty;
+           })
+      | _ ->
+        let recur = rename_expr subst in
+        let arm (a : E.arm) =
+          match extend_pat subst a.pattern with
+          | next, pat -> {a with pattern = pat; body = rename_expr next a.body}
+        in
+        let desc =
+          match e.desc.* with
+          | E.Var id -> E.Var (lookup subst id)
+          | E.Readonly_cell id -> E.Readonly_cell (lookup subst id)
+          | E.Reference (r, x) -> E.Reference (r, recur x)
+          | E.Residual x -> E.Residual (recur x)
+          | E.Code (id, q, syntax) ->
+            let new_id = fresh_binder e.span id in
+            let next = Cons (Box.make ((id, new_id), subst)) in
+            E.Code (new_id, Typed.Template.map recur q, rename_expr next syntax)
+          | E.Coroutine (_, _, _) -> e.desc.*
+          | E.Suspension (key, E.Suspend_yield x) ->
+            E.Suspension (fresh_key e.span key, E.Suspend_yield (recur x))
+          | E.Suspension (key, E.Suspend_forward (child, init, resume)) ->
+            E.Suspension
+              (fresh_key e.span key,
+               E.Suspend_forward (lookup subst child, recur init, Core.Option.map (lookup subst) resume))
+          | E.Suspend_loop (loop_id, params, body, args) ->
+            let renamed_args = L.map recur args in
+            let new_loop_id = fresh_binder e.span loop_id in
+            let next = Ptr.make (Cons (Box.make ((loop_id, new_loop_id), subst))) in
+            let rename_lp (p : E.loop_param) =
+              match p.param_name with
+              | None -> p
+              | Some pid ->
+                let new_pid = fresh_binder e.span pid in
+                next.* <- Cons (Box.make ((pid, new_pid), next.*));
+                {p with param_name = Some new_pid}
+            in
+            let renamed_params = L.map rename_lp params in
+            E.Suspend_loop (new_loop_id, renamed_params, rename_expr next.* body, renamed_args)
+          | E.Suspend_jump (target, args) ->
+            E.Suspend_jump (lookup subst target, L.map recur args)
+          | E.Yield x -> E.Yield (recur x)
+          | E.Yield_from (c, ptr, arg, m) -> E.Yield_from (recur c, ptr, recur arg, recur m)
+          | E.Poly_variant (l, x) -> E.Poly_variant (l, recur x)
+          | E.Construct (c, xs) -> E.Construct (c, L.map recur xs)
+          | E.Record (base, kind, fields) ->
+            E.Record
+              (Core.Option.map recur base,
+               kind,
+               L.map (fun pair -> match pair with step, x -> (step, recur x)) fields)
+          | E.Field (x, s) -> E.Field (recur x, s)
+          | E.Field_cell (x, s) -> E.Field_cell (recur x, s)
+          | E.Array xs -> E.Array (L.map recur xs)
+          | E.Tuple xs -> E.Tuple (L.map recur xs)
+          | E.Index (x, y) -> E.Index (recur x, recur y)
+          | E.Index_set (x, y, z) -> E.Index_set (recur x, recur y, recur z)
+          | E.Array_cell (x, y) -> E.Array_cell (recur x, recur y)
+          | E.Load x -> E.Load (recur x)
+          | E.Deref x -> E.Deref (recur x)
+          | E.Store (x, y) -> E.Store (recur x, recur y)
+          | E.Apply (f, x) -> E.Apply (recur f, recur x)
+          | E.Seq (x, y) -> E.Seq (recur x, recur y)
+          | E.Match (x, arms) -> E.Match (recur x, L.map arm arms)
+          | E.Handle (x, arms, errors) -> E.Handle (recur x, L.map arm arms, L.map arm errors)
+          | E.Fun (params, rhs) ->
+            let next = Ptr.make subst in
+            let rename_param p =
+              match p with
+              | None -> None
+              | Some id ->
+                let new_id = fresh_binder e.span id in
+                next.* <- Cons (Box.make ((id, new_id), next.*));
+                Some new_id
+            in
+            let renamed_params = L.map rename_param params in
+            E.Fun (renamed_params, rename_expr next.* rhs)
+          | E.Let (b, body) ->
+            (match b.name with
+             | None -> E.Let ({b with value = recur b.value}, recur body)
+             | Some id ->
+               let new_id = fresh_binder b.binding_span id in
+               let next = Cons (Box.make ((id, new_id), subst)) in
+               let value =
+                 match b.kind with
+                 | Syntax.Ast.Expr.Recursive -> rename_expr next b.value
+                 | Syntax.Ast.Expr.Nonrecursive | Syntax.Ast.Expr.Mutable -> recur b.value
+               in
+               E.Let ({b with name = Some new_id; value = value}, rename_expr next body))
+          | E.Describe | E.Size_of | E.Hole _ | E.Expect _ | E.Literal _
+          | E.Offset _ | E.Foreign _ | E.Primitive _ -> e.desc.*
+        in
+        node e desc
+    in
+    rename_expr initial_subst root
+  in
+  (fresh_like, rename_root)
+
+let references_binder target (expr : E.t) =
+  let found = Ptr.make false in
+  E.iter_references
+    (fun id -> match B.equal id target with true -> found.* <- true | false -> ())
+    expr;
+  found.*
+
+let is_stable (e : E.t) =
+  match e.desc.* with
+  | E.Literal _ | E.Primitive _ | E.Foreign _ | E.Offset _
+  | E.Describe | E.Size_of | E.Var _ | E.Readonly_cell _ -> true
+  | E.Reference (_, inner) -> is_stable inner
+  | _ -> false
+
+let loop_params solver fn_ty params =
+  L.map
+    (fun item ->
+       match item with
+       | p, domain, mode ->
+         {E.param_name = p; param_ty = domain; param_mode = mode})
+    (Solver.arrow_params solver fn_ty params)
+
+(* Verify that every recursive jump produced by normalisation stays in
+   tail position with respect to its target loop (never inside an operand,
+   a let RHS, or an exception handler's protected subject). *)
+let verify_tail_jumps (root : E.t) =
+  let check tail_targets (e : E.t) =
+    let sub = check [] in
+    let arm (a : E.arm) = check tail_targets a.body in
+    match e.desc.* with
+    | E.Coroutine (_, _, _) | E.Fun (_, _) -> ()
+    | E.Suspend_loop (loop_id, _, body, init_args) ->
+      L.iter sub init_args;
+      check (Cons (Box.make (loop_id, tail_targets))) body
+    | E.Suspend_jump (target, args) ->
+      L.iter sub args;
+      (match L.mem B.equal target tail_targets with
+       | true -> ()
+       | false ->
+         Solver.fail
+           e.span
+           "recursive-suspension"
+           "Recursive calls to a yielding function must be in tail position")
+    | E.Let (b, inner) ->
+      sub b.value;
+      check tail_targets inner
+    | E.Seq (a, b) ->
+      sub a;
+      check tail_targets b
+    | E.Match (x, arms) ->
+      sub x;
+      L.iter arm arms
+    | E.Handle (x, arms, errors) ->
+      sub x;
+      L.iter arm arms;
+      L.iter arm errors
+    | E.Reference (_, x) -> check tail_targets x
+    | _ -> E.iter_children sub e
+  in
+  check [] root
+
+(* A value computed before a suspending operand must have a name,
+   just like a source binding, so the checker and the lowerer agree
+   on which value the continuation retains. *)
+let prepare (env : Scope.t) initial_active expr =
+  let active_set = Ptr.make initial_active in
+  let is_active id = L.mem B.equal id active_set.* in
+  let primitives = Closure.primitives env.closure in
+  let fresh span = Scope.binder env {Syntax.Name.text = ""; span = span} in
+  match refresh env active_set with
+  | fresh_like, rename_expr ->
+  let bind kind (value : E.t) =
+    let id = fresh value.span in
+    let binding = {
+      E.name = Some id;
+      kind = kind;
+      value = value;
+      scheme = Solver.mono_at value.mode value.ty;
+      binding_span = value.span;
+    } in
+    (binding, id, node value (E.Var id))
+  in
+  let let_ body b = node body (E.Let (b, body)) in
+  let wrap_opt binding body =
+    match binding with
+    | None -> body
+    | Some b -> let_ body b
+  in
+  (* Check whether an application [callee] is an under-applied effect-free
+     primitive or local multi-argument function whose preceding arguments
+     can be evaluated and hoisted individually, deferring the partial
+     application itself until after any suspending argument so no partial
+     closure ever lives across a suspension. *)
+  let partial_application arities (callee : E.t) =
+    let count n (e : E.t) =
+      match (E.unwrap_ref e).desc.* with
+      | E.Apply (g, _) -> count (Int.add n 1) g
+      | desc ->
+        match Intrinsic.resolve primitives desc with
+        | Some op -> Int.lt n (Types.Primitive.arity op)
+        | None ->
+          match desc with
+          | E.Var id ->
+            (match L.assoc B.equal id arities with
+             | Some arity -> Int.lt n arity
+             | None -> false)
+          | _ -> false
+    in
+    match (E.unwrap_ref callee).desc.* with
+    | E.Apply (_, _) -> count 0 callee
+    | _ -> false
+  in
+  let unwrap_with_refs (e : E.t) =
+    let step wraps (cur : E.t) =
+      match cur.desc.* with
+      | E.Reference (r, inner) -> step (Cons (Box.make ((cur, r), wraps))) inner
+      | _ -> (wraps, cur)
+    in
+    step [] e
+  in
+  let rewrap_refs wraps (inner : E.t) =
+    L.fold_left
+      (fun acc pair ->
+         match pair with
+         | site, r -> node site (E.Reference (r, acc)))
+      inner
+      wraps
+  in
+  let peel_pure arities (e : E.t) =
+    let step acc (cur : E.t) =
+      match cur.desc.* with
+      | E.Apply (fn, arg) ->
+        (match partial_application arities fn with
+         | true ->
+           (match unwrap_with_refs fn with
+            | wraps, inner ->
+              step (Cons (Box.make ((cur, wraps, arg), acc))) inner)
+         | false -> (fn, Cons (Box.make ((cur, [], arg), acc))))
+      | _ -> (cur, acc)
+    in
+    step [] e
+  in
+  let rebuild_pure head steps =
+    L.fold_left
+      (fun acc step ->
+         match step with
+         | site, wraps, arg -> node site (E.Apply (rewrap_refs wraps acc, arg)))
+      head
+      steps
+  in
+  let operands f (e : E.t) =
+    let desc =
+      match e.desc.* with
+      | E.Poly_variant (label, x) -> E.Poly_variant (label, f x)
+      | E.Reference (id, x) -> E.Reference (id, f x)
+      | E.Residual x -> E.Residual (f x)
+      | E.Code (id, q, syntax) ->
+        let mapped = Typed.Template.map f q in
+        E.Code (id, mapped, f syntax)
+      | E.Tuple xs -> E.Tuple (L.map f xs)
+      | E.Array xs -> E.Array (L.map f xs)
+      | E.Construct (id, xs) -> E.Construct (id, L.map f xs)
+      | E.Load x -> E.Load (f x)
+      | E.Deref x -> E.Deref (f x)
+      | E.Field (x, id) -> E.Field (f x, id)
+      | E.Field_cell (x, id) -> E.Field_cell (f x, id)
+      | E.Index (x, y) -> E.Index (f x, f y)
+      | E.Array_cell (x, y) -> E.Array_cell (f x, f y)
+      | E.Store (x, y) -> E.Store (f x, f y)
+      | E.Apply (fn, x) -> E.Apply (f fn, f x)
+      | E.Index_set (x, y, z) -> E.Index_set (f x, f y, f z)
+      | E.Record (base, E.Structural [], fields) ->
+        (* Structural record extension evaluates fields before the base. *)
+        let field pair = match pair with id, x -> (id, f x) in
+        let mapped = L.map field fields in
+        E.Record (Core.Option.map f base, E.Structural [], mapped)
+      | E.Record (base, kind, fields) ->
+        let field pair = match pair with id, x -> (id, f x) in
+        let root = Core.Option.map f base in
+        E.Record (root, kind, L.map field fields)
+      | E.Readonly_cell _ | E.Var _ | E.Hole _ | E.Expect _ | E.Literal _
+      | E.Offset _ | E.Describe | E.Size_of | E.Foreign _ | E.Primitive _
+      | E.Coroutine (_, _, _) | E.Fun (_, _) | E.Suspension (_, _)
+      | E.Suspend_loop (_, _, _, _) | E.Suspend_jump (_, _)
+      | E.Yield _ | E.Yield_from (_, _, _, _) | E.Let (_, _) | E.Seq (_, _)
+      | E.Match (_, _) | E.Handle (_, _, _) -> e.desc.*
+    in
+    node e desc
+  in
+  let peel_call acc (e : E.t) =
+    match e.desc.* with
+    | E.Apply (fn, x) -> peel_call (Cons (Box.make ((e, x), acc))) fn
+    | E.Reference (_, fn) -> peel_call acc fn
+    | _ -> (e, acc)
+  in
+  let visit fns in_rec arities (item : E.t) =
+    let suspends = Ptr.make false in
+    let child x =
+      match visit fns in_rec arities x with
+      | value, pauses ->
+        (match pauses with true -> suspends.* <- true | false -> ());
+        value
+    in
+    let arm (a : E.arm) = {a with body = child a.body} in
+    let sequence map_children =
+      let count = Ptr.make 0 in
+      let last = Ptr.make 0 in
+      let value x =
+        count.* <- Core.Int.succ count.*;
+        match visit fns in_rec arities x with
+        | result, stops ->
+          (match stops with true -> last.* <- count.* | false -> ());
+          result
+      in
+      let result = map_children value item in
+      match Int.lt 1 last.* with
+      | false ->
+        (match Int.equal last.* 0 with false -> suspends.* <- true | true -> ());
+        result
+      | true ->
+        suspends.* <- true;
+        let bindings = Ptr.make [] in
+        let hold e =
+          last.* <- Int.sub last.* 1;
+          match (Int.lt 0 last.*, is_stable e) with
+          | true, false ->
+            (match bind Syntax.Ast.Expr.Nonrecursive e with
+             | b, _, ref_ -> bindings.* <- Cons (Box.make (b, bindings.*)); ref_)
+          | _ -> e
+        in
+        let rewritten = map_children hold result in
+        L.fold_left let_ rewritten bindings.*
+    in
+    let sequence_args args =
+      let count = Ptr.make 0 in
+      let last = Ptr.make 0 in
+      let eval pair =
+        match pair with
+        | site, x ->
+          count.* <- Core.Int.succ count.*;
+          match visit fns in_rec arities x with
+          | result, stops ->
+            (match stops with true -> last.* <- count.* | false -> ());
+            (site, result)
+      in
+      let visited = L.map eval args in
+      match Int.lt 1 last.* with
+      | false ->
+        (match Int.equal last.* 0 with false -> suspends.* <- true | true -> ());
+        ([], visited)
+      | true ->
+        suspends.* <- true;
+        let bindings = Ptr.make [] in
+        let hold pair =
+          match pair with
+          | site, e ->
+            last.* <- Int.sub last.* 1;
+            match (Int.lt 0 last.*, is_stable e) with
+            | true, false ->
+              (match bind Syntax.Ast.Expr.Nonrecursive e with
+               | b, _, ref_ ->
+                 bindings.* <- Cons (Box.make (b, bindings.*));
+                 (site, ref_))
+            | _ -> (site, e)
+        in
+        let rewritten = L.map hold visited in
+        (bindings.*, rewritten)
+    in
+    let result =
+      match item.desc.* with
+      | E.Fun (_, _) | E.Coroutine (_, _, _) -> item
+      | E.Suspension (_, _) | E.Suspend_loop (_, _, _, _) | E.Suspend_jump (_, _) -> item
+      | E.Let (b, rhs) ->
+        (match (b.name, E.unwrap_fun b.value) with
+         | Some id, Some (params, body) ->
+           (match is_active id with
+            | true ->
+              (* Inline each non-recursive call site so every call has
+                 its own suspension keys and exact liveness in scope. *)
+              let next_fns = Cons (Box.make ((id, (b, params, body)), fns)) in
+              (match visit next_fns in_rec arities rhs with
+               | out, pauses ->
+                 (match pauses with true -> suspends.* <- true | false -> ());
+                 out)
+            | false ->
+              let next_arities = Cons (Box.make ((id, L.length params), arities)) in
+              let value = child b.value in
+              let out =
+                match visit fns in_rec next_arities rhs with
+                | v, pauses ->
+                  (match pauses with true -> suspends.* <- true | false -> ());
+                  v
+              in
+              node item (E.Let ({b with value = value}, out)))
+         | _ ->
+           let value = child b.value in
+           node item (E.Let ({b with value = value}, child rhs)))
+      | E.Match (x, arms) -> node item (E.Match (child x, L.map arm arms))
+      | E.Handle (x, arms, errors) ->
+        node item (E.Handle (child x, L.map arm arms, L.map arm errors))
+      | E.Seq (x, y) -> node item (E.Seq (child x, child y))
+      | E.Yield x ->
+        suspends.* <- true;
+        let payload = child x in
+        node item (E.Suspension (fresh item.span, E.Suspend_yield payload))
+      | E.Yield_from (co, ptr, initial, method_) ->
+        suspends.* <- true;
+        let payload = child co in
+        let target_child =
+          match (ptr, (E.unwrap_ref payload).desc.*) with
+          | true, E.Var id -> (None, id)
+          | true, _ ->
+            (match bind Syntax.Ast.Expr.Nonrecursive payload with
+             | b, id, _ -> (Some b, id))
+          | false, _ ->
+            (match bind Syntax.Ast.Expr.Mutable payload with
+             | b, id, _ -> (Some b, id))
+        in
+        (match target_child with
+         | child_binding, child_id ->
+           let init_val = child initial in
+           let body =
+             match (E.unwrap_ref method_).desc.* with
+             | E.Primitive Types.Primitive.Coroutine_resume ->
+               node
+                 item
+                 (E.Suspension
+                    (fresh item.span, E.Suspend_forward (child_id, init_val, None)))
+             | _ ->
+               let init_slot =
+                 match is_stable init_val with
+                 | true -> (None, init_val)
+                 | false ->
+                   match bind Syntax.Ast.Expr.Nonrecursive init_val with
+                   | b, _, ref_ -> (Some b, ref_)
+               in
+               let m = child method_ in
+               let m_slot =
+                 match (E.unwrap_ref m).desc.* with
+                 | E.Var id -> (None, id)
+                 | _ ->
+                   match bind Syntax.Ast.Expr.Nonrecursive m with
+                   | b, id, _ -> (Some b, id)
+               in
+               match (init_slot, m_slot) with
+               | (init_binding, init_expr), (m_binding, m_id) ->
+                 let susp =
+                   node
+                     item
+                     (E.Suspension
+                        (fresh item.span, E.Suspend_forward (child_id, init_expr, Some m_id)))
+                 in
+                 wrap_opt init_binding (wrap_opt m_binding susp)
+           in
+           wrap_opt child_binding body)
+      | E.Apply (outer_fn, _) ->
+        let ordinary_apply _ =
+          match partial_application arities outer_fn with
+          | false -> sequence operands
+          | true ->
+            match peel_pure arities item with
+            | head, steps ->
+              let count = Ptr.make 0 in
+              let last = Ptr.make 0 in
+              let eval step =
+                match step with
+                | site, wraps, arg ->
+                  count.* <- Core.Int.succ count.*;
+                  match visit fns in_rec arities arg with
+                  | result, stops ->
+                    (match stops with true -> last.* <- count.* | false -> ());
+                    (site, wraps, result)
+              in
+              let visited = L.map eval steps in
+              match Int.lt 1 last.* with
+              | false ->
+                (match Int.equal last.* 0 with
+                 | false -> suspends.* <- true
+                 | true -> ());
+                rebuild_pure head visited
+              | true ->
+                suspends.* <- true;
+                let bindings = Ptr.make [] in
+                let remaining = Ptr.make last.* in
+                let hold step =
+                  match step with
+                  | site, wraps, arg ->
+                    (* Hoist through [last] inclusive: leaving the last
+                       suspending argument inside [rebuild_pure] would evaluate
+                       preceding partial applications [(head arg1 ...)] before
+                       the suspension, capturing values across the yield. *)
+                    let hoist = Int.lt 0 remaining.* in
+                    remaining.* <- Int.sub remaining.* 1;
+                    match (hoist, is_stable arg) with
+                    | true, false ->
+                      (match bind Syntax.Ast.Expr.Nonrecursive arg with
+                       | b, _, ref_ ->
+                         bindings.* <- Cons (Box.make (b, bindings.*));
+                         (site, wraps, ref_))
+                    | _ -> (site, wraps, arg)
+                in
+                let rewritten = L.map hold visited in
+                L.fold_left let_ (rebuild_pure head rewritten) bindings.*
+        in
+        (match peel_call [] item with
+         | head, args ->
+           match head.desc.* with
+           | E.Var id ->
+             (match (L.mem B.equal id in_rec, L.assoc B.equal id fns) with
+              | true, _ ->
+                suspends.* <- true;
+                (match sequence_args args with
+                 | bindings, norm_args ->
+                   let jump_args =
+                     L.map (fun pair -> match pair with _, arg -> arg) norm_args
+                   in
+                   L.fold_left let_ (node item (E.Suspend_jump (id, jump_args))) bindings)
+              | false, Some (fn_binding, params, fn_body) ->
+                suspends.* <- true;
+                (match sequence_args args with
+                 | bindings, norm_args ->
+                   let is_rec = references_binder id fn_body in
+                   let subst = Ptr.make [] in
+                   let renamed_params =
+                     L.map
+                       (fun p ->
+                          match p with
+                          | None -> None
+                          | Some pid ->
+                            let new_pid = fresh_like item.span pid in
+                            subst.* <- Cons (Box.make ((pid, new_pid), subst.*));
+                            Some new_pid)
+                       params
+                   in
+                   let inlined =
+                     match is_rec with
+                     | false ->
+                       let renamed_body = rename_expr subst.* fn_body in
+                       let norm_body =
+                         match visit fns in_rec arities renamed_body with v, _ -> v
+                       in
+                       let bind_param acc pair =
+                         match pair with
+                         | param, (_, arg) ->
+                           let b = {
+                             E.name = param;
+                             kind = Syntax.Ast.Expr.Nonrecursive;
+                             value = arg;
+                             scheme = Solver.mono_at arg.mode arg.ty;
+                             binding_span = arg.span;
+                           } in
+                           let_ acc b
+                       in
+                       L.fold_left
+                         bind_param
+                         norm_body
+                         (L.rev (L.zip_exn renamed_params norm_args))
+                     | true ->
+                       let new_id = fresh_like fn_binding.binding_span id in
+                       let next_subst = Cons (Box.make ((id, new_id), subst.*)) in
+                       let renamed_body = rename_expr next_subst fn_body in
+                       let norm_body =
+                         match visit fns (Cons (Box.make (new_id, in_rec))) arities renamed_body with
+                         | v, _ -> v
+                       in
+                       let lp =
+                         loop_params env.solver fn_binding.value.ty renamed_params
+                       in
+                       let init_args =
+                         L.map (fun pair -> match pair with _, arg -> arg) norm_args
+                       in
+                       node item (E.Suspend_loop (new_id, lp, norm_body, init_args))
+                   in
+                   L.fold_left let_ inlined bindings)
+              | false, None -> ordinary_apply ())
+           | _ -> ordinary_apply ())
+      | _ -> sequence operands
+    in
+    (result, suspends.*)
+  in
+  match visit [] [] [] expr with
+  | result, _ ->
+    verify_tail_jumps result;
+    result

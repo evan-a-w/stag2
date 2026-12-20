@@ -256,6 +256,129 @@ let apply s ty =
   | [] -> ty
   | _ -> T.rewrite s.arena resolve ignore_node ignore_named ty
 
+(* Relocate a scheme's modes into [s] and replace its own quantified type
+   variables with closed ground types, leaving outer type variables intact.
+   Quantified variables are substituted before [apply] so foreign variable
+   ids from imported signatures never index [s.cells]. *)
+let ground s (scheme : S.t) =
+  match Modes.instance s.arena s.graph scheme with
+  | body, _, _, parameters ->
+    let grounded =
+      match parameters with
+      | [] -> body
+      | _ ->
+        let ids = List.map (fun (p : S.parameter) -> p.id) parameters in
+        let row_vars = Ptr.make [] in
+        let pres_vars = Ptr.make [] in
+        let add_var r id =
+          match (List.mem Int.equal id ids, List.mem Int.equal id r.*) with
+          | true, false -> r.* <- Cons (Box.make (id, r.*))
+          | _ -> ()
+        in
+        let unalias seen node =
+          match T.declared node with
+          | T.Fix (_, _) -> unalias seen (T.unfold s.arena node)
+          | T.Named (id, args) ->
+            (match List.mem Names.Binder.equal id seen with
+             | true -> node
+             | false ->
+               match Layout.resolved s.layouts id with
+               | Some d ->
+                 (match d.definition with
+                  | Types.Signature.Alias rhs ->
+                    unalias
+                      (Cons (Box.make (id, seen)))
+                      (specialise_type s d args rhs)
+                  | _ -> node)
+               | None -> node)
+          | _ -> node
+        in
+        let mark_var r ty =
+          match T.view (unalias [] ty) with
+          | T.Var k -> add_var r k
+          | _ -> ()
+        in
+        let seen_params = Ptr.make [] in
+        let seen_param_eq a b =
+          match (a, b) with
+          | (id1, idx1, k1), (id2, idx2, k2) ->
+            match Names.Binder.equal id1 id2 with
+            | false -> false
+            | true ->
+              match Int.equal idx1 idx2 with
+              | false -> false
+              | true -> Int.equal k1 k2
+        in
+        let record_args id args =
+          let added = Ptr.make false in
+          let check i arg =
+            match T.view (unalias [] arg) with
+            | T.Var k ->
+              (match List.mem Int.equal k ids with
+               | false -> ()
+               | true ->
+                 let key = (id, i, k) in
+                 match List.mem seen_param_eq key seen_params.* with
+                 | true -> ()
+                 | false ->
+                   seen_params.* <- Cons (Box.make (key, seen_params.*));
+                   added.* <- true)
+            | _ -> ()
+          in
+          List.iteri check args;
+          added.*
+        in
+        let walk root =
+          let inspect node =
+            match T.declared node with
+            | T.Row (_, Some tail)
+            | T.Poly_record (_, Some tail)
+            | T.Variant (_, Some tail) ->
+              mark_var row_vars tail
+            | T.Context_join xs ->
+              List.iter (mark_var row_vars) xs
+            | T.Maybe_present (pres, _) ->
+              mark_var pres_vars pres
+            | T.Presence_join xs ->
+              List.iter (mark_var pres_vars) xs
+            | T.Named (id, args) ->
+              (match (args, record_args id args) with
+               | Cons _, true ->
+                 (match Layout.resolved s.layouts id with
+                  | Some d ->
+                    let sub ty = walk (specialise_type s d args ty) in
+                    (match d.definition with
+                     | Types.Signature.Alias rhs -> sub rhs
+                     | Types.Signature.Record fs ->
+                       List.iter
+                         (fun (f : Types.Signature.field) -> sub f.field_ty)
+                         fs
+                     | Types.Signature.Variant cs ->
+                       List.iter
+                         (fun c ->
+                            List.iter sub (Types.Signature.argument_types c))
+                         cs
+                     | Types.Signature.Abstract | Types.Signature.Unsized -> ())
+                  | None -> ())
+               | _ -> ())
+            | _ -> ()
+          in
+          T.iter inspect root
+        in
+        walk body;
+        let unit_ty = make s T.Unit in
+        let empty_row = make s (T.Row ([], None)) in
+        let absent = make s (T.Presence false) in
+        let mapping k =
+          match (List.mem Int.equal k row_vars.*, List.mem Int.equal k pres_vars.*) with
+          | true, _ -> (k, empty_row)
+          | false, true -> (k, absent)
+          | false, false -> (k, unit_ty)
+        in
+        substitute s (List.map mapping ids) body
+    in
+    apply s grounded
+
 let presence_join s a b = T.presence_join s.arena [apply s a; apply s b]
 
 let expose_head view s ty =
@@ -268,6 +391,51 @@ let expose_head view s ty =
 
 let view = expose_head T.view
 let declared_view = expose_head T.declared
+
+let expand_using head s ty =
+  let step seen node =
+    match head node with
+    | T.Named (id, args) ->
+      (match List.mem Names.Binder.equal id seen with
+       | true -> T.Named (id, args)
+       | false ->
+         match Layout.resolved s.layouts id with
+         | Some d ->
+           (match d.definition with
+            | Types.Signature.Alias rhs ->
+              step (Cons (Box.make (id, seen))) (specialise_type s d args rhs)
+            | _ -> T.Named (id, args))
+         | None -> T.Named (id, args))
+    | desc -> desc
+  in
+  step [] ty
+
+let expand_head s ty = expand_using (declared_view s) s ty
+
+(* Expand [T.Fix] and [S.Alias] heads on a scheme body without calling
+   [apply s], so foreign type-variable ids from imported signatures never
+   index [s.cells]. *)
+let expand_scheme_head s ty =
+  let head node =
+    match T.declared node with
+    | T.Fix (_, _) -> head (T.unfold s.arena node)
+    | desc -> desc
+  in
+  expand_using head s ty
+
+let arrow_params s fn_ty params =
+  let step ty remaining =
+    match remaining with
+    | [] -> []
+    | Cons *(p, rest) ->
+      match expand_head s ty with
+      | T.Arrow (pair, arrow) ->
+        (match pair.* with
+         | domain, result ->
+           Cons (Box.make ((p, domain, arrow.domain), step result rest)))
+      | _ -> []
+  in
+  step fn_ty params
 
 let ensure s span rules =
   let reason = {G.span = span; message = "Layout of the inferred type"} in
@@ -856,7 +1024,7 @@ let relate_using matching s defer span direction emit a b =
       | _, T.Fix (_, _) -> loop p x (T.unfold s.arena y)
       | T.Frame (i, xs), T.Frame (j, ys) ->
         (match Names.Binder.equal i j with
-         | true -> many (loop invariant) xs ys
+         | true -> many (loop invariant) (T.frame_types xs) (T.frame_types ys)
          | false -> mismatch span)
       | T.Coroutine a, T.Coroutine b ->
         (match p with

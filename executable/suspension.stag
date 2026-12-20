@@ -1,33 +1,142 @@
 module B = Block
 module N = Names.Binder
 module L = Core.List
+module S = Core.Set
+module F = Types.Frame_member
+
 type fresh = unit -> int
 
 let bind fresh op rest =
   let id = fresh () in
-  B.Let (id,op,Box.make (rest id))
+  B.Let (id, op, Box.make (rest id))
 
 let last fresh op = bind fresh op (fun r -> B.Return r)
+
 let closure self arg body =
-  B.Closure (self,arg,Capture.closure self arg body,Box.make body)
+  B.Closure (self, arg, Capture.closure self arg body, Box.make body)
+
 let arm tests body = {B.tests = tests; body = body}
 let index i = Types.Step.Index i
-let project src i = B.Project (src,index i)
-let field i r = B.Field (index i,[B.Bind r])
+let project src i = B.Project (src, index i)
+let field i r = B.Field (index i, [B.Bind r])
 let test (tag : N.t) id = [B.Check (B.Tag tag.slot); field 0 id]
+
 let throw fresh x =
-  bind fresh (B.Primitive Types.Primitive.Raise) (fun f -> last fresh (B.Call (f,x)))
+  bind fresh (B.Primitive Types.Primitive.Raise) (fun f ->
+    last fresh (B.Call (f, x)))
+
 let failed fresh (tag : N.t) =
   let arg = fresh () in
-  closure None arg
-    (bind fresh (B.Construct (tag.slot,Some tag.name,[])) (throw fresh))
+  closure
+    None
+    arg
+    (bind fresh (B.Construct (tag.slot, Some tag.name, [])) (throw fresh))
 
-(* A frame is its next step function. A step returns the replacement
-   frame paired with the public step variant. *)
-let outcome fresh fn (tag : N.t) value =
-  bind fresh fn (fun next ->
-    bind fresh (B.Construct (tag.slot,None,[value])) (fun step ->
-      last fresh (B.Tuple [next;step])))
+let use fresh block rest =
+  match block with
+  | B.Return r -> rest r
+  | B.Let (id, op, tail) -> B.Let (id, op, Box.make (use fresh tail.* rest))
+
+let unpack_tuple pair regs body =
+  let restore acc item =
+    match item with
+    | i, r -> B.Let (r, project pair i, Box.make acc)
+  in
+  L.fold_left restore body (L.mapi (fun i r -> (i, r)) regs)
+
+let dedup_slots (slots : list[B.frame_slot]) =
+  let step acc (slot : B.frame_slot) =
+    match acc with
+    | seen, rev ->
+      match S.mem seen slot.reg with
+      | true -> acc
+      | false -> (S.add seen slot.reg, Cons (Box.make (slot, rev)))
+  in
+  match L.fold_left step (S.empty (), []) slots with
+  | _, rev -> L.rev rev
+
+(* Pack a frame state into the 3-tuple (Resume, Copy, Free) defined by
+   Types.Frame_member. Rebinding slot registers inside [factory] ensures
+   a copied frame's step closure, handlers, and continuations all see
+   the copied values and freshly allocated local cells. *)
+let bundle fresh raw_slots fn =
+  let slots = dedup_slots raw_slots in
+  let factory = fresh () in
+  let data = fresh () in
+  let put = bind fresh in
+  let build copy =
+    let actions = fresh () in
+    let visit remaining rev =
+      match remaining with
+      | [] ->
+        (match copy with
+         | true ->
+           put (B.Tuple (L.rev rev)) (fun args ->
+             last fresh (B.Call (factory, args)))
+         | false -> last fresh (B.Literal Syntax.Literal.Unit))
+      | Cons *(slot, rest) ->
+        let nonrec slot : B.frame_slot = slot in
+        let save r = visit rest (Cons (Box.make (r, rev))) in
+        match slot.action with
+        | None ->
+          (match copy with
+           | true -> save slot.reg
+           | false -> visit rest rev)
+        | Some act ->
+          let call value =
+            put (project actions act) (fun method_ ->
+              put (B.Call (method_, value)) (fun v ->
+                match (copy, slot.mutable_) with
+                | true, true -> put (B.Cell v) save
+                | true, false -> save v
+                | false, _ -> visit rest rev))
+          in
+          match slot.mutable_ with
+          | true -> put (B.Load slot.reg) call
+          | false -> call slot.reg
+    in
+    closure None actions (visit slots [])
+  in
+  let pack =
+    put fn (fun step ->
+      put (build true) (fun copy ->
+        put (build false) (fun free ->
+          last fresh (B.Tuple (F.pack step copy free)))))
+  in
+  let regs = L.map (fun (s : B.frame_slot) -> s.reg) slots in
+  let body = unpack_tuple data regs pack in
+  put (closure (Some factory) data body) (fun create ->
+    put (B.Tuple regs) (fun args -> last fresh (B.Call (create, args))))
+
+let running fresh =
+  bind fresh (failed fresh N.coroutine_running) (fun fn ->
+    last fresh (B.Tuple (F.pack fn fn fn)))
+
+let call_step fresh frame input =
+  bind fresh (B.Project (frame, F.project F.Resume)) (fun step ->
+    last fresh (B.Call (step, input)))
+
+(* Internal step outcome protocol:
+   Step          [next_bundle; step_variant] : normal Yield or Return
+   Raised        [done_bundle; exn]          : uncaught exception, preserving captures
+   Subject_value [value]                     : normal completion of a Handle subject *)
+module Outcome = struct
+  type t = Step | Raised | Subject_value
+
+  let tag outcome =
+    match outcome with
+    | Step -> 0
+    | Raised -> 1
+    | Subject_value -> 2
+
+  let make outcome args = B.Construct (tag outcome, None, args)
+  let check outcome = B.Check (B.Tag (tag outcome))
+end
+
+let outcome_ok fresh slots fn (tag : N.t) value =
+  use fresh (bundle fresh slots fn) (fun next ->
+    bind fresh (B.Construct (tag.slot, None, [value])) (fun step ->
+      last fresh (Outcome.make Outcome.Step [next; step])))
 
 let resume fresh =
   let pointer = fresh () in
@@ -36,96 +145,291 @@ let resume fresh =
   let next = fresh () in
   let step = fresh () in
   let error = fresh () in
-  let success = arm [field 0 next;field 1 step]
-      (put (B.Store (pointer,next)) (fun _ -> B.Return step)) in
-  let failure = arm [B.Bind error]
-      (put (failed fresh N.coroutine_done) (fun done_ ->
-        put (B.Store (pointer,done_)) (fun _ -> throw fresh error))) in
+  let ok_arm =
+    arm
+      [Outcome.check Outcome.Step; field 0 next; field 1 step]
+      (put (B.Store (pointer, next)) (fun _ -> B.Return step))
+  in
+  let err_arm =
+    arm
+      [Outcome.check Outcome.Raised; field 0 next; field 1 error]
+      (put (B.Store (pointer, next)) (fun _ -> throw fresh error))
+  in
   let run =
     put (B.Load pointer) (fun current ->
-      put (failed fresh N.coroutine_running) (fun running ->
-        put (B.Store (pointer,running)) (fun _ ->
-          let subject = last fresh (B.Call (current,input)) in
-          last fresh (B.Handle (Box.make subject,[success],[failure])))))
-  in closure None pointer (last fresh (closure None input run))
+      let fallback =
+        arm
+          [B.Bind error]
+          (put (B.Store (pointer, current)) (fun _ -> throw fresh error))
+      in
+      use fresh (running fresh) (fun busy ->
+        put (B.Store (pointer, busy)) (fun _ ->
+          let subject = call_step fresh current input in
+          last
+            fresh
+            (B.Handle (Box.make subject, [ok_arm; err_arm], [fallback])))))
+  in
+  closure None pointer (last fresh (closure None input run))
 
-let convert fresh block =
+type handler =
+  | Outer_uncaught of int * list[int]
+  | User_handle of int * list[int] * int * list[int]
+
+let handler_regs handlers =
+  let add acc h =
+    match h with
+    | Outer_uncaught (fn, fvs) ->
+      S.union acc (S.add (S.of_list fvs) fn)
+    | User_handle (catch_fn, h_fvs, val_fn, v_fvs) ->
+      let with_catch = S.union acc (S.add (S.of_list h_fvs) catch_fn) in
+      S.union with_catch (S.add (S.of_list v_fvs) val_fn)
+  in
+  L.fold_left add (S.empty ()) handlers
+
+let convert fresh raw_captured block =
+  let captured = dedup_slots raw_captured in
+  let cap_regs = L.map (fun (s : B.frame_slot) -> s.reg) captured in
   let put = bind fresh in
-  let finish value = outcome fresh (failed fresh N.coroutine_done) N.step_return value in
-  let walk done_ code =
-    let branch k (a : B.arm) = arm a.tests (walk k a.body) in
+  let finish value =
+    outcome_ok fresh captured (failed fresh N.coroutine_done) N.step_return value
+  in
+  let fail_fn = fresh () in
+  let fail_pair = fresh () in
+  let fail_exn = fresh () in
+  let fail_body =
+    let body =
+      use fresh (bundle fresh captured (failed fresh N.coroutine_done)) (fun done_ ->
+        last fresh (Outcome.make Outcome.Raised [done_; fail_exn]))
+    in
+    unpack_tuple fail_pair (L.append cap_regs [fail_exn]) body
+  in
+  let outer_handler = Outer_uncaught (fail_fn, cap_regs) in
+  let wrap_one inner h =
+    match h with
+    | Outer_uncaught (fn, fvs) ->
+      let ok = fresh () in
+      let exn = fresh () in
+      let call_fail =
+        put (B.Tuple (L.append fvs [exn])) (fun args ->
+          last fresh (B.Call (fn, args)))
+      in
+      last
+        fresh
+        (B.Handle
+           (Box.make inner,
+            [arm [B.Bind ok] (B.Return ok)],
+            [arm [B.Bind exn] call_fail]))
+    | User_handle (catch_fn, h_fvs, val_fn, v_fvs) ->
+      let ok = fresh () in
+      let res = fresh () in
+      let exn = fresh () in
+      let on_ok =
+        last
+          fresh
+          (B.Select
+             (ok,
+              [
+                arm
+                  [Outcome.check Outcome.Subject_value; field 0 res]
+                  (put (B.Tuple (L.append v_fvs [res])) (fun args ->
+                     last fresh (B.Call (val_fn, args))));
+                arm [] (B.Return ok);
+              ]))
+      in
+      let on_exn =
+        put (B.Tuple (L.append h_fvs [exn])) (fun args ->
+          last fresh (B.Call (catch_fn, args)))
+      in
+      last
+        fresh
+        (B.Handle
+           (Box.make inner,
+            [arm [B.Bind ok] on_ok],
+            [arm [B.Bind exn] on_exn]))
+  in
+  let wrap_handlers handlers body = L.fold_left wrap_one body handlers in
+  let walk handlers loops cont code =
+    match cont with
+    | done_fn, _ ->
+    let branch h l k (a : B.arm) = arm a.tests (walk h l k a.body) in
     match code with
-    | B.Return id -> done_ id
-    | B.Let (id,op,tail) ->
-      let terminal = match tail.* with B.Return r -> Int.equal r id | _ -> false in
+    | B.Return id -> done_fn id
+    | B.Let (id, op, tail) ->
+      let terminal =
+        match tail.* with
+        | B.Return r -> Int.equal r id
+        | _ -> false
+      in
       let share f =
         match terminal with
-        | true -> f done_
+        | true -> f cont
         | false ->
-          put (closure None id (walk done_ tail.*)) (fun join ->
-            f (fun x -> last fresh (B.Call (join,x))))
-      in
-      (* Keep handlers around each resumed subject step only. The arms
-         and the continuation after the match run outside the handler. *)
-      let protect start normal errors =
-        let self = fresh () in
-        let pair = fresh () in
-        let next = fresh () in
-        let result = fresh () in
-        let arg = fresh () in
-        let child = fresh () in
-        let yielded = fresh () in
-        let returned = fresh () in
-        let again =
-          put (B.Tuple [next;arg]) (fun args -> last fresh (B.Call (self,args)))
-        in
-        let value =
-          let pause = outcome fresh (closure None arg again) N.step_yield yielded in
-          last fresh (B.Select (result,[
-            arm (test N.step_yield yielded) pause;
-            arm (test N.step_return returned) (normal returned)]))
-        in
-        let step =
-          put (project pair 0) (fun current ->
-            put (project pair 1) (fun input ->
-              let subject = last fresh (B.Call (current,input)) in
-              last fresh (B.Handle (Box.make subject,[arm [field 0 next;field 1 result] value],errors))))
-        in
-        put (closure (Some self) pair step) (fun run ->
-          put (closure None child start) (fun fn ->
-            put (B.Literal Syntax.Literal.Unit) (fun unit_ ->
-              put (B.Tuple [fn;unit_]) (fun actual -> last fresh (B.Call (run,actual))))))
+          let tail_code = walk handlers loops cont tail.* in
+          let fvs = Capture.closure None id tail_code in
+          let pair = fresh () in
+          let join_body = unpack_tuple pair (L.append fvs [id]) tail_code in
+          put (closure None pair join_body) (fun join_fn ->
+            let call_join x =
+              put (B.Tuple (L.append fvs [x])) (fun args ->
+                last fresh (B.Call (join_fn, args)))
+            in
+            f (call_join, Cons (Box.make (join_fn, fvs))))
       in
       match op with
-      | B.Suspend x ->
-        outcome fresh (closure None id (walk done_ tail.*)) N.step_yield x
-      | B.Transfer (fn,x) ->
-        (match terminal with
-         | true -> last fresh (B.Call (fn,x))
-         | _ -> protect (last fresh (B.Call (fn,x))) (fun v ->
-             put (closure None id (walk done_ tail.*)) (fun k -> last fresh (B.Call (k,v)))) [])
-      | B.Select (x,arms) ->
-        share (fun k -> last fresh (B.Select (x,L.map (branch k) arms)))
-      | B.Handle (subject,values,errors) ->
+      | B.Suspend (B.Yield (slots, x)) ->
+        let resumed =
+          wrap_handlers handlers (walk handlers loops cont tail.*)
+        in
+        outcome_ok fresh slots (closure None id resumed) N.step_yield x
+      | B.Suspend (B.Forward (slots, method_opt, pointer, initial)) ->
+        let after_return = walk handlers loops cont tail.* in
+        let self = fresh () in
+        let pair = fresh () in
+        let input = fresh () in
+        let next_input = fresh () in
+        let value = fresh () in
+        let free_set =
+          let s1 = S.of_list (Capture.closure None id after_return) in
+          let s2 = S.add s1 pointer in
+          let s3 =
+            match method_opt with
+            | None -> s2
+            | Some m -> S.add s2 m
+          in
+          let s4 = S.union s3 (handler_regs handlers) in
+          let slot_regs = L.map (fun (s : B.frame_slot) -> s.reg) slots in
+          S.union s4 (S.of_list slot_regs)
+        in
+        let fvs = S.to_list free_set in
+        let step_child_body =
+          let invoke_step run_call =
+            let again =
+              wrap_handlers
+                handlers
+                (put (B.Tuple (L.append fvs [next_input])) (fun args ->
+                   last fresh (B.Call (self, args))))
+            in
+            let pause =
+              outcome_ok
+                fresh
+                slots
+                (closure None next_input again)
+                N.step_yield
+                value
+            in
+            put run_call (fun step_val ->
+              last
+                fresh
+                (B.Select
+                   (step_val,
+                    [
+                      arm (test N.step_yield value) pause;
+                      arm (test N.step_return id) after_return;
+                    ])))
+          in
+          let core =
+            match method_opt with
+            | None ->
+              put (resume fresh) (fun m ->
+                put (B.Call (m, pointer)) (fun run ->
+                  invoke_step (B.Call (run, input))))
+            | Some m ->
+              put (B.Call (m, pointer)) (fun run ->
+                invoke_step (B.Call (run, input)))
+          in
+          unpack_tuple pair (L.append fvs [input]) core
+        in
+        put (closure (Some self) pair step_child_body) (fun run ->
+          put (B.Tuple (L.append fvs [initial])) (fun args ->
+            last fresh (B.Call (run, args))))
+      | B.Suspend (B.Loop (loop_id, params, loop_body, init_args)) ->
         share (fun k ->
-          let normal r = last fresh (B.Select (r,L.map (branch k) values)) in
-          protect (walk finish subject.*) normal (L.map (branch k) errors))
-      | _ -> B.Let (id,op,Box.make (walk done_ tail.*))
-  in walk finish block
-
-let forward fresh method_ pointer =
-  let self = fresh () in
-  let input = fresh () in
-  let value = fresh () in
-  let result = fresh () in
-  let put = bind fresh in
-  let pause =
-    put (B.Suspend value) (fun arg -> last fresh (B.Transfer (self,arg)))
+          match k with
+          | _, k_fvs ->
+          let self = fresh () in
+          let pair = fresh () in
+          let base =
+            L.fold_left
+              S.remove
+              (Capture.free loop_body.*)
+              (Cons (Box.make (loop_id, params)))
+          in
+          let with_outer =
+            L.fold_left
+              (fun acc entry ->
+                 match entry with
+                 | oid, (oself, ofvs) ->
+                   match S.mem acc oid with
+                   | true -> S.union (S.remove acc oid) (S.add (S.of_list ofvs) oself)
+                   | false -> acc)
+              base
+              loops
+          in
+          let with_k = S.union with_outer (S.of_list k_fvs) in
+          let with_h = S.union with_k (handler_regs handlers) in
+          let cleaned =
+            L.fold_left S.remove with_h (Cons (Box.make (loop_id, params)))
+          in
+          let loop_fvs = S.to_list cleaned in
+          let next_loops = Cons (Box.make ((loop_id, (self, loop_fvs)), loops)) in
+          let converted = walk handlers next_loops k loop_body.* in
+          let loop_code = unpack_tuple pair (L.append loop_fvs params) converted in
+          put (closure (Some self) pair loop_code) (fun fn ->
+            put (B.Tuple (L.append loop_fvs init_args)) (fun args ->
+              last fresh (B.Call (fn, args)))))
+      | B.Suspend (B.Jump (target, args)) ->
+        (match L.assoc Int.equal target loops with
+         | None -> raise (Failure "Unknown suspending loop target")
+         | Some (target_self, target_fvs) ->
+           put (B.Tuple (L.append target_fvs args)) (fun actual ->
+             last fresh (B.Call (target_self, actual))))
+      | B.Transfer (_, _) ->
+        raise (Failure "Unexpected unconverted transfer inside coroutine")
+      | B.Select (x, arms) ->
+        share (fun k ->
+          last fresh (B.Select (x, L.map (branch handlers loops k) arms)))
+      | B.Handle (subject, values, errors) ->
+        share (fun k ->
+          match k with
+          | k_fn, _ ->
+          let exn_reg = fresh () in
+          let caught_arms =
+            L.append
+              (L.map (branch handlers loops k) errors)
+              [arm [] (throw fresh exn_reg)]
+          in
+          let catch_select = last fresh (B.Select (exn_reg, caught_arms)) in
+          let h_fvs = Capture.closure None exn_reg catch_select in
+          let h_pair = fresh () in
+          let catch_body =
+            unpack_tuple h_pair (L.append h_fvs [exn_reg]) catch_select
+          in
+          let val_reg = fresh () in
+          let val_select =
+            match values with
+            | [] -> k_fn val_reg
+            | _ ->
+              last
+                fresh
+                (B.Select (val_reg, L.map (branch handlers loops k) values))
+          in
+          let v_fvs = Capture.closure None val_reg val_select in
+          let v_pair = fresh () in
+          let val_body =
+            unpack_tuple v_pair (L.append v_fvs [val_reg]) val_select
+          in
+          put (closure None h_pair catch_body) (fun catch_fn ->
+            put (closure None v_pair val_body) (fun val_fn ->
+              let h = User_handle (catch_fn, h_fvs, val_fn, v_fvs) in
+              let next_handlers = Cons (Box.make (h, handlers)) in
+              let subject_cont =
+                ((fun r -> last fresh (Outcome.make Outcome.Subject_value [r])), [])
+              in
+              wrap_one (walk next_handlers loops subject_cont subject.*) h)))
+      | _ -> B.Let (id, op, Box.make (walk handlers loops cont tail.*))
   in
-  let body =
-    put (B.Call (method_,pointer)) (fun run ->
-      put (B.Call (run,input)) (fun step ->
-        last fresh (B.Select (step,[
-          arm (test N.step_yield value) pause;
-          arm (test N.step_return result) (B.Return result)]))))
-  in closure (Some self) input (convert fresh body)
+  B.Let
+    (fail_fn,
+     closure None fail_pair fail_body,
+     Box.make
+       (wrap_one (walk [outer_handler] [] (finish, cap_regs) block) outer_handler))

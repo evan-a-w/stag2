@@ -72,10 +72,26 @@ let bind (env : Scope.t) (p : Syntax.Ast.Declaration.parameter) (api : S.t) =
   let entry = {S.api = api; sharing = S.View; priority = S.Implicit} in
   let nested = Scope.define local p.parameter_name entry in
   let values = fields span api in
+  (* Only arrow-typed dictionary methods of an implicit parameter are
+     tracked as [instances]; value fields are owned by the coroutine frame
+     and checked by Copy/Free/sized/Storage.plan like ordinary values. *)
+  let method_binder (v : S.value) =
+    match Solver.expand_scheme_head s v.scheme.body with
+    | T.Arrow (_, _) -> Some v.binder
+    | _ -> None
+  in
   {
     outer = env;
     signature = api;
-    scope = {nested with module_locals = L.append values env.module_locals};
+    scope = {nested with
+      module_locals = L.append values env.module_locals;
+      frame_locals = {env.frame_locals with
+        instances =
+          L.append
+            (L.filter_map method_binder values)
+            env.frame_locals.instances;
+      };
+    };
     binder = Scope.binder env p.parameter_name;
     span = span;
     domain = Solver.make s (T.Evidence (key, arguments));
@@ -182,6 +198,114 @@ let abstract t ty =
   in
   Boundary.parameter t.outer t.span private_id;
   Solver.reveal s replace (Solver.apply s ty)
+
+(* Rewrite the parameter's private abstract types to their abstracted
+   variables inside the function body (including unpacked dictionary
+   bindings), so inlining a local suspending function never leaks an
+   abstract parameter type into an enclosing coroutine frame. *)
+let abstract_expr t (root : E.t) =
+  match t.substitutions with
+  | [] -> root
+  | _ ->
+    let s = t.scope.solver in
+    let replace id _ = L.assoc B.equal id t.substitutions in
+    let map_ty ty = Solver.reveal s replace (Solver.apply s ty) in
+    let map_scheme (sc : Types.Scheme.t) =
+      let refreshed = Solver.refresh s sc in
+      {refreshed with body = Solver.reveal s replace refreshed.body}
+    in
+    let map_pat (p : Typed.Pattern.t) =
+      let desc =
+        match p.desc.* with
+        | Typed.Pattern.Wildcard
+        | Typed.Pattern.Variable (_, _)
+        | Typed.Pattern.Literal _ ->
+          p.desc.*
+        | Typed.Pattern.Array (xs, rest) ->
+          Typed.Pattern.Array (L.map map_pat xs, rest)
+        | Typed.Pattern.Member (m, x) -> Typed.Pattern.Member (m, map_pat x)
+        | Typed.Pattern.Deref x -> Typed.Pattern.Deref (map_pat x)
+        | Typed.Pattern.Tuple xs -> Typed.Pattern.Tuple (L.map map_pat xs)
+        | Typed.Pattern.Poly_record (fields, rest) ->
+          Typed.Pattern.Poly_record
+            (L.map (fun pair -> match pair with k, x -> (k, map_pat x)) fields,
+             Core.Option.map map_pat rest)
+        | Typed.Pattern.Poly_variant (l, x) ->
+          Typed.Pattern.Poly_variant (l, map_pat x)
+        | Typed.Pattern.Construct (id, xs) ->
+          Typed.Pattern.Construct (id, L.map map_pat xs)
+        | Typed.Pattern.Or (a, b) -> Typed.Pattern.Or (map_pat a, map_pat b)
+      in
+      {p with desc = Box.make desc; ty = map_ty p.ty}
+    in
+    let visit (e : E.t) =
+      let arm (a : E.arm) =
+        {a with pattern = map_pat a.pattern; body = visit a.body}
+      in
+      let desc =
+        match e.desc.* with
+        | E.Readonly_cell _
+        | E.Foreign _
+        | E.Offset _
+        | E.Expect _
+        | E.Literal _
+        | E.Var _
+        | E.Primitive _
+        | E.Describe
+        | E.Size_of
+        | E.Hole _ ->
+          e.desc.*
+        | E.Residual x -> E.Residual (visit x)
+        | E.Reference (id, x) -> E.Reference (id, visit x)
+        | E.Code (id, q, syntax) ->
+          E.Code (id, Typed.Template.map visit q, visit syntax)
+        | E.Coroutine (id, pat, body) ->
+          E.Coroutine (id, map_pat pat, visit body)
+        | E.Suspension (id, E.Suspend_yield x) ->
+          E.Suspension (id, E.Suspend_yield (visit x))
+        | E.Suspension (id, E.Suspend_forward (child, arg, resume)) ->
+          E.Suspension (id, E.Suspend_forward (child, visit arg, resume))
+        | E.Suspend_loop (loop_id, params, body, args) ->
+          let map_param (p : E.loop_param) =
+            {p with param_ty = map_ty p.param_ty}
+          in
+          E.Suspend_loop
+            (loop_id, L.map map_param params, visit body, L.map visit args)
+        | E.Suspend_jump (target, args) ->
+          E.Suspend_jump (target, L.map visit args)
+        | E.Yield x -> E.Yield (visit x)
+        | E.Yield_from (child, ptr, arg, resume) ->
+          E.Yield_from (visit child, ptr, visit arg, visit resume)
+        | E.Field (x, slot) -> E.Field (visit x, slot)
+        | E.Record (base, count, fields) ->
+          E.Record
+            (Core.Option.map visit base,
+             count,
+             L.map (fun pair -> match pair with idx, x -> (idx, visit x)) fields)
+        | E.Array xs -> E.Array (L.map visit xs)
+        | E.Load x -> E.Load (visit x)
+        | E.Store (x, y) -> E.Store (visit x, visit y)
+        | E.Array_cell (x, y) -> E.Array_cell (visit x, visit y)
+        | E.Field_cell (x, i) -> E.Field_cell (visit x, i)
+        | E.Index_set (x, i, y) -> E.Index_set (visit x, visit i, visit y)
+        | E.Deref x -> E.Deref (visit x)
+        | E.Index (x, y) -> E.Index (visit x, visit y)
+        | E.Tuple xs -> E.Tuple (L.map visit xs)
+        | E.Poly_variant (l, x) -> E.Poly_variant (l, visit x)
+        | E.Construct (id, xs) -> E.Construct (id, L.map visit xs)
+        | E.Apply (f, x) -> E.Apply (visit f, visit x)
+        | E.Fun (ids, body) -> E.Fun (ids, visit body)
+        | E.Let (b, body) ->
+          let item = {b with value = visit b.value; scheme = map_scheme b.scheme} in
+          E.Let (item, visit body)
+        | E.Handle (x, arms, handlers) ->
+          E.Handle (visit x, L.map arm arms, L.map arm handlers)
+        | E.Match (x, arms) -> E.Match (visit x, L.map arm arms)
+        | E.Seq (x, y) -> E.Seq (visit x, visit y)
+      in
+      {e with desc = Box.make desc; ty = map_ty e.ty}
+    in
+    visit root
 
 (* A recursive call chooses fresh witnesses for the module parameters.
    All other unknowns and arrow modes stay shared throughout the group.

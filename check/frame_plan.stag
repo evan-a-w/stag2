@@ -1,0 +1,446 @@
+module T = Types.Ty
+module B = Names.Binder
+module S = Types.Signature
+module E = Typed.Expr
+module L = Core.List
+module P = Typed.Pattern
+
+type kind =
+  | Stored of T.slot
+  | Static of T.t
+
+type entry = {binder : B.t; kind : kind; mode : option[Mode.Value.t]}
+
+type source =
+  | Param of T.t * Mode.Value.t
+  | Local_slot of T.storage * Mode.Value.t
+  | Local_static of T.t * Mode.Value.t
+  | Local_instance
+  | Outer_value of T.t
+  | Outer_cell
+  | Outer_instance
+  | Outer_static
+
+let add live (value : entry) =
+  let id = value.binder in
+  match L.assoc B.equal id live with
+  | None -> Cons (Box.make ((id, value), live))
+  | Some _ -> live
+
+let remove live id =
+  L.filter (fun pair -> match pair with key, _ -> Core.Bool.not (B.equal id key)) live
+
+let union a b =
+  L.fold_left (fun acc pair -> match pair with _, v -> add acc v) a b
+
+let subset small big =
+  L.for_all
+    (fun pair ->
+       match pair with
+       | id, _ ->
+         match L.assoc B.equal id big with
+         | Some _ -> true
+         | None -> false)
+    small
+
+let parameter acc (p : P.t) =
+  match p.desc.* with
+  | P.Variable (id, mode) -> Cons (Box.make ((id, p.ty, mode), acc))
+  | P.Wildcard | P.Literal _ -> acc
+  | P.Member (_, x) | P.Deref x | P.Poly_variant (_, x) | P.Or (x, _) ->
+    parameter acc x
+  | P.Array (xs, _) | P.Construct (_, xs) | P.Tuple xs ->
+    L.fold_left parameter acc xs
+  | P.Poly_record (fields, rest) ->
+    let bound =
+      L.fold_left (fun s pair -> match pair with _, x -> parameter s x) acc fields
+    in
+    match rest with
+    | Some r -> parameter bound r
+    | None -> bound
+
+let extend_params locals params =
+  L.fold_left
+    (fun acc item ->
+       match item with
+       | id, ty, mode -> Cons (Box.make ((id, Param (ty, mode)), acc)))
+    locals
+    params
+
+let param_ids params =
+  L.map (fun item -> match item with id, _, _ -> id) params
+
+let fun_params solver fn_ty params =
+  L.filter_map
+    (fun item ->
+       match item with
+       | None, _, _ -> None
+       | Some id, domain, mode -> Some (id, domain, mode))
+    (Solver.arrow_params solver fn_ty params)
+
+let has_free_type_var solver (scheme : Types.Scheme.t) (e : E.t) =
+  let quant_ids (sc : Types.Scheme.t) =
+    L.map (fun (p : Types.Scheme.parameter) -> p.id) sc.quantified
+  in
+  let found = Ptr.make false in
+  let check_ty bound ty =
+    match found.* with
+    | true -> ()
+    | false ->
+      let vars = T.variables (Solver.apply solver ty) in
+      match L.exists (fun k -> Core.Bool.not (L.mem Int.equal k bound)) vars with
+      | true -> found.* <- true
+      | false -> ()
+  in
+  let walk_pat bound (p : P.t) =
+    check_ty bound p.ty;
+    match p.desc.* with
+    | P.Wildcard | P.Variable (_, _) | P.Literal _ -> ()
+    | P.Member (_, x) | P.Deref x | P.Poly_variant (_, x) -> walk_pat bound x
+    | P.Or (a, b) ->
+      walk_pat bound a;
+      walk_pat bound b
+    | P.Array (xs, _) | P.Construct (_, xs) | P.Tuple xs ->
+      L.iter (walk_pat bound) xs
+    | P.Poly_record (fields, rest) ->
+      L.iter (fun pair -> match pair with _, x -> walk_pat bound x) fields;
+      match rest with
+      | Some r -> walk_pat bound r
+      | None -> ()
+  in
+  let walk bound (item : E.t) =
+    match found.* with
+    | true -> ()
+    | false ->
+      check_ty bound item.ty;
+      match item.desc.* with
+      | E.Let (b, body) ->
+        walk (L.append (quant_ids b.scheme) bound) b.value;
+        walk bound body
+      | E.Match (subject, arms) ->
+        walk bound subject;
+        L.iter
+          (fun (a : E.arm) ->
+             walk_pat bound a.pattern;
+             walk bound a.body)
+          arms
+      | E.Handle (subject, arms, errors) ->
+        walk bound subject;
+        L.iter
+          (fun (a : E.arm) ->
+             walk_pat bound a.pattern;
+             walk bound a.body)
+          arms;
+        L.iter
+          (fun (a : E.arm) ->
+             walk_pat bound a.pattern;
+             walk bound a.body)
+          errors
+      | E.Coroutine (_, pat, body) ->
+        walk_pat bound pat;
+        walk bound body
+      | _ -> E.iter_children (walk bound) item
+  in
+  walk (quant_ids scheme) e;
+  found.*
+
+let is_closed_static solver is_outer_non_static id (b : E.binding) =
+  match (b.kind, (E.unwrap_ref b.value).desc.*) with
+  | Syntax.Ast.Expr.Mutable, _ -> false
+  | (Syntax.Ast.Expr.Nonrecursive | Syntax.Ast.Expr.Recursive), E.Fun (_, _) ->
+    (match has_free_type_var solver b.scheme b.value with
+     | true -> false
+     | false ->
+       let has_capture = Ptr.make false in
+       E.iter_references
+         (fun ref_id ->
+            match has_capture.* with
+            | true -> ()
+            | false ->
+              match (b.kind, B.equal ref_id id) with
+              | Syntax.Ast.Expr.Recursive, true -> ()
+              | _ ->
+                match is_outer_non_static ref_id with
+                | true -> has_capture.* <- true
+                | false -> ())
+         b.value;
+       Core.Bool.not has_capture.*)
+  | _ -> false
+
+let make_entry id storage mode =
+  {binder = id; kind = Stored {T.binder = id; storage = storage}; mode = mode}
+
+let make_static id ty mode =
+  {binder = id; kind = Static ty; mode = Some mode}
+
+let reference locals id live =
+  match L.assoc B.equal id locals with
+  | None -> live
+  | Some binding ->
+    match binding with
+    | Param (ty, mode) -> add live (make_entry id (T.Value ty) (Some mode))
+    | Local_slot (storage, mode) -> add live (make_entry id storage (Some mode))
+    | Local_static (ty, mode) -> add live (make_static id ty mode)
+    | Outer_static -> live
+    | Local_instance | Outer_instance -> add live (make_entry id T.Instance None)
+    | Outer_value ty -> add live (make_entry id (T.Value ty) None)
+    | Outer_cell -> add live (make_entry id T.Shared_cell None)
+
+let is_outer_source binding =
+  match binding with
+  | Outer_value _ | Outer_cell | Outer_instance | Outer_static -> true
+  | Param (_, _) | Local_slot (_, _) | Local_static (_, _) | Local_instance ->
+    false
+
+(* Reverse liveness pass over a normalised coroutine body.
+   Computes exact captures, per-suspension live slots, and enforces
+   [@ global] on every value held across a suspension point. *)
+let build (env : Scope.t) args arg body =
+  let states = Ptr.make [] in
+  let keep span pair =
+    match pair with
+    | _, value ->
+      let nonrec value : entry = value in
+      match (value.kind, value.mode) with
+      | Stored slot, Some mode ->
+        (match slot.storage with
+         | T.Value ty | T.Cell ty -> Flow.global env.solver span ty mode
+         | _ -> ())
+      | Static ty, Some mode -> Flow.global env.solver span ty mode
+      | _ -> ()
+  in
+  let stored_only entries =
+    L.filter_map
+      (fun pair ->
+         match pair with
+         | id, value ->
+           let nonrec value : entry = value in
+           match value.kind with
+           | Stored slot -> Some (id, slot)
+           | Static _ -> None)
+      entries
+  in
+  let local_only locals retained =
+    let keep_local pair =
+      match pair with
+      | id, _ ->
+        match L.assoc B.equal id locals with
+        | Some src -> Core.Bool.not (is_outer_source src)
+        | None -> true
+    in
+    L.filter keep_local retained
+  in
+  let visit record locals loops after (e : E.t) =
+    let sequence_operands rest items =
+      let build_prefixes acc x =
+        match acc with
+        | prefix, rev ->
+          let refs = visit false locals loops [] x in
+          (union prefix refs, Cons (Box.make ((x, prefix), rev)))
+      in
+      match L.fold_left build_prefixes ([], []) items with
+      | _, rev_pairs ->
+        L.fold_left
+          (fun acc pair ->
+             match pair with
+             | x, left -> visit record locals loops (union acc left) x)
+          rest
+          rev_pairs
+    in
+    let operands rest =
+      let rev = Ptr.make [] in
+      E.iter_children (fun x -> rev.* <- Cons (Box.make (x, rev.*))) e;
+      sequence_operands rest (L.rev rev.*)
+    in
+    let alternatives arms =
+      let branch live (arm : E.arm) =
+        let ps = parameter [] arm.pattern in
+        let ids = param_ids ps in
+        let needed = visit record (extend_params locals ps) loops after arm.body in
+        union live (L.fold_left remove needed ids)
+      in
+      L.fold_left branch [] arms
+    in
+    match e.desc.* with
+    | E.Var id | E.Readonly_cell id -> reference locals id after
+    | E.Seq (a, b) ->
+      visit record locals loops (visit record locals loops after b) a
+    | E.Let (binding, inner) ->
+      (match binding.name with
+       | None ->
+         let need_inner = visit record locals loops after inner in
+         visit record locals loops need_inner binding.value
+       | Some id ->
+         let is_non_static_local ref_id =
+           match L.assoc B.equal ref_id locals with
+           | None | Some (Local_static (_, _) | Outer_static) -> false
+           | Some _ -> true
+         in
+         let closed_static =
+           is_closed_static env.solver is_non_static_local id binding
+         in
+         match closed_static with
+         | true ->
+           let scope =
+             Cons
+               (Box.make
+                  ((id, Local_static (binding.value.ty, binding.value.mode)),
+                   locals))
+           in
+           remove (visit record scope loops after inner) id
+         | false ->
+           let local_instance =
+             match (binding.kind, (E.unwrap_ref binding.value).desc.*) with
+             | Syntax.Ast.Expr.Nonrecursive, E.Field (dict, _) ->
+               (match
+                  (Solver.view env.solver dict.ty,
+                   Solver.expand_head env.solver binding.value.ty)
+                with
+                | T.Evidence (_, _), T.Arrow (_, _) -> true
+                | _ -> false)
+             | _ -> false
+           in
+           match local_instance with
+           | true ->
+             let scope = Cons (Box.make ((id, Local_instance), locals)) in
+             let needed = remove (visit record scope loops after inner) id in
+             visit record locals loops needed binding.value
+           | false ->
+             let ty = Solver.ground env.solver binding.scheme in
+             let storage =
+               match binding.kind with
+               | Syntax.Ast.Expr.Mutable -> T.Cell ty
+               | Syntax.Ast.Expr.Nonrecursive | Syntax.Ast.Expr.Recursive ->
+                 T.Value ty
+             in
+             let scope =
+               Cons (Box.make ((id, Local_slot (storage, binding.value.mode)), locals))
+             in
+             let needed = remove (visit record scope loops after inner) id in
+             let rhs_locals =
+               match binding.kind with
+               | Syntax.Ast.Expr.Recursive -> scope
+               | Syntax.Ast.Expr.Nonrecursive | Syntax.Ast.Expr.Mutable -> locals
+             in
+             let input = visit record rhs_locals loops needed binding.value in
+             remove input id)
+    | E.Suspend_loop (loop_id, params, rhs, init_args) ->
+      let ps =
+        L.filter_map
+          (fun (p : E.loop_param) ->
+             match p.param_name with
+             | None -> None
+             | Some id -> Some (id, p.param_ty, p.param_mode))
+          params
+      in
+      let pids = param_ids ps in
+      let body_locals = extend_params locals ps in
+      let fixpoint current_in =
+        let next_loops = Cons (Box.make ((loop_id, current_in), loops)) in
+        let needed = visit false body_locals next_loops after rhs in
+        let trimmed = L.fold_left remove needed (Cons (Box.make (loop_id, pids))) in
+        match subset trimmed current_in with
+        | true -> current_in
+        | false -> fixpoint (union current_in trimmed)
+      in
+      let loop_in = fixpoint [] in
+      let next_loops = Cons (Box.make ((loop_id, loop_in), loops)) in
+      (match record with
+       | true ->
+         let _ = visit true body_locals next_loops after rhs in
+         ()
+       | false -> ());
+      sequence_operands (union after loop_in) init_args
+    | E.Suspend_jump (target, call_args) ->
+      (match L.assoc B.equal target loops with
+       | Some loop_in -> sequence_operands (union after loop_in) call_args
+       | None -> raise (Failure "Unknown suspending loop target"))
+    | E.Match (subject, arms) ->
+      visit record locals loops (alternatives arms) subject
+    | E.Handle (subject, arms, errors) ->
+      let normal = alternatives arms in
+      let caught = alternatives errors in
+      visit record locals loops (union normal caught) subject
+    | E.Fun (params, rhs) ->
+      let ps = fun_params env.solver e.ty params in
+      let ids = param_ids ps in
+      let captures = visit false (extend_params locals ps) loops [] rhs in
+      let free = L.fold_left remove captures ids in
+      union after free
+    | E.Coroutine (_, _, _) ->
+      let captured = Ptr.make [] in
+      E.iter_references
+        (fun id -> captured.* <- reference locals id captured.*)
+        e;
+      union after captured.*
+    | E.Suspension (key, susp) ->
+      (match susp with
+       | E.Suspend_yield payload ->
+         let live = local_only locals after in
+         (match record with
+          | true ->
+            L.iter (keep e.span) live;
+            states.* <- Cons (Box.make ((key, stored_only live), states.*))
+          | false -> ());
+         visit record locals loops after payload
+       | E.Suspend_forward (child_id, initial, resume_opt) ->
+         let with_child = reference locals child_id after in
+         let retained =
+           match resume_opt with
+           | None -> with_child
+           | Some resume_id -> reference locals resume_id with_child
+         in
+         let live = local_only locals retained in
+         (match record with
+          | true ->
+            L.iter (keep e.span) live;
+            states.* <- Cons (Box.make ((key, stored_only live), states.*))
+          | false -> ());
+         visit record locals loops retained initial)
+    | _ -> operands after
+  in
+  let classify_outer (v : S.value) =
+    let src =
+      match L.mem B.equal v.binder env.frame_locals.static_functions with
+      | true -> Outer_static
+      | false ->
+        match L.mem B.equal v.binder env.frame_locals.instances with
+        | true -> Outer_instance
+        | false ->
+          match v.access with
+          | S.Mutable | S.Read_only -> Outer_cell
+          | S.Immutable -> Outer_value (Solver.ground env.solver v.scheme)
+    in
+    (v.binder, src)
+  in
+  let outer_locals = L.map classify_outer (L.append env.module_locals env.locals) in
+  let arg_params = parameter [] arg in
+  let arg_ids = param_ids arg_params in
+  let input = visit true (extend_params outer_locals arg_params) [] [] body in
+  let captures = stored_only (L.fold_left remove input arg_ids) in
+  let index = Ptr.make Core.Map.empty in
+  let held = [||] in
+  let slot pair =
+    match pair with
+    | id, value ->
+      let nonrec value : T.slot = value in
+      match Core.Map.find B.compare index.* id with
+      | Some n -> n
+      | None ->
+        let n = Array.length held in
+        index.* <- Core.Map.add B.compare index.* id n;
+        Array.push held value;
+        n
+  in
+  let captured = L.map slot captures in
+  let live =
+    L.map
+      (fun pair -> match pair with id, vs -> (id, L.map slot vs))
+      states.*
+  in
+  {
+    T.args = args;
+    captures = captured;
+    live = live;
+    held = L.init (Array.length held) (fun i -> held.[i]);
+  }

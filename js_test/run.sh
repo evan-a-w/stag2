@@ -7,13 +7,35 @@ mkdir "$2"
 for name in places exceptions modes integers scalars implicits offsets variants records arrays; do
   cp "$(dirname "$0")/$name.stag.in" "$2/$name.stag"
 done
-for name in record_shadow code structure contexts; do
+for name in record_shadow code structure contexts coroutines; do
   cp "$(dirname "$0")/stag2/$name.stag.in" "$2/$name.stag"
 done
 cd "$2"
 printf '42\n100\n6\n8\n125\n43\n10\n7\n5\n42\n23\n9\n48\n48\n5\n0\n1\n2\n10\nyes\n7\n42\nraised\n' > code.expected
 printf '2\n42\n9\n10\n' > structure.expected
 printf '84\n45\n45\n44\n5\n9\n84\n5\n' > contexts.expected
+cat > coroutines.expected <<'EXPECTED'
+Y6Y12R4Y30R31
+lifecycle: c=2 f=3
+Y7boomdone
+exception: c=1 f=2
+Y1R2R2 Y10R16R111 Y7R10R37
+Y1Y2Y2R66|Y2Y2R12
+Y1Y2Y3caught:boomR99|Y2Y3caught:boomR99
+Y1Y2R13|Y2R13
+Y10Y6R16|Y51R151
+2 12 2 1
+0 1
+3 4
+size_ok
+Y1R77R77 Y0Y1R2|Y1R2
+Y1Y3Y6Y10R15|Y11Y31Y61R101
+Y0Y1Y10Y11R10|Y1Y10Y11R100
+Y11Y21R44|Y21R332
+poly-pair: c=1 f=2
+119 164
+env-vals: c=1 f=2
+EXPECTED
 printf '4\n4\n8\nempty\n24\nArray.make\nArray.make\n42\nindex out of bounds\nindex out of bounds\n' > arrays.expected
 printf '1500\n42\n0\n12\n' > variants.expected
 printf '274\n1234\nhello\n22\n' > records.expected
@@ -149,7 +171,7 @@ String.sub: invalid substring (position 0, length -1) of a string of length 4
 String.sub: invalid substring (position 2, length 9223372036854775807) of a string of length 4
 EXPECTED
 printf 'explicit 122explicit 12\n42\nexplicit 5\n7\n8\n999\nexplicit 10\ncopied\n17\ncustom 19\n11\n22\n14\n' > implicits.expected
-for name in exceptions places modes integers scalars implicits offsets variants records record_shadow arrays code structure contexts either wide collections shortlist longlist; do
+for name in exceptions places modes integers scalars implicits offsets variants records record_shadow arrays code structure contexts coroutines either wide collections shortlist longlist; do
   "$host" "$compiler" run "$name.stag" > "$name.interpreted"
   cmp "$name.expected" "$name.interpreted"
   "$host" "$compiler" compile --target=js -o "$name.mjs" "$name.stag"

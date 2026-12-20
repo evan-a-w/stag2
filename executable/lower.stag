@@ -10,11 +10,19 @@ module Registers = struct
   type slots = Core.Map.t[Names.Binder.t, int, gc]
   type global = Slot of int | External of Types.Foreign.t[Names.Binder.t]
 
+  type frame_context = {
+    layout : Types.Ty.frame;
+    held : array[Types.Ty.slot];
+    actions : Core.Map.t[int, int, gc];
+    captured : list[B.frame_slot];
+  }
+
   type t = {
     storage : Storage.t;
     sizes : list[int * int];
     staging : bool;
-    yielding : list[Names.Binder.t * int];
+    loops : list[Names.Binder.t * int];
+    frame : option[frame_context];
     next : ptr[int];
     labels : ptr[Core.Map.t[string, int, gc]];
     ids : ptr[slots];
@@ -25,7 +33,8 @@ module Registers = struct
   let create staging storage globals = {
     storage = storage; sizes = [];
     staging = staging;
-    yielding = [];
+    loops = [];
+    frame = None;
     next = Ptr.make 0;
     labels = Ptr.make Core.Map.empty;
     ids = Ptr.make Core.Map.empty;
@@ -76,6 +85,13 @@ module Builder = struct
     t.ops.* <- Cons (Box.make ((id, op), t.ops.*));
     id
 
+  let splice (t : t) (block : B.t) =
+    match block with
+    | B.Return r -> r
+    | B.Let (id, op, tail) ->
+      t.ops.* <- Cons (Box.make ((id, op), t.ops.*));
+      splice t tail.*
+
   let finish (t : t) output =
     L.fold_left
       (fun tail step ->
@@ -95,7 +111,7 @@ let pattern regs (p : P.t) : list[B.test] =
   in
   match p.desc.* with
   | P.Wildcard -> []
-  | P.Variable name -> [B.Bind (Registers.resolve regs name)]
+  | P.Variable (name, _) -> [B.Bind (Registers.resolve regs name)]
   | P.Literal l -> [B.Check (B.Equals l)]
   | P.Member (_, sub) -> pattern regs sub
   | P.Deref sub -> [B.Deref (pattern regs sub)]
@@ -112,7 +128,7 @@ let pattern regs (p : P.t) : list[B.test] =
      | Some x ->
        let labels = L.map (fun pair -> match pair with k, _ -> k) items in
        match x.desc.* with
-       | P.Variable id ->
+       | P.Variable (id, _) ->
          L.append tests [B.Rest (labels, Registers.resolve regs id)]
        | _ -> raise (Failure "Invalid record remainder"))
   | P.Poly_variant (label, child) ->
@@ -122,6 +138,19 @@ let pattern regs (p : P.t) : list[B.test] =
   | P.Construct (name, ps) ->
     Cons (Box.make (B.Check (B.Tag (Registers.tag regs name)), fields ps))
   | P.Or (a, b) -> [B.Either (pattern regs a, pattern regs b)]
+
+let slot_of regs (ctx : Registers.frame_context) idx =
+  let item = ctx.held.[idx] in
+  let mutable_ =
+    match item.storage with
+    | Types.Ty.Cell _ -> true
+    | Types.Ty.Value _ | Types.Ty.Shared_cell | Types.Ty.Instance -> false
+  in
+  {
+    B.reg = Registers.resolve regs item.binder;
+    action = Core.Map.find Int.compare ctx.actions idx;
+    mutable_ = mutable_;
+  }
 
 let expr (b : Builder.t) (e : E.t) =
   let regs = b.regs in
@@ -192,38 +221,98 @@ let expr (b : Builder.t) (e : E.t) =
   | E.Literal l -> emit (B.Literal l)
   | E.Foreign item ->
     emit (B.Foreign (Types.Foreign.relocate (Registers.tag regs) item))
-  | E.Coroutine (_,param,body) ->
-    let active = E.suspending body in
-    let arities = Ptr.make [] in
-    let collect (v : E.t) =
-      match v.desc.* with
-      | E.Let (binding,_) ->
-        (match binding.name,binding.value.desc.* with
-         | Some id,E.Fun (params,_) ->
-           (match L.mem Names.Binder.equal id active with
-            | false -> ()
-            | true -> arities.* <- Cons (Box.make ((id,L.length params),arities.*)))
-         | _ -> ())
-      | _ -> ()
+  | E.Coroutine (_, param, body) ->
+    let layout =
+      match Types.Ty.view e.ty with
+      | Types.Ty.Coroutine c ->
+        (match Types.Ty.view c.frame with
+         | Types.Ty.Frame (_, f) -> f
+         | _ -> raise (Failure "Expected a concrete coroutine frame"))
+      | _ -> raise (Failure "Expected a coroutine type")
     in
-    E.iter collect body;
+    let held = Array.of_list layout.held in
+    let actions =
+      let add acc pair =
+        match pair with
+        | action_idx, (held_idx, _) ->
+          Core.Map.add Int.compare acc held_idx action_idx
+      in
+      L.fold_left
+        add
+        Core.Map.empty
+        (L.mapi (fun i p -> (i, p)) (Types.Frame_member.managed layout))
+    in
+    let base_ctx = {
+      Registers.layout = layout;
+      held = held;
+      actions = actions;
+      captured = [];
+    } in
+    let captured = L.map (slot_of regs base_ctx) layout.captures in
+    let ctx = {base_ctx with captured = captured} in
     let input = Registers.fresh regs in
-    let tests = pattern regs param in
-    let child = Builder.create {regs with yielding = arities.*} in
+    let body_regs = {regs with
+      ids = Ptr.make regs.ids.*;
+      loops = [];
+      frame = Some ctx;
+    } in
+    let tests = pattern body_regs param in
+    let child = Builder.create body_regs in
     let output = expr child body in
     let branch = {B.tests = tests; body = Builder.finish child output} in
     let wrapper = Builder.create regs in
-    let result = Builder.emit wrapper (B.Select (input,[branch])) in
-    let code = Suspension.convert (fun _ -> Registers.fresh regs) (Builder.finish wrapper result) in
-    emit (B.Closure (None,input,Capture.closure None input code,Box.make code))
-  | E.Yield item -> emit (B.Suspend (sub item))
-  | E.Yield_from (child,through_pointer,initial,method_) ->
-    let value = sub child in
-    let pointer = match through_pointer with true -> value | false -> emit (B.Cell value) in
-    let arg = sub initial in
-    let method_id = sub method_ in
-    let fn = emit (Suspension.forward (fun _ -> Registers.fresh regs) method_id pointer) in
-    emit (B.Transfer (fn,arg))
+    let result = Builder.emit wrapper (B.Select (input, [branch])) in
+    let fresh _ = Registers.fresh regs in
+    let code =
+      Suspension.convert fresh captured (Builder.finish wrapper result)
+    in
+    let step_op =
+      B.Closure (None, input, Capture.closure None input code, Box.make code)
+    in
+    Builder.splice b (Suspension.bundle fresh captured step_op)
+  | E.Suspension (key, susp) ->
+    let ctx =
+      match regs.frame with
+      | Some c -> c
+      | None -> raise (Failure "Suspension outside a coroutine")
+    in
+    let live_indices =
+      match L.assoc Names.Binder.equal key ctx.layout.live with
+      | Some xs -> xs
+      | None -> raise (Failure "Missing coroutine suspension state")
+    in
+    let slots = L.append ctx.captured (L.map (slot_of regs ctx) live_indices) in
+    (match susp with
+     | E.Suspend_yield item ->
+       emit (B.Suspend (B.Yield (slots, sub item)))
+     | E.Suspend_forward (child_id, initial, resume_opt) ->
+       let pointer = fetch child_id in
+       let arg = sub initial in
+       let method_opt = Core.Option.map fetch resume_opt in
+       emit (B.Suspend (B.Forward (slots, method_opt, pointer, arg))))
+  | E.Suspend_loop (loop_id, params, rhs, init_exprs) ->
+    let init_args = L.map sub init_exprs in
+    let loop_reg = Registers.fresh regs in
+    let loop_regs = {regs with
+      ids = Ptr.make regs.ids.*;
+      loops = Cons (Box.make ((loop_id, loop_reg), regs.loops));
+    } in
+    let param_regs =
+      L.map
+        (fun (p : E.loop_param) -> Registers.param loop_regs p.param_name)
+        params
+    in
+    let child = Builder.create loop_regs in
+    let output = expr child rhs in
+    let loop_body = Builder.finish child output in
+    emit (B.Suspend (B.Loop (loop_reg, param_regs, Box.make loop_body, init_args)))
+  | E.Suspend_jump (loop_id, args) ->
+    (match L.assoc Names.Binder.equal loop_id regs.loops with
+     | Some loop_reg ->
+       emit (B.Suspend (B.Jump (loop_reg, L.map sub args)))
+     | None -> raise (Failure "Unknown suspending loop target"))
+  | E.Yield _ | E.Yield_from (_, _, _, _) ->
+    raise (Failure "Unnormalised suspension")
   | E.Primitive Types.Primitive.Coroutine_resume ->
     emit (Suspension.resume (fun _ -> Registers.fresh regs))
   | E.Primitive Types.Primitive.Code_run ->
@@ -312,19 +401,7 @@ let expr (b : Builder.t) (e : E.t) =
   | E.Apply (f, arg) ->
     let fn = sub f in
     let x = sub arg in
-    let transfer n (callee : E.t) =
-      match callee.desc.* with
-      | E.Apply (g,_) -> transfer (Int.add n 1) g
-      | E.Reference (_,g) -> transfer n g
-      | E.Var id ->
-        (match L.assoc Names.Binder.equal id regs.yielding with
-         | Some arity -> Int.equal arity n
-         | None -> false)
-      | _ -> false
-    in
-    (match transfer 1 f with
-     | true -> emit (B.Transfer (fn,x))
-     | false -> emit (B.Call (fn,x)))
+    emit (B.Call (fn, x))
   | E.Seq (a, z) ->
     let _ = sub a in
     sub z
@@ -332,7 +409,8 @@ let expr (b : Builder.t) (e : E.t) =
     let child = scope () in
     lower_binding child binding;
     expr child body
-  | E.Fun (params, body) -> emit (function_op regs false None params body)
+  | E.Fun (params, body) ->
+    emit (function_op {regs with loops = []; frame = None} None params body)
   | E.Match (x, arms) ->
     let scrutinee = sub x in
     emit (B.Select (scrutinee, L.map branch arms))
@@ -342,7 +420,7 @@ let expr (b : Builder.t) (e : E.t) =
     let handlers = L.map branch raised in
     emit (B.Handle (Box.make protected, normal, handlers))
 
-let function_op regs yielding self params body =
+let function_op regs self params body =
   match params with
   | [] -> raise (Failure "empty parameter list")
   | Cons cell ->
@@ -353,10 +431,9 @@ let function_op regs yielding self params body =
       let r =
         match rest with
         | [] -> expr child body
-        | _ -> Builder.emit child (function_op regs yielding None rest body)
+        | _ -> Builder.emit child (function_op regs None rest body)
       in
-      let raw = Builder.finish child r in
-      let code = match yielding,rest with true,[] -> Suspension.convert (fun _ -> Registers.fresh regs) raw | _ -> raw in
+      let code = Builder.finish child r in
       B.Closure (self, arg, Capture.closure self arg code, Box.make code)
 
 let initialise (b : Builder.t) (binding : E.binding) =
@@ -389,8 +466,7 @@ let lower_binding (b : Builder.t) (binding : E.binding) =
     match (binding.kind, binding.name, binding.value.desc.*,Storage.parameters b.regs.storage binding) with
     | (Syntax.Ast.Expr.Recursive | Syntax.Ast.Expr.Nonrecursive), Some name, E.Fun (params, body), [] ->
       let self = match binding.kind with Syntax.Ast.Expr.Recursive -> Some (Registers.resolve b.regs name) | _ -> None in
-      let yielding = match L.assoc Names.Binder.equal name b.regs.yielding with Some _ -> true | None -> false in
-      Builder.emit b (function_op b.regs yielding self params body)
+      Builder.emit b (function_op {b.regs with loops = []; frame = None} self params body)
     | _ -> initialise b binding
   in
   match binding.name with

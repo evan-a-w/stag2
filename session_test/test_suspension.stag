@@ -48,3 +48,693 @@ let%expect_test "handlers survive suspension, escaping exceptions close the fram
       match resume &failed 0 with _ -> print_string "wrong" | exception Coroutine_done -> print_string "done"
   |src};
   [%expect {| 19325done |}]
+
+let%expect_test "copy and free across lifecycle: fresh, mid-yield, done, and uncaught exception" =
+  run {src|
+    module Tracked = struct
+      type t = {id : int; frees : ptr[int]; copies : ptr[int]}
+      implicit module Copy : Copy with type t = t = struct
+        type nonrec t = t
+        let free (t : t @ local) = t.frees.* <- Int.add t.frees.* 1
+        let copy (t : t) =
+          t.copies.* <- Int.add t.copies.* 1;
+          {id = t.id; frees = t.frees; copies = t.copies}
+      end
+    end
+    let report (t : Tracked.t) label =
+      print_endline
+        (Core.String.concat "" [label; ": c="; Int.to_string t.copies.*; " f="; Int.to_string t.frees.*])
+    exception Boom
+    let make (t : Tracked.t) =
+      fun (first : int) =>
+        let a = yield (Int.add first t.id) in
+        let b = yield (Int.add a 10) in
+        Int.add b t.id
+    let make_boom (t : Tracked.t) =
+      fun (_ : unit) =>
+        let _ = yield t.id in
+        raise Boom;
+        0
+    let show st =
+      match st with
+      | Yield y -> print_endline (String.append "Y " (Int.to_string y))
+      | Return r -> print_endline (String.append "R " (Int.to_string r))
+    let _ =
+      let t = {Tracked.id = 1; frees = Ptr.make 0; copies = Ptr.make 0} in
+      let mut a = make t in
+      (* copy before first resume *)
+      let mut b = copy a in
+      report t "fresh-copy";
+      show (resume &a 5);
+      (* copy mid-yield and diverge *)
+      let mut c = copy a in
+      report t "mid-copy";
+      show (resume &a 2);
+      show (resume &a 3);
+      show (resume &c 20);
+      show (resume &c 30);
+      (* free after completion frees capture once *)
+      free a;
+      report t "free-done-a";
+      free c;
+      report t "free-done-c";
+      (* free fresh unused frame frees capture once *)
+      free b;
+      report t "free-fresh-b";
+      (* uncaught exception preserves captures until freed *)
+      let tb = {Tracked.id = 7; frees = Ptr.make 0; copies = Ptr.make 0} in
+      let mut d = make_boom tb in
+      let mut e = copy d in
+      show (resume &e ());
+      (match resume &e () with _ -> () | exception Boom -> print_endline "caught-boom");
+      report tb "after-boom";
+      (* resuming a done frame again must preserve captures *)
+      (match resume &e () with _ -> () | exception Coroutine_done -> print_endline "still-done");
+      free e;
+      report tb "free-boom-e";
+      free d;
+      report tb "free-fresh-d"
+  |src};
+  [%expect {|
+    fresh-copy: c=1 f=0
+    Y 6
+    mid-copy: c=2 f=0
+    Y 12
+    R 4
+    Y 30
+    R 31
+    free-done-a: c=2 f=1
+    free-done-c: c=2 f=2
+    free-fresh-b: c=2 f=3
+    Y 7
+    caught-boom
+    after-boom: c=1 f=0
+    still-done
+    free-boom-e: c=1 f=1
+    free-fresh-d: c=1 f=2
+    |}]
+
+let%expect_test "copy and free on empty-managed coroutine, curried calls, and readonly param address" =
+  run {src|
+    let empty_co = fun (_ : unit) => let _ = yield 1 in 2
+    let curried = fun (n : int) => Int.add (Int.add n 1) (yield n)
+    let addr_param = fun (p : int) => let k = yield p in Int.add (&p).* k
+    let show st =
+      match st with
+      | Yield y -> print_string (String.append "Y" (Int.to_string y))
+      | Return r -> print_string (String.append "R" (Int.to_string r))
+    let _ =
+      let mut e1 = empty_co in
+      show (resume &e1 ());
+      let mut e2 = copy e1 in
+      show (resume &e1 ());
+      show (resume &e2 ());
+      free e1; free e2;
+      print_string " ";
+      let mut c1 = curried in
+      show (resume &c1 10);
+      let mut c2 = copy c1 in
+      show (resume &c1 5);
+      show (resume &c2 100);
+      free c1; free c2;
+      print_string " ";
+      let mut p1 = addr_param in
+      show (resume &p1 7);
+      let mut p2 = copy p1 in
+      show (resume &p1 3);
+      show (resume &p2 30);
+      free p1; free p2
+  |src};
+  [%expect {| Y1R2R2 Y10R16R111 Y7R10R37 |}]
+
+let%expect_test "copy and free inside local suspending loops and non-tail calls" =
+  run {src|
+    let count = fun (first : int) =>
+      let mut acc = 0 in
+      let loop n =
+        match Int.lt n 3 with
+        | true ->
+          let d = yield n in
+          acc <- Int.add acc d;
+          loop (Int.add n 1)
+        | false -> n
+      in
+      let r1 = loop first in
+      let r2 = loop 2 in
+      Int.add (Int.add r1 r2) acc
+    let show st =
+      match st with
+      | Yield y -> print_string (String.append "Y" (Int.to_string y))
+      | Return r -> print_string (String.append "R" (Int.to_string r))
+    let _ =
+      let mut a = count in
+      show (resume &a 1);
+      let mut b = copy a in
+      show (resume &a 10);
+      show (resume &a 20);
+      show (resume &a 30);
+      print_string "|";
+      show (resume &b 1);
+      show (resume &b 2);
+      show (resume &b 3);
+      free a; free b
+  |src};
+  [%expect {| Y1Y2Y2R66|Y2Y2R12 |}]
+
+let%expect_test "copy and free inside yield_from and handlers" =
+  run {src|
+    let inner = fun (_ : unit) => let _ = yield 1 in let _ = yield 2 in 3
+    let outer_mut = fun (_ : unit) =>
+      let mut c = inner in
+      match (let r = yield_from (&c) () in let _ = yield r in raise (Failure "boom"); 0) with
+      | n -> n
+      | exception Failure m -> print_string (String.append "caught:" m); 99
+    let outer_val = fun (_ : unit) =>
+      let r = yield_from inner () in
+      Int.add r 10
+    exception Ping
+    let try_mut = fun (_ : int) =>
+      let mut n = 0 in
+      match (
+        n <- 1;
+        let d = yield 10 in
+        n <- Int.add n d;
+        let e = yield n in
+        n <- Int.add n e;
+        raise Ping;
+        0
+      ) with
+      | v -> v
+      | exception Ping -> n
+    let show st =
+      match st with
+      | Yield y -> print_string (String.append "Y" (Int.to_string y))
+      | Return r -> print_string (String.append "R" (Int.to_string r))
+    let _ =
+      let mut a = outer_mut in
+      show (resume &a ());
+      let mut b = copy a in
+      show (resume &a ());
+      show (resume &a ());
+      show (resume &a ());
+      print_string "|";
+      show (resume &b ());
+      show (resume &b ());
+      show (resume &b ());
+      free a; free b;
+      print_endline "";
+      let mut v1 = outer_val in
+      show (resume &v1 ());
+      let mut v2 = copy v1 in
+      show (resume &v1 ());
+      show (resume &v1 ());
+      print_string "|";
+      show (resume &v2 ());
+      show (resume &v2 ());
+      free v1; free v2;
+      print_endline "";
+      let mut h1 = try_mut in
+      show (resume &h1 0);
+      let mut h2 = copy h1 in
+      show (resume &h1 5);
+      show (resume &h1 10);
+      print_string "|";
+      show (resume &h2 50);
+      show (resume &h2 100);
+      free h1; free h2
+  |src};
+  [%expect {|
+    Y1Y2Y3caught:boomR99|Y2Y3caught:boomR99
+    Y1Y2R13|Y2R13
+    Y10Y6R16|Y51R151
+    |}]
+
+let%expect_test "local let mut deep-copies and frees cell contents, outer let mut is not freed" =
+  run {src|
+    let local_frees = Ptr.make 0
+    let local_copies = Ptr.make 0
+    type item = {id : int; frees : ptr[int]; copies : ptr[int]}
+    implicit module Item_copy : Copy with type t = item = struct
+      type t = item
+      let free (x : t @ local) = x.frees.* <- Int.add x.frees.* 1
+      let copy (x : t) =
+        x.copies.* <- Int.add x.copies.* 1;
+        {id = Int.add x.id 10; frees = x.frees; copies = x.copies}
+    end
+    let _ =
+      let co_local = fun (_ : unit) =>
+        let mut x = {id = 1; frees = local_frees; copies = local_copies} in
+        let _ = yield x.id in
+        x <- {x with id = Int.add x.id 1};
+        x.id
+      in
+      let mut a = co_local in
+      let _ = resume &a () in
+      let mut b = copy a in
+      (* Free a third copy while paused to exercise Free[item] through B.Load on the local cell *)
+      let mut paused = copy a in
+      free paused;
+      let ra = match resume &a () with Return n -> n | Yield _ -> 0 in
+      let rb = match resume &b () with Return n -> n | Yield _ -> 0 in
+      free a; free b;
+      print_endline (Core.String.concat " " [
+        Int.to_string ra; Int.to_string rb;
+        Int.to_string local_copies.*; Int.to_string local_frees.*
+      ]);
+      (* Outer captured let mut: free must NOT free the outer scope's cell *)
+      let outer_frees = Ptr.make 0 in
+      let mut shared = {id = 5; frees = outer_frees; copies = Ptr.make 0} in
+      let mut co_outer = fun (_ : unit) =>
+        let _ = yield shared.id in
+        shared.id
+      in
+      let _ = resume &co_outer () in
+      free co_outer;
+      print_endline (Int.to_string outer_frees.*);
+      free shared;
+      print_endline (Int.to_string outer_frees.*)
+  |src};
+  [%expect {|
+    2 12 2 1
+    0
+    1
+    |}]
+
+let%expect_test "structural record extension evaluates fields before base across yield" =
+  run {src|
+    let co = fun (_ : int) =>
+      let make_base _ = print_string "B"; {`b = 2} in
+      let r = {`a = (print_string "F"; yield 1) | make_base ()} in
+      Int.add r.`a r.`b
+    let _ =
+      let mut c = co in
+      (match resume &c 0 with Yield y -> print_int y | Return _ -> ());
+      match resume &c 40 with Return r -> print_int r | Yield _ -> ()
+  |src};
+  [%expect {| F1B42 |}]
+
+let%expect_test "polymorphic non-static local and outer pairs are properly copied and freed" =
+  run {src|
+    module Tracked = struct
+      type t = {id : int; frees : ptr[int]; copies : ptr[int]}
+      implicit module Copy : Copy with type t = t = struct
+        type nonrec t = t
+        let free (t : t @ local) = t.frees.* <- Int.add t.frees.* 1
+        let copy (t : t) =
+          t.copies.* <- Int.add t.copies.* 1;
+          {id = Int.add t.id 10; frees = t.frees; copies = t.copies}
+      end
+    end
+    let make_outer (t : Tracked.t) =
+      let pair = ([], t) in
+      fun (_ : unit) =>
+        let _ = yield 0 in
+        match pair with _, x -> x.id
+    let make_local (t : Tracked.t) =
+      fun (_ : unit) =>
+        let pair = ([], t) in
+        let _ = yield 0 in
+        match pair with _, x -> x.id
+    let make_arr _ =
+      let arr = [|10|] in
+      let pair = ([], arr) in
+      fun (_ : int) =>
+        let d = yield 0 in
+        match pair with
+        | _, a ->
+          a.[0] <- Int.add a.[0] d;
+          a.[0]
+    let _ =
+      let t1 = {Tracked.id = 1; frees = Ptr.make 0; copies = Ptr.make 0} in
+      let mut a = make_outer t1 in
+      let _ = resume &a () in
+      let mut b = copy a in
+      let ra = match resume &a () with Return n -> n | Yield _ -> 0 in
+      let rb = match resume &b () with Return n -> n | Yield _ -> 0 in
+      free a; free b;
+      print_endline (Core.String.concat " " [
+        Int.to_string ra; Int.to_string rb;
+        Int.to_string t1.copies.*; Int.to_string t1.frees.*
+      ]);
+      let t2 = {Tracked.id = 2; frees = Ptr.make 0; copies = Ptr.make 0} in
+      let mut c = make_local t2 in
+      let _ = resume &c () in
+      let mut d = copy c in
+      let rc = match resume &c () with Return n -> n | Yield _ -> 0 in
+      let rd = match resume &d () with Return n -> n | Yield _ -> 0 in
+      free c; free d;
+      print_endline (Core.String.concat " " [
+        Int.to_string rc; Int.to_string rd;
+        Int.to_string t2.copies.*; Int.to_string t2.frees.*
+      ]);
+      let mut e = make_arr () in
+      let _ = resume &e 0 in
+      let mut f = copy e in
+      let re = match resume &e 5 with Return n -> n | Yield _ -> 0 in
+      let rf = match resume &f 100 with Return n -> n | Yield _ -> 0 in
+      free e; free f;
+      print_endline (Core.String.concat " " [Int.to_string re; Int.to_string rf])
+  |src};
+  [%expect {|
+    1 11 1 2
+    2 12 2 2
+    15 110
+    |}]
+
+let%expect_test "nested local suspending functions and nested suspending loops" =
+  run {src|
+    let nested_fns = fun (x : int) =>
+      let outer a =
+        let step b =
+          let d = yield b in
+          Int.add b d
+        in
+        let r1 = step a in
+        let r2 = step r1 in
+        r2
+      in
+      let p = outer x in
+      let q = outer p in
+      q
+    let nested_loops = fun (_ : int) =>
+      let mut sum = 0 in
+      let outer i =
+        match Int.lt i 2 with
+        | true ->
+          let inner j =
+            match Int.lt j 2 with
+            | true ->
+              let d = yield (Int.add (Int.mul i 10) j) in
+              sum <- Int.add sum d;
+              inner (Int.add j 1)
+            | false -> ()
+          in
+          inner 0;
+          outer (Int.add i 1)
+        | false -> sum
+      in
+      outer 0
+    let show st =
+      match st with
+      | Yield y -> print_string (String.append "Y" (Int.to_string y))
+      | Return r -> print_string (String.append "R" (Int.to_string r))
+    let _ =
+      let mut c = nested_fns in
+      show (resume &c 1);
+      let mut c2 = copy c in
+      show (resume &c 2);
+      show (resume &c 3);
+      show (resume &c 4);
+      show (resume &c 5);
+      print_string "|";
+      show (resume &c2 10);
+      show (resume &c2 20);
+      show (resume &c2 30);
+      show (resume &c2 40);
+      free c; free c2;
+      print_endline "";
+      let mut l = nested_loops in
+      show (resume &l 0);
+      let mut l2 = copy l in
+      show (resume &l 1);
+      show (resume &l 2);
+      show (resume &l 3);
+      show (resume &l 4);
+      print_string "|";
+      show (resume &l2 10);
+      show (resume &l2 20);
+      show (resume &l2 30);
+      show (resume &l2 40);
+      free l; free l2
+  |src};
+  [%expect {|
+    Y1Y3Y6Y10R15|Y11Y31Y61R101
+    Y0Y1Y10Y11R10|Y1Y10Y11R100
+    |}]
+
+let%expect_test "local suspending function containing an inner coroutine called once and twice" =
+  run {src|
+    let make_inner_twice = fun (_ : int) =>
+      let run_one x =
+        let mut inner = fun (a : int) =>
+          let y = Int.add x a in
+          let z = yield y in
+          Int.add y z
+        in
+        yield_from (&inner) 1
+      in
+      let r1 = run_one 10 in
+      let r2 = run_one 20 in
+      Int.add r1 r2
+    let make_inner_returned = fun (_ : unit) =>
+      let build x =
+        let inner = fun (a : int) =>
+          let y = Int.add x a in
+          let z = yield y in
+          Int.add y z
+        in
+        let _ = yield x in
+        inner
+      in
+      let mut c1 = build 5 in
+      let mut c2 = build 50 in
+      let _ = resume &c1 1 in
+      let _ = resume &c2 2 in
+      let r1 = match resume &c1 10 with Return n -> n | Yield _ -> 0 in
+      let r2 = match resume &c2 100 with Return n -> n | Yield _ -> 0 in
+      free c1; free c2;
+      Int.add r1 r2
+    let show st =
+      match st with
+      | Yield y -> print_string (String.append "Y" (Int.to_string y))
+      | Return r -> print_string (String.append "R" (Int.to_string r))
+    let _ =
+      let mut a = make_inner_twice in
+      show (resume &a 0);
+      let mut b = copy a in
+      show (resume &a 5);
+      show (resume &a 7);
+      print_string "|";
+      show (resume &b 100);
+      show (resume &b 200);
+      free a; free b;
+      print_endline "";
+      let mut d = make_inner_returned in
+      show (resume &d ());
+      show (resume &d ());
+      show (resume &d ());
+      free d
+  |src};
+  [%expect {|
+    Y11Y21R44|Y21R332
+    Y5Y50R168
+    |}]
+
+let%expect_test "monomorphic local suspending function with tuple works with Copy and Free" =
+  run {src|
+    let co = fun (_ : unit) =>
+      let f x = let y = (x, x) in let _ = yield 0 in y in
+      f 21
+    let _ =
+      let mut a = co in
+      let _ = resume &a () in
+      let mut b = copy a in
+      let ra = match resume &a () with Return (p, q) -> Int.add p q | Yield _ -> 0 in
+      let rb = match resume &b () with Return (p, q) -> Int.add p q | Yield _ -> 0 in
+      free a; free b;
+      print_endline (Core.String.concat " " [Int.to_string ra; Int.to_string rb])
+  |src};
+  [%expect {| 42 42 |}]
+
+let%expect_test "partial application before yield does not alias or UAF after copy and free" =
+  run {src|
+    module Tracked = struct
+      type t = {id : int; freed : ptr[bool]; copies : ptr[int]; frees : ptr[int]}
+      implicit module Copy : Copy with type t = t = struct
+        type nonrec t = t
+        let free (t : t @ local) =
+          t.freed.* <- true;
+          t.frees.* <- Int.add t.frees.* 1
+        let copy (t : t) =
+          t.copies.* <- Int.add t.copies.* 1;
+          {id = Int.add t.id 100; freed = Ptr.make false; copies = t.copies; frees = t.frees}
+      end
+    end
+    let co_arr (a : array[int]) =
+      fun (_ : int) =>
+        let set_zero (xs : array[int]) (v : int) =
+          xs.[0] <- Int.add xs.[0] v;
+          xs.[0]
+        in
+        set_zero a (yield 0)
+    let co_tracked (t : Tracked.t) =
+      fun (_ : int) =>
+        let use_tracked (x : Tracked.t) (v : int) =
+          match x.freed.* with
+          | true -> -1
+          | false -> Int.add x.id v
+        in
+        use_tracked t (yield 0)
+    let unwrap st = match st with Return n -> n | Yield _ -> -999
+    let _ =
+      let mut a = co_arr [|1|] in
+      let _ = resume &a 0 in
+      let mut b = copy a in
+      let ra = unwrap (resume &a 10) in
+      let rb = unwrap (resume &b 20) in
+      free a; free b;
+      print_endline (Core.String.concat " " [Int.to_string ra; Int.to_string rb]);
+      let copies = Ptr.make 0 in
+      let frees = Ptr.make 0 in
+      let orig = {Tracked.id = 5; freed = Ptr.make false; copies = copies; frees = frees} in
+      let mut c = co_tracked orig in
+      let _ = resume &c 0 in
+      let mut d = copy c in
+      free c;
+      let rd = unwrap (resume &d 7) in
+      free d;
+      print_endline
+        (Core.String.concat
+           " "
+           [Int.to_string rd; Int.to_string copies.*; Int.to_string frees.*])
+  |src};
+  [%expect {|
+    11 21
+    112 1 2
+    |}]
+
+let%expect_test "yield_from with generic Coroutine parameter and parameterised provider, and alias loops" =
+  run {src|
+    type count = {cur : int; limit : int}
+    implicit module Count_copy : Copy with type t = count = struct
+      type t = count
+      let free (_ : t @ local) = ()
+      let copy (c : t) = {cur = c.cur; limit = c.limit}
+    end
+    implicit module Count_coro : Coroutine with type t = count with type arg = unit with type yield = int with type ret = int = struct
+      type t = count
+      type arg = unit
+      type yield = int
+      type ret = int
+      let resume (p : ptr[t] @ local) (_ : unit) =
+        match Int.lt p.*.cur p.*.limit with
+        | true ->
+          let v = p.*.cur in
+          p.* <- {cur = Int.add v 1; limit = p.*.limit};
+          Yield v
+        | false -> Return p.*.cur
+    end
+    type wrap['a] = {inner : 'a}
+    implicit module Wrap_copy ['a] {C : Copy with type t = 'a} : Copy with type t = wrap['a] = struct
+      type t = wrap['a]
+      let free (w : t @ local) = C.free w.inner
+      let copy (w : t) = {inner = C.copy w.inner}
+    end
+    implicit module Wrap_coro ['a] {C : Coroutine with type t = 'a with type arg = unit with type yield = int with type ret = int}
+      : Coroutine with type t = wrap['a] with type arg = unit with type yield = int with type ret = int = struct
+      type t = wrap['a]
+      type arg = unit
+      type yield = int
+      type ret = int
+      let resume (p : ptr[t] @ local) (_ : unit) =
+        let mut x = p.*.inner in
+        let st = C.resume &x () in
+        p.* <- {inner = x};
+        st
+    end
+    let fwd {C : Coroutine with type arg = unit with type yield = int with type ret = int} (p : ptr[C.t]) =
+      fun (_ : unit) => yield_from p ()
+    let fwd_wrap (w : wrap[count]) =
+      fun (_ : unit) => yield_from w ()
+    type step = int -> int
+    let alias_loop = fun (n : int) =>
+      let f : step = fun m ->
+        match Int.gt m 0 with
+        | true -> let _ = yield m in f (Int.sub m 1)
+        | false -> 0
+      in
+      f n
+    let show st =
+      match st with
+      | Yield y -> print_string (String.append "Y" (Int.to_string y))
+      | Return r -> print_string (String.append "R" (Int.to_string r))
+    let _ =
+      let implicit module Deep_count : Copy with type t = ptr[count] = struct
+        type t = ptr[count]
+        let free (_ : t @ local) = ()
+        let copy (p : t) = Ptr.make {cur = p.*.cur; limit = p.*.limit}
+      end in
+      let mut a = fwd (Ptr.make {cur = 0; limit = 2}) in
+      show (resume &a ());
+      let mut b = copy a in
+      show (resume &a ());
+      show (resume &a ());
+      print_string "|";
+      show (resume &b ());
+      show (resume &b ());
+      free a; free b;
+      print_endline "";
+      let mut w = fwd_wrap {inner = {cur = 10; limit = 12}} in
+      show (resume &w ());
+      show (resume &w ());
+      show (resume &w ());
+      free w;
+      print_endline "";
+      let mut l = alias_loop in
+      show (resume &l 2);
+      let mut l2 = copy l in
+      show (resume &l 0);
+      show (resume &l 0);
+      print_string "|";
+      show (resume &l2 0);
+      show (resume &l2 0);
+      free l; free l2
+  |src};
+  [%expect {|
+    Y0Y1R2|Y1R2
+    Y10Y11R12
+    Y2Y1R0|Y1R0
+    |}]
+
+let%expect_test "closed coroutine held across yield is freed by enclosing coroutine" =
+  run {src|
+    let outer_closed (_ : unit) =
+      let c = fun (_ : unit) =>
+        let a = Array.make 4 42 in
+        let _ = yield 1 in
+        a.[0]
+      in
+      fun (_ : unit) =>
+        let _ = yield 0 in
+        let mut inner = c in
+        let _ = resume &inner () in
+        match resume &inner () with
+        | Return v -> free inner; v
+        | Yield _ -> free inner; -1
+    let local_closed = fun (_ : unit) =>
+      let c = fun (_ : unit) =>
+        let a = Array.make 4 99 in
+        let _ = yield 1 in
+        a.[0]
+      in
+      let _ = yield 0 in
+      let mut inner = c in
+      let _ = resume &inner () in
+      match resume &inner () with
+      | Return v -> free inner; v
+      | Yield _ -> free inner; -1
+    let _ =
+      let mut a = outer_closed () in
+      let _ = resume &a () in
+      (match resume &a () with Return n -> print_endline (Int.to_string n) | Yield _ -> ());
+      free a;
+      let mut b = local_closed in
+      let _ = resume &b () in
+      (match resume &b () with Return n -> print_endline (Int.to_string n) | Yield _ -> ());
+      free b
+  |src};
+  [%expect {|
+    42
+    99
+    |}]
+

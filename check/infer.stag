@@ -67,7 +67,7 @@ let pattern (env : Scope.t) expected source p =
         {S.access = S.Immutable; binder = id; scheme = Solver.mono s expected}
       in
       names.* <- Cons (Box.make (entry, names.*));
-      make (Q.Variable id)
+      make (Q.Variable (id, entry.scheme.value))
     | P.Deref x ->
       let item = Solver.fresh s in
       let container =
@@ -1165,8 +1165,14 @@ let function_body
                let unpack acc pair =
                  match pair with param, held -> Evidence.unpack param held acc
                in
+               let abstract_body acc pair =
+                 match pair with param, _ -> Evidence.abstract_expr param acc
+               in
                let ty = List.fold_left abstract (header result_ty) evidence in
                let nonrec checked = List.fold_left unpack checked evidence in
+               let nonrec checked =
+                 List.fold_left abstract_body checked evidence
+               in
                let mode = Closure.finish s span scope.closure types in
                Flow.reference s span (E.Fun (List.rev ids, checked)) ty mode)
         | Cons *(param, rest) ->
@@ -1224,43 +1230,55 @@ let function_body
       in
       loop locals wanted params initial_ids initial_types
 
-let nonexpansive (e : E.t) =
+let nonexpansive in_coroutine suspending (e : E.t) =
+  let recur = nonexpansive in_coroutine suspending in
   match e.desc.* with
-  | E.Reference (_, x) -> nonexpansive x
+  | E.Reference (_, x) -> recur x
   | E.Size_of | E.Describe -> true
-  | E.Residual inner -> nonexpansive inner
+  | E.Residual inner -> recur inner
   (* Only the callable carries a quote's type parameters. Its syntax
-     payload has a fixed type, and user splices are outer let bindings. *)
-  | E.Coroutine (_, _, _) -> true
-  | E.Yield _ | E.Yield_from (_, _, _, _) -> false
-  | E.Code (_, q, _) -> List.for_all nonexpansive (Typed.Template.inputs q)
+     payload has a fixed type, and user splices are outer let bindings.
+     Coroutine literals are not generalised in local bindings so any
+     captured coroutine frame keeps its concrete instantiation types;
+     top-level coroutine literals are generalised in [scheme]. *)
+  | E.Coroutine (_, _, _) -> false
+  | E.Suspension (_, _)
+  | E.Suspend_loop (_, _, _, _)
+  | E.Suspend_jump (_, _)
+  | E.Yield _
+  | E.Yield_from (_, _, _, _) ->
+    false
+  | E.Code (_, q, _) -> List.for_all recur (Typed.Template.inputs q)
   | E.Hole _
   | E.Foreign _
   | E.Offset _
   | E.Literal _
   | E.Var _
-  | E.Primitive _
-  | E.Fun (_, _) ->
+  | E.Primitive _ ->
     true
-  | E.Poly_variant (_, value) -> nonexpansive value
-  | E.Construct (_, xs) | E.Tuple xs -> List.for_all nonexpansive xs
-  | E.Field (x, _) | E.Deref x -> nonexpansive x
+  | E.Fun (_, rhs) ->
+    (match in_coroutine with
+     | false -> true
+     | true -> Core.Bool.not (E.body_suspends suspending rhs))
+  | E.Poly_variant (_, value) -> recur value
+  | E.Construct (_, xs) | E.Tuple xs -> List.for_all recur xs
+  | E.Field (x, _) | E.Deref x -> recur x
   | E.Record (base, _, fields) ->
-    (let field pair = match pair with _, x -> nonexpansive x in
+    (let field pair = match pair with _, x -> recur x in
      match base with
      | None -> List.for_all field fields
      | Some x ->
-       match nonexpansive x with
+       match recur x with
        | true -> List.for_all field fields
        | false -> false)
   | E.Apply (fn, arg) ->
     (match fn.desc.* with
-     | E.Primitive Types.Primitive.Box_make -> nonexpansive arg
+     | E.Primitive Types.Primitive.Box_make -> recur arg
      | _ -> false)
   | E.Let (b, body) ->
-    (match (b.kind, nonexpansive b.value) with
+    (match (b.kind, recur b.value) with
      | A.Mutable, _ -> false
-     | _, true -> nonexpansive body
+     | _, true -> recur body
      | _ -> false)
   | E.Expect _
   | E.Load _
@@ -1271,16 +1289,32 @@ let nonexpansive (e : E.t) =
   | E.Index_set (_, _, _) ->
     false
   | E.Match (subject, arms) ->
-    (match nonexpansive subject with
+    (match recur subject with
      | false -> false
-     | true -> List.for_all (fun (arm : E.arm) -> nonexpansive arm.body) arms)
+     | true -> List.for_all (fun (arm : E.arm) -> recur arm.body) arms)
   | E.Array _ | E.Index (_, _) | E.Handle (_, _, _) | E.Seq (_, _) -> false
 
-let scheme s weak kind (value : E.t) =
-  match (kind, nonexpansive value) with
+let scheme_in s weak in_coroutine suspending kind (value : E.t) =
+  match (kind, nonexpansive in_coroutine suspending value) with
   | (A.Recursive | A.Nonrecursive), true ->
     Solver.generalise_at s weak value.mode value.ty
   | _ -> Solver.mono_at value.mode (Solver.apply s value.ty)
+
+let scheme s weak kind (value : E.t) =
+  match (kind, (E.unwrap_ref value).desc.*) with
+  | (A.Recursive | A.Nonrecursive), E.Coroutine (_, _, _) ->
+    Solver.generalise_at s weak value.mode value.ty
+  | _ -> scheme_in s weak false [] kind value
+
+let is_outer_non_static (env : Scope.t) ref_id =
+  match
+    List.mem Names.Binder.equal ref_id env.frame_locals.static_functions
+  with
+  | true -> false
+  | false ->
+    List.exists
+      (fun (v : S.value) -> Names.Binder.equal v.binder ref_id)
+      (List.append env.module_locals env.locals)
 
 let binding (env : Scope.t) (b : A.binding) : E.binding =
   let id =
@@ -1332,11 +1366,23 @@ let binding (env : Scope.t) (b : A.binding) : E.binding =
   in
   (* A local value without type or nested mode parameters is shared.
      Copying its constraint graph at each use expands joins exponentially. *)
+  let in_coroutine =
+    match env.coroutine with
+    | Some _ -> true
+    | None -> false
+  in
   let body = Solver.apply env.solver value.ty in
   let nonrec scheme =
     match (T.variables body, T.mode_nodes body) with
     | [], [] -> Solver.mono_at value.mode body
-    | _ -> scheme env.solver weak b.kind value
+    | _ ->
+      scheme_in
+        env.solver
+        weak
+        in_coroutine
+        env.frame_locals.suspending
+        b.kind
+        value
   in
   {
     E.name = id;
@@ -1360,8 +1406,39 @@ let bind env b =
   match item.name with
   | None -> (item, scope, None)
   | Some id ->
+    let is_suspending =
+      match (env.coroutine, E.unwrap_fun item.value) with
+      | Some _, Some (_, rhs) ->
+        E.body_suspends env.frame_locals.suspending rhs
+      | _ -> false
+    in
+    let suspending =
+      match is_suspending with
+      | true -> Cons (Box.make (id, scope.frame_locals.suspending))
+      | false -> scope.frame_locals.suspending
+    in
+    let static_functions =
+      match
+        (is_suspending,
+         Frame_plan.is_closed_static
+           env.solver
+           (is_outer_non_static env)
+           id
+           item)
+      with
+      | false, true -> Cons (Box.make (id, scope.frame_locals.static_functions))
+      | _ -> scope.frame_locals.static_functions
+    in
     let v = {S.binder = id; access = access item.kind; scheme = item.scheme} in
-    (item, {scope with locals = Cons (Box.make (v, scope.locals))}, Some v)
+    (item,
+     {scope with
+       locals = Cons (Box.make (v, scope.locals));
+       frame_locals = {scope.frame_locals with
+         suspending = suspending;
+         static_functions = static_functions;
+       };
+     },
+     Some v)
 
 let toplevel (env : Scope.t) publish declare replay (b : A.binding) =
   let scope =
