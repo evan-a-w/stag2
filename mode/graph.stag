@@ -2,6 +2,8 @@ module List = Core.List
 
 module A = Axis
 
+module H = Core.Hashtbl
+
 type owner = {token : exn; matches : exn -> bool}
 
 type node = {
@@ -29,28 +31,114 @@ type evidence = {step : step; inputs : list[evidence]}
 
 type clause = {needs : list[fact]; gives : option[fact]; why : reason}
 
+let hash_step h x = Int.bxor (Int.mul h 16777619) x
+
+let fact_equal_local (a : fact @ local read_only) (b : fact @ local read_only) =
+  match Int.equal a.node.slot b.node.slot with
+  | false -> false
+  | true -> A.same a.point b.point
+
+let facts_equal_local
+    (xs : list[fact] @ local read_only)
+    (ys : list[fact] @ local read_only) =
+  match (xs, ys) with
+  | [], [] -> true
+  | Cons *(x, xt), Cons *(y, yt) ->
+    (match fact_equal_local x y with
+     | false -> false
+     | true -> facts_equal_local xt yt)
+  | _ -> false
+
+let fact_hash_local h (f : fact @ local read_only) =
+  hash_step (hash_step h f.node.slot) (A.point_index f.point)
+
+let facts_hash_local h (xs : list[fact] @ local read_only) =
+  match xs with
+  | [] -> h
+  | Cons *(f, rest) -> facts_hash_local (fact_hash_local h f) rest
+
+module Clause_hash : Hash with type t = clause = struct
+  type t = clause
+
+  let equal (a : t @ local read_only) (b : t @ local read_only) : bool =
+    let gives_eq =
+      match (a.gives, b.gives) with
+      | None, None -> true
+      | Some x, Some y -> fact_equal_local x y
+      | _ -> false
+    in
+    match gives_eq with
+    | false -> false
+    | true -> facts_equal_local a.needs b.needs
+
+  let hash (c : t @ local read_only) : int =
+    let h0 =
+      match c.gives with
+      | None -> 5381
+      | Some f -> fact_hash_local 17 f
+    in
+    facts_hash_local h0 c.needs
+end
+
+module Seeds_hash : Hash with type t = list[fact] = struct
+  type t = list[fact]
+
+  let equal (a : t @ local read_only) (b : t @ local read_only) : bool =
+    facts_equal_local a b
+
+  let hash (xs : t @ local read_only) : int = facts_hash_local 5381 xs
+end
+
+module Int_list_hash : Hash with type t = list[int] = struct
+  type t = list[int]
+
+  let equal (xs : t @ local read_only) (ys : t @ local read_only) : bool =
+    match (xs, ys) with
+    | [], [] -> true
+    | Cons *(x, xt), Cons *(y, yt) ->
+      (match Int.equal x y with
+       | false -> false
+       | true -> equal xt yt)
+    | _ -> false
+
+  let hash (xs : t @ local read_only) : int =
+    let walk h (ys : list[int] @ local read_only) =
+      match ys with
+      | [] -> h
+      | Cons *(x, rest) -> walk (hash_step h x) rest
+    in
+    walk 5381 xs
+end
+
 type state = {
   retained : ptr[bool];
   current : ptr[option[evidence]];
   waiting : ptr[list[clause]];
   incident : ptr[list[int]];
   excluded : ptr[option[A.point]];
+  excluded_why : ptr[option[reason]];
   uncertain : ptr[option[A.point]];
 }
-
-module M = Core.Map
 
 type t = {
   key : owner;
   states : array[state];
   clauses : array[clause];
-  visited : array[exn];
-  included : array[exn];
+  clause_set : H.t[clause, int];
+  visited_gen : array[int];
+  included_gen : array[int];
+  boundary_gen : array[int];
+  gen : ptr[int];
   imported_until : ptr[int];
-  imports : ptr[M.t[int, list[node * node], gc]];
+  imports : H.t[int, list[node * node]];
 }
 
-type capture = {limit : int; members : list[node]; boundary : list[node]}
+type capture = {
+  limit : int;
+  members : list[node];
+  fixed_roots : list[node];
+  boundary : list[node];
+}
 
 type scheme = {
   roots : list[node];
@@ -72,14 +160,19 @@ let create (_ : unit) =
         | _ -> false
     end
   in
+  let clause_set : H.t[clause, int] = H.create {Clause_hash} 16 in
+  let imports : H.t[int, list[node * node]] = H.create 16 in
   {
     key = {token = Key.Token; matches = Key.matches};
     states = [||];
     clauses = [||];
-    visited = [||];
-    included = [||];
+    clause_set = clause_set;
+    visited_gen = [||];
+    included_gen = [||];
+    boundary_gen = [||];
+    gen = Ptr.make 0;
     imported_until = Ptr.make 0;
-    imports = Ptr.make M.empty;
+    imports = imports;
   }
 
 let axis n = n.dimension
@@ -99,6 +192,7 @@ let fresh g dimension =
       waiting = Ptr.make [];
       incident = Ptr.make [];
       excluded = Ptr.make None;
+      excluded_why = Ptr.make None;
       uncertain = Ptr.make None;
     };
   {owner = g.key; slot = slot; dimension = dimension; source = None}
@@ -110,25 +204,26 @@ let state g n =
 
 let proof g n = (state g n).current.*
 
+(* Preserve a located premise when an inferred edge has no source. *)
+let located x y =
+  match (x.span, y.span) with
+  | None, Some _ -> y
+  | _ -> x
+
 (* A proof only contains strict raises in one solver history. A variable
    can occur at several thresholds, but at each point at most once. *)
 let trace evidence =
-  let visited = Ptr.make M.empty in
+  let visited : H.t[int, list[A.point]] = H.create 8 in
   let seen f =
     let points =
-      match M.find Int.compare visited.* f.node.slot with
+      match H.find visited f.node.slot with
       | None -> []
       | Some ps -> ps
     in
     match List.mem A.same f.point points with
     | true -> true
     | false ->
-      visited.* <-
-        M.add
-          Int.compare
-          visited.*
-          f.node.slot
-          (Cons (Box.make (f.point, points)));
+      H.set visited f.node.slot (Cons (Box.make (f.point, points)));
       false
   in
   let loop work acc =
@@ -154,6 +249,44 @@ let lower g n =
     match e.step.conclusion with
     | Some f -> f.point
     | None -> raise (Failure "Contradiction stored as a mode bound")
+
+let reached bound p =
+  match bound.* with
+  | None -> false
+  | Some q -> A.le q p
+
+let fixed_point g n =
+  let lo = lower g n in
+  match A.succ lo with
+  | None -> Some lo
+  | Some next ->
+    match reached (state g n).excluded next with
+    | true -> Some lo
+    | false -> None
+
+let proof_reason g n =
+  let fallback = {span = None; message = "fixed mode bound"} in
+  match proof g n with
+  | None -> fallback
+  | Some e ->
+    match e.step.cause.span with
+    | Some _ -> e.step.cause
+    | None ->
+      match
+        List.find
+          (fun (s : step) ->
+             match s.cause.span with
+             | Some _ -> true
+             | None -> false)
+          (trace e)
+      with
+      | Some s -> s.cause
+      | None -> e.step.cause
+
+let excluded_reason g n =
+  match (state g n).excluded_why.* with
+  | Some r -> r
+  | None -> {span = None; message = "fixed mode upper bound"}
 
 let require g n dimension =
   let _ = state g n in
@@ -204,7 +337,7 @@ let compile g (item : constraint_) =
        | false -> [emit [] (Some (fact n p))])
     | Upper (n, p) ->
       (require g n (A.axis p);
-       match List.find (fun q -> Core.Bool.not (A.le q p)) (steps n) with
+       match A.succ p with
        | None -> []
        | Some q -> [emit [fact n q] None])
     | Le (x, map, y) -> edge x map y
@@ -221,8 +354,15 @@ let compile g (item : constraint_) =
   walk [] item.rule
 
 module Undo = struct
-  type t = Bound of state * option[evidence] | Watch of state * list[clause]
+  type t =
+    | Bound of int * state * option[evidence]
+    | Watch of state * list[clause]
 end
+
+type observe =
+  | No_observe
+  | Observe_node of node * ptr[A.point]
+  | Observe_changes of ptr[option[H.t[int, A.point]]]
 
 let facts c =
   match c.gives with
@@ -230,18 +370,17 @@ let facts c =
   | Some f -> Cons (Box.make (f, c.needs))
 
 let remember g c =
-  let index = Array.length g.clauses in
-  Array.push g.clauses c;
-  let record f =
-    let incident = (state g f.node).incident in
-    incident.* <- Cons (Box.make (index, incident.*))
-  in
-  List.iter record (facts c)
-
-let reached bound p =
-  match bound.* with
-  | None -> false
-  | Some q -> A.le q p
+  match H.mem g.clause_set c with
+  | true -> ()
+  | false ->
+    let index = Array.length g.clauses in
+    H.set g.clause_set c index;
+    Array.push g.clauses c;
+    let record f =
+      let incident = (state g f.node).incident in
+      incident.* <- Cons (Box.make (index, incident.*))
+    in
+    List.iter record (facts c)
 
 (* Reverse unary implications make upper queries constant time. Mark
    paths through conjunctions for an exact probe instead: a conjunction
@@ -252,7 +391,7 @@ let index_caps spend g clauses changed =
     spend ();
     Array.push work c
   in
-  let tighten f certain =
+  let tighten f certain why =
     let s = state g f.node in
     let bound =
       match certain with
@@ -260,9 +399,22 @@ let index_caps spend g clauses changed =
       | false -> s.uncertain
     in
     match reached bound f.point with
-    | true -> ()
+    | true ->
+      (match (certain, s.excluded.*, s.excluded_why.*) with
+       | true, Some q, Some old ->
+         (match (A.same q f.point, old.span, why.span) with
+          | true, None, Some _ -> s.excluded_why.* <- Some why
+          | _ -> ())
+       | true, Some q, None ->
+         (match A.same q f.point with
+          | true -> s.excluded_why.* <- Some why
+          | false -> ())
+       | _ -> ())
     | false ->
       bound.* <- Some f.point;
+      (match certain with
+       | true -> s.excluded_why.* <- Some why
+       | false -> ());
       let revisit index =
         spend ();
         let c = g.clauses.[index] in
@@ -276,23 +428,41 @@ let index_caps spend g clauses changed =
       List.iter revisit s.incident.*
   in
   let propagate c =
-    let restrict certain =
+    let restrict certain base_why =
       (* Once all other premises hold permanently, this is a unary cap. *)
       let pending f =
         spend ();
         Core.Bool.not (A.le f.point (lower g f.node))
       in
       match List.filter pending c.needs with
-      | [f] -> tighten f certain
-      | xs -> List.iter (fun f -> tighten f false) xs
+      | [f] ->
+        let why =
+          match (certain, base_why.span) with
+          | true, None ->
+            let add_reason acc p =
+              match (acc.span, same p.node f.node) with
+              | Some _, _ | _, true -> acc
+              | None, false -> located acc (proof_reason g p.node)
+            in
+            List.fold_left add_reason base_why c.needs
+          | _ -> base_why
+        in
+        tighten f certain why
+      | xs -> List.iter (fun f -> tighten f false base_why) xs
     in
     match c.gives with
-    | None -> restrict true
+    | None -> restrict true c.why
     | Some f ->
       let s = state g f.node in
       match (reached s.excluded f.point, reached s.uncertain f.point) with
-      | true, _ -> restrict true
-      | _, true -> restrict false
+      | true, _ ->
+        let why =
+          match s.excluded_why.* with
+          | Some w -> located c.why w
+          | None -> c.why
+        in
+        restrict true why
+      | _, true -> restrict false c.why
       | _ -> ()
   in
   let loop (_ : unit) =
@@ -308,13 +478,53 @@ let index_caps spend g clauses changed =
 
 let unlimited (_ : unit) = ()
 
+let is_tautology c =
+  match c.gives with
+  | None -> false
+  | Some f ->
+    List.exists
+      (fun p ->
+         match same p.node f.node with
+         | false -> false
+         | true -> A.le f.point p.point)
+      c.needs
+
+let filter_clauses g clauses =
+  let live c =
+    match is_tautology c with
+    | true -> false
+    | false ->
+      let redundant =
+        match c.gives with
+        | None -> false
+        | Some f -> A.le f.point (lower g f.node)
+      in
+      match redundant with
+      | true -> false
+      | false -> Core.Bool.not (H.mem g.clause_set c)
+  in
+  let kept = List.filter live clauses in
+  match kept with
+  | [] | [_] -> kept
+  | Cons *(_, Cons *(_, Cons *(_, Cons *(_, Cons *(_, _))))) ->
+    let seen : H.t[clause, unit] = H.create {Clause_hash} (List.length kept) in
+    List.filter (fun c -> H.add seen c ()) kept
+  | _ ->
+    let step acc c =
+      match List.exists (fun x -> Clause_hash.equal x c) acc with
+      | true -> acc
+      | false -> Cons (Box.make (c, acc))
+    in
+    List.rev (List.fold_left step [] kept)
+
 let propagate spend g commit clauses observe =
+  let active = filter_clauses g clauses in
   let trail = Ptr.make [] in
   let todo = [||] in
   let save change = trail.* <- Cons (Box.make (change, trail.*)) in
   let undo change =
     match change with
-    | Undo.Bound (s, prev) -> s.current.* <- prev
+    | Undo.Bound (_, s, prev) -> s.current.* <- prev
     | Undo.Watch (s, prev) -> s.waiting.* <- prev
   in
   let schedule c =
@@ -363,36 +573,69 @@ let propagate spend g commit clauses observe =
         match c.gives with
         | None ->
           (match observe with
-           | None -> Error (derive c)
-           | Some _ -> loop ())
+           | Observe_node (_, _) -> loop ()
+           | No_observe | Observe_changes _ -> Error (derive c))
         | Some f ->
           (match holds f with
            | true -> ()
            | false ->
              let s = state g f.node in
-             save (Undo.Bound (s, s.current.*));
+             save (Undo.Bound (f.node.slot, s, s.current.*));
              s.current.* <- Some (derive c);
              List.iter schedule s.waiting.*);
           loop ()
   in
-  List.iter install clauses;
+  List.iter install active;
   let result = loop () in
   (match observe with
-   | None -> ()
-   | Some (n, output) -> output.* <- lower g n);
+   | No_observe -> ()
+   | Observe_node (n, output) -> output.* <- lower g n
+   | Observe_changes out ->
+     match result with
+     | Error _ -> ()
+     | Ok () ->
+       let has_bound =
+         List.exists
+           (fun change ->
+              match change with
+              | Undo.Bound (_, _, _) -> true
+              | Undo.Watch (_, _) -> false)
+           trail.*
+       in
+       match has_bound with
+       | false -> out.* <- None
+       | true ->
+         let map : H.t[int, A.point] = H.create 8 in
+         let record change =
+           match change with
+           | Undo.Bound (slot, s, _) ->
+             (match H.mem map slot with
+              | true -> ()
+              | false ->
+                match s.current.* with
+                | Some e ->
+                  (match e.step.conclusion with
+                   | Some f -> H.set map slot f.point
+                   | None -> ())
+                | None -> ())
+           | Undo.Watch (_, _) -> ()
+         in
+         List.iter record trail.*;
+         out.* <- Some map);
   (match (commit, result) with
    | true, Ok () ->
-     List.iter (remember g) clauses;
+     List.iter (remember g) active;
      let raised change =
        match change with
-       | Undo.Bound (s, _) -> Some s
-       | _ -> None
+       | Undo.Bound (_, s, _) -> Some s
+       | Undo.Watch (_, _) -> None
      in
-     index_caps spend g clauses (List.filter_map raised trail.*)
+     index_caps spend g active (List.filter_map raised trail.*)
    | _ -> List.iter undo trail.*);
   result
 
-let solve_metered spend g commit clauses = propagate spend g commit clauses None
+let solve_metered spend g commit clauses =
+  propagate spend g commit clauses No_observe
 
 let lower_assuming g facts n =
   let output = Ptr.make (lower g n) in
@@ -410,7 +653,7 @@ let lower_assuming g facts n =
       g
       false
       (List.concat_map assume facts)
-      (Some (n, output))
+      (Observe_node (n, output))
   in
   output.*
 
@@ -439,101 +682,166 @@ let upper g n =
    A shared node is a boundary: its other obligations stay in the parent. *)
 let retain g roots = List.iter (fun n -> (state g n).retained.* <- true) roots
 
-(* A shared boundary may have accumulated the same implication through
-   many instantiations. Copy each logical clause once, retaining a source
-   for diagnostics. All nodes here are in the same solver. *)
-let compare_clause (a : clause) (b : clause) =
-  let compare_fact x y =
-    match Int.compare x.node.slot y.node.slot with
-    | 0 ->
-      (match A.same x.point y.point with
-       | true -> 0
-       | false ->
-         match A.le x.point y.point with
-         | true -> -1
-         | false -> 1)
-    | order -> order
+(* Substitute certainly-fixed nodes (lower == certain upper) as constants.
+   Returns None when the clause becomes impossible or tautological. *)
+let simplify_clause g c =
+  let walk xs acc why =
+    match xs with
+    | [] -> Some (List.rev acc, why)
+    | Cons *(f, rest) ->
+      match fixed_point g f.node with
+      | None -> walk rest (Cons (Box.make (f, acc))) why
+      | Some p ->
+        match A.le f.point p with
+        | false -> None
+        | true ->
+          let why' =
+            match why.span with
+            | Some _ -> why
+            | None -> located why (proof_reason g f.node)
+          in
+          walk rest acc why'
   in
-  let premises _ = List.compare compare_fact a.needs b.needs in
-  match (a.gives, b.gives) with
-  | None, None -> premises ()
-  | None, Some _ -> -1
-  | Some _, None -> 1
-  | Some x, Some y ->
-    match compare_fact x y with
-    | 0 -> premises ()
-    | order -> order
+  match walk c.needs [] c.why with
+  | None -> None
+  | Some (needs', why') ->
+    match c.gives with
+    | None -> Some {needs = needs'; gives = None; why = why'}
+    | Some f ->
+      match fixed_point g f.node with
+      | None -> Some {needs = needs'; gives = Some f; why = why'}
+      | Some p ->
+        match A.le f.point p with
+        | true -> None
+        | false ->
+          let why'' =
+            match why'.span with
+            | Some _ -> why'
+            | None -> located why' (excluded_reason g f.node)
+          in
+          Some {needs = needs'; gives = None; why = why''}
+
+let next_gen g =
+  g.gen.* <- Core.Int.succ g.gen.*;
+  g.gen.*
+
+let ensure_gen arr i =
+  let grow (_ : unit) =
+    match Int.lt i (Array.length arr) with
+    | true -> ()
+    | false ->
+      Array.push arr 0;
+      grow ()
+  in
+  grow ()
+
+let mark_gen arr stamp i =
+  ensure_gen arr i;
+  match Int.equal arr.[i] stamp with
+  | true -> true
+  | false ->
+    arr.[i] <- stamp;
+    false
+
+let is_gen arr stamp i =
+  match Int.lt i (Array.length arr) with
+  | false -> false
+  | true -> Int.equal arr.[i] stamp
 
 let freeze_since first shared_roots g roots outer =
-  (* A fresh token isolates visits even if a previous traversal aborted.
-     Grow scratch storage lazily since each solver allocates dense slots. *)
-  let module Visit =
-    struct
-      exception Here
-    end
-  in
-  let marker = Visit.Here in
-  let seen marks i =
-    match Int.lt i (Array.length marks) with
-    | false ->
-      Array.push marks g.key.token;
-      seen marks i
-    | true ->
-      match marks.[i] with
-      | Visit.Here -> true
-      | _ ->
-        marks.[i] <- marker;
-        false
-  in
+  (* A fresh generation stamp isolates visits even if a previous traversal
+     aborted. Grow scratch storage lazily since solvers allocate dense slots. *)
+  let stamp = next_gen g in
   let locals = Ptr.make [] in
   let shared = Ptr.make [] in
   let body = Ptr.make [] in
-  let clauses = Ptr.make M.empty in
+  let emitted : H.t[clause, unit] = H.create {Clause_hash} 4 in
   let work = [||] in
-  let check map n =
-    let _ = state g n in
-    M.add Int.compare map n.slot ()
+  let add_clause c =
+    match H.add emitted c () with
+    | false -> false
+    | true ->
+      body.* <- Cons (Box.make (c, body.*));
+      true
   in
-  let boundary = List.fold_left check M.empty outer in
-  let visit n =
+  List.iter
+    (fun n ->
+       let _ = state g n in
+       let _ = mark_gen g.boundary_gen stamp n.slot in
+       ())
+    outer;
+  let is_boundary n s =
+    match is_gen g.boundary_gen stamp n.slot with
+    | true -> true
+    | false ->
+      match (shared_roots, n.source) with
+      | true, Some _ -> true
+      | true, None -> s.retained.*
+      | false, _ -> false
+  in
+  let visit is_root n =
     let s = state g n in
-    match seen g.visited n.slot with
+    match mark_gen g.visited_gen stamp n.slot with
     | true -> ()
     | false ->
-      let boundary_node =
-        match (shared_roots, n.source) with
-        | true, Some _ -> true
-        | true, None -> s.retained.*
-        | false, _ -> false
-      in
-      match (boundary_node, M.mem Int.compare boundary n.slot) with
-      | true, _ | _, true -> shared.* <- Cons (Box.make (n, shared.*))
-      | false, false ->
-        locals.* <- Cons (Box.make (n, locals.*));
-        List.iter
-          (fun i ->
-             match Int.lt i first with
-             | true -> ()
-             | false -> Array.push work i)
-          s.incident.*
+      match is_boundary n s with
+      | true -> shared.* <- Cons (Box.make (n, shared.*))
+      | false ->
+        match fixed_point g n with
+        | Some p ->
+          (match is_root with
+           | false -> ()
+           | true ->
+             locals.* <- Cons (Box.make (n, locals.*));
+             (match A.same p (A.bottom n.dimension) with
+              | true -> ()
+              | false ->
+                let _ =
+                  add_clause
+                    {
+                      needs = [];
+                      gives = Some {node = n; point = p};
+                      why = proof_reason g n;
+                    }
+                in
+                ());
+             match A.succ p with
+             | None -> ()
+             | Some next ->
+               let _ =
+                 add_clause
+                   {
+                     needs = [{node = n; point = next}];
+                     gives = None;
+                     why = excluded_reason g n;
+                   }
+               in
+               ())
+        | None ->
+          locals.* <- Cons (Box.make (n, locals.*));
+          List.iter
+            (fun i ->
+               match Int.lt i first with
+               | true -> ()
+               | false -> Array.push work i)
+            s.incident.*
   in
   let walk (_ : unit) =
     match Array.pop work with
     | None -> ()
     | Some index ->
-      (match seen g.included index with
+      (match mark_gen g.included_gen stamp index with
        | true -> ()
        | false ->
-         let c = g.clauses.[index] in
-         match M.mem compare_clause clauses.* c with
-         | true -> ()
-         | false ->
-           clauses.* <- M.add compare_clause clauses.* c ();
-           body.* <- Cons (Box.make (c, body.*));
-           List.iter (fun f -> visit f.node) (facts c));
+         match simplify_clause g g.clauses.[index] with
+         | None -> ()
+         | Some c ->
+           match add_clause c with
+           | false -> ()
+           | true -> List.iter (fun f -> visit false f.node) (facts c));
       walk ()
   in
-  List.iter visit roots;
+  List.iter (visit true) roots;
   walk ();
   {
     roots = roots;
@@ -546,78 +854,159 @@ let freeze_since first shared_roots g roots outer =
 
 let freeze = freeze_since 0 false
 
-(* A local node outside the forward cone of the boundary can stay at
-   its least value for every feasible boundary assignment. Larger values
-   only add obligations. *)
+(* Two-cone compaction: keep only locals in the intersection of
+   (forward cone of roots U shared) and
+   (backward cone of roots U shared U prohibitions).
+   Locals outside the forward cone stay at their least values; locals
+   outside the backward cone can freely take their top values. *)
 let compact g s =
-  let outputs = Ptr.make M.empty in
-  let lookup slot =
-    match M.find Int.compare outputs.* slot with
-    | None -> []
-    | Some xs -> xs
-  in
-  let index c =
-    match c.gives with
-    | None -> ()
-    | Some f ->
-      let edge x =
-        let slot = x.node.slot in
-        outputs.* <-
-          M.add
-            Int.compare
-            outputs.*
-            slot
-            (Cons (Box.make (f.node, lookup slot)))
-      in
-      List.iter edge c.needs
-  in
-  List.iter index s.body;
-  let seen = Ptr.make M.empty in
-  let work = [||] in
-  let visible n = M.mem Int.compare seen.* n.slot in
-  let visit n =
-    match visible n with
-    | true -> ()
-    | false ->
-      seen.* <- M.add Int.compare seen.* n.slot ();
-      Array.push work n
-  in
-  let walk (_ : unit) =
-    match Array.pop work with
-    | None -> ()
-    | Some n ->
-      List.iter visit (lookup n.slot);
-      walk ()
-  in
-  List.iter visit s.roots;
-  List.iter visit s.shared;
-  walk ();
-  let simplify c =
-    let keep =
+  match s.body with
+  | [] ->
+    let boundary : H.t[int, unit] = H.create (List.length s.roots) in
+    List.iter (fun n -> H.set boundary n.slot ()) s.roots;
+    {s with locals = List.filter (fun n -> H.mem boundary n.slot) s.locals}
+  | _ ->
+    let approx = Int.add (List.length s.locals) (List.length s.shared) in
+    let ids : H.t[int, int] = H.create approx in
+    let fwd_adj : array[list[int]] = [||] in
+    let bwd_adj : array[list[int]] = [||] in
+    let in_fwd : array[bool] = [||] in
+    let in_bwd : array[bool] = [||] in
+    let id_of (n : node) =
+      match H.find ids n.slot with
+      | Some i -> i
+      | None ->
+        let i = Array.length fwd_adj in
+        H.set ids n.slot i;
+        Array.push fwd_adj [];
+        Array.push bwd_adj [];
+        Array.push in_fwd false;
+        Array.push in_bwd false;
+        i
+    in
+    List.iter (fun n -> let _ = id_of n in ()) s.roots;
+    List.iter (fun n -> let _ = id_of n in ()) s.shared;
+    List.iter (fun n -> let _ = id_of n in ()) s.locals;
+    let index_fwd c =
       match c.gives with
-      | None -> true
-      | Some f -> visible f.node
+      | None -> ()
+      | Some f ->
+        let dst = id_of f.node in
+        List.iter
+          (fun x ->
+             let src = id_of x.node in
+             fwd_adj.[src] <- Cons (Box.make (dst, fwd_adj.[src])))
+          c.needs
     in
-    let possible f =
-      match visible f.node with
-      | true -> true
-      | false -> A.le f.point (lower g f.node)
+    List.iter index_fwd s.body;
+    let work = [||] in
+    let visit_fwd i =
+      match in_fwd.[i] with
+      | true -> ()
+      | false ->
+        in_fwd.[i] <- true;
+        Array.push work i
     in
-    match (keep, List.for_all possible c.needs) with
-    | true, true ->
-      Some {c with needs = List.filter (fun f -> visible f.node) c.needs}
-    | _ -> None
-  in
-  {s with
-    body = List.filter_map simplify s.body;
-    locals = List.filter visible s.locals;
-  }
+    let walk_fwd (_ : unit) =
+      match Array.pop work with
+      | None -> ()
+      | Some i ->
+        List.iter visit_fwd fwd_adj.[i];
+        walk_fwd ()
+    in
+    List.iter (fun n -> visit_fwd (id_of n)) s.roots;
+    List.iter (fun n -> visit_fwd (id_of n)) s.shared;
+    walk_fwd ();
+    let simplify_fwd c =
+      let keep =
+        match c.gives with
+        | None -> true
+        | Some f -> in_fwd.[id_of f.node]
+      in
+      match keep with
+      | false -> None
+      | true ->
+        let walk xs acc why =
+          match xs with
+          | [] -> Some {c with needs = List.rev acc; why = why}
+          | Cons *(f, rest) ->
+            match in_fwd.[id_of f.node] with
+            | true -> walk rest (Cons (Box.make (f, acc))) why
+            | false ->
+              match A.le f.point (lower g f.node) with
+              | false -> None
+              | true ->
+                let why' =
+                  match why.span with
+                  | Some _ -> why
+                  | None -> located why (proof_reason g f.node)
+                in
+                walk rest acc why'
+        in
+        walk c.needs [] c.why
+    in
+    let body1 = List.filter_map simplify_fwd s.body in
+    let visit_bwd i =
+      match in_bwd.[i] with
+      | true -> ()
+      | false ->
+        in_bwd.[i] <- true;
+        Array.push work i
+    in
+    let index_bwd c =
+      match c.gives with
+      | None -> List.iter (fun x -> visit_bwd (id_of x.node)) c.needs
+      | Some f ->
+        let dst = id_of f.node in
+        List.iter
+          (fun x ->
+             let src = id_of x.node in
+             bwd_adj.[dst] <- Cons (Box.make (src, bwd_adj.[dst])))
+          c.needs
+    in
+    List.iter index_bwd body1;
+    List.iter (fun n -> visit_bwd (id_of n)) s.roots;
+    List.iter (fun n -> visit_bwd (id_of n)) s.shared;
+    let walk_bwd (_ : unit) =
+      match Array.pop work with
+      | None -> ()
+      | Some i ->
+        List.iter visit_bwd bwd_adj.[i];
+        walk_bwd ()
+    in
+    walk_bwd ();
+    let seen_clause : H.t[clause, unit] =
+      H.create {Clause_hash} (List.length body1)
+    in
+    let keep_clause c =
+      let live =
+        match c.gives with
+        | None -> true
+        | Some f -> in_bwd.[id_of f.node]
+      in
+      match live with
+      | false -> false
+      | true -> H.add seen_clause c ()
+    in
+    let keep_local n =
+      let i = id_of n in
+      match in_fwd.[i] with
+      | false -> false
+      | true -> in_bwd.[i]
+    in
+    {s with
+      body = List.filter keep_clause body1;
+      locals = List.filter keep_local s.locals;
+    }
 
 let materialise spend g scheme shared allocate =
-  let copy map n = M.add Int.compare map n.slot (allocate n) in
-  let nodes = List.fold_left copy shared scheme.locals in
+  let nodes : H.t[int, node] =
+    H.create (Int.add (H.length shared) (List.length scheme.locals))
+  in
+  H.iter (fun k v -> H.set nodes k v) shared;
+  List.iter (fun n -> H.set nodes n.slot (allocate n)) scheme.locals;
   let rename n =
-    match M.find Int.compare nodes n.slot with
+    match H.find nodes n.slot with
     | Some x -> x
     | None -> raise (Failure "Incomplete mode scheme")
   in
@@ -665,7 +1054,7 @@ let source n =
   | Some x -> x.*
 
 let bucket g n =
-  match M.find Int.compare g.imports.* n.slot with
+  match H.find g.imports n.slot with
   | None -> []
   | Some xs -> xs
 
@@ -691,24 +1080,28 @@ let register g pair =
     | None ->
       let key = source n in
       let entries = Cons (Box.make ((key, target), bucket g key)) in
-      g.imports.* <- M.add Int.compare g.imports.* key.slot entries
+      H.set g.imports key.slot entries
 
 let imported g =
   let nodes = Ptr.make [] in
   let add pair =
     match pair with _, n -> nodes.* <- Cons (Box.make (n, nodes.*))
   in
-  M.iter (fun _ xs -> List.iter add xs) g.imports.*;
+  H.iter (fun _ xs -> List.iter add xs) g.imports;
   nodes.*
 
 let import_context g scheme =
   let mapped (_ : unit) =
-    let keep map n =
-      match known g n with
-      | None -> raise (Invalid_argument "Foreign mode variable")
-      | Some x -> M.add Int.compare map n.slot x
+    let map : H.t[int, node] =
+      H.create (List.length scheme.shared)
     in
-    Ok (List.fold_left keep M.empty scheme.shared)
+    List.iter
+      (fun n ->
+         match known g n with
+         | None -> raise (Invalid_argument "Foreign mode variable")
+         | Some x -> H.set map n.slot x)
+      scheme.shared;
+    Ok map
   in
   let missing n =
     match known g n with
@@ -717,8 +1110,9 @@ let import_context g scheme =
   in
   match (scheme.context, List.exists missing scheme.shared) with
   | Some context, true ->
+    let empty : H.t[int, node] = H.create 4 in
     let%apply.Macros.Bind.ok copies =
-      materialise unlimited g context.* M.empty (proxy g)
+      materialise unlimited g context.* empty (proxy g)
     in
     List.iter (register g) (List.zip_exn context.*.roots copies);
     mapped ()
@@ -748,16 +1142,17 @@ module Projection = struct
 
     let representatives spend g =
       let vertices = [||] in
-      let points = Ptr.make M.empty in
+      let points : array[list[A.point * int]] =
+        Array.make (Array.length g.states) []
+      in
       let edge x y =
         let add cell n = cell.* <- Cons (Box.make (n, cell.*)) in
         add vertices.[x].forward y;
         add vertices.[y].backward x
       in
       let thresholds n =
-        match M.find Int.compare points.* n.slot with
-        | Some xs -> xs
-        | None ->
+        match points.[n.slot] with
+        | [] ->
           let step xs p =
             let i = Array.length vertices in
             Array.push
@@ -776,8 +1171,9 @@ module Projection = struct
           let xs =
             List.fold_left step [] (List.tl_exn (A.points n.dimension))
           in
-          points.* <- M.add Int.compare points.* n.slot xs;
+          points.[n.slot] <- xs;
           xs
+        | xs -> xs
       in
       let index f =
         match List.assoc A.same f.point (thresholds f.node) with
@@ -826,27 +1222,27 @@ module Projection = struct
       in
       first 0;
       List.iter (run false) order.*;
-      let classes = Ptr.make M.empty in
+      let classes : H.t[list[int], list[node]] =
+        H.create {Int_list_hash} (Array.length g.states)
+      in
       let representative n =
-        match M.find Int.compare points.* n.slot with
-        | None -> n
-        | Some xs ->
+        match points.[n.slot] with
+        | [] -> n
+        | xs ->
           let key =
             List.map
               (fun pair -> match pair with _, i -> vertices.[i].component.*)
               xs
           in
-          let compare = List.compare Int.compare in
           let bucket =
-            match M.find compare classes.* key with
+            match H.find classes key with
             | None -> []
             | Some ys -> ys
           in
           match List.find (fun x -> A.equal n.dimension x.dimension) bucket with
           | Some x -> x
           | None ->
-            classes.* <-
-              M.add compare classes.* key (Cons (Box.make (n, bucket)));
+            H.set classes key (Cons (Box.make (n, bucket)));
             n
       in
       representative
@@ -854,27 +1250,59 @@ module Projection = struct
 
   type support = {level : A.point; seeds : list[fact]; origin : reason}
 
-  type vertex = {
+  type support_set = {
     alternatives : ptr[list[support]];
-    singles : ptr[M.t[int, list[support], gc]];
+    singles : ptr[option[H.t[int, list[support]]]];
+  }
+
+  let empty_support_set (_ : unit) = {
+    alternatives = Ptr.make [];
+    singles = Ptr.make None;
+  }
+
+  let iter_support_set f set =
+    List.iter f set.alternatives.*;
+    match set.singles.* with
+    | None -> ()
+    | Some table -> H.iter (fun _ xs -> List.iter f xs) table
+
+  type vertex = {
+    supports : support_set;
+    derived : ptr[option[support_set]];
     incoming : ptr[list[clause]];
     live : ptr[bool];
     outgoing : ptr[list[clause]];
-    outputs : ptr[M.t[int, node, gc]];
-    inputs : ptr[M.t[int, node, gc]];
+    outputs : ptr[option[H.t[int, node]]];
+    inputs : ptr[option[H.t[int, node]]];
     boundary : ptr[bool];
   }
 
   let vertex (_ : unit) = {
-    alternatives = Ptr.make [];
-    singles = Ptr.make M.empty;
+    supports = empty_support_set ();
+    derived = Ptr.make None;
     incoming = Ptr.make [];
     live = Ptr.make false;
     outgoing = Ptr.make [];
-    outputs = Ptr.make M.empty;
-    inputs = Ptr.make M.empty;
+    outputs = Ptr.make None;
+    inputs = Ptr.make None;
     boundary = Ptr.make false;
   }
+
+  let table_of cell =
+    match cell.* with
+    | Some t -> t
+    | None ->
+      let t : H.t[int, node] = H.create 4 in
+      cell.* <- Some t;
+      t
+
+  let derived_of v =
+    match v.derived.* with
+    | Some d -> d
+    | None ->
+      let d = empty_support_set () in
+      v.derived.* <- Some d;
+      d
 
   let includes spend seeds f =
     List.exists
@@ -903,14 +1331,11 @@ module Projection = struct
   (* Compare in a private solver. Quantified slots are local to each
      scheme, whereas shared slots have precisely one copy in the model. *)
   let model spend ambient frame actual required =
-    let seen = Ptr.make M.empty in
+    let approx = Int.add (List.length actual.shared) (List.length required.shared) in
+    let seen : H.t[int, unit] = H.create approx in
     let distinct n =
       let _ = state ambient n in
-      match M.mem Int.compare seen.* n.slot with
-      | true -> false
-      | false ->
-        seen.* <- M.add Int.compare seen.* n.slot ();
-        true
+      H.add seen n.slot ()
     in
     let shared =
       List.filter distinct (List.append actual.shared required.shared)
@@ -922,12 +1347,13 @@ module Projection = struct
       | Ok nodes -> nodes
       | Error _ -> raise (Failure "Inconsistent frozen mode constraints")
     in
-    let parameters = copy context M.empty in
+    let empty : H.t[int, node] = H.create 4 in
+    let parameters = copy context empty in
     let bindings = List.zip_exn shared parameters in
-    let remember map pair =
-      match pair with source, target -> M.add Int.compare map source.slot target
-    in
-    let outer = List.fold_left remember M.empty bindings in
+    let outer : H.t[int, node] = H.create (List.length bindings) in
+    List.iter
+      (fun pair -> match pair with source, target -> H.set outer source.slot target)
+      bindings;
     let roots = copy required outer in
     let witness (_ : unit) =
       let point pair =
@@ -938,35 +1364,92 @@ module Projection = struct
     in
     (g, roots, outer, witness)
 
+  type cached_model =
+    | Infeasible
+    | Base
+    | Feasible of option[H.t[int, A.point]]
+
   (* A counterexample is the least required model above the assumptions
-     of an actual derivation, provided it violates that derivation's head. *)
-  let challenge spend g witness seeds head =
-    spend ();
-    let why = {message = "mode implication"; span = None} in
-    let assume f = {needs = []; gives = Some f; why = why} in
-    let inputs = List.map assume seeds in
-    let test =
-      match head with
-      | None -> inputs
-      | Some f ->
-        Cons (Box.make ({needs = [f]; gives = None; why = why}, inputs))
+     of an actual derivation, provided it violates that derivation's head.
+     Memoise each seed set's least model so many heads share one propagation. *)
+  let make_challenger spend g witness =
+    let cache : H.t[list[fact], cached_model] = H.create {Seeds_hash} 16 in
+    let canonical_seeds seeds =
+      let insert acc (f : fact) =
+        let go xs =
+          match xs with
+          | [] -> [f]
+          | Cons *(x, rest) ->
+            match Int.lt f.node.slot x.node.slot with
+            | true -> Cons (Box.make (f, xs))
+            | false -> Cons (Box.make (x, go rest))
+        in
+        go acc
+      in
+      List.fold_left insert [] seeds
     in
-    match solve_metered spend g false test with
-    | Error _ -> ()
-    | Ok () ->
-      match solve_metered spend g true inputs with
+    let compute seeds =
+      let why = {message = "mode implication"; span = None} in
+      let assume f = {needs = []; gives = Some f; why = why} in
+      let inputs = List.map assume seeds in
+      let overrides = Ptr.make None in
+      match propagate spend g false inputs (Observe_changes overrides) with
+      | Error _ -> Infeasible
+      | Ok () -> Feasible overrides.*
+    in
+    let model_for seeds =
+      match seeds with
+      | [] -> Base
+      | _ ->
+        let key = canonical_seeds seeds in
+        match H.find cache key with
+        | Some cached -> cached
+        | None ->
+          let res = compute key in
+          H.set cache key res;
+          res
+    in
+    let level_in overrides n =
+      match overrides with
+      | None -> lower g n
+      | Some map ->
+        match H.find map n.slot with
+        | Some p -> p
+        | None -> lower g n
+    in
+    let refute seeds =
+      let why = {message = "mode implication"; span = None} in
+      let assume f = {needs = []; gives = Some f; why = why} in
+      match solve_metered spend g true (List.map assume seeds) with
       | Error _ -> raise (Failure "Mode witness disappeared")
       | Ok () -> raise (Stop (Counterexample (witness ())))
-
-  let enumerate spend actual pairs outer canonical validate output =
-    let vertices =
-      List.fold_left
-        (fun map n -> M.add Int.compare map n.slot (vertex ()))
-        M.empty
-        (List.append actual.shared actual.locals)
     in
+    fun seeds head ->
+      spend ();
+      match model_for seeds with
+      | Infeasible -> ()
+      | Base ->
+        (match head with
+         | None -> refute seeds
+         | Some f ->
+           match A.le f.point (lower g f.node) with
+           | true -> ()
+           | false -> refute seeds)
+      | Feasible overrides ->
+        match head with
+        | None -> refute seeds
+        | Some f ->
+          match A.le f.point (level_in overrides f.node) with
+          | true -> ()
+          | false -> refute seeds
+
+  let enumerate spend eager actual pairs outer canonical validate output =
+    let approx = Int.add (List.length actual.shared) (List.length actual.locals) in
+    let vertices : H.t[int, vertex] = H.create approx in
+    let all_nodes = List.append actual.shared actual.locals in
+    List.iter (fun n -> H.set vertices n.slot (vertex ())) all_nodes;
     let at n =
-      match M.find Int.compare vertices n.slot with
+      match H.find vertices n.slot with
       | None -> raise (Failure "Missing projected variable")
       | Some v -> v
     in
@@ -975,47 +1458,131 @@ module Projection = struct
       let v = at source in
       validate raw source.dimension;
       let target = canonical raw in
-      let register slots =
-        slots.* <- M.add Int.compare slots.* target.slot target
-      in
+      let register cell = H.set (table_of cell) target.slot target in
       (match direction with
        | Invariant ->
          register v.inputs;
          register v.outputs
        | Covariant -> register v.outputs
        | Contravariant -> register v.inputs);
-      match M.mem Int.compare v.inputs.* target.slot with
-      | false -> ()
-      | true ->
-        match M.mem Int.compare v.outputs.* target.slot with
-        | false -> ()
-        | true -> v.boundary.* <- true
+      match (v.inputs.*, v.outputs.*) with
+      | Some ins, Some outs ->
+        (match (H.mem ins target.slot, H.mem outs target.slot) with
+         | true, true -> v.boundary.* <- true
+         | _ -> ())
+      | _ -> ()
     in
     List.iter (fun pair -> match pair with (n, d), t -> port n d t) pairs;
     List.iter
       (fun n ->
-         match M.find Int.compare outer n.slot with
+         match H.find outer n.slot with
          | Some t -> port n Invariant t
          | None -> raise (Failure "Missing outer mode"))
       actual.shared;
     let seed source =
-      let seed_node _ target =
-        let step p =
-          let input = {node = target; point = p} in
-          let f = {node = source; point = p} in
-          Array.push
-            todo
-            (f, [input], true, {message = "mode input"; span = None})
+      match (at source).inputs.* with
+      | None -> ()
+      | Some ins ->
+        let seed_node _ target =
+          let step p =
+            let input = {node = target; point = p} in
+            let f = {node = source; point = p} in
+            Array.push
+              todo
+              (f, [input], true, {message = "mode input"; span = None})
+          in
+          List.iter step (List.tl_exn (A.points source.dimension))
         in
-        List.iter step (List.tl_exn (A.points source.dimension))
-      in
-      M.iter seed_node (at source).inputs.*
+        H.iter seed_node ins
     in
-    List.iter seed (List.append actual.shared actual.locals);
+    List.iter seed all_nodes;
+    (* Hidden meets may have exponentially many minimal supports. Never
+       mistake a resource cutoff for entailment or a counterexample. *)
+    let dominates a b =
+      spend ();
+      match A.le b.level a.level with
+      | false -> false
+      | true -> List.for_all (includes spend b.seeds) a.seeds
+    in
+    (* Unary paths keep at most one chain's worth of supports per
+       input slot. A hidden join with many inputs needs no pairwise scan. *)
+    let bucket set f =
+      match set.singles.* with
+      | None -> []
+      | Some table ->
+        match H.find table f.node.slot with
+        | None -> []
+        | Some xs -> xs
+    in
+    let singles_table set =
+      match set.singles.* with
+      | Some table -> table
+      | None ->
+        let table : H.t[int, list[support]] = H.create 4 in
+        set.singles.* <- Some table;
+        table
+    in
+    let insert set next =
+      let weaker old = dominates old next in
+      let prune xs =
+        List.filter (fun old -> Core.Bool.not (dominates next old)) xs
+      in
+      let redundant old =
+        spend ();
+        weaker old
+      in
+      match List.exists redundant set.alternatives.* with
+      | true -> false
+      | false ->
+        match next.seeds with
+        | [] ->
+          set.alternatives.* <- Cons (Box.make (next, prune set.alternatives.*));
+          (match set.singles.* with
+           | None -> ()
+           | Some table ->
+             let updates = Ptr.make [] in
+             H.iter
+               (fun k xs ->
+                  let kept = prune xs in
+                  updates.* <- Cons (Box.make ((k, kept), updates.*)))
+               table;
+             List.iter
+               (fun pair ->
+                  match pair with
+                  | k, [] -> H.remove table k
+                  | k, kept -> H.set table k kept)
+               updates.*);
+          true
+        | [f] ->
+          (let xs = bucket set f in
+           match List.exists weaker xs with
+           | true -> false
+           | false ->
+             let table = singles_table set in
+             H.set table f.node.slot (Cons (Box.make (next, prune xs)));
+             (match set.alternatives.* with
+              | [] -> ()
+              | alts -> set.alternatives.* <- prune alts);
+             true)
+        | xs ->
+          match List.exists (fun f -> List.exists weaker (bucket set f)) xs with
+          | true -> false
+          | false ->
+            set.alternatives.* <- Cons (Box.make (next, prune set.alternatives.*));
+            true
+    in
+    let prohibitions = empty_support_set () in
     let emit seeds why c =
       spend ();
       match c.gives with
-      | None -> output seeds None why
+      | None ->
+        let next = {level = A.Const; seeds = seeds; origin = why} in
+        (match insert prohibitions next with
+         | false -> ()
+         | true ->
+           match eager with
+           | true -> output seeds None why
+           | false -> ())
       | Some f -> Array.push todo (f, seeds, false, why)
     in
     let install c =
@@ -1047,7 +1614,12 @@ module Projection = struct
         incoming.* <- Cons (Box.make (c, incoming.*))
     in
     List.iter index actual.body;
-    M.iter (fun _ v -> M.iter (fun _ _ -> demand v) v.outputs.*) vertices;
+    H.iter
+      (fun _ v ->
+         match v.outputs.* with
+         | None -> ()
+         | Some outs -> H.iter (fun _ _ -> demand v) outs)
+      vertices;
     let select (_ : unit) =
       match Array.pop needed with
       | None -> ()
@@ -1057,60 +1629,7 @@ module Projection = struct
         select ()
     in
     select ();
-    (* Hidden meets may have exponentially many minimal supports. Never
-       mistake a resource cutoff for entailment or a counterexample. *)
-    let dominates a b =
-      spend ();
-      match A.le b.level a.level with
-      | false -> false
-      | true -> List.for_all (includes spend b.seeds) a.seeds
-    in
-    (* Unary paths keep at most one chain's worth of supports per
-       input slot. A hidden join with many inputs needs no pairwise scan. *)
-    let bucket v f =
-      match M.find Int.compare v.singles.* f.node.slot with
-      | None -> []
-      | Some xs -> xs
-    in
-    let insert v next =
-      let weaker old = dominates old next in
-      let prune xs =
-        List.filter (fun old -> Core.Bool.not (dominates next old)) xs
-      in
-      let redundant old =
-        spend ();
-        weaker old
-      in
-      match List.exists redundant v.alternatives.* with
-      | true -> false
-      | false ->
-        match next.seeds with
-        | [f] ->
-          (let xs = bucket v f in
-           match List.exists weaker xs with
-           | true -> false
-           | false ->
-             v.singles.* <-
-               M.add
-                 Int.compare
-                 v.singles.*
-                 f.node.slot
-                 (Cons (Box.make (next, prune xs)));
-             true)
-        | xs ->
-          match List.exists (fun f -> List.exists weaker (bucket v f)) xs with
-          | true -> false
-          | false ->
-            v.alternatives.* <- Cons (Box.make (next, prune v.alternatives.*));
-            true
-    in
-    (* Preserve a located premise when an inferred edge has no source. *)
-    let located x y =
-      match (x.span, y.span) with
-      | None, Some _ -> y
-      | _ -> x
-    in
-    let propagate f seeds why c =
+    let propagate_edge f seeds why c =
       spend ();
       let combine inputs origin needed =
         spend ();
@@ -1133,9 +1652,7 @@ module Projection = struct
                   rest
               | false -> ()
             in
-            let v = at x.node in
-            List.iter use v.alternatives.*;
-            M.iter (fun _ xs -> List.iter use xs) v.singles.*
+            iter_support_set use (at x.node).supports
       in
       combine seeds (located c.why why) c.needs
     in
@@ -1149,18 +1666,26 @@ module Projection = struct
         | true -> ()
         | false -> output seeds (Some head) why
       in
-      let check_outputs (_ : unit) = M.iter (fun _ -> check) v.outputs.* in
+      let check_outputs (_ : unit) =
+        match (eager, v.outputs.*) with
+        | true, Some outs -> H.iter (fun _ -> check) outs
+        | _ -> ()
+      in
       (* Stop at a universal node. Its own assumption already propagates
          onwards; a derived bound there need only be entailed. *)
       match (v.boundary.*, input) with
-      | true, false -> check_outputs ()
+      | true, false ->
+        let next = {level = f.point; seeds = seeds; origin = why} in
+        (match insert (derived_of v) next with
+         | false -> ()
+         | true -> check_outputs ())
       | _ ->
         let next = {level = f.point; seeds = seeds; origin = why} in
-        match insert v next with
+        match insert v.supports next with
         | false -> ()
         | true ->
           check_outputs ();
-          List.iter (propagate f seeds why) v.outgoing.*
+          List.iter (propagate_edge f seeds why) v.outgoing.*
     in
     let loop (_ : unit) =
       match Array.pop todo with
@@ -1169,7 +1694,29 @@ module Projection = struct
         derive f seeds input why;
         loop ()
     in
-    loop ()
+    loop ();
+    match eager with
+    | true -> ()
+    | false ->
+      iter_support_set
+        (fun sup -> output sup.seeds None sup.origin)
+        prohibitions;
+      H.iter
+        (fun _ v ->
+           match (v.outputs.*, v.derived.*) with
+           | Some outs, Some d ->
+             H.iter
+               (fun _ target ->
+                  iter_support_set
+                    (fun sup ->
+                       let head = {node = target; point = sup.level} in
+                       match includes spend sup.seeds head with
+                       | true -> ()
+                       | false -> output sup.seeds (Some head) sup.origin)
+                    d)
+               outs
+           | _ -> ())
+        vertices
 
   let project budget ambient polarities actual required =
     (match Int.lt budget 0 with
@@ -1204,8 +1751,9 @@ module Projection = struct
           | None -> raise (Invalid_argument "Mode scheme arity")
         in
         let canonical = Equivalence.representatives spend g in
-        let output seeds gives _ = challenge spend g witness seeds gives in
-        enumerate spend actual pairs outer canonical (require g) output
+        let challenge = make_challenger spend g witness in
+        let output seeds gives _ = challenge seeds gives in
+        enumerate spend true actual pairs outer canonical (require g) output
     in
     (* The ambient constraints on shared nodes can span a whole unit.
        Their separate bounds are a weaker context: inclusion under them
@@ -1237,42 +1785,63 @@ module Projection = struct
   (* Eliminate hidden variables by the same implication projection used
      for subsumption. On expensive joins retain the exact original scheme. *)
   let summarise g s =
-    let size c = Core.Int.succ (List.length c.needs) in
-    let cost = List.fold_left (fun n c -> Int.add n (size c)) 0 s.body in
-    let available = Ptr.make (Int.mul 128 cost) in
-    let space = Ptr.make cost in
-    let spend _ =
-      match Int.equal available.* 0 with
-      | true -> raise (Stop Budget_exceeded)
-      | false -> available.* <- Int.sub available.* 1
+    let nonrec s = compact g s in
+    let public : H.t[int, unit] =
+      H.create (Int.add (List.length s.roots) (List.length s.shared))
     in
-    let port m n = M.add Int.compare m n.slot n in
-    let outer = List.fold_left port M.empty s.shared in
-    let public = List.fold_left port outer s.roots in
-    let pairs = List.map (fun n -> ((n, Invariant), n)) s.roots in
-    let body = Ptr.make [] in
-    let output seeds gives why =
-      let c = {needs = seeds; gives = gives; why = why} in
-      space.* <- Int.sub space.* (size c);
-      match Int.lt space.* 0 with
-      | true -> raise (Stop Budget_exceeded)
-      | false -> body.* <- Cons (Box.make (c, body.*))
-    in
-    let identity x = x in
-    match enumerate spend s pairs outer identity (require g) output with
-    | () ->
-      let keep n = M.mem Int.compare public n.slot in
-      {s with body = body.*; locals = List.filter keep s.locals}
-    | exception Stop Budget_exceeded -> compact g s
+    List.iter (fun n -> H.set public n.slot ()) s.shared;
+    List.iter (fun n -> H.set public n.slot ()) s.roots;
+    match List.for_all (fun n -> H.mem public n.slot) s.locals with
+    | true -> s
+    | false ->
+      let size c = Core.Int.succ (List.length c.needs) in
+      let cost = List.fold_left (fun n c -> Int.add n (size c)) 0 s.body in
+      let available = Ptr.make (Int.mul 128 cost) in
+      let space = Ptr.make cost in
+      let spend _ =
+        match Int.equal available.* 0 with
+        | true -> raise (Stop Budget_exceeded)
+        | false -> available.* <- Int.sub available.* 1
+      in
+      let outer : H.t[int, node] =
+        H.create (List.length s.shared)
+      in
+      List.iter (fun n -> H.set outer n.slot n) s.shared;
+      let pairs = List.map (fun n -> ((n, Invariant), n)) s.roots in
+      let body = Ptr.make [] in
+      let output seeds gives why =
+        let c = {needs = seeds; gives = gives; why = why} in
+        space.* <- Int.sub space.* (size c);
+        match Int.lt space.* 0 with
+        | true -> raise (Stop Budget_exceeded)
+        | false -> body.* <- Cons (Box.make (c, body.*))
+      in
+      let identity x = x in
+      match enumerate spend false s pairs outer identity (require g) output with
+      | () ->
+        let keep n = H.mem public n.slot in
+        {s with body = body.*; locals = List.filter keep s.locals}
+      | exception Stop Budget_exceeded -> s
 end
 
 let publish g roots outer = Projection.summarise g (freeze g roots outer)
 
 let generalise g roots outer =
   let s = freeze_since 0 true g roots outer in
-  let capture =
-    {limit = Array.length g.clauses; members = s.locals; boundary = outer}
-  in
+  let members = Ptr.make [] in
+  let fixed_roots = Ptr.make [] in
+  List.iter
+    (fun n ->
+       match fixed_point g n with
+       | Some _ -> fixed_roots.* <- Cons (Box.make (n, fixed_roots.*))
+       | None -> members.* <- Cons (Box.make (n, members.*)))
+    s.locals;
+  let capture = {
+    limit = Array.length g.clauses;
+    members = members.*;
+    fixed_roots = fixed_roots.*;
+    boundary = outer;
+  } in
   {(Projection.summarise g s) with capture = Some capture}
 
 let rebind g roots introduced s =
@@ -1281,24 +1850,32 @@ let rebind g roots introduced s =
   | Some snapshot ->
     generalise g roots (List.append introduced snapshot.boundary)
 
+let capture_clean g snapshot =
+  let clean_member n =
+    let v = state g n in
+    match (v.retained.*, v.incident.*) with
+    | true, _ -> false
+    | false, [] -> true
+    | false, Cons *(latest, _) -> Int.lt latest snapshot.limit
+  in
+  let clean_fixed n = Core.Bool.not (state g n).retained.* in
+  match List.for_all clean_member snapshot.members with
+  | false -> false
+  | true -> List.for_all clean_fixed snapshot.fixed_roots
+
+let capture_unchanged g s =
+  match s.capture with
+  | None -> false
+  | Some snapshot -> capture_clean g snapshot
+
 (* Appending constraints can change even a hidden variable's implications.
    Every new path into the captured component touches one of its original
    members. Shared nodes remain parameters and are published separately. *)
 let republish g roots s =
-  let unchanged snapshot =
-    let clean n =
-      let v = state g n in
-      match (v.retained.*, v.incident.*) with
-      | true, _ -> false
-      | false, [] -> true
-      | false, Cons *(latest, _) -> Int.lt latest snapshot.limit
-    in
-    List.for_all clean snapshot.members
-  in
   let rebuild _ = drop_capture (rebind g roots [] s) in
   match (s.capture, List.equal same roots s.roots) with
   | Some snapshot, true ->
-    (match unchanged snapshot with
+    (match capture_clean g snapshot with
      | true -> {s with capture = None; context = None}
      | false -> rebuild ())
   | _ -> rebuild ()
@@ -1311,30 +1888,33 @@ let subsumes_with_budget budget ambient polarities actual required =
 let subsumes ambient polarities actual required =
   subsumes_with_budget 500000 ambient polarities actual required
 
-type relocation = M.t[int, node * node, gc]
+type relocation = H.t[int, node * node]
 
 (* Rewriting typed DAGs should not depend on walking them in the same
    order twice. Only the published roots are observable across solvers. *)
 let instantiate_map g scheme =
   let%apply.Macros.Bind.ok shared = import_context g scheme in
   let%apply.Macros.Bind.ok roots = instantiate_with unlimited g scheme shared in
-  let bind map pair =
-    match pair with
-    | source, target -> M.add Int.compare map source.slot (source, target)
+  let map : H.t[int, node * node] =
+    H.create (Int.add (List.length scheme.shared) (List.length scheme.roots))
   in
-  let outer_root map n =
-    match M.find Int.compare shared n.slot with
-    | Some copy -> bind map (n, copy)
-    | None -> raise (Failure "Missing shared root")
-  in
-  let initial = List.fold_left outer_root M.empty scheme.shared in
-  Ok (List.fold_left bind initial (List.zip_exn scheme.roots roots))
+  List.iter
+    (fun n ->
+       match H.find shared n.slot with
+       | Some copy -> H.set map n.slot (n, copy)
+       | None -> raise (Failure "Missing shared root"))
+    scheme.shared;
+  List.iter
+    (fun pair ->
+       match pair with source, target -> H.set map source.slot (source, target))
+    (List.zip_exn scheme.roots roots);
+  Ok map
 
 let relocate map n =
   let missing (_ : unit) =
     raise (Invalid_argument "Unknown mode scheme root")
   in
-  match M.find Int.compare map n.slot with
+  match H.find map n.slot with
   | None -> missing ()
   | Some (source, target) ->
     match same source n with
@@ -1351,30 +1931,36 @@ let export_unit g roots =
     List.exists (fun i -> Core.Bool.not (Int.lt i first)) (state g n).incident.*
   in
   let ports = List.append roots (List.filter touched (imported g)) in
-  Snapshot (freeze_since first false g ports [])
+  Snapshot (compact g (freeze_since first false g ports []))
 
 let import_unit g snapshot =
   (match Int.equal g.imported_until.* (Array.length g.clauses) with
    | true -> ()
    | false -> raise (Invalid_argument "Import after local constraints"));
   let s = match snapshot with Snapshot s -> s in
-  let public =
-    List.fold_left
-      (fun map n -> M.add Int.compare map n.slot ())
-      M.empty
-      s.roots
-  in
+  let public : H.t[int, unit] = H.create (List.length s.roots) in
+  List.iter (fun n -> H.set public n.slot ()) s.roots;
   let allocate n =
-    match M.mem Int.compare public n.slot with
+    match H.mem public n.slot with
     | true -> proxy g n
     | false -> fresh g n.dimension
   in
+  let empty : H.t[int, node] = H.create 4 in
   let%apply.Macros.Bind.ok copies =
-    materialise unlimited g s M.empty allocate
+    materialise unlimited g s empty allocate
   in
   g.imported_until.* <- Array.length g.clauses;
-  let bind map pair =
-    register g pair;
-    match pair with n, _ -> M.add Int.compare map n.slot pair
+  let map : H.t[int, node * node] =
+    H.create (List.length s.roots)
   in
-  Ok (List.fold_left bind M.empty (List.zip_exn s.roots copies))
+  List.iter
+    (fun pair ->
+       register g pair;
+       match pair with n, _ -> H.set map n.slot pair)
+    (List.zip_exn s.roots copies);
+  Ok map
+
+let clause_count s = List.length s.body
+let local_count s = List.length s.locals
+let snapshot_clause_count snapshot =
+  match snapshot with Snapshot s -> List.length s.body
