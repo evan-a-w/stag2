@@ -1,5 +1,9 @@
 module B = Executable.Block
 
+module IR = Native_emit.Llvm_ir
+
+module Print = Native_emit.Print
+
 let compile op =
   let body = B.Let (0, op, Box.make (B.Return 0)) in
   match Executable.Program.verify body with
@@ -8,6 +12,11 @@ let compile op =
     match Native_emit.Emit.program program with
     | Error message -> print_endline message
     | Ok _ -> print_endline "emitted"
+
+let expect_failure f =
+  match f () with
+  | _ -> print_endline "unexpected success"
+  | exception Failure message -> print_endline message
 
 let%expect_test "unsupported IR yields a diagnostic" =
   compile (B.Offset [Types.Step.Index 0]);
@@ -18,4 +27,166 @@ let%expect_test "unsupported IR yields a diagnostic" =
     emitted
     LLVM does not support external declaration
     emitted
+  |}]
+
+let%expect_test "print negative 64-bit ints including min_value" =
+  let f =
+    IR.define
+      IR.Internal
+      IR.I64
+      "neg"
+      [(IR.I64, "x")]
+      [
+        IR.block
+          "entry"
+          [
+            IR.icmp "is_min" IR.Eq IR.I64 (IR.Local "x") (IR.Int Core.Int.min_value);
+            IR.icmp "is_neg" IR.Eq IR.I64 (IR.Local "x") (IR.Int (-1));
+            IR.add "sum" IR.I64 (IR.Local "x") (IR.Int Core.Int.max_value);
+          ]
+          (IR.ret IR.I64 (IR.Int Core.Int.min_value));
+      ]
+  in
+  print_string (Print.program [f]);
+  [%expect {|
+    define internal i64 @neg(i64 %x) {
+    entry:
+      %is_min = icmp eq i64 %x, -9223372036854775808
+      %is_neg = icmp eq i64 %x, -1
+      %sum = add i64 %x, 9223372036854775807
+      ret i64 -9223372036854775808
+    }
+  |}]
+
+let%expect_test "print cstring escaping" =
+  let raw = "A\000B\"\\~\127\255\n\001" in
+  let g1 =
+    IR.global_const
+      IR.Private
+      "fmt"
+      (IR.array 5 IR.I8)
+      (IR.Cstring "%lld\000")
+  in
+  let g2 =
+    IR.global_const
+      IR.Private
+      "raw"
+      (IR.array (String.length raw) IR.I8)
+      (IR.Cstring raw)
+  in
+  print_string (Print.program [g1; g2]);
+  [%expect {|
+    @fmt = private constant [5 x i8] c"%lld\00"
+    @raw = private constant [10 x i8] c"A\00B\22\5C~\7F\FF\0A\01"
+  |}]
+
+let%expect_test "print gep_const and ptr_to_int_const" =
+  let header =
+    IR.ptr_to_int_const
+      (IR.gep_const (IR.Named "object") IR.Null [(IR.I64, IR.Int 1)])
+      IR.I64
+  in
+  let slot = IR.gep_const IR.I64 (IR.Global "slots") [(IR.I64, IR.Int 3)] in
+  let items =
+    [
+      IR.type_def "object" (IR.Struct [IR.Ptr; IR.I64; IR.Ptr]);
+      IR.global_const
+        IR.Private
+        "closed1"
+        IR.I64
+        (IR.ptr_to_int_const (IR.Global "fn1") IR.I64);
+      IR.define
+        IR.Internal
+        IR.I64
+        "const_exprs"
+        []
+        [
+          IR.block
+            "entry"
+            [
+              IR.add "sz" IR.I64 (IR.Int 8) header;
+              IR.store IR.I64 (IR.Local "sz") slot;
+            ]
+            (IR.ret IR.I64 (IR.Local "sz"));
+        ];
+    ]
+  in
+  print_string (Print.program items);
+  [%expect {|
+    %object = type { ptr, i64, ptr }
+    @closed1 = private constant i64 ptrtoint (ptr @fn1 to i64)
+    define internal i64 @const_exprs() {
+    entry:
+      %sz = add i64 8, ptrtoint (ptr getelementptr (%object, ptr null, i64 1) to i64)
+      store i64 %sz, ptr getelementptr (i64, ptr @slots, i64 3)
+      ret i64 %sz
+    }
+  |}]
+
+let%expect_test "builder rejects malformed control flow and filters root saves" =
+  expect_failure (fun _ ->
+      let b = IR.Builder.create () in
+      IR.Builder.finish b [] true);
+  expect_failure (fun _ ->
+      let b = IR.Builder.create () in
+      IR.Builder.instr b (IR.add "x" IR.I64 (IR.Int 1) (IR.Int 2));
+      IR.Builder.finish b [] true);
+  expect_failure (fun _ ->
+      let b = IR.Builder.create () in
+      IR.Builder.label b "first";
+      IR.Builder.instr b (IR.add "x" IR.I64 (IR.Int 1) (IR.Int 2));
+      IR.Builder.label b "second";
+      IR.Builder.term b IR.ret_void;
+      IR.Builder.finish b [] true);
+  expect_failure (fun _ ->
+      let b = IR.Builder.create () in
+      IR.Builder.term b IR.ret_void;
+      IR.Builder.instr b (IR.add "dead" IR.I64 (IR.Int 1) (IR.Int 2));
+      IR.Builder.finish b [] true);
+  expect_failure (fun _ ->
+      let b = IR.Builder.create () in
+      IR.Builder.term b IR.ret_void;
+      IR.Builder.term b IR.unreachable;
+      IR.Builder.finish b [] true);
+  expect_failure (fun _ ->
+      let b = IR.Builder.create () in
+      IR.Builder.label b "dup";
+      IR.Builder.term b (IR.br "dup");
+      IR.Builder.label b "dup";
+      IR.Builder.term b IR.ret_void;
+      IR.Builder.finish b [] true);
+  let build keep_roots =
+    let b = IR.Builder.create () in
+    IR.Builder.instr b (IR.add "v1" IR.I64 (IR.Local "arg") (IR.Int 1));
+    IR.Builder.root_instr b (IR.store IR.I64 (IR.Local "v1") (IR.Local "frame"));
+    IR.Builder.term b (IR.ret IR.I64 (IR.Local "v1"));
+    let pro = [IR.call_void IR.Void (IR.Global "poll") []] in
+    IR.define
+      IR.Internal
+      IR.I64
+      "f"
+      [(IR.I64, "arg")]
+      (IR.Builder.finish b pro keep_roots)
+  in
+  print_string (Print.program [build false; build true]);
+  [%expect {|
+    Empty LLVM IR function body
+    Unterminated LLVM IR block: entry
+    Unterminated LLVM IR block: first
+    LLVM IR instruction after terminator
+    LLVM IR terminator after terminator
+    Duplicate LLVM IR label: dup
+    define internal i64 @f(i64 %arg) {
+    entry:
+      call void @poll()
+      %v1 = add i64 %arg, 1
+      ret i64 %v1
+    }
+    define internal i64 @f(i64 %arg) {
+    entry:
+      call void @poll()
+      %v1 = add i64 %arg, 1
+      store i64 %v1, ptr %frame
+      ret i64 %v1
+    }
   |}]
