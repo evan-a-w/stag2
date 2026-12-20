@@ -15,8 +15,9 @@ if [[ -n ${SINK_ROOT:-} ]]; then
   git -c core.fileMode=true diff --no-index --exit-code --no-ext-diff --no-textconv "$out/sink" vendor/sink
 fi
 if [[ -n ${STDLIB_ROOT:-} ]]; then
-  git -C "$STDLIB_ROOT" archive "$stdlib" stdlib | tar -x -C "$out"
-  git -c core.fileMode=true diff --no-index --exit-code --no-ext-diff --no-textconv "$out/stdlib" vendor/stdlib
+  mkdir "$out/stdlib-pin"
+  git -C "$STDLIB_ROOT" archive "$stdlib" stdlib | tar -x -C "$out/stdlib-pin"
+  git -c core.fileMode=true diff --no-index --exit-code --no-ext-diff --no-textconv "$out/stdlib-pin/stdlib" vendor/stdlib
 fi
 "$exe" compile --target=js check_layers -o "$out/layers.mjs"
 node "$out/layers.mjs" frontend/*/stag backends/*/stag build_system/*/stag cli/*/stag vendor/sink/stag
