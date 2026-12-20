@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGET = ROOT / "check/prelude_source.stag"
+TARGET = ROOT / "frontend/check/prelude_source.stag"
 PIN = dict(line.split("=") for line in (ROOT / "bootstrap/pins").read_text().splitlines())["stag"]
 MODULES = (
     "int",

@@ -4,18 +4,18 @@ From the Stag 2 root, set `STAG_ROOT` to the clean, built Stag 1 checkout pinned
 
 ```sh
 mkdir -p _build
-nix develop "$STAG_ROOT" -c bash bench/build-host.sh _build/reference
-nix shell nixpkgs#llvmPackages.llvm.dev nixpkgs#llvmPackages.llvm nixpkgs#llvmPackages.clang -c bash native/jit/build.sh _build/stag-jit
+nix develop "$STAG_ROOT" -c bash harness/bench/build-host.sh _build/reference
+nix shell nixpkgs#llvmPackages.llvm.dev nixpkgs#llvmPackages.llvm nixpkgs#llvmPackages.clang -c bash backends/native/jit/build.sh _build/stag-jit
 measure=_build/reference/_build/default/measure/measure.exe
-node native/jit/test.mjs _build/stag-jit "$measure"
+node backends/native/jit/test.mjs _build/stag-jit "$measure"
 ```
 
-The default test runs `measure.exe ir main.stag` to generate verified LLVM IR directly for each `js_test/*.stag.in` fixture. It uses the bytes after the `ready` line from `measure.exe runtime main.stag` as the expected output. Once the worker is built, this path requires no Clang invocation.
+The default test runs `measure.exe ir main.stag` to generate verified LLVM IR directly for each `backends/js_test/*.stag.in` fixture. It uses the bytes after the `ready` line from `measure.exe runtime main.stag` as the expected output. Once the worker is built, this path requires no Clang invocation.
 
 For the full differential check, run
 
 ```sh
-nix develop "$STAG_ROOT" -c node native/jit/test.mjs _build/stag-jit "$measure" --aot
+nix develop "$STAG_ROOT" -c node backends/native/jit/test.mjs _build/stag-jit "$measure" --aot
 ```
 
 This also checks each fixture against a native executable compiled by Stag 1 at O0. It then compiles and runs the same IR with Clang at O0 for each runtime archive.
@@ -27,7 +27,7 @@ Both modes run fixtures in sorted order followed by reverse order in one worker 
 Run the following from the same shell after building the worker and helper above. This needs the development shell for cases that require a linked executable.
 
 ```sh
-nix develop "$STAG_ROOT" -c node native/jit/corpus.mjs _build/stag-jit "$measure"
+nix develop "$STAG_ROOT" -c node backends/native/jit/corpus.mjs _build/stag-jit "$measure"
 ```
 
 The runner reads the pinned revision's tracked `tests/*.stag` and `bench/programs/*.stag` programs with their sibling interfaces. The reference tree walker checks each expectation, including repeated checkpoints and trailing output, and records the byte stream for each file. The helper lowers the same sources with their test bodies to verified Stag 1 Core IR. Process-dependent operations, runtime code generation and external declarations select a standalone executable. Ordinary files share one worker per runtime archive. The suite checks that a majority of the expect tests take the ORC path.

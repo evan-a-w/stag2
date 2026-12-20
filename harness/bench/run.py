@@ -18,7 +18,7 @@ from pathlib import Path
 from cases import cases
 
 # Runs JS-hosted Stag 2 tools with a deep stack.
-HOST = str(Path(__file__).resolve().parent.parent / "bootstrap/node")
+HOST = str(Path(__file__).resolve().parents[2] / "bootstrap/node")
 
 BACKENDS = ("treewalk", "runtime", "js1", "llvm0", "llvm", "interp2", "js2")
 SCALE = dict(

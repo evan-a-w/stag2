@@ -2,7 +2,7 @@
 import { existsSync, readdirSync } from 'node:fs'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { join, resolve } from 'node:path'
-import { sharedFixtures } from '../../compatibility/fixtures.mjs'
+import { sharedFixtures } from '../../../harness/compatibility/fixtures.mjs'
 
 // In an archive there is no index. Use the project's source directories
 // and stop at nested projects, including temporary build fixtures.

@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 
 export function sharedFixtures(root) {
-  const pins = Object.fromEntries(readFileSync(new URL('../bootstrap/pins', import.meta.url), 'utf8')
+  const pins = Object.fromEntries(readFileSync(new URL('../../bootstrap/pins', import.meta.url), 'utf8')
     .trim().split('\n').map(line => line.split('=')))
   function git(...args) {
     return execFileSync('git', args, { cwd: root, timeout: 10000 })

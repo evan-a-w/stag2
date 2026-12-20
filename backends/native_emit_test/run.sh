@@ -2,7 +2,7 @@
 set -euo pipefail
 
 compiler=$1
-host=$(cd "$(dirname "$0")/.." && pwd)/bootstrap/node
+host=$(cd "$(dirname "$0")/../.." && pwd)/bootstrap/node
 worker=$2
 archive=$3
 dir=$4

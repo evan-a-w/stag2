@@ -15,7 +15,7 @@ const root = resolve(process.env.STAG_ROOT)
 const reference = join(root, '_build/default/bin/stag/main.exe')
 const candidate = resolve(driver)
 // Runs the JS-hosted compiler with a deep stack.
-const launcher = fileURLToPath(new URL('../bootstrap/node', import.meta.url))
+const launcher = fileURLToPath(new URL('../../bootstrap/node', import.meta.url))
 const inventory = JSON.parse(readFileSync(inventoryFile))
 const { tracked, stag, read } = sharedFixtures(root)
 if (inventory.pins.stag !== stag) throw Error('Expected pinned inventory')

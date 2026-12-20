@@ -8,7 +8,7 @@ import { strict as assert } from 'node:assert'
 
 const [worker, driver, option, ...extra] = process.argv.slice(2)
 if (!process.env.STAG_ROOT || !worker || !driver || extra.length || (option && option !== '--aot')) {
-  throw new Error('Usage: STAG_ROOT=... node native/jit/test.mjs WORKER MEASURE [--aot]')
+  throw new Error('Usage: STAG_ROOT=... node backends/native/jit/test.mjs WORKER MEASURE [--aot]')
 }
 const full = option === '--aot'
 const measure = resolve(driver)
@@ -32,10 +32,10 @@ try {
   writeFileSync(join(directory, 'main.stagi'), 'val a : bool')
   assert.match(run(measure, ['corpus', 'main.stag', lib, 'main.stagi'], 1).stderr.toString(), /Signature_value_mismatch/)
   rmSync(join(directory, 'main.stagi'))
-  const fixtures = readdirSync('js_test').filter(p => p.endsWith('.stag.in')).sort()
+  const fixtures = readdirSync('backends/js_test').filter(p => p.endsWith('.stag.in')).sort()
   assert.ok(fixtures.length > 0)
   const programs = fixtures.map(file => {
-    copyFileSync(join('js_test', file), join(directory, 'main.stag'))
+    copyFileSync(join('backends/js_test', file), join(directory, 'main.stag'))
     const ll = file + '.ll'
     run(measure, ['ir', 'main.stag'])
     renameSync(join(directory, 'program.ll'), join(directory, ll))

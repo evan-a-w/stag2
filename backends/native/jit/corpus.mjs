@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path'
 
 const [worker, driver] = process.argv.slice(2)
 if (!worker || !driver || !process.env.STAG_ROOT)
-  throw new Error('Usage: STAG_ROOT=... node native/jit/corpus.mjs WORKER MEASURE')
+  throw new Error('Usage: STAG_ROOT=... node backends/native/jit/corpus.mjs WORKER MEASURE')
 const root = resolve(process.env.STAG_ROOT)
 const measure = resolve(driver)
 const lib = resolve(dirname(measure), '../lib/jit/runner/stag_jit_runner.so')
@@ -22,7 +22,7 @@ const run = (cwd, command, args, stdout = 'pipe') => {
 }
 
 try {
-  const pins = Object.fromEntries(readFileSync(new URL('../../bootstrap/pins', import.meta.url), 'utf8')
+  const pins = Object.fromEntries(readFileSync(new URL('../../../bootstrap/pins', import.meta.url), 'utf8')
     .trim().split('\n').map(line => line.split('=')))
   const git = (...args) => run(root, 'git', args).stdout.toString()
   assert.equal(git('rev-parse', 'HEAD').trim(), pins.stag, 'Expected pinned Stag 1')

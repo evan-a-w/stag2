@@ -139,30 +139,30 @@ These take priority over new parity features but come after open bug fixes. Path
 
 ### Before mutually recursive files
 
-- **Typed emission.** `js/emit.stag` and `native_emit/emit.stag` build output by string concatenation, and `native_emit/heap.stag` contains raw LLVM IR text. Emit a `Js_ast` and a `Low_ir`/LLVM IR AST as sketched in [DESIGN.md](DESIGN.md), so only a printer produces text. Keep output byte-identical where practical and verify with the JS, JIT and differential tests.
-- **Split `Scope.t`.** `check/scope.stag` holds about 45 fields mixing immutable lexical scope, mutable checker services and caches, stage and replay context, feature flags and about ten recursion-breaking callbacks. Split it into separate sub-records for the lexical environment, checker services, stage and replay context and options. Keep the callback fields isolated so they can be deleted once files may be mutually recursive.
-- **Split monoliths that do not need cross-file recursion,** such as `mode/graph.stag` and the separable parts of `check/scope.stag`.
+- **Typed emission.** `backends/js/emit.stag` and `backends/native_emit/emit.stag` build output by string concatenation, and `backends/native_emit/heap.stag` contains raw LLVM IR text. Emit a `Js_ast` and a `Low_ir`/LLVM IR AST as sketched in [DESIGN.md](DESIGN.md), so only a printer produces text. Keep output byte-identical where practical and verify with the JS, JIT and differential tests.
+- **Split `Scope.t`.** `frontend/check/scope.stag` holds about 45 fields mixing immutable lexical scope, mutable checker services and caches, stage and replay context, feature flags and about ten recursion-breaking callbacks. Split it into separate sub-records for the lexical environment, checker services, stage and replay context and options. Keep the callback fields isolated so they can be deleted once files may be mutually recursive.
+- **Split monoliths that do not need cross-file recursion,** such as `frontend/mode/graph.stag` and the separable parts of `frontend/check/scope.stag`.
 
 ### After mutually recursive files
 
 Stag 1 is gaining support for mutually recursive files within a library on its `recursive-files` branch. Library-level cycles remain errors. Once it lands, update [bootstrap/pins](bootstrap/pins), implement the same semantics in Stag 2 (file-level strongly connected components checked as one group in Plan and Workspace) and then remove the cycle-breaking workarounds below.
 
-1. **Remove the `infer`/`bind`/`pattern` callback plumbing in check/.** Call `Infer.infer`, `Infer.bind` and the pattern checker directly from:
-   - `check/staging.stag`: `type_expression`, `substitute`, `splice`, `declarations`, `macro` and `signature_items` thread `Code_context.infer` and `bind` callbacks;
-   - `check/code_context.stag`: delete `type infer = Scope.t -> option[T.t] -> A.t -> E.t`, which exists only so that `quote`, `closed`, `invoke` and others can call back into Infer;
-   - `check/coroutine.stag`: delete its duplicate `type infer` and the `pattern` callback passed to `literal`, `yield_` and `forward`;
-   - `check/quote_structure.stag`: `build` and `transform` take `Code_context.infer` only to recurse into expressions;
-   - `check/local_module.stag`: `enter` takes both `infer` and `bind` from Infer.
+1. **Remove the `infer`/`bind`/`pattern` callback plumbing in frontend/check/.** Call `Infer.infer`, `Infer.bind` and the pattern checker directly from:
+   - `frontend/check/staging.stag`: `type_expression`, `substitute`, `splice`, `declarations`, `macro` and `signature_items` thread `Code_context.infer` and `bind` callbacks;
+   - `frontend/check/code_context.stag`: delete `type infer = Scope.t -> option[T.t] -> A.t -> E.t`, which exists only so that `quote`, `closed`, `invoke` and others can call back into Infer;
+   - `frontend/check/coroutine.stag`: delete its duplicate `type infer` and the `pattern` callback passed to `literal`, `yield_` and `forward`;
+   - `frontend/check/quote_structure.stag`: `build` and `transform` take `Code_context.infer` only to recurse into expressions;
+   - `frontend/check/local_module.stag`: `enter` takes both `infer` and `bind` from Infer.
 2. **Remove static hooks from `Scope.t`, Annotation and Applications.**
-   - Delete the `signature_items`, `type_expression` and `project` function fields of `Scope.t`, which are populated in `check/checker.stag` and `check/groups.stag` only so that Scope and Annotation can call upwards into Infer and Applications. Complete the `Scope.t` split afterwards.
-   - `check/annotation.stag`: `binding`, `signature`, `declaration` and `constraint_` thread `named` and `splice` callbacks, and `signature` is polymorphic in `'a` to avoid importing `Scope.t`. Depend on Scope and `Infer.type_expression` directly.
-   - `check/applications.stag`: `build` takes callbacks from Groups to check functor and module bodies without a Groups–Applications cycle. Call Groups directly.
-3. **Direct recursion between reflection decoders.** `interpreter/syntax_declaration.stag`'s `module_expr` and `decode` take callbacks pointing back to `Reflect.expression`. Call Reflect directly.
+   - Delete the `signature_items`, `type_expression` and `project` function fields of `Scope.t`, which are populated in `frontend/check/checker.stag` and `frontend/check/groups.stag` only so that Scope and Annotation can call upwards into Infer and Applications. Complete the `Scope.t` split afterwards.
+   - `frontend/check/annotation.stag`: `binding`, `signature`, `declaration` and `constraint_` thread `named` and `splice` callbacks, and `signature` is polymorphic in `'a` to avoid importing `Scope.t`. Depend on Scope and `Infer.type_expression` directly.
+   - `frontend/check/applications.stag`: `build` takes callbacks from Groups to check functor and module bodies without a Groups–Applications cycle. Call Groups directly.
+3. **Direct recursion between reflection decoders.** `backends/interpreter/syntax_declaration.stag`'s `module_expr` and `decode` take callbacks pointing back to `Reflect.expression`. Call Reflect directly.
 4. **Split the monoliths held together by recursion.**
-   - `syntax/parser.stag` (about 2,600 lines): separate cursor and recovery, expressions, patterns, type expressions and declarations.
-   - `check/infer.stag` (about 1,400 lines): separate pattern checking, binding and let-generalisation, and expression inference.
+   - `frontend/syntax/parser.stag` (about 2,600 lines): separate cursor and recovery, expressions, patterns, type expressions and declarations.
+   - `frontend/check/infer.stag` (about 1,400 lines): separate pattern checking, binding and let-generalisation, and expression inference.
 
-Keep `Check.Checker.check_with`'s `evaluator : Typed.Splice.evaluator`, injected by `session/compiler.stag`, as a callback. It is an intentional boundary between the check and interpreter libraries, not a cycle between files.
+Keep `Check.Checker.check_with`'s `evaluator : Typed.Splice.evaluator`, injected by `frontend/session/compiler.stag`, as a callback. It is an intentional boundary between the check and interpreter libraries, not a cycle between files.
 
 ## Delivery order and gates
 

@@ -15,9 +15,9 @@ if [[ -n ${SINK_ROOT:-} ]]; then
   git -c core.fileMode=true diff --no-index --exit-code --no-ext-diff --no-textconv "$out/sink" vendor/sink
 fi
 "$exe" compile --target=js check_layers -o "$out/layers.mjs"
-node "$out/layers.mjs" */stag vendor/sink/stag
+node "$out/layers.mjs" frontend/*/stag backends/*/stag build_system/*/stag cli/*/stag vendor/sink/stag
 "$exe" compile --target=js syntax_corpus -o "$out/corpus.mjs"
-node syntax_test/corpus/run.mjs "$out/corpus.mjs" > "$out/corpus.json"
+node frontend/syntax_test/corpus/run.mjs "$out/corpus.mjs" > "$out/corpus.json"
 echo 'All Stag 2 sources and interfaces parsed cleanly'
 "$exe" compile --target=js probe -o "$out/a.mjs"
 "$exe" compile --target=js probe -o "$out/b.mjs"
@@ -30,14 +30,14 @@ echo 'JS node, layout, reproducible emission, arguments and file I/O passed'
 
 "$exe" compile --target=js stag2 -o "$out/stag2.mjs"
 "$exe" compile --target=js stag2_build -o "$out/stag2_build.mjs"
-bash build_app/test.sh "$out/stag2_build.mjs" "$out/build-project"
+bash build_system/build_app/test.sh "$out/stag2_build.mjs" "$out/build-project"
 mkdir "$out/macros-project"
-cp -R stag-project macros macros_test "$out/macros-project/"
+cp -R stag-project frontend/macros frontend/macros_test "$out/macros-project/"
 (cd "$out/macros-project" && "$host" "$out/stag2_build.mjs" test macros_test)
 echo 'Stag 2 expanded and tested its own binding macros'
 python3 -B bootstrap/update-stdlib.py --check
 bash bootstrap/test-stdlib.sh "$out/stag2.mjs" "$out/stdlib"
-bash js_test/run.sh "$out/stag2.mjs" "$out/js_test"
+bash backends/js_test/run.sh "$out/stag2.mjs" "$out/js_test"
 if [[ -n ${STAG2_JIT:-} ]]; then
   export STAG2_JIT="$(cd "$(dirname "$STAG2_JIT")" && pwd)/$(basename "$STAG2_JIT")"
   "$exe" compile --target=js native_ir_probe -o "$out/ir.mjs"
@@ -45,9 +45,9 @@ if [[ -n ${STAG2_JIT:-} ]]; then
   for runtime in c_runtime/libstag_rt.a stag_runtime/libstag_rt_stag.a; do
     export STAG2_RUNTIME="$root/_build/default/$runtime"
     name=$(basename "$runtime")
-    bash native_emit_test/run.sh "$out/stag2.mjs" "$STAG2_JIT" "$STAG2_RUNTIME" "$out/native-$name"
-    bash native_emit_test/project.sh "$out/stag2_build.mjs" "$out/project-$name"
-    bash native_emit_test/ir.sh "$out/cycle.ll" "$out/native-$name"
+    bash backends/native_emit_test/run.sh "$out/stag2.mjs" "$STAG2_JIT" "$STAG2_RUNTIME" "$out/native-$name"
+    bash backends/native_emit_test/project.sh "$out/stag2_build.mjs" "$out/project-$name"
+    bash backends/native_emit_test/ir.sh "$out/cycle.ll" "$out/native-$name"
   done
 fi
 (

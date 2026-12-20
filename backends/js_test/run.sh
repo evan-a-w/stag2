@@ -2,7 +2,7 @@
 set -euo pipefail
 
 compiler=$1
-host=$(cd "$(dirname "$0")/.." && pwd)/bootstrap/node
+host=$(cd "$(dirname "$0")/../.." && pwd)/bootstrap/node
 mkdir "$2"
 for name in places exceptions modes integers scalars implicits offsets variants records arrays; do
   cp "$(dirname "$0")/$name.stag.in" "$2/$name.stag"

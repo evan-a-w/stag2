@@ -27,7 +27,7 @@ Each cell uses three warm-up batches followed by five timed batches. All batch r
 
 ## Stag 2 LLVM emission
 
-On the current Stag 2 CLI both experimental backends passed all 21 quick checks, including the two staged power workloads. Each generated module used the [private Stag 2 representation](../native_emit_test/README.md) and the conservative collector. The ORC worker and Clang consumed the same LLVM IR format.
+On the current Stag 2 CLI both experimental backends passed all 21 quick checks, including the two staged power workloads. Each generated module used the [private Stag 2 representation](../../backends/native_emit_test/README.md) and the conservative collector. The ORC worker and Clang consumed the same LLVM IR format.
 
 The table shows median milliseconds per operation on x86-64 Linux. Each row uses one warm-up batch and three measured batches with the full benchmark definitions. The quick mode targets verification. Short batches, automatic retries on coalesced output markers and concurrent builds make small timing differences unreliable.
 
@@ -48,7 +48,7 @@ The table shows median milliseconds per operation on x86-64 Linux. Each row uses
 To repeat the quick check after building the worker, run
 
 ```sh
-nix develop "$STAG_ROOT" -c env BENCH_KB=8000000 bash bench/run.sh \
+nix develop "$STAG_ROOT" -c env BENCH_KB=8000000 bash harness/bench/run.sh \
   --jit "$PWD/_build/stag-jit" --backend jit2 --backend llvm2 \
   --quick > quick-native2.jsonl
 ```
@@ -57,12 +57,12 @@ nix develop "$STAG_ROOT" -c env BENCH_KB=8000000 bash bench/run.sh \
 
 With IR already available, one worker ran 14 fixture invocations in 866 ms with the C runtime. Compiling, linking and running each separately took 5,077 ms. With the Stag runtime the corresponding totals were 642 ms and 4,585 ms. The 5.9× and 7.1× speedups apply to this part of the test run. They include avoiding repeated linking and process launches. They do not predict how long an incremental compiler rebuild will take.
 
-The [native differential corpus](../native/jit/README.md) ran 213 of 235 expect tests (30 files) through ORC for each of the C and Stag runtimes. The other 22 tests in `code_run.stag` and `splice_scope.stag` needed separate executables for runtime code generation. All 32 files matched the tree walker's output on both runtimes. This is a coverage measurement for the pinned Stag fixture corpus. The timings above come from a separate, smaller batch.
+The [native differential corpus](../../backends/native/jit/README.md) ran 213 of 235 expect tests (30 files) through ORC for each of the C and Stag runtimes. The other 22 tests in `code_run.stag` and `splice_scope.stag` needed separate executables for runtime code generation. All 32 files matched the tree walker's output on both runtimes. This is a coverage measurement for the pinned Stag fixture corpus. The timings above come from a separate, smaller batch.
 
-See the [benchmark instructions](README.md) and [ORC fixture test](../native/jit/README.md). To reproduce the warm sample with the pinned checkout and worker built, run
+See the [benchmark instructions](README.md) and [ORC fixture test](../../backends/native/jit/README.md). To reproduce the warm sample with the pinned checkout and worker built, run
 
 ```sh
-nix develop "$STAG_ROOT" -c env BENCH_NATIVE=1 bash bench/run.sh --jit "$PWD/_build/stag-jit" \
+nix develop "$STAG_ROOT" -c env BENCH_NATIVE=1 bash harness/bench/run.sh --jit "$PWD/_build/stag-jit" \
   --case fib/20 --case simplify --case 'sort 1000' --case concat_ints/100 \
   --case count_char --case 'field updates' --case 'array growth' \
   --case 'local counter' > warm.jsonl

@@ -2,13 +2,13 @@
 
 See [measured performance across nine configurations](RESULTS.md) for warm execution and LLVM test turnaround.
 
-Use the clean, built Stag 1 checkout named in [the bootstrap instructions](../README.md).
+Use the clean, built Stag 1 checkout named in [the bootstrap instructions](../../README.md).
 Run from the Stag 2 root on Linux or macOS with Python 3.10+, Node, GNU `timeout` (from `nixpkgs#coreutils`) and the Stag 1 development shell.
 
 ```sh
 export STAG_ROOT=/absolute/path/to/stag
-nix develop "$STAG_ROOT" -c bash bench/run.sh --quick > smoke.jsonl
-nix develop "$STAG_ROOT" -c bash bench/run.sh --case fib/20 --case "sort 1000" --case count_char > times.jsonl
+nix develop "$STAG_ROOT" -c bash harness/bench/run.sh --quick > smoke.jsonl
+nix develop "$STAG_ROOT" -c bash harness/bench/run.sh --case fib/20 --case "sort 1000" --case count_char > times.jsonl
 ```
 
 The wrapper verifies the pin, builds a small OCaml driver in an archive of Stag 1, and compiles the Stag 2 CLI and interpreter driver. The pinned repository remains unchanged. Set `BENCH_NATIVE=1` to include the experimental native interpreter host. Building the native host takes several minutes. It is slower than the JS host in the measured workloads. Set `BENCH_KB`, `BENCH_JOBS` or `BENCH_SECONDS` to change the virtual memory limit, Dune job count or suite timeout. Each compilation and execution has a separate `--limit` in seconds. Long interpreted cases can require `--limit 1800` and a larger suite timeout when fully warmed.
@@ -16,10 +16,10 @@ The wrapper verifies the pin, builds a small OCaml driver in an archive of Stag 
 Use repeated `--backend` flags to select runners. With no selection the default matrix includes all enabled Stag 1 backends, both JS emitters and the enabled interpreter hosts. Request the experimental Stag 2 LLVM backends explicitly.
 
 ```sh
-nix develop "$STAG_ROOT" -c bash bench/run.sh --quick --backend jit2 --backend llvm2 --jit _build/stag-jit
+nix develop "$STAG_ROOT" -c bash harness/bench/run.sh --quick --backend jit2 --backend llvm2 --jit _build/stag-jit
 ```
 
-Build the [worker](../native/jit/README.md) first. The [Stag 2 native emitter](../native_emit_test/README.md) uses a conservative, nonmoving collector. Its timings include any collection work during each batch.
+Build the [worker](../../backends/native/jit/README.md) first. The [Stag 2 native emitter](../../backends/native_emit_test/README.md) uses a conservative, nonmoving collector. Its timings include any collection work during each batch.
 
 | Runner | Execution |
 | --- | --- |
@@ -44,4 +44,4 @@ The host timestamps line-buffered markers on a pseudo-terminal with a monotonic 
 
 The suite contains 21 workloads. Three additional cases cover field updates through a pointer, dynamic array growth and a mutable local module captured by a closure. The harness extracts every pinned `let%bench` body and argument plus the standalone `calls` workload. It checks the last result of each batch after the stop marker, including warm-ups. The field workload checks both fields in order. The array workload hashes the length and every element after growth. It checks a preorder digest of the simplified expression including tags, payloads and evaluation result. It also hashes every concatenated byte and every list element in order against independent Python expectations, and executes the code built by `spower` outside the timed region. JS in Stag 1 erases runtime quotes. The ORC worker cannot run the code-generation library used to verify runtime quotes, which requires a linked executable. Stag 2 runs the classify workload with polymorphic variants. Ordinary and staged powers use the same full source definitions. The Stag 2 emitters represent quoted code as callable closures.
 
-To reuse built runners, see `python3 -B bench/run.py --help` for runner options. Use the same pinned development shell and set `STAG_JIT_LIB` to the built `lib/jit/runner/stag_jit_runner.so` for native code verification.
+To reuse built runners, see `python3 -B harness/bench/run.py --help` for runner options. Use the same pinned development shell and set `STAG_JIT_LIB` to the built `lib/jit/runner/stag_jit_runner.so` for native code verification.

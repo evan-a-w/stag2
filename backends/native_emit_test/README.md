@@ -4,7 +4,7 @@ Build the Stag 2 CLI and the LLVM worker following the project README and [worke
 
 ```sh
 "$STAG_ROOT/_build/default/bin/stag_build/main.exe" test -js native_emit_test
-bash native_emit_test/run.sh _build/stag2.mjs _build/stag-jit \
+bash backends/native_emit_test/run.sh _build/stag2.mjs _build/stag-jit \
   "$STAG_ROOT/_build/default/stag_runtime/archive/stag_runtime_archive.a" \
   _build/native_emit
 ```

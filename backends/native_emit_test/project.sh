@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 tool=$1
-host=$(cd "$(dirname "$0")/.." && pwd)/bootstrap/node
+host=$(cd "$(dirname "$0")/../.." && pwd)/bootstrap/node
 mkdir "$2"
 cd "$2"
 touch stag-project

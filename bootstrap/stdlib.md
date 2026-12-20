@@ -1,6 +1,6 @@
 # Checked standard library
 
-The compiler embeds the pinned prelude foundation and selected Core implementation sources in `check/prelude_source.stag`. The Stag 2 parser and checker process these sources. Running the compiler requires no access to the Stag 1 checkout.
+The compiler embeds the pinned prelude foundation and selected Core implementation sources in `frontend/check/prelude_source.stag`. The Stag 2 parser and checker process these sources. Running the compiler requires no access to the Stag 1 checkout.
 
 To regenerate or check the asset, set `STAG_ROOT` to the checkout containing the revision in [pins](pins) and run from the Stag 2 root.
 

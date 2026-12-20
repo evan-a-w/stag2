@@ -53,7 +53,7 @@ Use abstract constructors to enforce transitions. A failure carries partial anal
 These sketches show the direction of calls. Each section belongs in the named file's .stagi. Keep raw inference and execution state out of the interface to Workspace.
 
 ```ocaml
-(* session/session.stagi *)
+(* frontend/session/session.stagi *)
 type outcome = Complete of Checked_program.t | Invalid
 type report = {analysis : Analysis.t; output : Output.t; result : outcome}
 
@@ -65,7 +65,7 @@ val build_with_effects : Compile_host.t -> Inputs.t -> report
 Inputs here is the compiler's immutable bundle of ordered parsed groups, available frozen dependencies, prelude and settings. Session does not know project files or how the workspace obtained the bundle. Checked_program is the closed result for the selected root, which may be a library. Its exported groups are available for further checks. Keep Analysis, report and the input constructors accessible through Session's library interface. Reject an attempted standalone check of an open group before publishing any frozen product.
 
 ```ocaml
-(* workspace/workspace.stagi *)
+(* build_system/workspace/workspace.stagi *)
 type t
 type subscription['a]
 type progress = Paused | Stable

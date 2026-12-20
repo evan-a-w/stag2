@@ -9,6 +9,6 @@ out=${1:?Provide a fresh directory for the reference checkout}
 mkdir -p "$(dirname "$out")"
 mkdir "$out"
 git -C "$root" archive "$stag" | tar -x -C "$out"
-cp -R bench/host "$out/measure"
+cp -R harness/bench/host "$out/measure"
 cd "$out"
 timeout 900 dune build -j "${BENCH_JOBS:-4}" measure/measure.exe lib/jit/runner/stag_jit_runner.so
