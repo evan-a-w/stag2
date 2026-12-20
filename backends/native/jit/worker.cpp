@@ -63,7 +63,8 @@ static int run(LLJIT &jit, const char *archive, char *path, unsigned index, bool
         ExecutorSymbolDef(ExecutorAddr::fromPtr(&checkpoint), JITSymbolFlags::Exported);
     check(scope.define(absoluteSymbols(std::move(host))));
   }
-  scope.addGenerator(check(StaticLibraryDefinitionGenerator::Load(jit.getObjLinkingLayer(), archive)));
+  if (archive)
+    scope.addGenerator(check(StaticLibraryDefinitionGenerator::Load(jit.getObjLinkingLayer(), archive)));
   check(jit.addIRModule(scope, ThreadSafeModule(std::move(module), std::move(context))));
   auto mainFn = check(jit.lookup(scope, "main")).toPtr<int(int, char **)>();
   check(jit.initialize(scope));
@@ -93,13 +94,26 @@ static int run(LLJIT &jit, const char *archive, char *path, unsigned index, bool
 }
 
 int main(int argc, char **argv) {
-  bool offsets = argc > 1 && StringRef(argv[1]) == "--offsets";
-  if (offsets) {
-    ++argv;
-    --argc;
+  bool offsets = false;
+  bool no_runtime = false;
+  int argi = 1;
+  while (argi < argc) {
+    StringRef arg(argv[argi]);
+    if (arg == "--offsets" && !offsets) {
+      offsets = true;
+      ++argi;
+    } else if (arg == "--no-runtime" && !no_runtime) {
+      no_runtime = true;
+      ++argi;
+    } else {
+      break;
+    }
   }
-  if (argc < 3 || (offsets && lseek(STDOUT_FILENO, 0, SEEK_CUR) < 0)) {
-    errs() << "usage: stag-jit [--offsets] RUNTIME.a PROGRAM.ll... (offsets require seekable stdout)\n";
+  const char *archive = nullptr;
+  if (!no_runtime && argi < argc)
+    archive = argv[argi++];
+  if (argi >= argc || (offsets && lseek(STDOUT_FILENO, 0, SEEK_CUR) < 0)) {
+    errs() << "usage: stag-jit [--offsets] (--no-runtime | RUNTIME.a) PROGRAM.ll... (offsets require seekable stdout)\n";
     return 1;
   }
   if (InitializeNativeTarget() || InitializeNativeTargetAsmPrinter() || InitializeNativeTargetAsmParser())
@@ -108,8 +122,8 @@ int main(int argc, char **argv) {
   auto target = check(JITTargetMachineBuilder::detectHost());
   target.setCodeGenOptLevel(CodeGenOptLevel::None);
   auto jit = check(LLJITBuilder().setJITTargetMachineBuilder(std::move(target)).create());
-  for (int i = 2; i < argc; ++i)
-    if (int status = run(*jit, argv[1], argv[i], i - 2, offsets))
+  for (int i = argi; i < argc; ++i)
+    if (int status = run(*jit, archive, argv[i], i - argi, offsets))
       return status;
   return 0;
 }

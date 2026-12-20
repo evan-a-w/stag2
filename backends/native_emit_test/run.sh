@@ -4,8 +4,13 @@ set -euo pipefail
 compiler=$1
 host=$(cd "$(dirname "$0")/../.." && pwd)/bootstrap/node
 worker=$2
-archive=$3
-dir=$4
+if [[ $# -eq 3 ]]; then
+  archive=--no-runtime
+  dir=$3
+else
+  archive=${3:---no-runtime}
+  dir=$4
+fi
 fixtures=$(dirname "$0")/../js_test
 mkdir "$dir"
 for name in append closures growth heap; do

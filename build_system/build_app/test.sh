@@ -354,4 +354,94 @@ test "$count_before" -eq "$count_after"
 cmp "$cache_proj/orig.ll" "$cache_reloc/moved.ll"
 rm -rf "$cache_proj" "$cache_reloc"
 
+# JS test runner (--js, -js, -j N, promote, bytes, exceptions, compiled_only, js_externals)
+js_proj=$(mktemp -d)
+mkdir -p "$js_proj/tests" "$js_proj/extlib"
+touch "$js_proj/stag-project"
+printf '(library (name extlib) (js_externals ext.mjs))\n' > "$js_proj/extlib/stag"
+printf 'export const factor = 7n\n' > "$js_proj/extlib/ext.mjs"
+printf 'external factor : int = "factor" [@@js]\nlet scale x = Int.mul x factor\n' > "$js_proj/extlib/use.stag"
+printf '(test (name suite) (libraries extlib))\n' > "$js_proj/tests/stag"
+cat > "$js_proj/tests/state.stag" <<'STAG'
+let mut n = 0
+let init = print_string "A\000B\255"
+let bump _ = n <- Int.add n 1; print_int n
+STAG
+cat > "$js_proj/tests/a.stag" <<'STAG'
+let%expect_test "first" =
+  State.bump (); [%expect {| 1 |}];
+  print_int (Extlib.Use.scale 6); [%expect {| 42 |}]
+let%expect_test "second" =
+  State.bump (); [%expect {| 2 |}];
+  print_string "X\000Y\255"; [%expect "X\000Y\255"]
+STAG
+cat > "$js_proj/tests/b.stag" <<'STAG'
+let%expect_test "isolated" = State.bump (); [%expect {| 1 |}]
+STAG
+
+(
+  cd "$js_proj"
+  printf 'A\000B\377' > expected_setup
+  # Invalid flag combinations exit 2
+  for bad in "--js --jit" "--js -fuel 10" "--js -j 0" "--js -j -1" "--js --js" "--js -js"; do
+    st=0
+    # shellcheck disable=SC2086
+    run_build test $bad suite >/dev/null 2>&1 || st=$?
+    test "$st" -eq 2
+  done
+
+  # Cold and warm runs with --js and -js -j 2
+  run_build test --js suite > out_js1
+  cmp expected_setup out_js1
+  run_build test -js -j 2 suite > out_js2
+  cmp expected_setup out_js2
+  run_build test --jobs=2 --js suite > out_js3
+  cmp expected_setup out_js3
+
+  # Missing js_externals still fails even with warm cache
+  mv extlib/ext.mjs extlib/ext.mjs.bak
+  reject 'js-externals' test --js suite
+  mv extlib/ext.mjs.bak extlib/ext.mjs
+
+  # Expect mismatch + promote under --js
+  cat >> tests/b.stag <<'STAG'
+let%expect_test "correct" = print_int 123; [%expect {| 9 |}]
+STAG
+  reject 'expect-mismatch' test --js suite
+  grep -Fq '123' _stag/tests/b.stag.corrected
+  run_build promote
+  run_build test -js -j 2 suite > out_after_promote
+  cmp expected_setup out_after_promote
+
+  # Exceptions, local exceptions, unsafe shift bypass, exit, and compiled_only
+  cat >> tests/a.stag <<'STAG'
+exception E
+let%expect_test "raises" = raise E
+let%expect_test "raises local" =
+  let module Local = struct exception Boom of int end in
+  raise (Local.Boom 7)
+let%expect_test "invalid shift bypasses handlers" =
+  match Unsafe.Int.lsl 1 64 with
+  | _ -> ()
+  | exception _ -> ()
+let%expect_test "exits" = exit 7
+let%expect_test "after" = State.bump (); [%expect {| 3 |}]
+STAG
+  reject 'Uncaught exception A.E' test --js -j 2 suite
+  grep -Fq 'Uncaught exception A.Local.Boom' err
+  grep -Fq 'Unsafe.Int.lsl: shift amount out of range 0..63' err
+  grep -Fq 'Program exited with code 7' err
+  grep -Fq '4 of 9 test(s) failed' err
+  test ! -e _stag/tests/a.stag.corrected
+
+  printf '(test (name suite) (libraries extlib) (compiled_only))\n' > tests/stag
+  run_build test suite | grep -Fq 'tests skipped (compiled_only)'
+  reject 'Uncaught exception A.E' test --js suite
+
+  # Initialisation failure
+  printf 'exception Init\nlet main : unit = raise Init\n' > tests/a.stag
+  reject 'Initialisation failed with Uncaught exception A.Init' test --js suite
+)
+rm -rf "$js_proj"
+
 echo 'Project discovery, checking, execution and JS compilation passed'

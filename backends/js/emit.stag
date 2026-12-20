@@ -199,7 +199,7 @@ let emit_return add dest expr =
     add (A.Expr_stmt (A.assign_var target expr));
     add (A.Break (Some label))
 
-let body_stmts verified =
+let make_emitter on_expect =
   let next_id = Ptr.make 0 in
   let fresh prefix =
     let n = next_id.* in
@@ -291,7 +291,11 @@ let body_stmts verified =
             raise (Failure "Unconverted suspension")
           | B.Reference (_, _) | B.Describe | B.Template _ ->
             raise (Failure "Splice in verified application")
-          | B.Expect _ -> raise (Failure "Checkpoint in verified application")
+          | B.Expect marker ->
+            (match on_expect with
+             | None -> raise (Failure "Checkpoint in verified application")
+             | Some record ->
+               finish_expr (A.call_id "$checkpoint" [A.int (record marker)]))
           | B.Global index -> finish_expr (A.call_id "force" [A.int index])
           | B.Offset path ->
             finish_expr (A.new_ (A.var "Offset") [A.array (L.map step path)])
@@ -492,8 +496,9 @@ let body_stmts verified =
     in
     emit_block Tail loop_ctx M.empty root_body
   in
-  let stmts = [||] in
-  let add s = Array.push stmts s in
+  emit_fn_body
+
+let emit_globals add emit_fn_body verified =
   L.iter
     (fun init ->
        add
@@ -509,13 +514,177 @@ let body_stmts verified =
                      A.key "init" (A.arrow_block [] (emit_fn_body init None));
                    ];
                ])))
-    (Executable.Program.globals verified);
+    (Executable.Program.globals verified)
+
+let body_stmts verified =
+  let emit_fn_body = make_emitter None in
+  let stmts = [||] in
+  let add s = Array.push stmts s in
+  emit_globals add emit_fn_body verified;
   add
     (A.Expr_stmt
        (A.call_id
           "$run"
           [A.call (A.arrow_block [] (emit_fn_body (Executable.Program.body verified) None)) []]));
   Array.to_list stmts
+
+let bundle_stmts single setup case_groups =
+  let events = [||] in
+  let record ev =
+    let id = Array.length events in
+    Array.push events ev;
+    id
+  in
+  let failed_id = record Executable.Program.Failed in
+  let diag_id = record Executable.Program.Diagnostic in
+  let init_id = record Executable.Program.Initialised in
+  let completed_id = record Executable.Program.Completed in
+  let emit_fn_body =
+    make_emitter (Some (fun m -> record (Executable.Program.Hit m)))
+  in
+  let stmts = [||] in
+  let add s = Array.push stmts s in
+  add (A.Let_decl ("$events", Some (A.array [])));
+  add (A.Let_decl ("$chunks", Some (A.array [])));
+  add
+    (A.Raw
+       {js|function $checkpoint(id) { $events.push([id, $chunks.join("")]); $chunks.length = 0; return null; }|js});
+  add
+    (A.Const
+       ( "$fail",
+         A.arrow_block
+           ["e"]
+           [
+             A.Expr_stmt (A.call_id "$checkpoint" [A.int failed_id]);
+             A.Expr_stmt
+               (A.call
+                  (A.member (A.var "$chunks") "push")
+                  [
+                    A.cond
+                      (A.binop A.Instanceof (A.var "e") (A.var "Error"))
+                      (A.member (A.var "e") "message")
+                      (A.call_id "String" [A.var "e"]);
+                  ]);
+             A.Expr_stmt (A.call_id "$checkpoint" [A.int diag_id]);
+           ] ));
+  let clear_globals = A.Expr_stmt (A.assign_var "globals" (A.array [])) in
+  let run_thunk block =
+    A.Expr_stmt
+      (A.call_id "$run" [A.call (A.arrow_block [] (emit_fn_body block None)) []])
+  in
+  let emit_cases cases =
+    L.map
+      (fun (item : Executable.Program.case) ->
+         A.Try
+           ( [
+               run_thunk item.code;
+               A.Expr_stmt (A.call_id "$checkpoint" [A.int completed_id]);
+             ],
+             "e",
+             [A.Expr_stmt (A.call_id "$fail" [A.var "e"])] ))
+      cases
+  in
+  (match single with
+   | true ->
+     emit_globals add emit_fn_body setup;
+     let cases =
+       match case_groups with
+       | Cons *(cs, _) -> cs
+       | [] -> []
+     in
+     let run_body =
+       L.concat
+         [
+           [
+             A.Try
+               ( [run_thunk (Executable.Program.body setup)],
+                 "e",
+                 [
+                   A.Expr_stmt (A.call_id "$fail" [A.var "e"]);
+                   clear_globals;
+                   A.Return (Some (A.var "$events"));
+                 ] );
+             A.Expr_stmt (A.call_id "$checkpoint" [A.int init_id]);
+           ];
+           emit_cases cases;
+           [clear_globals; A.Return (Some (A.var "$events"))];
+         ]
+     in
+     add (A.Export_default_fn ("run", [], run_body))
+   | false ->
+     let global_inits =
+       L.map
+         (fun init -> A.arrow_block [] (emit_fn_body init None))
+         (Executable.Program.globals setup)
+     in
+     add (A.Const ("$globalInits", A.array global_inits));
+     add
+       (A.Const
+          ("$setup", A.arrow_block [] (emit_fn_body (Executable.Program.body setup) None)));
+     add
+       (A.Const
+          ( "$suites",
+            A.array
+              (L.map (fun cases -> A.arrow_block [] (emit_cases cases)) case_groups) ));
+     let make_cell =
+       A.arrow_expr
+         ["init"]
+         (A.obj
+            [
+              A.key "state" (A.int 0);
+              A.key "value" A.Undefined;
+              A.key "failed" A.Undefined;
+              A.key "init" (A.var "init");
+            ])
+     in
+     let run_body = [
+       A.Expr_stmt
+         (A.assign_var
+            "globals"
+            (A.call (A.member (A.var "$globalInits") "map") [make_cell]));
+       A.Expr_stmt (A.assign_var "$events" (A.array []));
+       A.Expr_stmt (A.assign_var "$chunks" (A.array []));
+       A.Try
+         ( [A.Expr_stmt (A.call_id "$run" [A.call_id "$setup" []])],
+           "e",
+           [
+             A.Expr_stmt (A.call_id "$fail" [A.var "e"]);
+             clear_globals;
+             A.Return (Some (A.var "$events"));
+           ] );
+       A.Expr_stmt (A.call_id "$checkpoint" [A.int init_id]);
+       A.Expr_stmt (A.call (A.index (A.var "$suites") (A.var "idx")) []);
+       clear_globals;
+       A.Return (Some (A.var "$events"));
+     ] in
+     add (A.Export_default_fn ("run", ["idx"], run_body)));
+  (Array.to_list stmts, events)
+
+let emit_suite_module single urls setup case_groups =
+  let caps = Host.scan_bundle setup case_groups in
+  let uses_ext =
+    match (caps.external_, urls) with
+    | false, [] -> false
+    | _ -> true
+  in
+  let host_imports = Host.suite_imports caps in
+  let ext_imports =
+    match uses_ext with
+    | false -> []
+    | true -> Foreign.imports urls
+  in
+  let host_helpers = Host.suite_helpers caps in
+  let ext_helpers =
+    match uses_ext with
+    | false -> []
+    | true -> Foreign.helpers urls
+  in
+  match bundle_stmts single setup case_groups with
+  | body, events ->
+    let full =
+      L.concat [host_imports; ext_imports; Runtime.core; host_helpers; ext_helpers; body]
+    in
+    (Print.program full, events)
 
 let linked_with host urls verified =
   let caps = Host.scan verified in
@@ -545,3 +714,13 @@ let linked_with host urls verified =
 let linked urls verified = linked_with Host.Node urls verified
 
 let program verified = linked [] verified
+
+let suite urls verified =
+  emit_suite_module
+    true
+    urls
+    (Executable.Program.setup verified)
+    [Executable.Program.cases verified]
+
+let suites_bundle urls setup case_groups =
+  emit_suite_module false urls setup case_groups

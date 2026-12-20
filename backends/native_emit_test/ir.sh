@@ -2,7 +2,8 @@
 set -euo pipefail
 ir=$1
 out=$2
-"$STAG2_JIT" --offsets "$STAG2_RUNTIME" "$ir" "$ir" > "$out/cycle.out" 2> "$out/cycle.log" || {
+runtime=${STAG2_RUNTIME:---no-runtime}
+"$STAG2_JIT" --offsets "$runtime" "$ir" "$ir" > "$out/cycle.out" 2> "$out/cycle.log" || {
   cat "$out/cycle.log" >&2
   exit 1
 }
