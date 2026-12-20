@@ -1,13 +1,21 @@
 # Checked standard library
 
-The compiler embeds the pinned prelude foundation and selected Core implementation sources in `frontend/check/prelude_source.stag`. The Stag 2 parser and checker process these sources. Running the compiler requires no access to the Stag 1 checkout.
+The standard library (`stdlib/prelude/prelude.stag` and `stdlib/core/*.stag(i)`) from [stag-stdlib](https://github.com/evan-a-w/stag-stdlib) is vendored unchanged under `vendor/stdlib`, pinned in [pins](pins).
 
-To regenerate or check the asset, set `STAG_ROOT` to the checkout containing the revision in [pins](pins) and run from the Stag 2 root.
+The compiler embeds the vendored prelude foundation and selected Core implementation sources in `frontend/check/prelude_source.stag`. The Stag 2 parser and checker process these sources. Regenerating and checking the embedded asset works offline directly from `vendor/stdlib` with no external checkouts required:
 
 ```sh
 python3 -B bootstrap/update-stdlib.py
 python3 -B bootstrap/update-stdlib.py --check
 ```
+
+To refresh `vendor/stdlib` from a local `stag-stdlib` checkout and regenerate `frontend/check/prelude_source.stag`, run from the Stag 2 root:
+
+```sh
+STDLIB_ROOT=/path/to/stag-stdlib bootstrap/update-stdlib.sh COMMIT
+```
+
+Set `STDLIB_ROOT` when running `bootstrap/check.sh` to verify that `vendor/stdlib` matches the pinned Git archive.
 
 The generator selects option, result, step and the Free, Copy, Eq, Ord, Hash and Show contracts and helper functions. The checker supplies list, box, offset, never and built-in exceptions separately. The [generator](update-stdlib.py) lists the pinned runtime modules. They include the scalar modules, collections and mutable containers, graph algorithms, sequences and S-expressions. The generator includes the pinned Copy, Free and Sexp derivation code. Stag 2 evaluates these generators against reflected declarations. Support for the generated syntax is incomplete. The pinned interfaces depend on signature macros and are not yet checked, so implementation details such as internal helper modules can be visible. `Int.of_string_exn` and `Core.Int.of_string_exn` share [a checked decimal parser](int_of_string.stag.in) in the foundation. Other integer operations use the primitive namespace, with ordinary module shadowing.
 

@@ -1,0 +1,122 @@
+module Instance = struct
+  type t = Free | Copy
+end
+
+let var name = Stag.Expr.var name
+let release e = Stag.Expr.apply (var ".free") [e]
+let duplicate e = Stag.Expr.apply (var ".copy") [e]
+
+let seq es =
+  match es with
+  | [] -> Stag.Expr.Lit Stag.Lit.Unit
+  | [e] -> e
+  | Cons *(e, rest) -> Stag.Expr.Seq (Ptr.make (e, seq rest))
+
+let matches arms =
+  match List.unzip arms with
+  | frees, copies -> (Stag.Expr.match_ (var "v") frees, Stag.Expr.match_ (var "v") copies)
+
+let constructor_arm entry =
+  match entry with
+  | r, args ->
+    let names = List.mapi (fun i _ -> String.append "v" (Int.to_string i)) args in
+    let path = Stag.Path.Ref r in
+    let pat = Stag.Pattern.Construct (path, List.map (fun x -> Stag.Pattern.Var x) names) in
+    let values = List.map var names in
+    ((pat, seq (List.map release values)),
+     (pat, Stag.Expr.Construct (path, List.map duplicate values)))
+
+let field entry =
+  match entry with
+  | r, _ ->
+    let path = Stag.Path.Ref r in
+    let value = Stag.Expr.Field (Ptr.make (var "v", path)) in
+    (release value, (path, duplicate value))
+
+let validate_closed_row failure row =
+  match row with
+  | Stag.Type_expr.Row.Empty -> ()
+  | Stag.Type_expr.Row.Var _ ->
+    raise (failure "open polymorphic variants are not supported")
+  | Stag.Type_expr.Row.Absent *(_, rest) -> validate_closed_row failure rest
+  | Stag.Type_expr.Row.Extend *(_, _, rest) -> validate_closed_row failure rest
+
+let alias_bodies failure ty =
+  match ty with
+  | Stag.Type_expr.Modality *(inner, _) -> alias_bodies failure inner
+  | Stag.Type_expr.Variant row ->
+    validate_closed_row failure row;
+    None
+  | _ -> None
+
+let bodies failure kind =
+  match kind with
+  | Stag.Type.Kind.Variant [] -> raise (failure "empty variants are not supported")
+  | Stag.Type.Kind.Variant cs -> Some (matches (List.map constructor_arm cs))
+  | Stag.Type.Kind.Record fields ->
+    (match List.unzip (List.map field fields) with
+     | frees, copies -> Some (seq frees, Stag.Expr.Record copies))
+  | Stag.Type.Kind.Alias ty -> alias_bodies failure ty
+
+let methods instance free_body copy_body =
+  let ty = Stag.Type_expr.con "t" [] in
+  let local_mode = Stag.Mode_expr.Atoms [Stag.Mode_expr.Atom.Local] in
+  let arg : Stag.Annot.t = {`ty = Some ty; `mode = Some local_mode} in
+  let unit_ty = Stag.Type.expr (type unit) in
+  let free_item =
+    Stag.Toplevel.Let ("free", [], [("v", arg)], Stag.Annot.ty unit_ty, free_body)
+  in
+  match instance with
+  | Instance.Free -> [free_item]
+  | Instance.Copy ->
+    let annot = Stag.Annot.ty ty in
+    [free_item; Stag.Toplevel.Let ("copy", [], [("v", annot)], annot, copy_body)]
+
+let derive instance ty =
+  let prefix =
+    match instance with
+    | Instance.Free -> "Free"
+    | Instance.Copy -> "Copy"
+  in
+  let signature = Stag.Module_type.Path (String.append "." prefix) in
+  let failure message = Failure (String.append prefix (String.append ".derive: " message)) in
+  let r =
+    match Stag.Type.expr ty with
+    | Stag.Type_expr.Con (Stag.Path.Ref r, _) -> r
+    | _ -> raise (failure "a declared type is needed, as in [derive (type t)]")
+  in
+  let name = Stag.Type_ref.name r in
+  let decl =
+    match Stag.Type.decl r with
+    | Some decl -> decl
+    | None -> raise (failure (String.append name " is abstract"))
+  in
+  (match Stag.Type_ref.path r with
+   | Stag.Type_ref.Path.Program _ -> ()
+   | Stag.Type_ref.Path.Prelude _ -> raise (failure (String.append name " is the prelude's")));
+  let param p =
+    match p with
+    | Stag.Type_decl.Param.Ty a | Stag.Type_decl.Param.Unsized_ty a ->
+      let binder = String.append "P_" a in
+      ((binder, signature), Stag.Type_expr.Arg.Ty (Stag.Type_expr.con (String.append binder ".t") []))
+    | Stag.Type_decl.Param.Row _ -> raise (failure "row parameters are not supported")
+    | Stag.Type_decl.Param.Mode _ -> raise (failure "mode parameters are not supported")
+  in
+  match List.unzip (List.map param decl.params) with
+  | params, args ->
+    match bodies failure decl.kind with
+    | None -> []
+    | Some (free_body, copy_body) ->
+      let target = Stag.Type_expr.Con (Stag.Path.Ref r, args) in
+      let alias : Stag.Type_decl.t =
+        {`name = "t"; `params = []; `kind = Stag.Type_decl.Kind.Alias target}
+      in
+      let constraint_ = Stag.Module_type.Constraint.With_type ([], alias) in
+      let mty = Stag.Module_type.With (Ptr.make (signature, constraint_)) in
+      let items = Cons (Box.make (Stag.Toplevel.Type_nonrec alias, methods instance free_body copy_body)) in
+      [Stag.Toplevel.Implicit_module
+         {`name = String.append prefix (String.append "_" name);
+          `type_params = [];
+          `implicit_params = params;
+          `mty = Some mty;
+          `rhs = Stag.Implicit_module_rhs.Implicit_struct items}]
