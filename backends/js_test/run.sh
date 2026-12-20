@@ -207,6 +207,24 @@ node --input-type=module -e '
 ' > ext_cb.actual
 cmp ext_cb.expected ext_cb.actual
 
+cat > ext_bad_scalar.stag <<'STAG'
+external bad_a : int = "badA" [@@js]
+external bad_b : int = "badB" [@@js]
+let _ =
+  match Int.add bad_a bad_b with
+  | n -> print_endline (Int.to_string n)
+  | exception _ -> print_endline "caught"
+STAG
+"$host" "$compiler" compile --target=js -o ext_bad_scalar.mjs ext_bad_scalar.stag
+if node --input-type=module -e '
+  globalThis.__stag_externals = { badA: "1", badB: "2" };
+  await import("./ext_bad_scalar.mjs");
+' > ext_bad_scalar.out 2> ext_bad_scalar.err; then
+  echo "JS accepted non-bigint FFI scalars in saturated Int.add" >&2
+  exit 1
+fi
+grep -Fq 'Invalid primitive argument' ext_bad_scalar.err
+
 cat > either.stag <<'STAG'
 let choose pair =
   match pair with
