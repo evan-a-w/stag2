@@ -1,0 +1,532 @@
+module T = Types.Ty
+
+module S = Types.Signature
+
+module E = Typed.Expr
+
+module B = Names.Binder
+
+module G = Mode.Graph
+
+module V = Mode.Value
+
+module A = Mode.Axis
+
+module L = Core.List
+
+type opened_frame = {
+  sf : S.sealed_frame;
+  args : list[T.t];
+  var : T.t;
+}
+
+type helper_spec = {
+  contract_id : B.t;
+  contract_spec : S.t;
+  method_index : int;
+  method_val : S.value;
+  sf_ty : T.t;
+  ret_ty : T.t;
+  inner_ty : T.t;
+  full_ty : T.t;
+  method_mode : V.t;
+  domains : list[T.t];
+}
+
+let seal_val
+    (scope : Scope.t)
+    (val_name : Syntax.Name.t)
+    access
+    (wildcards : list[Annotation.frame_wildcard])
+    non_type_vars
+    ty =
+  match wildcards with
+  | [] -> (ty, [])
+  | _ ->
+    let s = scope.solver in
+    let applied = Solver.apply s ty in
+    let root_pol =
+      match access with
+      | S.Mutable -> G.Invariant
+      | S.Immutable | S.Read_only -> G.Covariant
+    in
+    let var_ids = L.map (fun (w : Annotation.frame_wildcard) -> w.var) wildcards in
+    let variances = Modes.frame_variances scope.layouts root_pol var_ids applied in
+    let pairs = L.zip_exn wildcards variances in
+    let check_unsealed pair =
+      match pair with
+      | w, (Some G.Contravariant | None) ->
+        let nonrec w : Annotation.frame_wildcard = w in
+        (match w.ability with
+         | T.Opaque -> ()
+         | T.Freeable | T.Copyable ->
+           Solver.fail
+             w.span
+             "frame-ability"
+             "A frame ability annotation is only allowed on covariant or invariant signature frames")
+      | _ -> ()
+    in
+    L.iter check_unsealed pairs;
+    let pick index pair =
+      match pair with
+      | w, (Some G.Covariant | Some G.Invariant) -> Some (index, w)
+      | _ -> None
+    in
+    let sealed = L.filter_map (fun x -> x) (L.mapi pick pairs) in
+    match sealed with
+    | [] -> (applied, [])
+    | _ ->
+      let sealed_var_ids =
+        L.map
+          (fun pair ->
+             match pair with
+             | _, w ->
+               let nonrec w : Annotation.frame_wildcard = w in
+               w.var)
+          sealed
+      in
+      let keep id =
+        match L.mem Int.equal id sealed_var_ids with
+        | true -> false
+        | false -> Core.Bool.not (L.mem Int.equal id non_type_vars)
+      in
+      let arg_ids = L.filter keep (T.variables applied) in
+      let args = L.map (fun id -> Solver.make s (T.Var id)) arg_ids in
+      let mint pair =
+        match pair with
+        | index, w ->
+          let nonrec w : Annotation.frame_wildcard = w in
+          let base =
+            String.concat "" [val_name.text; "$frame"; Int.to_string index]
+          in
+          let mk_name text = {Syntax.Name.text = text; span = w.span} in
+          let id = Scope.binder scope (mk_name base) in
+          let free =
+            match w.ability with
+            | T.Opaque -> None
+            | T.Freeable | T.Copyable ->
+              Some (Scope.binder scope (mk_name (String.append base "$free")))
+          in
+          let copy =
+            match w.ability with
+            | T.Opaque | T.Freeable -> None
+            | T.Copyable ->
+              Some (Scope.binder scope (mk_name (String.append base "$copy")))
+          in
+          let ty_sf = {
+            T.id = id;
+            ability = w.ability;
+            sealed_args = args;
+            free = free;
+            copy = copy;
+          } in
+          Solver.unify
+            s
+            w.span
+            (Solver.make s (T.Var w.var))
+            (Solver.make s (T.Sealed_frame ty_sf));
+          {S.frame_id = id; ability = w.ability; free = free; copy = copy}
+      in
+      let sealed_frames = L.map mint sealed in
+      (Solver.apply s applied, sealed_frames)
+
+let open_wanted solver (wanted_frames : list[S.sealed_frame]) opened ty =
+  match wanted_frames with
+  | [] -> ty
+  | _ ->
+    let find_wanted id =
+      L.find (fun (sf : S.sealed_frame) -> B.equal sf.frame_id id) wanted_frames
+    in
+    let find_opened id =
+      L.find (fun (item : opened_frame) -> B.equal item.sf.frame_id id) opened.*
+    in
+    let rewrite (sf : T.sealed_frame) args =
+      match find_wanted sf.id with
+      | None -> None
+      | Some wanted_sf ->
+        match find_opened sf.id with
+        | Some existing -> Some existing.var
+        | None ->
+          let v = Solver.fresh solver in
+          opened.* <-
+            Cons (Box.make ({sf = wanted_sf; args = args; var = v}, opened.*));
+          Some v
+    in
+    Solver.reveal_sealed solver rewrite ty
+
+let same_arg a b =
+  match (T.view a, T.view b) with
+  | T.Var i, T.Var j -> Int.equal i j
+  | _ -> T.same_node a b
+
+let check_exact
+    solver
+    span
+    (offered_frames : list[S.sealed_frame])
+    (opened : list[opened_frame]) =
+  (match Int.equal (L.length opened) (L.length offered_frames) with
+   | true -> ()
+   | false ->
+     Solver.fail
+       span
+       "signature-module-type"
+       "Module type does not match sealed coroutine frames");
+  let seen_actuals = Ptr.make [] in
+  let check (item : opened_frame) =
+    let def = Solver.apply solver item.var in
+    match T.view def with
+    | T.Sealed_frame actual ->
+      (let in_offered =
+         L.exists
+           (fun (sf : S.sealed_frame) -> B.equal sf.frame_id actual.id)
+           offered_frames
+       in
+       (match in_offered with
+        | true -> ()
+        | false ->
+          Solver.fail
+            span
+            "signature-module-type"
+            "Module type does not match sealed coroutine frame");
+       match L.mem B.equal actual.id seen_actuals.* with
+       | true ->
+         Solver.fail
+           span
+           "signature-module-type"
+           "Distinct sealed coroutine frames cannot match the same frame in a module type"
+       | false ->
+         seen_actuals.* <- Cons (Box.make (actual.id, seen_actuals.*));
+         match T.same_ability actual.ability item.sf.ability with
+         | false ->
+           Solver.fail
+             span
+             "frame-ability"
+             "Sealed coroutine frame ability does not match module type"
+         | true ->
+           let actual_args = L.map (Solver.apply solver) actual.sealed_args in
+           let expected_args = L.map (Solver.apply solver) item.args in
+           match L.equal same_arg actual_args expected_args with
+           | false ->
+             Solver.fail
+               span
+               "signature-module-type"
+               "Sealed coroutine frame parameters do not match module type"
+           | true -> (item.sf.frame_id, actual))
+    | _ ->
+      Solver.fail
+        span
+        "signature-module-type"
+        "Module type does not match sealed coroutine frame"
+  in
+  L.map check opened
+
+let extract_witness
+    solver
+    span
+    require_sized
+    (opened_ids : list[B.t])
+    (item : opened_frame) =
+  let undetermined _ =
+    Solver.fail
+      span
+      "sealed-frame-undetermined"
+      "Cannot determine sealed coroutine frame from signature"
+  in
+  let rec_distinct rev remaining =
+    match remaining with
+    | [] -> L.rev rev
+    | Cons *(arg, rest) ->
+      match T.view (Solver.apply solver arg) with
+      | T.Var k ->
+        (match L.mem Int.equal k rev with
+         | true -> undetermined ()
+         | false -> rec_distinct (Cons (Box.make (k, rev))) rest)
+      | _ -> undetermined ()
+  in
+  let param_ids = rec_distinct [] item.args in
+  let def = Solver.apply solver item.var in
+  let is_self =
+    match T.view def with
+    | T.Sealed_frame actual ->
+      (match B.equal actual.id item.sf.frame_id with
+       | false -> false
+       | true ->
+         let actual_args = L.map (Solver.apply solver) actual.sealed_args in
+         let expected_args =
+           L.map (fun k -> Solver.make solver (T.Var k)) param_ids
+         in
+         L.equal same_arg actual_args expected_args)
+    | _ -> false
+  in
+  match is_self with
+  | true -> None
+  | false ->
+    let mentions_opened = Ptr.make false in
+    T.iter
+      (fun node ->
+         match (mentions_opened.*, T.view node) with
+         | false, T.Sealed_frame actual ->
+           (match L.mem B.equal actual.id opened_ids with
+            | true -> mentions_opened.* <- true
+            | false -> ())
+         | _ -> ())
+      def;
+    (match mentions_opened.* with
+     | true -> undetermined ()
+     | false -> ());
+    let all_bound =
+      L.for_all (fun k -> L.mem Int.equal k param_ids) (T.variables def)
+    in
+    (match all_bound with
+     | false -> undetermined ()
+     | true -> ());
+    (match require_sized with
+     | true -> Solver.require_sized solver span def
+     | false -> ());
+    let params' = L.map (fun _ -> Solver.fresh_id solver) param_ids in
+    let subst =
+      L.map2_exn
+        (fun old_id new_id -> (old_id, Solver.make solver (T.Var new_id)))
+        param_ids
+        params'
+    in
+    let def' = Solver.substitute solver subst def in
+    Some {S.witness_id = item.sf.frame_id; witness_params = params'; witness_body = def'}
+
+let expand_witnesses solver (witnesses : list[S.frame_witness]) ty =
+  match witnesses with
+  | [] -> ty
+  | _ ->
+    let rewrite (sf : T.sealed_frame) args =
+      match
+        L.find (fun (w : S.frame_witness) -> B.equal w.witness_id sf.id) witnesses
+      with
+      | None -> None
+      | Some w ->
+        let subst = L.zip_exn w.witness_params args in
+        Some (Solver.substitute solver subst w.witness_body)
+    in
+    Solver.reveal_sealed solver rewrite ty
+
+let foundation_contract_opt (scope : Scope.t) name =
+  match Scope.foundation scope with
+  | None -> None
+  | Some foundation ->
+    match L.assoc String.equal name foundation.module_types with
+    | None -> None
+    | Some spec ->
+      match spec.identity with
+      | S.Module id -> Some (id, spec)
+      | S.File _ -> None
+
+let foundation_contract (scope : Scope.t) span name =
+  match foundation_contract_opt scope name with
+  | Some pair -> pair
+  | None ->
+    Solver.fail
+      span
+      "frame-ability"
+      (String.append "Prelude contract unavailable: " name)
+
+let find_method span (contract_spec : S.t) method_name =
+  let fields = Evidence.fields span contract_spec in
+  let search idx remaining =
+    match remaining with
+    | [] ->
+      Solver.fail
+        span
+        "frame-ability"
+        (String.append "Missing contract method " method_name)
+    | Cons *(v, rest) ->
+      match String.equal v.S.binder.name method_name with
+      | true -> (idx, v)
+      | false -> search (Core.Int.succ idx) rest
+  in
+  search 0 fields
+
+let adapt_free_dict (env : Scope.t) span (dict : E.t) =
+  let s = env.solver in
+  match foundation_contract env span "Free" with
+  | free_contract_id, free_spec ->
+    match Solver.view s dict.ty with
+    | T.Evidence (ev_id, [elem_ty]) ->
+      (match B.equal ev_id free_contract_id with
+       | true -> dict
+       | false ->
+         let ev_formal = Instances.contract env span ev_id in
+         let ev_ids = Instances.members span ev_formal in
+         let project (wanted_v : S.value) =
+           match find_method span ev_formal wanted_v.binder.name with
+           | src_idx, src_v ->
+             let sc =
+               Solver.specialise s (L.zip_exn ev_ids [elem_ty]) src_v.scheme
+             in
+             let method_ty =
+               match Solver.instance s sc with t, _ -> t
+             in
+             Flow.expr s span (E.Field (dict, Types.Step.Index src_idx)) method_ty
+         in
+         let fields = L.map project (Evidence.fields span free_spec) in
+         Flow.expr
+           s
+           span
+           (E.Tuple fields)
+           (Solver.make s (T.Evidence (free_contract_id, [elem_ty]))))
+    | _ -> Evidence.unsupported span
+
+let cell_pointer s item mode =
+  Solver.make
+    s
+    (T.Ptr
+       (item,
+        {
+          T.stage = V.component mode A.Stage;
+          provenance = V.component mode A.Provenance;
+        }))
+
+let package_cell (env : Scope.t) span id item held =
+  match L.assoc B.equal id env.package_cells with
+  | None -> None
+  | Some mode ->
+    let s = env.solver in
+    let ty = cell_pointer s item held in
+    match
+      Closure.lookup s env.closure span (E.Var id, ty, S.Immutable, mode)
+    with
+    | desc, _, _, source ->
+      let fresh = Flow.transfer s span ty source V.Same in
+      Some (Flow.reference s span desc ty fresh)
+
+let fixed_mode s span ps =
+  let mode = Flow.fresh s in
+  let exact p =
+    let n = V.component mode (A.axis p) in
+    [G.Lower (n, p); G.Upper (n, p)]
+  in
+  Flow.require s span "Sealed frame helper mode" (L.concat_map exact ps);
+  mode
+
+let canonical_lift s span domains body =
+  let default_pts = [A.Nonportable; A.Gc; A.Global; A.Writable] in
+  let curry_pts = [A.Nonportable; A.Gc; A.Regional; A.Writable] in
+  let wrap rest domain =
+    let arrow = {
+      T.domain = fixed_mode s span default_pts;
+      result = fixed_mode s span default_pts;
+      curry = fixed_mode s span curry_pts;
+    } in
+    Solver.make s (T.Arrow (Box.make (domain, rest), arrow))
+  in
+  L.fold_left wrap body (L.rev domains)
+
+let helper_spec (scope : Scope.t) span (sf_desc : T.sealed_frame) copying =
+  let s = scope.solver in
+  let sf_ty = Solver.make s (T.Sealed_frame sf_desc) in
+  let contract_name =
+    match copying with
+    | true -> "Copy"
+    | false -> "Free"
+  in
+  let method_name =
+    match copying with
+    | true -> "copy"
+    | false -> "free"
+  in
+  match foundation_contract scope span contract_name with
+  | contract_id, contract_spec ->
+    let ids = Instances.members span contract_spec in
+    match find_method span contract_spec method_name with
+    | method_index, method_val ->
+      let method_scheme =
+        Solver.specialise s (L.zip_exn ids [sf_ty]) method_val.scheme
+      in
+      match Solver.instance s method_scheme with
+      | inner_ty, _ ->
+        let ret_ty =
+          match copying with
+          | true -> sf_ty
+          | false -> Solver.make s T.Unit
+        in
+        let domains =
+          L.map
+            (fun arg -> Solver.make s (T.Evidence (contract_id, [arg])))
+            sf_desc.sealed_args
+        in
+        let method_mode =
+          fixed_mode s span [A.Nonportable; A.Gc; A.Global; A.Writable]
+        in
+        let full_ty = canonical_lift s span domains inner_ty in
+        {
+          contract_id = contract_id;
+          contract_spec = contract_spec;
+          method_index = method_index;
+          method_val = method_val;
+          sf_ty = sf_ty;
+          ret_ty = ret_ty;
+          inner_ty = inner_ty;
+          full_ty = full_ty;
+          method_mode = method_mode;
+          domains = domains;
+        }
+
+let helper_scheme_for (scope : Scope.t) span (sf_desc : T.sealed_frame) copying =
+  let s = scope.solver in
+  let fresh_args = L.map (fun _ -> Solver.fresh s) sf_desc.sealed_args in
+  let spec = helper_spec scope span {sf_desc with sealed_args = fresh_args} copying in
+  Solver.generalise_at s [] spec.method_mode spec.full_ty
+
+let helper_scheme (scope : Scope.t) span (v : S.value) (sf : S.sealed_frame) copying =
+  let s = scope.solver in
+  let body = Solver.instantiate s v.scheme in
+  let found = Ptr.make None in
+  let search node =
+    match (found.*, T.view node) with
+    | None, T.Sealed_frame actual ->
+      (match B.equal actual.id sf.frame_id with
+       | true -> found.* <- Some actual
+       | false -> ())
+    | _ -> ()
+  in
+  T.iter search body;
+  let sf_desc =
+    match found.* with
+    | Some actual -> actual
+    | None ->
+      {
+        T.id = sf.frame_id;
+        ability = sf.ability;
+        sealed_args = [];
+        free = sf.free;
+        copy = sf.copy;
+      }
+  in
+  helper_scheme_for scope span sf_desc copying
+
+let helper_slots (env : Scope.t) span values =
+  let for_frame (v : S.value) (sf : S.sealed_frame) =
+    let make_slot binder copying =
+      match binder with
+      | None -> []
+      | Some id ->
+        let entry =
+          match
+            L.find
+              (fun (x : S.value) -> B.equal x.binder id)
+              env.module_locals
+          with
+          | Some existing -> existing
+          | None ->
+            {
+              S.access = S.Immutable;
+              binder = id;
+              scheme = helper_scheme env span v sf copying;
+              sealed_frames = [];
+            }
+        in
+        [entry]
+    in
+    L.append (make_slot sf.free false) (make_slot sf.copy true)
+  in
+  L.concat_map
+    (fun (v : S.value) -> L.concat_map (for_frame v) v.sealed_frames)
+    values

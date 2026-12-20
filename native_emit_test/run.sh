@@ -14,11 +14,11 @@ done
 for name in modes integers exceptions implicits places offsets scalars variants records arrays; do
   cp "$fixtures/$name.stag.in" "$dir/$name.stag"
 done
-for name in record_shadow code structure contexts coroutines; do
+for name in record_shadow code structure contexts coroutines sealed_frames; do
   cp "$fixtures/stag2/$name.stag.in" "$dir/$name.stag"
 done
 modules=()
-cases=(modes integers exceptions closures append implicits growth heap places offsets scalars variants records arrays record_shadow code structure contexts coroutines)
+cases=(modes integers exceptions closures append implicits growth heap places offsets scalars variants records arrays record_shadow code structure contexts coroutines sealed_frames)
 for name in "${cases[@]}"; do
   "$host" "$compiler" run "$dir/$name.stag" > "$dir/$name.expected"
   "$host" "$compiler" compile --target=llvm -o "$dir/$name.ll" "$dir/$name.stag"

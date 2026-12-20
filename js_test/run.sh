@@ -7,7 +7,7 @@ mkdir "$2"
 for name in places exceptions modes integers scalars implicits offsets variants records arrays; do
   cp "$(dirname "$0")/$name.stag.in" "$2/$name.stag"
 done
-for name in record_shadow code structure contexts coroutines; do
+for name in record_shadow code structure contexts coroutines sealed_frames; do
   cp "$(dirname "$0")/stag2/$name.stag.in" "$2/$name.stag"
 done
 cd "$2"
@@ -35,7 +35,9 @@ Y11Y21R44|Y21R332
 poly-pair: c=1 f=2
 119 164
 env-vals: c=1 f=2
+9 9 2 5 1 3 sealed_size_ok 42
 EXPECTED
+printf 'local_sz_ok 10 77 20 5 10\n' > sealed_frames.expected
 printf '4\n4\n8\nempty\n24\nArray.make\nArray.make\n42\nindex out of bounds\nindex out of bounds\n' > arrays.expected
 printf '1500\n42\n0\n12\n' > variants.expected
 printf '274\n1234\nhello\n22\n' > records.expected
@@ -171,7 +173,7 @@ String.sub: invalid substring (position 0, length -1) of a string of length 4
 String.sub: invalid substring (position 2, length 9223372036854775807) of a string of length 4
 EXPECTED
 printf 'explicit 122explicit 12\n42\nexplicit 5\n7\n8\n999\nexplicit 10\ncopied\n17\ncustom 19\n11\n22\n14\n' > implicits.expected
-for name in exceptions places modes integers scalars implicits offsets variants records record_shadow arrays code structure contexts coroutines either wide collections shortlist longlist; do
+for name in exceptions places modes integers scalars implicits offsets variants records record_shadow arrays code structure contexts coroutines sealed_frames either wide collections shortlist longlist; do
   "$host" "$compiler" run "$name.stag" > "$name.interpreted"
   cmp "$name.expected" "$name.interpreted"
   "$host" "$compiler" compile --target=js -o "$name.mjs" "$name.stag"

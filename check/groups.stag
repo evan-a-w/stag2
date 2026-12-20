@@ -20,13 +20,14 @@ type plan =
              option[Syntax.Name.t * list[A.t]] *
              A.t
 
-let inference (env : Scope.t) shared plans =
+let inference (env : Scope.t) sealed_bindings module_deferred shared plans =
   let node item =
     match item with
     | Binding n -> Some n
     | External (_, _) | Test (_, _, _, _) | Bench (_, _, _, _, _) -> None
   in
   let nodes = List.filter_map node plans in
+  let resolve_ref = Ptr.make None in
   let completed (_ : unit) =
     let checked item =
       match item with
@@ -34,15 +35,63 @@ let inference (env : Scope.t) shared plans =
       | External (_, b) -> Some b
       | _ -> None
     in
-    List.append (env.completed ()) (List.filter_map checked plans)
+    (match resolve_ref.* with
+     | None -> ()
+     | Some resolve ->
+       let find_node id =
+         List.find
+           (fun (n : Node.t) ->
+              match n.id with
+              | Some nid -> Names.Binder.equal nid id
+              | None -> false)
+           nodes
+       in
+       let value_ready id =
+         match find_node id with
+         | None -> true
+         | Some n -> Group_inference.is_done n
+       in
+       let module_ready module_nodes =
+         Core.Bool.not (List.exists Group_inference.is_active module_nodes)
+       in
+       let no_active =
+         Core.Bool.not (List.exists Group_inference.is_active nodes)
+       in
+       List.iter
+         (fun entry ->
+            match entry with
+            | module_nodes, v_id, ran, run ->
+              match
+                (ran.*, no_active, module_ready module_nodes, value_ready v_id)
+              with
+              | false, true, true, true -> run resolve
+              | _ -> ())
+         (List.rev module_deferred.*));
+    let ready_bindings =
+      List.map (Freeze.binding env.solver) (List.filter_map checked plans)
+    in
+    let frozen_sealed =
+      List.map
+        (fun pair -> match pair with _, b -> Freeze.binding env.solver b)
+        (List.rev sealed_bindings.*)
+    in
+    List.append (env.completed ()) (List.append ready_bindings frozen_sealed)
   in
-  (nodes, Group_inference.infer env shared nodes completed)
+  match Group_inference.infer env shared nodes completed with
+  | force, resolve, local ->
+    resolve_ref.* <- Some resolve;
+    (nodes, (force, resolve, local))
 
 (* Collect the value graph before inference. Structure bodies share the
    file's solver and SCC stack. Module declarations add no runtime nodes. *)
 let prepare
     applications
+    emit
     defer
+    defer_for
+    sealed_bindings
+    module_deferred
+    record_scope
     changes
     forward
     shared
@@ -183,7 +232,12 @@ let prepare
            match
              prepare
                applications
+               emit
                defer
+               defer_for
+               sealed_bindings
+               module_deferred
+               record_scope
                changes
                (Forward_values.child forward name)
                shared
@@ -218,7 +272,12 @@ let prepare
             match
               prepare
                 applications
+                emit
                 defer
+                defer_for
+                sealed_bindings
+                module_deferred
+                record_scope
                 changes
                 (Forward_values.create ())
                 shared
@@ -234,7 +293,16 @@ let prepare
                | _ -> ());
               (api, nodes)
           in
-          Applications.build applications check abstract defer env name expr
+          Applications.build
+            applications
+            check
+            abstract
+            emit
+            defer
+            defer_for
+            env
+            name
+            expr
       in
       match result with
       | sharing, api, nodes ->
@@ -245,8 +313,18 @@ let prepare
             let required =
               Template.provider outer name ids evidence spec
             in
+            (match priority with
+             | S.Ordinary -> ()
+             | S.Implicit | S.Fallback ->
+               Evidence.reject_sealed spec.type_span required);
             let view =
-              Seal.prepare env.solver spec.type_span defer api required
+              Seal.prepare
+                outer
+                (emit env.origin)
+                spec.type_span
+                (defer_for nodes)
+                api
+                required
             in
             {S.sharing = S.View; priority = priority; api = view}
         in
@@ -296,6 +374,7 @@ let prepare
           (match splice with
            | None ->
              Exception_views.check env.imports env.parents env.globals;
+             record_scope env.globals;
              let nodes =
                List.concat_map (fun plan -> plan env) (List.rev rev)
              in
@@ -304,7 +383,11 @@ let prepare
              let rest = later in
              match available env rev rest [] true with
              | active, plans ->
-               match inference active shared plans with
+               record_scope active.globals;
+               List.iter record_scope active.parents;
+               match
+                 inference active sealed_bindings module_deferred shared plans
+               with
                | _, (_, _, local) ->
                  let items = Infer.declarations (local active) span body in
                  origins.* <- List.append items origins.*;
@@ -312,7 +395,8 @@ let prepare
                  (match body.desc with
                   | D.Include_inline (expression, written) ->
                     defer
-                      (fun _ ->
+                      None
+                      (fun _ _ ->
                          Inline.check
                            changes
                            active
@@ -470,12 +554,65 @@ let prepare
 
 let check (env : Scope.t) declarations interface =
   let deferred = Ptr.make [] in
+  let module_deferred = Ptr.make [] in
+  let sealed_bindings = Ptr.make [] in
+  let completed_scopes = Ptr.make Core.Map.empty in
+  let record_scope (api : S.t) =
+    completed_scopes.* <- Core.Map.add S.compare completed_scopes.* api.identity api
+  in
+  let rebase_scope (scope : Scope.t) =
+    let update (view : S.t) =
+      match Core.Map.find S.compare completed_scopes.* view.identity with
+      | Some fresh -> fresh
+      | None -> view
+    in
+    let parents = List.map update scope.parents in
+    let layouts = List.fold_left Layout.expose scope.layouts parents in
+    {scope with parents = parents; layouts = layouts}
+  in
+  let emit origin (b : E.binding) =
+    sealed_bindings.* <- Cons (Box.make ((origin, b), sealed_bindings.*))
+  in
   let changes = Inline.create () in
   let resolved = Ptr.make None in
-  let defer check =
+  let defer _ check =
     match resolved.* with
-    | Some resolve -> check resolve
-    | None -> deferred.* <- Cons (Box.make (check, deferred.*))
+    | Some resolve -> check rebase_scope resolve
+    | None ->
+      let ran = Ptr.make false in
+      let run resolve =
+        match ran.* with
+        | true -> ()
+        | false ->
+          ran.* <- true;
+          check rebase_scope resolve
+      in
+      deferred.* <- Cons (Box.make (run, deferred.*))
+  in
+  let defer_for (module_plans : list[plan]) target check =
+    match resolved.* with
+    | Some resolve -> check rebase_scope resolve
+    | None ->
+      let ran = Ptr.make false in
+      let run resolve =
+        match ran.* with
+        | true -> ()
+        | false ->
+          ran.* <- true;
+          check rebase_scope resolve
+      in
+      deferred.* <- Cons (Box.make (run, deferred.*));
+      match target with
+      | None -> ()
+      | Some v_id ->
+        let node item =
+          match item with
+          | Binding n -> Some n
+          | External (_, _) | Test (_, _, _, _) | Bench (_, _, _, _, _) -> None
+        in
+        let module_nodes = List.filter_map node module_plans in
+        module_deferred.* <-
+          Cons (Box.make ((module_nodes, v_id, ran, run), module_deferred.*))
   in
   let nonrec env =
     match interface with
@@ -491,7 +628,12 @@ let check (env : Scope.t) declarations interface =
   match
     prepare
       applications
+      emit
       defer
+      defer_for
+      sealed_bindings
+      module_deferred
+      record_scope
       changes
       (Forward_values.create ())
       shared
@@ -502,7 +644,7 @@ let check (env : Scope.t) declarations interface =
       declarations
   with
   | api, plans, expanded ->
-    match inference env shared plans with
+    match inference env sealed_bindings module_deferred shared plans with
     | nodes, (force, resolve, local) ->
       List.iter (fun n -> let _ = force n in ()) nodes;
       let validate (b : E.binding) =
@@ -523,7 +665,7 @@ let check (env : Scope.t) declarations interface =
             Signature_map.apply keep keep resolve api
           in
           Generated.check env load expanded signature;
-          let sealed = Seal.check env defer api signature in
+          let sealed = Seal.check env (emit env.origin) defer api signature in
           Exception_views.check env.imports env.parents sealed;
           sealed
       in
@@ -615,7 +757,13 @@ let check (env : Scope.t) declarations interface =
           Some (origin, Freeze.binding env.solver binding)
         | _ -> None
       in
-      let bindings = List.filter_map output plans in
+      let sealed_out =
+        List.map
+          (fun pair ->
+             match pair with origin, b -> (origin, Freeze.binding env.solver b))
+          (List.rev sealed_bindings.*)
+      in
+      let bindings = List.append (List.filter_map output plans) sealed_out in
       let finish item =
         let v = resolve item in
         {v with scheme = Solver.export env.solver v.scheme}

@@ -1,0 +1,258 @@
+module T = Types.Ty
+
+module S = Types.Signature
+
+module E = Typed.Expr
+
+module L = Core.List
+
+let bind_param (scope : Scope.t) span (contract_spec : S.t) index =
+  let p_name = {Syntax.Name.text = String.append "A" (Int.to_string index); span = span} in
+  let local = Scope.child scope p_name in
+  let inst = Template.instantiate local span contract_spec in
+  let api = {inst with
+    S.direct = Some contract_spec.identity;
+    package_origin = Some (S.package_key contract_spec);
+    inherited = S.contracts inst;
+  } in
+  Evidence.bind_signature scope p_name span api
+
+let peel_arrows solver count ty =
+  let loop n acc current =
+    match Int.equal n 0 with
+    | true -> (L.rev acc, current)
+    | false ->
+      match Solver.view solver current with
+      | T.Arrow (pair, arrow) ->
+        (match pair.* with
+         | domain, rest ->
+           loop (Int.sub n 1) (Cons (Box.make ((domain, arrow), acc))) rest)
+      | _ -> raise (Failure "Expected evidence arrow in sealed frame helper")
+  in
+  loop count [] ty
+
+let synthesise_one
+    emit_binding
+    (impl_scope : Scope.t)
+    span
+    (sf : S.sealed_frame)
+    (witness : S.frame_witness)
+    copying
+    helper_binder =
+  let s = impl_scope.solver in
+  let contract_name =
+    match copying with
+    | true -> "Copy"
+    | false -> "Free"
+  in
+  let method_name =
+    match copying with
+    | true -> "copy"
+    | false -> "free"
+  in
+  match Frame_seal.foundation_contract impl_scope span contract_name with
+  | contract_id, contract_spec ->
+    let bind_all scope rev idx remaining =
+      match remaining with
+      | [] -> (scope, L.rev rev)
+      | Cons *(_, rest) ->
+        let ev = bind_param scope span contract_spec idx in
+        bind_all (Evidence.scope ev) (Cons (Box.make (ev, rev))) (Core.Int.succ idx) rest
+    in
+    match bind_all impl_scope [] 0 witness.witness_params with
+    | inner_scope, evs ->
+      let a_ids = L.map (fun ev -> L.hd_exn (Evidence.parameters ev)) evs in
+      let subst =
+        L.map2_exn
+          (fun param_id a_id -> (param_id, Solver.make s (T.Named (a_id, []))))
+          witness.witness_params
+          a_ids
+      in
+      let target_ty = Solver.substitute s subst witness.witness_body in
+      let goal = Solver.make s (T.Evidence (contract_id, [target_ty])) in
+      let choice =
+        match Instances.select inner_scope span goal with
+        | c -> c
+        | exception Solver.Failed d ->
+          Solver.fail
+            span
+            "frame-ability"
+            (String.append
+               "Sealed coroutine frame does not satisfy declared ability: "
+               (Source.Diagnostic.message d))
+      in
+      let ids = Instances.members span contract_spec in
+      match Frame_seal.find_method span contract_spec method_name with
+      | method_idx, method_val ->
+        let provided_expr =
+          Evidence.provide_with impl_scope span evs (fun body_scope ->
+            let dict = Argument.supply body_scope span [] goal choice () in
+            let method_scheme =
+              Solver.specialise s (L.zip_exn ids [target_ty]) method_val.scheme
+            in
+            let method_ty =
+              match Solver.instance s method_scheme with t, _ -> t
+            in
+            Flow.expr s span (E.Field (dict, Types.Step.Index method_idx)) method_ty)
+        in
+        let abstracted =
+          L.fold_left
+            (fun expr ev -> Evidence.abstract_expr ev expr)
+            provided_expr
+            evs
+        in
+        let var_args =
+          L.map2_exn
+            (fun ev a_id ->
+               Evidence.abstract ev (Solver.make s (T.Named (a_id, []))))
+            evs
+            a_ids
+        in
+        let sf_desc = {
+          T.id = sf.frame_id;
+          ability = sf.ability;
+          sealed_args = var_args;
+          free = sf.free;
+          copy = sf.copy;
+        } in
+        let spec = Frame_seal.helper_spec impl_scope span sf_desc copying in
+        match peel_arrows s (L.length evs) abstracted.ty with
+        | outer_arrows, inner_ty ->
+          let method_arrow =
+            match Solver.view s inner_ty with
+            | T.Arrow (_, m) -> m
+            | _ -> Solver.fresh_arrow s
+          in
+          let public_inner =
+            Solver.make s (T.Arrow (Box.make (spec.sf_ty, spec.ret_ty), method_arrow))
+          in
+          let wrap rest pair =
+            match pair with
+            | domain, m -> Solver.make s (T.Arrow (Box.make (domain, rest), m))
+          in
+          let public_ty =
+            L.fold_left wrap public_inner (L.rev outer_arrows)
+          in
+          let outer_env =
+            L.append
+              impl_scope.module_locals
+              (L.append impl_scope.locals (impl_scope.pending ()))
+          in
+          let actual_scheme =
+            Solver.generalise_at s outer_env abstracted.mode public_ty
+          in
+          let canonical_scheme =
+            Frame_seal.helper_scheme_for impl_scope span sf_desc copying
+          in
+          Solver.subsumes s span actual_scheme canonical_scheme;
+          emit_binding
+            {
+              E.name = Some helper_binder;
+              kind = Syntax.Ast.Expr.Nonrecursive;
+              value = abstracted;
+              scheme = canonical_scheme;
+              binding_span = span;
+            }
+
+let synthesise_helpers
+    emit_binding
+    (impl_scope : Scope.t)
+    span
+    (sf : S.sealed_frame)
+    (witness : S.frame_witness) =
+  (match sf.free with
+   | None -> ()
+   | Some free_binder ->
+     synthesise_one
+       emit_binding
+       impl_scope
+       span
+       sf
+       witness
+       false
+       free_binder);
+  match sf.copy with
+  | None -> ()
+  | Some copy_binder ->
+    synthesise_one
+      emit_binding
+      impl_scope
+      span
+      sf
+      witness
+      true
+      copy_binder
+
+let non_type_vars ty =
+  let ids = Ptr.make [] in
+  let add_id k =
+    match L.mem Int.equal k ids.* with
+    | true -> ()
+    | false -> ids.* <- Cons (Box.make (k, ids.*))
+  in
+  let add_node node =
+    match T.view node with
+    | T.Var k -> add_id k
+    | _ -> ()
+  in
+  let collect_all node = L.iter add_id (T.variables node) in
+  T.iter
+    (fun node ->
+       match T.view node with
+       | T.Row (_, Some tail)
+       | T.Poly_record (_, Some tail)
+       | T.Variant (_, Some tail) ->
+         add_node tail
+       | T.Context_join rows -> L.iter collect_all rows
+       | T.Presence_join flags -> L.iter collect_all flags
+       | T.Maybe_present (p, _) -> collect_all p
+       | _ -> ())
+    ty;
+  ids.*
+
+let probe_ability (scope : Scope.t) span ty =
+  let s = scope.solver in
+  let applied = Solver.apply s ty in
+  let excluded = non_type_vars applied in
+  let var_ids =
+    L.filter
+      (fun k -> Core.Bool.not (L.mem Int.equal k excluded))
+      (T.variables applied)
+  in
+  let check contract_name =
+    match Frame_seal.foundation_contract_opt scope contract_name with
+    | None -> false
+    | Some (contract_id, contract_spec) ->
+      let bind_all cur rev idx remaining =
+        match remaining with
+        | [] -> (cur, L.rev rev)
+        | Cons *(_, rest) ->
+          let ev = bind_param cur span contract_spec idx in
+          bind_all
+            (Evidence.scope ev)
+            (Cons (Box.make (ev, rev)))
+            (Core.Int.succ idx)
+            rest
+      in
+      match bind_all scope [] 0 var_ids with
+      | inner_scope, evs ->
+        let subst =
+          L.map2_exn
+            (fun vid ev ->
+               let a_id = L.hd_exn (Evidence.parameters ev) in
+               (vid, Solver.make s (T.Named (a_id, []))))
+            var_ids
+            evs
+        in
+        let target = Solver.substitute s subst applied in
+        let goal = Solver.make s (T.Evidence (contract_id, [target])) in
+        match Instances.select inner_scope span goal with
+        | _ -> true
+        | exception Solver.Failed _ -> false
+  in
+  match check "Free" with
+  | false -> T.Opaque
+  | true ->
+    match check "Copy" with
+    | true -> T.Copyable
+    | false -> T.Freeable
