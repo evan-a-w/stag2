@@ -95,21 +95,117 @@ let countdown n =
   match Int.equal n 0 with
   | true -> 0
   | false -> countdown (Int.sub n 1)
+let even n =
+  match Int.equal n 0 with
+  | true -> 1
+  | false -> odd (Int.sub n 1)
+let odd n =
+  match Int.equal n 0 with
+  | true -> 0
+  | false -> even (Int.sub n 1)
 let count n =
   match Int.equal n 0 with
   | true -> 0
   | false -> Int.add 1 (count (Int.sub n 1))
+let fns = [||]
+let collect n =
+  match Int.equal n 0 with
+  | true -> ()
+  | false ->
+    Array.push fns (fun _ -> n);
+    collect (Int.sub n 1)
+let _ = collect 5
+let captured = Int.add (fns.[0] ()) (fns.[4] ())
 let tail = print_endline (Int.to_string (countdown 20000))
-let deep = print_endline (Int.to_string (count 20000))
+let mutual = print_endline (Int.to_string (even 50000))
+let shallow = print_endline (Int.to_string (count 1000))
+let cap_out = print_endline (Int.to_string captured)
 let overflow = print_endline (Int.to_string (Int.add 9223372036854775807 1))
 STAG
-printf '0\n20000\n-9223372036854775808\n' > recursion.expected
+printf '0\n1\n1000\n6\n-9223372036854775808\n' > recursion.expected
 
-for name in bytes recursion; do
+cat > deep_nontail.stag <<'STAG'
+let count n =
+  match Int.equal n 0 with
+  | true -> 0
+  | false -> Int.add 1 (count (Int.sub n 1))
+let deep = print_endline (Int.to_string (count 20000))
+STAG
+printf '20000\n' > deep_nontail.expected
+
+cat > handle_bounce.stag <<'STAG'
+exception Boom of int
+let ping n =
+  match Int.equal n 0 with
+  | true -> raise (Boom 99)
+  | false -> pong (Int.sub n 1)
+let pong n =
+  match Int.equal n 0 with
+  | true -> raise (Boom 77)
+  | false -> ping (Int.sub n 1)
+let caught =
+  match ping 30001 with
+  | x -> x
+  | exception Boom n -> n
+let _ = print_endline (Int.to_string caught)
+STAG
+printf '77\n' > handle_bounce.expected
+
+cat > global_tail_fail.stag <<'STAG'
+exception Init_fail of int
+let step n =
+  match Int.equal n 0 with
+  | true -> raise (Init_fail 42)
+  | false -> step_other (Int.sub n 1)
+let step_other n =
+  match Int.equal n 0 with
+  | true -> raise (Init_fail 43)
+  | false -> step (Int.sub n 1)
+let read_once _ =
+  match bad with
+  | x -> x
+  | exception Init_fail n -> n
+let first = print_endline (Int.to_string (read_once ()))
+let second = print_endline (Int.to_string (read_once ()))
+let done_ : unit = exit 0
+let bad = step 20000
+STAG
+printf '42\n42\n' > global_tail_fail.expected
+
+for name in bytes recursion handle_bounce global_tail_fail; do
   "$host" "$compiler" compile --target=js -o "$name.mjs" "$name.stag"
   node "$name.mjs" > "$name.actual"
   cmp "$name.expected" "$name.actual"
 done
+
+"$host" "$compiler" compile --target=js -o deep_nontail.mjs deep_nontail.stag
+"$host" deep_nontail.mjs > deep_nontail.actual
+cmp deep_nontail.expected deep_nontail.actual
+
+cat > ext_cb.stag <<'STAG'
+external invoke : (int -> int) -> int -> int = "invoke" [@@js]
+external invoke_dyn : ('a -> 'b) -> 'a -> 'b = "invokeDyn" [@@js]
+let even n =
+  match Int.equal n 0 with
+  | true -> 1
+  | false -> odd (Int.sub n 1)
+let odd n =
+  match Int.equal n 0 with
+  | true -> 0
+  | false -> even (Int.sub n 1)
+let first = print_endline (Int.to_string (invoke even 30000))
+let second = print_endline (Int.to_string (invoke_dyn even 30001))
+STAG
+printf '1\n0\n' > ext_cb.expected
+"$host" "$compiler" compile --target=js -o ext_cb.mjs ext_cb.stag
+node --input-type=module -e '
+  globalThis.__stag_externals = {
+    invoke: (f, n) => f(n),
+    invokeDyn: (f, x) => f(x),
+  };
+  await import("./ext_cb.mjs");
+' > ext_cb.actual
+cmp ext_cb.expected ext_cb.actual
 
 cat > either.stag <<'STAG'
 let choose pair =
