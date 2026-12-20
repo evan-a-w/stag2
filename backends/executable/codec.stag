@@ -1,0 +1,923 @@
+module L = Core.List
+module H = Core.Hashtbl
+module Bin = Source.Binary
+module W = Bin.Writer
+module R = Bin.Reader
+module B = Block
+module P = Program
+module Prim = Types.Primitive
+module UI = Types.Unsafe_int
+module Fgn = Types.Foreign
+module Step = Types.Step
+module SLit = Syntax.Literal
+module SName = Syntax.Name
+module SExp = Syntax.Expectation
+
+let corrupt msg = Bin.corrupt msg
+
+module Snap_key_hash : Hash with type t = string * string = struct
+  type t = string * string
+
+  let equal (a : t @ local read_only) (b : t @ local read_only) =
+    match (a, b) with
+    | (r1, p1), (r2, p2) ->
+      match String.equal r1 r2 with
+      | false -> false
+      | true -> String.equal p1 p2
+
+  let hash (p : t @ local read_only) =
+    match p with
+    | r, s -> hash_combine (String_hash.hash r) (String_hash.hash s)
+end
+
+type snap_ref =
+  | Snap_prelude
+  | Snap_core of int
+  | Snap_workspace of int * int
+
+type enc = {
+  e_strings : array[string];
+  e_string_map : H.t[string, int];
+  e_snaps : array[snap_ref];
+  e_snap_map : H.t[string * string, int];
+}
+
+let create_enc (_ : unit) = {
+  e_strings = [||];
+  e_string_map = H.create 128;
+  e_snaps = [||];
+  e_snap_map = H.create {Snap_key_hash} 16;
+}
+
+let intern_string (e : enc) s =
+  match H.find e.e_string_map s with
+  | Some i -> i
+  | None ->
+    let i = Array.length e.e_strings in
+    Array.push e.e_strings s;
+    H.set e.e_string_map s i;
+    i
+
+let intern_snap (e : enc) (snap : Source.Snapshot.t) =
+  let fid = Source.Snapshot.file snap in
+  let root = Source.File_id.root fid in
+  let path = Source.File_id.path fid in
+  let key = (root, path) in
+  match H.find e.e_snap_map key with
+  | Some i -> i
+  | None ->
+    let entry =
+      match (String.equal root "", String.equal path "<prelude>") with
+      | true, true -> Snap_prelude
+      | true, false -> Snap_core (intern_string e path)
+      | false, _ ->
+        Snap_workspace (intern_string e path, Source.Snapshot.length snap)
+    in
+    let i = Array.length e.e_snaps in
+    Array.push e.e_snaps entry;
+    H.set e.e_snap_map key i;
+    i
+
+let write_str (e : enc) w s = W.uvarint w (intern_string e s)
+
+let write_span (e : enc) w (sp : Source.Span.t) =
+  W.uvarint w (intern_snap e (Source.Span.snapshot sp));
+  W.uvarint w (Source.Span.start sp);
+  W.uvarint w (Source.Span.stop sp)
+
+let write_name (e : enc) w (n : SName.t) =
+  write_str e w n.text;
+  write_span e w n.span
+
+let write_expectation (e : enc) w (ex : SExp.t) =
+  write_str e w ex.text;
+  write_span e w ex.payload;
+  write_span e w ex.span
+
+let write_literal (e : enc) w (lit : SLit.t) =
+  match lit with
+  | SLit.Int i ->
+    W.u8 w 0;
+    W.svarint w i
+  | SLit.String s ->
+    W.u8 w 1;
+    write_str e w s
+  | SLit.Char c ->
+    W.u8 w 2;
+    W.char w c
+  | SLit.Bool b ->
+    W.u8 w 3;
+    W.bool w b
+  | SLit.Unit -> W.u8 w 4
+
+let write_step (e : enc) w (st : Step.t) =
+  match st with
+  | Step.Index i ->
+    W.u8 w 0;
+    W.svarint w i
+  | Step.Label l ->
+    W.u8 w 1;
+    write_str e w l
+
+let write_tag w (tag : B.tag) =
+  match tag with
+  | B.Static i ->
+    W.u8 w 0;
+    W.svarint w i
+  | B.Dynamic r ->
+    W.u8 w 1;
+    W.svarint w r
+
+let write_unsafe_int w (u : UI.t) =
+  W.u8
+    w
+    (match u with
+     | UI.Lsl -> 0
+     | UI.Lsr -> 1
+     | UI.Asr -> 2
+     | UI.Udiv -> 3
+     | UI.Urem -> 4
+     | UI.Sdiv -> 5
+     | UI.Srem -> 6)
+
+let write_prim w (p : Prim.t) =
+  match p with
+  | Prim.Print_endline -> W.u8 w 0
+  | Prim.Prerr_endline -> W.u8 w 1
+  | Prim.Exit -> W.u8 w 2
+  | Prim.Read_file -> W.u8 w 3
+  | Prim.Write_file -> W.u8 w 4
+  | Prim.Argv -> W.u8 w 5
+  | Prim.Raise -> W.u8 w 6
+  | Prim.Print_int -> W.u8 w 7
+  | Prim.Int_unary Prim.Neg -> W.u8 w 8
+  | Prim.Int_unary Prim.Bnot -> W.u8 w 9
+  | Prim.Int_binary Prim.Add -> W.u8 w 10
+  | Prim.Int_binary Prim.Sub -> W.u8 w 11
+  | Prim.Int_binary Prim.Mul -> W.u8 w 12
+  | Prim.Int_binary Prim.Div -> W.u8 w 13
+  | Prim.Int_binary Prim.Rem -> W.u8 w 14
+  | Prim.Int_binary Prim.Compare -> W.u8 w 15
+  | Prim.Int_binary Prim.Band -> W.u8 w 16
+  | Prim.Int_binary Prim.Bor -> W.u8 w 17
+  | Prim.Int_binary Prim.Bxor -> W.u8 w 18
+  | Prim.Int_binary (Prim.Unsafe u) ->
+    W.u8 w 19;
+    write_unsafe_int w u
+  | Prim.Int_predicate Prim.Equal -> W.u8 w 20
+  | Prim.Int_predicate Prim.Lt -> W.u8 w 21
+  | Prim.Int_predicate Prim.Le -> W.u8 w 22
+  | Prim.Int_predicate Prim.Gt -> W.u8 w 23
+  | Prim.Int_predicate Prim.Ge -> W.u8 w 24
+  | Prim.Int_predicate Prim.Ult -> W.u8 w 25
+  | Prim.Int_predicate Prim.Ule -> W.u8 w 26
+  | Prim.Int_predicate Prim.Ugt -> W.u8 w 27
+  | Prim.Int_predicate Prim.Uge -> W.u8 w 28
+  | Prim.Int_to_string -> W.u8 w 29
+  | Prim.Print_string -> W.u8 w 30
+  | Prim.Print_char -> W.u8 w 31
+  | Prim.Scalar_equal Prim.Bool -> W.u8 w 32
+  | Prim.Scalar_equal Prim.Char -> W.u8 w 33
+  | Prim.Scalar_equal Prim.String -> W.u8 w 34
+  | Prim.Bool_not -> W.u8 w 35
+  | Prim.Char_code -> W.u8 w 36
+  | Prim.Char_of_code -> W.u8 w 37
+  | Prim.Char_to_string -> W.u8 w 38
+  | Prim.String_length -> W.u8 w 39
+  | Prim.String_get -> W.u8 w 40
+  | Prim.String_sub -> W.u8 w 41
+  | Prim.String_compare -> W.u8 w 42
+  | Prim.String_concat -> W.u8 w 43
+  | Prim.String_append -> W.u8 w 44
+  | Prim.Offset Prim.Ptr_at -> W.u8 w 45
+  | Prim.Offset Prim.Box_at -> W.u8 w 46
+  | Prim.Offset Prim.Compose -> W.u8 w 47
+  | Prim.Ptr_make -> W.u8 w 48
+  | Prim.Box_make -> W.u8 w 49
+  | Prim.Code_run -> W.u8 w 50
+  | Prim.Coroutine_resume -> W.u8 w 51
+  | Prim.Array_capacity -> W.u8 w 52
+  | Prim.Array_make -> W.u8 w 53
+  | Prim.Array_get -> W.u8 w 54
+  | Prim.Array_set -> W.u8 w 55
+  | Prim.Array_clear -> W.u8 w 56
+  | Prim.Array_drop -> W.u8 w 57
+  | Prim.Array_length -> W.u8 w 58
+  | Prim.Array_push -> W.u8 w 59
+
+let write_foreign (e : enc) w (f : Fgn.t[int]) =
+  let write_shape w (s : Fgn.shape[int]) =
+    match s with
+    | Fgn.Scalar -> W.u8 w 0
+    | Fgn.Dynamic -> W.u8 w 1
+    | Fgn.Array -> W.u8 w 2
+    | Fgn.Unit -> W.u8 w 3
+    | Fgn.Function (args, res) ->
+      W.u8 w 4;
+      W.list w write_shape args;
+      write_shape w res.*
+    | Fgn.Product xs ->
+      W.u8 w 5;
+      W.list w write_shape xs
+    | Fgn.Record fs ->
+      W.u8 w 6;
+      W.list
+        w
+        (fun w pair ->
+           match pair with k, sh -> write_str e w k; write_shape w sh)
+        fs
+    | Fgn.Variant cs ->
+      W.u8 w 7;
+      W.list
+        w
+        (fun w item ->
+           match item with
+           | k, tag, xs ->
+             write_str e w k;
+             W.svarint w tag;
+             W.list w write_shape xs)
+        cs
+    | Fgn.List_of (nil, cons, elem) ->
+      W.u8 w 8;
+      W.svarint w nil;
+      W.svarint w cons;
+      write_shape w elem.*
+    | Fgn.Boxed sh ->
+      W.u8 w 9;
+      write_shape w sh.*
+  in
+  write_str e w f.symbol;
+  write_shape w f.shape
+
+let write_cond (e : enc) w (c : B.condition) =
+  match c with
+  | B.Equals lit ->
+    W.u8 w 0;
+    write_literal e w lit
+  | B.Tag t ->
+    W.u8 w 1;
+    write_tag w t
+  | B.Length (n, exact) ->
+    W.u8 w 2;
+    W.svarint w n;
+    W.bool w exact
+
+let write_test (e : enc) w (t : B.test) =
+  match t with
+  | B.Check c ->
+    W.u8 w 0;
+    write_cond e w c
+  | B.Bind r ->
+    W.u8 w 1;
+    W.svarint w r
+  | B.Field (st, ts) ->
+    W.u8 w 2;
+    write_step e w st;
+    W.list w (write_test e) ts
+  | B.Rest (ls, r) ->
+    W.u8 w 3;
+    W.list w (write_str e) ls;
+    W.svarint w r
+  | B.Deref ts ->
+    W.u8 w 4;
+    W.list w (write_test e) ts
+  | B.Either (a, b) ->
+    W.u8 w 5;
+    W.list w (write_test e) a;
+    W.list w (write_test e) b
+
+let write_arm (e : enc) w (a : B.arm) =
+  W.list w (write_test e) a.tests;
+  write_block e w a.body
+
+let write_op (e : enc) w (op : B.op) =
+  match op with
+  | B.Global i ->
+    W.u8 w 0;
+    W.svarint w i
+  | B.Expect ex ->
+    W.u8 w 1;
+    write_expectation e w ex
+  | B.Layout (a, b) ->
+    W.u8 w 2;
+    W.svarint w a;
+    W.svarint w b
+  | B.Literal lit ->
+    W.u8 w 3;
+    write_literal e w lit
+  | B.Offset steps ->
+    W.u8 w 4;
+    W.list w (write_step e) steps
+  | B.Foreign f ->
+    W.u8 w 5;
+    write_foreign e w f
+  | B.Primitive p ->
+    W.u8 w 6;
+    write_prim w p
+  | B.Fresh_tag opt ->
+    W.u8 w 7;
+    W.option w (write_str e) opt
+  | B.Construct (tag, opt, args) ->
+    W.u8 w 8;
+    write_tag w tag;
+    W.option w (write_str e) opt;
+    W.list w W.svarint args
+  | B.Poly_record (base, fs, rem) ->
+    W.u8 w 9;
+    W.option w W.svarint base;
+    W.list
+      w
+      (fun w pair ->
+         match pair with k, r -> write_str e w k; W.svarint w r)
+      fs;
+    W.list w (write_str e) rem
+  | B.Tuple xs ->
+    W.u8 w 10;
+    W.list w W.svarint xs
+  | B.Array xs ->
+    W.u8 w 11;
+    W.list w W.svarint xs
+  | B.Index (a, b) ->
+    W.u8 w 12;
+    W.svarint w a;
+    W.svarint w b
+  | B.Cell r ->
+    W.u8 w 13;
+    W.svarint w r
+  | B.Array_cell (a, b) ->
+    W.u8 w 14;
+    W.svarint w a;
+    W.svarint w b
+  | B.Field_cell (r, st) ->
+    W.u8 w 15;
+    W.svarint w r;
+    write_step e w st
+  | B.Load r ->
+    W.u8 w 16;
+    W.svarint w r
+  | B.Store (a, b) ->
+    W.u8 w 17;
+    W.svarint w a;
+    W.svarint w b
+  | B.Project (r, st) ->
+    W.u8 w 18;
+    W.svarint w r;
+    write_step e w st
+  | B.Call (f, x) ->
+    W.u8 w 19;
+    W.svarint w f;
+    W.svarint w x
+  | B.Closure (self, arg, caps, code) ->
+    W.u8 w 20;
+    W.option w W.svarint self;
+    W.svarint w arg;
+    W.list w W.svarint caps;
+    write_block e w code.*
+  | B.Select (r, arms) ->
+    W.u8 w 21;
+    W.svarint w r;
+    W.list w (write_arm e) arms
+  | B.Handle (subj, vals, errs) ->
+    W.u8 w 22;
+    write_block e w subj.*;
+    W.list w (write_arm e) vals;
+    W.list w (write_arm e) errs
+  | B.Reference (_, _) | B.Describe | B.Template _ | B.Suspend _ | B.Transfer (_, _) ->
+    raise (Failure "Executable.Codec: unexpected stage/unlowered op in verified program")
+
+(* Tail-recursive flat encoding of B.Let chains *)
+let write_block (e : enc) w (b : B.t) =
+  match b with
+  | B.Return r ->
+    W.u8 w 0;
+    W.svarint w r
+  | B.Let (r, op, rest) ->
+    W.u8 w 1;
+    W.svarint w r;
+    write_op e w op;
+    write_block e w rest.*
+
+let write_program (e : enc) w (prog : P.t) =
+  W.list w (write_block e) (P.globals prog);
+  write_block e w (P.body prog)
+
+let write_case (e : enc) w (c : P.case) =
+  write_name e w c.name;
+  write_span e w c.body_span;
+  W.bool w c.ends_in_match;
+  write_block e w c.code
+
+let write_suite (e : enc) w (s : P.suite) =
+  write_program e w (P.setup s);
+  W.list w (write_case e) (P.cases s)
+
+let write_benchmark (e : enc) w (b : P.benchmark) =
+  (match b.entries with
+   | P.Single label ->
+     W.u8 w 0;
+     write_str e w label
+   | P.Arguments (reg, args) ->
+     W.u8 w 1;
+     W.svarint w reg;
+     W.list
+       w
+       (fun w pair ->
+          match pair with
+          | label, blk ->
+            write_str e w label;
+            write_block e w blk)
+       args);
+  write_block e w b.iteration
+
+let write_series (e : enc) w (s : P.series) =
+  write_program e w (P.initialisers s);
+  W.list w (write_benchmark e) (P.benchmarks s)
+
+let finish_payload (e : enc) (subtype : int) (body_bytes : string) w =
+  W.u8 w subtype;
+  W.uvarint w (Array.length e.e_strings);
+  let write_str_loop i =
+    match Int.lt i (Array.length e.e_strings) with
+    | false -> ()
+    | true ->
+      W.string w e.e_strings.[i];
+      write_str_loop (Int.add i 1)
+  in
+  write_str_loop 0;
+  W.uvarint w (Array.length e.e_snaps);
+  let write_snap_loop i =
+    match Int.lt i (Array.length e.e_snaps) with
+    | false -> ()
+    | true ->
+      (match e.e_snaps.[i] with
+       | Snap_prelude -> W.u8 w 0
+       | Snap_core name_idx ->
+         W.u8 w 1;
+         W.uvarint w name_idx
+       | Snap_workspace (path_idx, len) ->
+         W.u8 w 2;
+         W.uvarint w path_idx;
+         W.uvarint w len);
+      write_snap_loop (Int.add i 1)
+  in
+  write_snap_loop 0;
+  W.raw w body_bytes
+
+let encode_kind digest subtype write_val value =
+  let e = create_enc () in
+  let bw = W.create () in
+  write_val e bw value;
+  Bin.encode digest Bin.Program (finish_payload e subtype (W.finish bw))
+
+let encode_program digest prog = encode_kind digest 0 write_program prog
+let encode_suite digest suite = encode_kind digest 1 write_suite suite
+
+let encode_suites digest item =
+  encode_kind
+    digest
+    2
+    (fun e w opt ->
+       W.option
+         w
+         (fun w pair ->
+            match pair with
+            | sp, suites ->
+              write_span e w sp;
+              W.list w (write_suite e) suites)
+         opt)
+    item
+
+let encode_series digest series = encode_kind digest 3 write_series series
+
+(* ======================== DECODER ======================== *)
+
+type dec = {
+  d_strings : array[string];
+  d_snaps : array[Source.Snapshot.t];
+}
+
+let get_arr (arr : array['a]) (idx : int) (what : string) =
+  match (Int.lt idx 0, Int.lt idx (Array.length arr)) with
+  | false, true -> arr.[idx]
+  | _ -> corrupt what
+
+let read_str (d : dec) r = get_arr d.d_strings (R.nat r) "string index out of bounds"
+
+let read_span (d : dec) r =
+  let snap = get_arr d.d_snaps (R.nat r) "snapshot index out of bounds" in
+  let start = R.nat r in
+  let stop = R.nat r in
+  let len = Source.Snapshot.length snap in
+  match (Int.le start stop, Int.le stop len) with
+  | true, true -> Source.Span.create snap start stop
+  | _ -> corrupt "span offset out of bounds"
+
+let read_name (d : dec) r =
+  let text = read_str d r in
+  let span = read_span d r in
+  {SName.text = text; span = span}
+
+let read_expectation (d : dec) r =
+  let text = read_str d r in
+  let payload = read_span d r in
+  let span = read_span d r in
+  {SExp.text = text; payload = payload; span = span}
+
+let read_literal (d : dec) r =
+  match R.u8 r with
+  | 0 -> SLit.Int (R.svarint r)
+  | 1 -> SLit.String (read_str d r)
+  | 2 -> SLit.Char (R.char r)
+  | 3 -> SLit.Bool (R.bool r)
+  | 4 -> SLit.Unit
+  | _ -> corrupt "invalid literal tag"
+
+let read_step (d : dec) r =
+  match R.u8 r with
+  | 0 -> Step.Index (R.svarint r)
+  | 1 -> Step.Label (read_str d r)
+  | _ -> corrupt "invalid Step tag"
+
+let read_tag r =
+  match R.u8 r with
+  | 0 -> B.Static (R.svarint r)
+  | 1 -> B.Dynamic (R.svarint r)
+  | _ -> corrupt "invalid Block.tag"
+
+let read_unsafe_int r =
+  match R.u8 r with
+  | 0 -> UI.Lsl
+  | 1 -> UI.Lsr
+  | 2 -> UI.Asr
+  | 3 -> UI.Udiv
+  | 4 -> UI.Urem
+  | 5 -> UI.Sdiv
+  | 6 -> UI.Srem
+  | _ -> corrupt "invalid Unsafe_int tag"
+
+let read_prim r =
+  match R.u8 r with
+  | 0 -> Prim.Print_endline
+  | 1 -> Prim.Prerr_endline
+  | 2 -> Prim.Exit
+  | 3 -> Prim.Read_file
+  | 4 -> Prim.Write_file
+  | 5 -> Prim.Argv
+  | 6 -> Prim.Raise
+  | 7 -> Prim.Print_int
+  | 8 -> Prim.Int_unary Prim.Neg
+  | 9 -> Prim.Int_unary Prim.Bnot
+  | 10 -> Prim.Int_binary Prim.Add
+  | 11 -> Prim.Int_binary Prim.Sub
+  | 12 -> Prim.Int_binary Prim.Mul
+  | 13 -> Prim.Int_binary Prim.Div
+  | 14 -> Prim.Int_binary Prim.Rem
+  | 15 -> Prim.Int_binary Prim.Compare
+  | 16 -> Prim.Int_binary Prim.Band
+  | 17 -> Prim.Int_binary Prim.Bor
+  | 18 -> Prim.Int_binary Prim.Bxor
+  | 19 -> Prim.Int_binary (Prim.Unsafe (read_unsafe_int r))
+  | 20 -> Prim.Int_predicate Prim.Equal
+  | 21 -> Prim.Int_predicate Prim.Lt
+  | 22 -> Prim.Int_predicate Prim.Le
+  | 23 -> Prim.Int_predicate Prim.Gt
+  | 24 -> Prim.Int_predicate Prim.Ge
+  | 25 -> Prim.Int_predicate Prim.Ult
+  | 26 -> Prim.Int_predicate Prim.Ule
+  | 27 -> Prim.Int_predicate Prim.Ugt
+  | 28 -> Prim.Int_predicate Prim.Uge
+  | 29 -> Prim.Int_to_string
+  | 30 -> Prim.Print_string
+  | 31 -> Prim.Print_char
+  | 32 -> Prim.Scalar_equal Prim.Bool
+  | 33 -> Prim.Scalar_equal Prim.Char
+  | 34 -> Prim.Scalar_equal Prim.String
+  | 35 -> Prim.Bool_not
+  | 36 -> Prim.Char_code
+  | 37 -> Prim.Char_of_code
+  | 38 -> Prim.Char_to_string
+  | 39 -> Prim.String_length
+  | 40 -> Prim.String_get
+  | 41 -> Prim.String_sub
+  | 42 -> Prim.String_compare
+  | 43 -> Prim.String_concat
+  | 44 -> Prim.String_append
+  | 45 -> Prim.Offset Prim.Ptr_at
+  | 46 -> Prim.Offset Prim.Box_at
+  | 47 -> Prim.Offset Prim.Compose
+  | 48 -> Prim.Ptr_make
+  | 49 -> Prim.Box_make
+  | 50 -> Prim.Code_run
+  | 51 -> Prim.Coroutine_resume
+  | 52 -> Prim.Array_capacity
+  | 53 -> Prim.Array_make
+  | 54 -> Prim.Array_get
+  | 55 -> Prim.Array_set
+  | 56 -> Prim.Array_clear
+  | 57 -> Prim.Array_drop
+  | 58 -> Prim.Array_length
+  | 59 -> Prim.Array_push
+  | _ -> corrupt "invalid Primitive tag"
+
+let read_foreign (d : dec) r : Fgn.t[int] =
+  let read_shape r : Fgn.shape[int] =
+    match R.u8 r with
+    | 0 -> Fgn.Scalar
+    | 1 -> Fgn.Dynamic
+    | 2 -> Fgn.Array
+    | 3 -> Fgn.Unit
+    | 4 ->
+      let args = R.list r read_shape in
+      let res = read_shape r in
+      Fgn.Function (args, Box.make res)
+    | 5 -> Fgn.Product (R.list r read_shape)
+    | 6 ->
+      Fgn.Record
+        (R.list
+           r
+           (fun r ->
+              let k = read_str d r in
+              let sh = read_shape r in
+              (k, sh)))
+    | 7 ->
+      Fgn.Variant
+        (R.list
+           r
+           (fun r ->
+              let k = read_str d r in
+              let tag = R.svarint r in
+              let xs = R.list r read_shape in
+              (k, tag, xs)))
+    | 8 ->
+      let nil = R.svarint r in
+      let cons = R.svarint r in
+      let elem = read_shape r in
+      Fgn.List_of (nil, cons, Box.make elem)
+    | 9 -> Fgn.Boxed (Box.make (read_shape r))
+    | _ -> corrupt "invalid Foreign.shape tag"
+  in
+  let symbol = read_str d r in
+  let shape = read_shape r in
+  {Fgn.symbol = symbol; shape = shape}
+
+let read_cond (d : dec) r =
+  match R.u8 r with
+  | 0 -> B.Equals (read_literal d r)
+  | 1 -> B.Tag (read_tag r)
+  | 2 ->
+    let n = R.svarint r in
+    let exact = R.bool r in
+    B.Length (n, exact)
+  | _ -> corrupt "invalid Block.condition tag"
+
+let read_test (d : dec) r =
+  match R.u8 r with
+  | 0 -> B.Check (read_cond d r)
+  | 1 -> B.Bind (R.svarint r)
+  | 2 ->
+    let st = read_step d r in
+    let ts = R.list r (read_test d) in
+    B.Field (st, ts)
+  | 3 ->
+    let ls = R.list r (read_str d) in
+    let reg = R.svarint r in
+    B.Rest (ls, reg)
+  | 4 -> B.Deref (R.list r (read_test d))
+  | 5 ->
+    let a = R.list r (read_test d) in
+    let b = R.list r (read_test d) in
+    B.Either (a, b)
+  | _ -> corrupt "invalid Block.test tag"
+
+let read_arm (d : dec) r =
+  let tests = R.list r (read_test d) in
+  let body = read_block d r in
+  {B.tests = tests; body = body}
+
+let read_op (d : dec) r =
+  match R.u8 r with
+  | 0 -> B.Global (R.svarint r)
+  | 1 -> B.Expect (read_expectation d r)
+  | 2 ->
+    let a = R.svarint r in
+    let b = R.svarint r in
+    B.Layout (a, b)
+  | 3 -> B.Literal (read_literal d r)
+  | 4 -> B.Offset (R.list r (read_step d))
+  | 5 -> B.Foreign (read_foreign d r)
+  | 6 -> B.Primitive (read_prim r)
+  | 7 -> B.Fresh_tag (R.option r (read_str d))
+  | 8 ->
+    let tag = read_tag r in
+    let opt = R.option r (read_str d) in
+    let args = R.list r R.svarint in
+    B.Construct (tag, opt, args)
+  | 9 ->
+    let base = R.option r R.svarint in
+    let fs =
+      R.list
+        r
+        (fun r ->
+           let k = read_str d r in
+           let reg = R.svarint r in
+           (k, reg))
+    in
+    let rem = R.list r (read_str d) in
+    B.Poly_record (base, fs, rem)
+  | 10 -> B.Tuple (R.list r R.svarint)
+  | 11 -> B.Array (R.list r R.svarint)
+  | 12 ->
+    let a = R.svarint r in
+    let b = R.svarint r in
+    B.Index (a, b)
+  | 13 -> B.Cell (R.svarint r)
+  | 14 ->
+    let a = R.svarint r in
+    let b = R.svarint r in
+    B.Array_cell (a, b)
+  | 15 ->
+    let reg = R.svarint r in
+    let st = read_step d r in
+    B.Field_cell (reg, st)
+  | 16 -> B.Load (R.svarint r)
+  | 17 ->
+    let a = R.svarint r in
+    let b = R.svarint r in
+    B.Store (a, b)
+  | 18 ->
+    let reg = R.svarint r in
+    let st = read_step d r in
+    B.Project (reg, st)
+  | 19 ->
+    let f = R.svarint r in
+    let x = R.svarint r in
+    B.Call (f, x)
+  | 20 ->
+    let self = R.option r R.svarint in
+    let arg = R.svarint r in
+    let caps = R.list r R.svarint in
+    let code = read_block d r in
+    B.Closure (self, arg, caps, Box.make code)
+  | 21 ->
+    let reg = R.svarint r in
+    let arms = R.list r (read_arm d) in
+    B.Select (reg, arms)
+  | 22 ->
+    let subj = read_block d r in
+    let vals = R.list r (read_arm d) in
+    let errs = R.list r (read_arm d) in
+    B.Handle (Box.make subj, vals, errs)
+  | _ -> corrupt "invalid Block.op tag"
+
+(* Tail-recursive iterative reader for arbitrarily deep B.Let chains *)
+let read_block (d : dec) r =
+  let steps = [||] in
+  let loop (_ : unit) =
+    match R.u8 r with
+    | 0 ->
+      let ret = R.svarint r in
+      let rebuild i acc =
+        match Int.lt i 0 with
+        | true -> acc
+        | false ->
+          match steps.[i] with
+          | reg, op -> rebuild (Int.sub i 1) (B.Let (reg, op, Box.make acc))
+      in
+      rebuild (Int.sub (Array.length steps) 1) (B.Return ret)
+    | 1 ->
+      let reg = R.svarint r in
+      let op = read_op d r in
+      Array.push steps (reg, op);
+      loop ()
+    | _ -> corrupt "invalid Block tag"
+  in
+  loop ()
+
+let read_program (d : dec) r =
+  let globals = R.list r (read_block d) in
+  let body = read_block d r in
+  match P.verify_with_globals globals body with
+  | Ok prog -> prog
+  | Error msg -> corrupt msg
+
+let read_case (d : dec) r =
+  let name = read_name d r in
+  let body_span = read_span d r in
+  let ends_in_match = R.bool r in
+  let code = read_block d r in
+  {P.name = name; body_span = body_span; ends_in_match = ends_in_match; code = code}
+
+let read_suite (d : dec) r =
+  let setup = read_program d r in
+  let cases = R.list r (read_case d) in
+  match P.verify_suite setup cases with
+  | Ok s -> s
+  | Error msg -> corrupt msg
+
+let read_benchmark (d : dec) r =
+  let entries =
+    match R.u8 r with
+    | 0 -> P.Single (read_str d r)
+    | 1 ->
+      let reg = R.svarint r in
+      let args =
+        R.list
+          r
+          (fun r ->
+             let label = read_str d r in
+             let blk = read_block d r in
+             (label, blk))
+      in
+      P.Arguments (reg, args)
+    | _ -> corrupt "invalid Program.entries tag"
+  in
+  let iteration = read_block d r in
+  {P.entries = entries; iteration = iteration}
+
+let read_series (d : dec) r =
+  let initialisers = read_program d r in
+  let benchmarks = R.list r (read_benchmark d) in
+  match P.verify_series initialisers benchmarks with
+  | Ok s -> s
+  | Error msg -> corrupt msg
+
+let read_tables (snaps_res : Typed.Codec.snapshot_resolver) (expected_subtype : int) r =
+  let sub = R.u8 r in
+  (match Int.equal sub expected_subtype with
+   | true -> ()
+   | false -> corrupt "unexpected Program subtype tag");
+  let str_count = R.nat r in
+  (match Int.gt str_count (R.remaining r) with
+   | true -> corrupt "string_table count exceeds remaining input"
+   | false -> ());
+  let strings = [||] in
+  let read_str_loop n =
+    match Int.equal n 0 with
+    | true -> ()
+    | false ->
+      Array.push strings (R.string r);
+      read_str_loop (Int.sub n 1)
+  in
+  read_str_loop str_count;
+  let str_at idx = get_arr strings idx "string index out of bounds" in
+  let snap_count = R.nat r in
+  (match Int.gt snap_count (R.remaining r) with
+   | true -> corrupt "snapshot_table count exceeds remaining input"
+   | false -> ());
+  let snaps = [||] in
+  let read_snap_loop n =
+    match Int.equal n 0 with
+    | true -> ()
+    | false ->
+      let snap =
+        match R.u8 r with
+        | 0 -> snaps_res.snap_prelude ()
+        | 1 ->
+          let name = str_at (R.nat r) in
+          (match snaps_res.snap_core name with
+           | Some s -> s
+           | None -> corrupt "missing core snapshot")
+        | 2 ->
+          let path = str_at (R.nat r) in
+          let expected_len = R.nat r in
+          (match snaps_res.snap_workspace path with
+           | None -> corrupt "missing workspace snapshot"
+           | Some s ->
+             match Int.equal (Source.Snapshot.length s) expected_len with
+             | true -> s
+             | false -> corrupt "workspace snapshot length mismatch")
+        | _ -> corrupt "invalid snapshot_table tag"
+      in
+      Array.push snaps snap;
+      read_snap_loop (Int.sub n 1)
+  in
+  read_snap_loop snap_count;
+  {d_strings = strings; d_snaps = snaps}
+
+let decode_kind digest snaps subtype read_val bytes =
+  Bin.decode
+    digest
+    Bin.Program
+    (fun r ->
+       let d = read_tables snaps subtype r in
+       read_val d r)
+    bytes
+
+let decode_program digest snaps bytes = decode_kind digest snaps 0 read_program bytes
+let decode_suite digest snaps bytes = decode_kind digest snaps 1 read_suite bytes
+
+let decode_suites digest snaps bytes =
+  decode_kind
+    digest
+    snaps
+    2
+    (fun d r ->
+       R.option
+         r
+         (fun r ->
+            let sp = read_span d r in
+            let suites = R.list r (read_suite d) in
+            (sp, suites)))
+    bytes
+
+let decode_series digest snaps bytes = decode_kind digest snaps 3 read_series bytes

@@ -2,6 +2,12 @@ module I = Sink.Incr
 
 module H = Core.Hashtbl
 
+module M = Core.Map
+
+module L = Core.List
+
+module W = Source.Binary.Writer
+
 type edit = Disk of string * option[string] | Overlay of string * option[string]
 type progress = Stable | Paused
 type observation['a] = Pending | Current of int * 'a | Closed
@@ -12,7 +18,13 @@ type checked =
   | Rejected of list[Source.Diagnostic.t]
   | Checked of Session.Compiler.t
 
-type stats = {parsed : int; checked_groups : int}
+type stats = {
+  parsed : int;
+  checked_groups : int;
+  cache_hits : int;
+  cache_misses : int;
+  cache_invalid : int;
+}
 
 module Limits = struct
   type t = {
@@ -28,6 +40,96 @@ module Limits = struct
     interfaces = 8192;
     groups = 4096;
   }
+end
+
+module Store = struct
+  type t = {
+    tool_id : string;
+    digest : string -> string;
+    read : string -> option[string];
+    write : string -> string -> unit;
+  }
+
+  let none : t = {
+    tool_id = "";
+    digest = (fun _ -> "");
+    read = (fun _ -> None);
+    write = (fun _ _ -> ());
+  }
+end
+
+module Stanza_flags = struct
+  type t = {
+    kind : Project.Stanza.Kind.t;
+    compiled_only : bool;
+    runtime_codegen : bool;
+    compile_time_c_calls : bool;
+  }
+
+  let default : t = {
+    kind = Project.Stanza.Kind.Executable;
+    compiled_only = false;
+    runtime_codegen = false;
+    compile_time_c_calls = false;
+  }
+
+  let of_stanza (s : Project.Stanza.t) : t = {
+    kind = s.kind;
+    compiled_only = s.compiled_only;
+    runtime_codegen = s.runtime_codegen;
+    compile_time_c_calls = s.compile_time_c_calls;
+  }
+
+  let kind_code (k : Project.Stanza.Kind.t @ local read_only) =
+    match k with
+    | Project.Stanza.Kind.Library -> 0
+    | Project.Stanza.Kind.Executable -> 1
+    | Project.Stanza.Kind.Test -> 2
+
+  let bool_code (b : bool) =
+    match b with
+    | false -> 0
+    | true -> 1
+
+  let equal (a : t @ local read_only) (b : t @ local read_only) =
+    match Int.equal (kind_code a.kind) (kind_code b.kind) with
+    | false -> false
+    | true ->
+      match Int.equal (bool_code a.compiled_only) (bool_code b.compiled_only) with
+      | false -> false
+      | true ->
+        match
+          Int.equal (bool_code a.runtime_codegen) (bool_code b.runtime_codegen)
+        with
+        | false -> false
+        | true ->
+          Int.equal
+            (bool_code a.compile_time_c_calls)
+            (bool_code b.compile_time_c_calls)
+
+  let compare (a : t) (b : t) =
+    match Int.compare (kind_code a.kind) (kind_code b.kind) with
+    | 0 ->
+      (match Int.compare (bool_code a.compiled_only) (bool_code b.compiled_only) with
+       | 0 ->
+         (match
+            Int.compare
+              (bool_code a.runtime_codegen)
+              (bool_code b.runtime_codegen)
+          with
+          | 0 ->
+            Int.compare
+              (bool_code a.compile_time_c_calls)
+              (bool_code b.compile_time_c_calls)
+          | order -> order)
+       | order -> order)
+    | order -> order
+
+  let hash (x : t @ local read_only) =
+    let h0 = hash_combine 13 (kind_code x.kind) in
+    let h1 = hash_combine h0 (bool_code x.compiled_only) in
+    let h2 = hash_combine h1 (bool_code x.runtime_codegen) in
+    hash_combine h2 (bool_code x.compile_time_c_calls)
 end
 
 module Entry = struct
@@ -46,6 +148,7 @@ end
 module Group_spec = struct
   type t = {
     namespace : list[string];
+    flags : Stanza_flags.t;
     units : list[Project.Target.Unit.t];
     dep_ids : list[int];
   }
@@ -83,12 +186,15 @@ module Group_spec = struct
         option_equal Source.File_id.equal a.interface_file b.interface_file
 
   let equal (a : t @ local read_only) (b : t @ local read_only) =
-    match list_equal String_hash.equal a.namespace b.namespace with
+    match Stanza_flags.equal a.flags b.flags with
     | false -> false
     | true ->
-      match list_equal Int_hash.equal a.dep_ids b.dep_ids with
+      match list_equal String_hash.equal a.namespace b.namespace with
       | false -> false
-      | true -> list_equal unit_equal a.units b.units
+      | true ->
+        match list_equal Int_hash.equal a.dep_ids b.dep_ids with
+        | false -> false
+        | true -> list_equal unit_equal a.units b.units
 
   let option_compare
       (cmp : 'a -> 'a -> int)
@@ -114,7 +220,10 @@ module Group_spec = struct
 
   let compare_key (a : t) (b : t) =
     match Core.List.compare String.compare a.namespace b.namespace with
-    | 0 -> Core.List.compare unit_compare a.units b.units
+    | 0 ->
+      (match Stanza_flags.compare a.flags b.flags with
+       | 0 -> Core.List.compare unit_compare a.units b.units
+       | order -> order)
     | order -> order
 
   let list_hash
@@ -136,7 +245,8 @@ module Group_spec = struct
     | Some f -> hash_combine h (hash_combine 1 (Source.File_id.hash f))
 
   let hash (x : t @ local read_only) =
-    let h1 = list_hash String_hash.hash 17 x.namespace in
+    let h0 = Stanza_flags.hash x.flags in
+    let h1 = list_hash String_hash.hash (hash_combine h0 17) x.namespace in
     let h2 = list_hash Int_hash.hash (hash_combine h1 31) x.dep_ids in
     list_hash unit_hash (hash_combine h2 47) x.units
 
@@ -148,31 +258,57 @@ module Group_spec = struct
   end
 end
 
+type visible_file = {
+  vf_snapshot : Source.Snapshot.t;
+  vf_digest : string;
+  vf_from_overlay : bool;
+}
+
+type visible_node = Shared.t[option[visible_file]]
 type parsed_file = Shared.t[option[Syntax.Parser.t]]
-type group_result = Shared.t[result[Session.Compiler.group, checked]]
+
+type group_output = {
+  group : Session.Compiler.group;
+  key : string;
+  cacheable : bool;
+  from_overlay : bool;
+  snapshots : M.t[string, Source.Snapshot.t, gc];
+}
+
+type group_result = Shared.t[result[group_output, checked]]
 
 module Unit_nodes = struct
   type t = {
     name : string;
     implementation_id : Source.File_id.t;
-    implementation : option[I.t[parsed_file]];
-    interface_file : option[Source.File_id.t * option[I.t[parsed_file]]];
+    implementation_visible : option[I.t[visible_node]];
+    implementation_parsed : option[I.t[parsed_file]];
+    interface_file
+      : option[Source.File_id.t * option[I.t[visible_node]] * option[I.t[parsed_file]]];
+  }
+end
+
+module Cache_ctx = struct
+  type t = {
+    store : option[Store.t];
+    prelude_key : string;
+    checked_groups_count : Shared.t[int];
+    cache_hits_count : Shared.t[int];
+    cache_misses_count : Shared.t[int];
+    cache_invalid_count : Shared.t[int];
   }
 end
 
 module Group_action = struct
   type t =
-    | Check of list[string] * Shared.t[int]
+    | Check of list[string] * Stanza_flags.t * Cache_ctx.t
     | Reject_library_interface of Source.Origin.t
 end
 
 (* Topologically-closed cache of checked library/target groups.
    Invariant: whenever an entry is cached, every dependency in [dep_ids]
    is also cached with the exact same Sink node, and every active
-   subscription pins the full transitive closure of its plan.
-   Trimming only peels idle leaves (pins = 0, no cached dependents), so
-   a dependency can never be evicted while any cached dependent holds
-   a reference to its node and generative type identities. *)
+   subscription pins the full transitive closure of its plan. *)
 module Group_cache = struct
   type entry = {
     id : int;
@@ -324,12 +460,12 @@ type t = {
   root : string;
   state : I.State.t;
   files : H.t[string, Entry.t];
-  visible : Sink.Memo.t[string, option[Source.Snapshot.t]];
+  visible : Sink.Memo.t[string, visible_node];
   implementations : Sink.Memo.t[string, parsed_file];
   interfaces : Sink.Memo.t[string, parsed_file];
   groups : Group_cache.t;
+  cache_ctx : Cache_ctx.t;
   parsed_count : Shared.t[int];
-  checked_groups_count : Shared.t[int];
   revision : ptr[int];
   pending : ptr[bool];
 }
@@ -354,22 +490,95 @@ let resolve_file root files state table id =
     let _ = ensure_entry files state path in
     Some (Sink.Memo.get table path)
 
-let resolve_units root files state implementations interfaces units =
+let resolve_units root files state visible implementations interfaces units =
   let one (u : Project.Target.Unit.t) =
-    let impl = resolve_file root files state implementations u.implementation in
+    let impl_vis = resolve_file root files state visible u.implementation in
+    let impl_parsed =
+      resolve_file root files state implementations u.implementation
+    in
     let api =
       match u.interface_file with
       | None -> None
-      | Some id -> Some (id, resolve_file root files state interfaces id)
+      | Some id ->
+        Some
+          (id,
+           resolve_file root files state visible id,
+           resolve_file root files state interfaces id)
     in
     {
       Unit_nodes.name = u.name;
       implementation_id = u.implementation;
-      implementation = impl;
+      implementation_visible = impl_vis;
+      implementation_parsed = impl_parsed;
       interface_file = api;
     }
   in
   Array.of_list (Core.List.map one units)
+
+type unit_key_entry = {
+  uk_name : string;
+  uk_impl_path : string;
+  uk_impl_digest : string;
+  uk_api : option[string * string];
+}
+
+let compare_unit_key (a : unit_key_entry) (b : unit_key_entry) =
+  match String.compare a.uk_name b.uk_name with
+  | 0 -> String.compare a.uk_impl_path b.uk_impl_path
+  | order -> order
+
+let compute_group_key
+    (store : Store.t)
+    (prelude_key : string)
+    (namespace : list[string])
+    (flags : Stanza_flags.t)
+    (units : list[unit_key_entry])
+    (dep_keys : list[string]) =
+  let w = W.create () in
+  W.string w "stag2-tier1-group-v1";
+  W.u32le w Source.Binary.format_version;
+  W.string w store.tool_id;
+  W.string w prelude_key;
+  W.list w W.string namespace;
+  W.u8 w (Stanza_flags.kind_code flags.kind);
+  W.bool w flags.compiled_only;
+  W.bool w flags.runtime_codegen;
+  W.bool w flags.compile_time_c_calls;
+  (* library_interface: explicit 0x00 Absent *)
+  W.u8 w 0;
+  let sorted = L.sort compare_unit_key units in
+  W.list
+    w
+    (fun w (u : unit_key_entry) ->
+       W.string w u.uk_name;
+       W.string w u.uk_impl_path;
+       W.string w u.uk_impl_digest;
+       match u.uk_api with
+       | None -> W.u8 w 0
+       | Some (api_path, api_digest) ->
+         W.u8 w 1;
+         W.string w api_path;
+         W.string w api_digest)
+    sorted;
+  W.list w W.string dep_keys;
+  store.digest (W.finish w)
+
+let merge_snapshots base extra =
+  M.fold (fun k v acc -> M.add String.compare acc k v) extra base
+
+type dep_acc = {
+  da_groups : list[Session.Compiler.group];
+  da_keys : list[string];
+  da_cacheable : bool;
+  da_overlay : bool;
+  da_snaps : M.t[string, Source.Snapshot.t, gc];
+}
+
+type vis_acc = {
+  va_units : list[unit_key_entry];
+  va_overlay : bool;
+  va_snaps : M.t[string, Source.Snapshot.t, gc];
+}
 
 let group_body
     (dep_nodes : array[I.t[group_result]])
@@ -379,95 +588,284 @@ let group_body
   let shared_units = Shared.make unit_nodes in
   let shared_action = Shared.make action in
   fun (reader : I.Reader.t) =>
+    (* Phase 1: read dependency groups *)
     let read_deps
         (i : int)
-        (acc : Shared.t[list[Session.Compiler.group]]) :
-        Shared.t[result[list[Session.Compiler.group], checked]] =
+        (acc : Shared.t[dep_acc]) : Shared.t[result[dep_acc, checked]] =
       let deps = Shared.get shared_deps in
       match Int.lt i (Array.length deps) with
-      | false -> Shared.make (Ok (Core.List.rev (Shared.get acc)))
+      | false ->
+        let d = Shared.get acc in
+        Shared.make
+          (Ok
+             {d with
+               da_groups = L.rev d.da_groups;
+               da_keys = L.rev d.da_keys;
+             })
       | true ->
         let res = yield_from (I.read deps.[i]) reader in
         match Shared.get res with
         | Error problem -> Shared.make (Error problem)
-        | Ok group ->
-          read_deps
-            (Int.add i 1)
-            (Shared.make (Cons (Box.make (group, Shared.get acc))))
+        | Ok out ->
+          let prev = Shared.get acc in
+          let next = {
+            da_groups = Cons (Box.make (out.group, prev.da_groups));
+            da_keys = Cons (Box.make (out.key, prev.da_keys));
+            da_cacheable =
+              (match prev.da_cacheable with
+               | true -> out.cacheable
+               | false -> false);
+            da_overlay =
+              (match prev.da_overlay with
+               | true -> true
+               | false -> out.from_overlay);
+            da_snaps = merge_snapshots prev.da_snaps out.snapshots;
+          } in
+          read_deps (Int.add i 1) (Shared.make next)
     in
-    let deps_res = read_deps 0 (Shared.make []) in
+    let init_dep = {
+      da_groups = [];
+      da_keys = [];
+      da_cacheable = true;
+      da_overlay = false;
+      da_snaps = M.empty;
+    } in
+    let deps_res = read_deps 0 (Shared.make init_dep) in
     match Shared.get deps_res with
     | Error problem -> Shared.make (Error problem)
-    | Ok dep_groups ->
-      let shared_dep_groups = Shared.make dep_groups in
-      let read_units
+    | Ok dep_info ->
+      let shared_dep = Shared.make dep_info in
+      (* Phase 2: read visible snapshots & digests ONLY (NOT *_parsed) *)
+      let read_visible
           (i : int)
-          (acc : Shared.t[list[Session.Input.t]]) : group_result =
+          (acc : Shared.t[vis_acc]) : Shared.t[result[vis_acc, checked]] =
         let units = Shared.get shared_units in
         match Int.lt i (Array.length units) with
         | false ->
-          Shared.make
-            (match Shared.get shared_action with
-             | Group_action.Reject_library_interface origin ->
-               Error
-                 (Rejected
-                    [
-                      Source.Diagnostic.error
-                        "library-interface"
-                        origin
-                        "Library interfaces are not supported yet";
-                    ])
-             | Group_action.Check (namespace, counter) ->
-               bump counter;
-               match
-                 Session.Compiler.check_group
-                   namespace
-                   (Shared.get shared_dep_groups)
-                   (Core.List.rev (Shared.get acc))
-               with
-               | Error problems -> Error (Rejected problems)
-               | Ok group -> Ok group)
+          let v = Shared.get acc in
+          Shared.make (Ok {v with va_units = L.rev v.va_units})
         | true ->
           let impl_id = units.[i].implementation_id in
-          match units.[i].implementation with
+          match units.[i].implementation_visible with
           | None -> Shared.make (Error (Missing impl_id))
-          | Some impl_node ->
-            let impl_res = yield_from (I.read impl_node) reader in
-            match Shared.get impl_res with
+          | Some impl_vis_node ->
+            let impl_vis_res = yield_from (I.read impl_vis_node) reader in
+            match Shared.get impl_vis_res with
             | None -> Shared.make (Error (Missing impl_id))
-            | Some source ->
+            | Some impl_vf ->
               let u = (Shared.get shared_units).[i] in
-              let name = u.name in
+              let impl_path = Source.File_id.path impl_id in
+              let prev = Shared.get acc in
+              let snaps1 = M.add String.compare prev.va_snaps impl_path impl_vf.vf_snapshot in
+              let ov1 =
+                match prev.va_overlay with
+                | true -> true
+                | false -> impl_vf.vf_from_overlay
+              in
               match u.interface_file with
               | None ->
-                let input = {
-                  Session.Input.name = name;
-                  implementation = source;
-                  interface_file = None;
+                let entry = {
+                  uk_name = u.name;
+                  uk_impl_path = impl_path;
+                  uk_impl_digest = impl_vf.vf_digest;
+                  uk_api = None;
                 } in
-                read_units
+                read_visible
                   (Int.add i 1)
-                  (Shared.make (Cons (Box.make (input, Shared.get acc))))
-              | Some (api_id, None) -> Shared.make (Error (Missing api_id))
-              | Some (api_id, Some api_node) ->
-                let shared_source = Shared.make source in
-                let api_res = yield_from (I.read api_node) reader in
-                match Shared.get api_res with
+                  (Shared.make
+                     {
+                       va_units = Cons (Box.make (entry, prev.va_units));
+                       va_overlay = ov1;
+                       va_snaps = snaps1;
+                     })
+              | Some (api_id, None, _) -> Shared.make (Error (Missing api_id))
+              | Some (api_id, Some api_vis_node, _) ->
+                let shared_impl_digest = Shared.make impl_vf.vf_digest in
+                let shared_snaps1 = Shared.make snaps1 in
+                let api_vis_res = yield_from (I.read api_vis_node) reader in
+                match Shared.get api_vis_res with
                 | None -> Shared.make (Error (Missing api_id))
-                | Some signature_file ->
-                  let input = {
-                    Session.Input.name = name;
-                    implementation = Shared.get shared_source;
-                    interface_file = Some signature_file;
+                | Some api_vf ->
+                  let u2 = (Shared.get shared_units).[i] in
+                  let api_path = Source.File_id.path api_id in
+                  let snaps2 =
+                    M.add String.compare (Shared.get shared_snaps1) api_path api_vf.vf_snapshot
+                  in
+                  let ov2 =
+                    match ov1 with
+                    | true -> true
+                    | false -> api_vf.vf_from_overlay
+                  in
+                  let entry = {
+                    uk_name = u2.name;
+                    uk_impl_path = impl_path;
+                    uk_impl_digest = Shared.get shared_impl_digest;
+                    uk_api = Some (api_path, api_vf.vf_digest);
                   } in
-                  read_units
+                  read_visible
                     (Int.add i 1)
-                    (Shared.make (Cons (Box.make (input, Shared.get acc))))
+                    (Shared.make
+                       {
+                         va_units = Cons (Box.make (entry, (Shared.get acc).va_units));
+                         va_overlay = ov2;
+                         va_snaps = snaps2;
+                       })
       in
-      read_units 0 (Shared.make [])
+      let init_vis = {
+        va_units = [];
+        va_overlay = dep_info.da_overlay;
+        va_snaps = dep_info.da_snaps;
+      } in
+      let vis_res = read_visible 0 (Shared.make init_vis) in
+      match Shared.get vis_res with
+      | Error problem -> Shared.make (Error problem)
+      | Ok vis_info ->
+        (* Phase 3: attempt Tier 1 store lookup without reading *_parsed *)
+        let d_info = Shared.get shared_dep in
+        let cache_probe =
+          match Shared.get shared_action with
+          | Group_action.Reject_library_interface _ -> (None, "", false)
+          | Group_action.Check (namespace, flags, ctx) ->
+            match
+              (ctx.store,
+               Core.Bool.not flags.compile_time_c_calls,
+               d_info.da_cacheable)
+            with
+            | Some store, true, true ->
+              let key =
+                compute_group_key
+                  store
+                  ctx.prelude_key
+                  namespace
+                  flags
+                  vis_info.va_units
+                  d_info.da_keys
+              in
+              let snap_lookup path = M.find String.compare vis_info.va_snaps path in
+              let hit =
+                match store.read key with
+                | None ->
+                  bump ctx.cache_misses_count;
+                  None
+                | Some bytes ->
+                  match
+                    Session.Compiler.decode_group
+                      store.digest
+                      snap_lookup
+                      d_info.da_groups
+                      bytes
+                  with
+                  | Ok group ->
+                    bump ctx.cache_hits_count;
+                    Some
+                      {
+                        group = group;
+                        key = key;
+                        cacheable = true;
+                        from_overlay = vis_info.va_overlay;
+                        snapshots = vis_info.va_snaps;
+                      }
+                  | Error _ ->
+                    bump ctx.cache_invalid_count;
+                    None
+              in
+              (hit, key, true)
+            | _ -> (None, "", false)
+        in
+        match cache_probe with
+        | Some hit, _, _ -> Shared.make (Ok hit)
+        | None, group_key, cacheable ->
+          let shared_vis = Shared.make vis_info in
+          let shared_key = Shared.make group_key in
+          (* Phase 4: miss / invalid / uncacheable — now read *_parsed *)
+          let read_units
+              (i : int)
+              (acc : Shared.t[list[Session.Input.t]]) : group_result =
+            let units = Shared.get shared_units in
+            match Int.lt i (Array.length units) with
+            | false ->
+              Shared.make
+                (match Shared.get shared_action with
+                 | Group_action.Reject_library_interface origin ->
+                   Error
+                     (Rejected
+                        [
+                          Source.Diagnostic.error
+                            "library-interface"
+                            origin
+                            "Library interfaces are not supported yet";
+                        ])
+                 | Group_action.Check (namespace, _, ctx) ->
+                   bump ctx.checked_groups_count;
+                   let d_final = Shared.get shared_dep in
+                   let v_final = Shared.get shared_vis in
+                   match
+                     Session.Compiler.check_group
+                       namespace
+                       d_final.da_groups
+                       (L.rev (Shared.get acc))
+                   with
+                   | Error problems -> Error (Rejected problems)
+                   | Ok group ->
+                     let key_final = Shared.get shared_key in
+                     (match (ctx.store, cacheable, v_final.va_overlay) with
+                      | Some store, true, false ->
+                        store.write
+                          key_final
+                          (Session.Compiler.encode_group
+                             store.digest
+                             d_final.da_groups
+                             group)
+                      | _ -> ());
+                     Ok
+                       {
+                         group = group;
+                         key = key_final;
+                         cacheable = cacheable;
+                         from_overlay = v_final.va_overlay;
+                         snapshots = v_final.va_snaps;
+                       })
+            | true ->
+              let impl_id = units.[i].implementation_id in
+              match units.[i].implementation_parsed with
+              | None -> Shared.make (Error (Missing impl_id))
+              | Some impl_node ->
+                let impl_res = yield_from (I.read impl_node) reader in
+                match Shared.get impl_res with
+                | None -> Shared.make (Error (Missing impl_id))
+                | Some source ->
+                  let u = (Shared.get shared_units).[i] in
+                  let name = u.name in
+                  match u.interface_file with
+                  | None ->
+                    let input = {
+                      Session.Input.name = name;
+                      implementation = source;
+                      interface_file = None;
+                    } in
+                    read_units
+                      (Int.add i 1)
+                      (Shared.make (Cons (Box.make (input, Shared.get acc))))
+                  | Some (api_id, _, None) -> Shared.make (Error (Missing api_id))
+                  | Some (api_id, _, Some api_node) ->
+                    let shared_source = Shared.make source in
+                    let api_res = yield_from (I.read api_node) reader in
+                    match Shared.get api_res with
+                    | None -> Shared.make (Error (Missing api_id))
+                    | Some signature_file ->
+                      let input = {
+                        Session.Input.name = name;
+                        implementation = Shared.get shared_source;
+                        interface_file = Some signature_file;
+                      } in
+                      read_units
+                        (Int.add i 1)
+                        (Shared.make (Cons (Box.make (input, Shared.get acc))))
+          in
+          read_units 0 (Shared.make [])
 
 (* Deterministic canonical topological order over a target's dependencies,
-   breaking ties by [(namespace, units)] rather than interning history. *)
+   breaking ties by [(namespace, flags, units)] rather than interning history. *)
 let canonical_deps (deps : list[Group_cache.entry]) =
   let member : H.t[int, unit] = H.create 16 in
   Core.List.iter (fun (e : Group_cache.entry) -> H.set member e.id ()) deps;
@@ -543,11 +941,33 @@ let canonical_deps (deps : list[Group_cache.entry]) =
   in
   loop initial_ready []
 
-let create_with_limits (limits : Limits.t) (root : string) =
+let create_with_store (limits : Limits.t) (store : Store.t) (root : string) =
   let state = I.State.create () in
   let files : H.t[string, Entry.t] = H.create 16 in
   let parsed_count = Shared.make 0 in
   let checked_groups_count = Shared.make 0 in
+  let cache_hits_count = Shared.make 0 in
+  let cache_misses_count = Shared.make 0 in
+  let cache_invalid_count = Shared.make 0 in
+  let enabled_store =
+    match String.equal store.tool_id "" with
+    | true -> None
+    | false -> Some store
+  in
+  let prelude_key =
+    match enabled_store with
+    | None -> ""
+    | Some s -> Session.Compiler.prelude_digest s.digest
+  in
+  let cache_ctx : Cache_ctx.t = {
+    store = enabled_store;
+    prelude_key = prelude_key;
+    checked_groups_count = checked_groups_count;
+    cache_hits_count = cache_hits_count;
+    cache_misses_count = cache_misses_count;
+    cache_invalid_count = cache_invalid_count;
+  } in
+  let shared_store = Shared.make enabled_store in
   let visible =
     Sink.Memo.create
       state
@@ -559,14 +979,27 @@ let create_with_limits (limits : Limits.t) (root : string) =
          let id = Source.File_id.create root path in
          fun (reader : I.Reader.t) =>
            let current = yield_from (I.read overlay) reader in
-           let contents =
-             match current with
-             | Some _ -> current
-             | None -> yield_from (I.read disk) reader
-           in
-           match contents with
-           | None -> None
-           | Some bytes -> Some (Source.Snapshot.create id bytes))
+           match
+             (match current with
+              | Some _ -> (true, current)
+              | None -> (false, yield_from (I.read disk) reader))
+           with
+           | from_overlay, contents ->
+             Shared.make
+               (match contents with
+                | None -> None
+                | Some bytes ->
+                  let d =
+                    match Shared.get shared_store with
+                    | None -> ""
+                    | Some s -> s.digest bytes
+                  in
+                  Some
+                    {
+                      vf_snapshot = Source.Snapshot.create id bytes;
+                      vf_digest = d;
+                      vf_from_overlay = from_overlay;
+                    }))
   in
   let parsed warm kind =
     Sink.Memo.create
@@ -575,15 +1008,15 @@ let create_with_limits (limits : Limits.t) (root : string) =
       (fun (path : string) ->
          let node = Sink.Memo.get visible path in
          fun (reader : I.Reader.t) =>
-           let snapshot = yield_from (I.read node) reader in
+           let vis = yield_from (I.read node) reader in
            Shared.make
-             (match snapshot with
+             (match Shared.get vis with
               | None -> None
-              | Some s ->
+              | Some vf ->
                 bump parsed_count;
                 match kind with
-                | Implementation -> Some (Syntax.Parser.parse s)
-                | Interface -> Some (Syntax.Parser.parse_interface s)))
+                | Implementation -> Some (Syntax.Parser.parse vf.vf_snapshot)
+                | Interface -> Some (Syntax.Parser.parse_interface vf.vf_snapshot)))
   in
   {
     root = root;
@@ -593,11 +1026,14 @@ let create_with_limits (limits : Limits.t) (root : string) =
     implementations = parsed limits.implementations Implementation;
     interfaces = parsed limits.interfaces Interface;
     groups = Group_cache.create limits.groups;
+    cache_ctx = cache_ctx;
     parsed_count = parsed_count;
-    checked_groups_count = checked_groups_count;
     revision = Ptr.make 0;
     pending = Ptr.make false;
   }
+
+let create_with_limits (limits : Limits.t) (root : string) =
+  create_with_store limits Store.none root
 
 let create (root : string) = create_with_limits Limits.default root
 
@@ -620,7 +1056,15 @@ let observe_node (t : t) pinned node =
 
 let subscribe (t : t) path =
   let _ = entry t path in
-  observe_node t [] (Sink.Memo.get t.visible path)
+  observe_node
+    t
+    []
+    (I.map
+       (Sink.Memo.get t.visible path)
+       (fun v ->
+          match Shared.get v with
+          | None -> None
+          | Some vf -> Some vf.vf_snapshot))
 
 let parse (t : t) kind path =
   let memo =
@@ -633,7 +1077,14 @@ let parse (t : t) kind path =
 
 let check (t : t) units =
   let unit_nodes =
-    resolve_units t.root t.files t.state t.implementations t.interfaces units
+    resolve_units
+      t.root
+      t.files
+      t.state
+      t.visible
+      t.implementations
+      t.interfaces
+      units
   in
   let group_node =
     I.node
@@ -641,7 +1092,7 @@ let check (t : t) units =
       (group_body
          [||]
          unit_nodes
-         (Group_action.Check ([], t.checked_groups_count)))
+         (Group_action.Check ([], Stanza_flags.default, t.cache_ctx)))
   in
   let node =
     I.map
@@ -649,7 +1100,7 @@ let check (t : t) units =
       (fun res ->
          match Shared.get res with
          | Error problem -> problem
-         | Ok group -> Checked (Session.Compiler.assemble [group]))
+         | Ok out -> Checked (Session.Compiler.assemble [out.group]))
   in
   observe_node t [] node
 
@@ -658,6 +1109,7 @@ let project (t : t) plan =
   let pinned : ptr[list[Group_cache.entry]] = Ptr.make [] in
   let wire target =
     let stanza = Project.Target.stanza target in
+    let flags = Stanza_flags.of_stanza stanza in
     let namespace =
       match stanza.kind with
       | Project.Stanza.Kind.Library -> [Core.String.capitalize stanza.name.text]
@@ -687,6 +1139,7 @@ let project (t : t) plan =
         in
         let spec = {
           Group_spec.namespace = namespace;
+          flags = flags;
           units = units;
           dep_ids = dep_ids;
         } in
@@ -701,6 +1154,7 @@ let project (t : t) plan =
                    t.root
                    t.files
                    t.state
+                   t.visible
                    t.implementations
                    t.interfaces
                    units
@@ -710,7 +1164,7 @@ let project (t : t) plan =
                  (group_body
                     dep_nodes
                     unit_nodes
-                    (Group_action.Check (namespace, t.checked_groups_count))))
+                    (Group_action.Check (namespace, flags, t.cache_ctx))))
         in
         Group_cache.pin t.groups e;
         pinned.* <- Cons (Box.make (e, pinned.*));
@@ -722,6 +1176,7 @@ let project (t : t) plan =
             t.root
             t.files
             t.state
+            t.visible
             t.implementations
             t.interfaces
             (Project.Target.units target)
@@ -759,10 +1214,10 @@ let project (t : t) plan =
              let res = yield_from (I.read nodes.[i]) reader in
              match Shared.get res with
              | Error problem -> problem
-             | Ok group ->
+             | Ok out ->
                loop
                  (Int.add i 1)
-                 (Shared.make (Cons (Box.make (group, Shared.get acc))))
+                 (Shared.make (Cons (Box.make (out.group, Shared.get acc))))
          in
          loop 0 (Shared.make []))
   in
@@ -796,5 +1251,8 @@ let close (s : subscription['a]) =
 
 let stats (t : t) = {
   parsed = Shared.get t.parsed_count;
-  checked_groups = Shared.get t.checked_groups_count;
+  checked_groups = Shared.get t.cache_ctx.checked_groups_count;
+  cache_hits = Shared.get t.cache_ctx.cache_hits_count;
+  cache_misses = Shared.get t.cache_ctx.cache_misses_count;
+  cache_invalid = Shared.get t.cache_ctx.cache_invalid_count;
 }

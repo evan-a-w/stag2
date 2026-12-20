@@ -256,4 +256,102 @@ printf '10154242' > wanted
 cmp wanted actual
 printf '(executable (name demo) (libraries absent))\n' > stag
 reject 'unknown-library' exec demo
+
+# Persistent 4-tier disk cache verification
+cache_proj=$(mktemp -d)
+cache_reloc=$(mktemp -d)
+cache_dir="$cache_proj/shared-cache"
+mkdir -p "$cache_proj/proj/lib" "$cache_proj/proj/bin" "$cache_proj/proj/sub" "$cache_proj/proj/tests"
+touch "$cache_proj/proj/stag-project"
+printf '(library (name greet))\n' > "$cache_proj/proj/lib/stag"
+printf 'let value = 42\n' > "$cache_proj/proj/lib/v.stag"
+printf '(executable (name app) (libraries greet) (js_externals ext.mjs))\n' > "$cache_proj/proj/bin/stag"
+printf 'export const delta = 10n\n' > "$cache_proj/proj/bin/ext.mjs"
+printf 'external delta : int = "delta" [@@js]\nlet main = print_int (Int.add Greet.V.value delta)\n' > "$cache_proj/proj/bin/main.stag"
+printf '(executable (name pure_app) (libraries greet))\n' > "$cache_proj/proj/sub/stag"
+printf 'let main = print_int Greet.V.value\n' > "$cache_proj/proj/sub/main.stag"
+printf '(test (name suite) (libraries greet))\n' > "$cache_proj/proj/tests/stag"
+printf 'let%%expect_test "ok" = print_int Greet.V.value; [%%expect "42"]\n' > "$cache_proj/proj/tests/t.stag"
+
+(
+  cd "$cache_proj/proj"
+  # 1. Baseline with STAG_CACHE=0
+  STAG_CACHE=0 run_build compile --target=js -o "$cache_proj/nocache-a.mjs" app
+  STAG_CACHE=0 run_build compile --target=js -o "$cache_proj/proj/sub/nocache-b.mjs" app
+  STAG_CACHE=0 run_build compile --target=llvm -o "$cache_proj/nocache.ll" pure_app
+  STAG_CACHE=0 run_build exec pure_app > "$cache_proj/nocache.exec"
+  STAG_CACHE=0 run_build test suite > "$cache_proj/nocache.test"
+
+  # 2. Cold cached runs -> populate _stag/cache/v1/{t0,t1,t2,t3}
+  run_build build
+  run_build compile --target=js -o "$cache_proj/cold-a.mjs" app
+  run_build compile --target=js -o "$cache_proj/proj/sub/cold-b.mjs" app
+  run_build compile --target=llvm -o "$cache_proj/cold.ll" pure_app
+  run_build exec pure_app > "$cache_proj/cold.exec"
+  run_build test suite > "$cache_proj/cold.test"
+  test -d _stag/cache/v1/t0
+  test -d _stag/cache/v1/t1
+  test -d _stag/cache/v1/t2
+  test -d _stag/cache/v1/t3
+
+  # 3. Warm cached runs -> byte-identical against STAG_CACHE=0
+  run_build build
+  run_build compile --target=js -o "$cache_proj/warm-a.mjs" app
+  run_build compile --target=js -o "$cache_proj/proj/sub/warm-b.mjs" app
+  run_build compile --target=llvm -o "$cache_proj/warm.ll" pure_app
+  run_build exec pure_app > "$cache_proj/warm.exec"
+  run_build test suite > "$cache_proj/warm.test"
+
+  cmp "$cache_proj/nocache-a.mjs" "$cache_proj/cold-a.mjs"
+  cmp "$cache_proj/nocache-a.mjs" "$cache_proj/warm-a.mjs"
+  cmp "$cache_proj/proj/sub/nocache-b.mjs" "$cache_proj/proj/sub/cold-b.mjs"
+  cmp "$cache_proj/proj/sub/nocache-b.mjs" "$cache_proj/proj/sub/warm-b.mjs"
+  cmp "$cache_proj/nocache.ll" "$cache_proj/cold.ll"
+  cmp "$cache_proj/nocache.ll" "$cache_proj/warm.ll"
+  cmp "$cache_proj/nocache.exec" "$cache_proj/cold.exec"
+  cmp "$cache_proj/nocache.exec" "$cache_proj/warm.exec"
+  cmp "$cache_proj/nocache.test" "$cache_proj/cold.test"
+  cmp "$cache_proj/nocache.test" "$cache_proj/warm.test"
+
+  # 4. JS external -o relocation: distinct relative URLs and both execute to 52
+  ! cmp -s "$cache_proj/warm-a.mjs" "$cache_proj/proj/sub/warm-b.mjs"
+  node "$cache_proj/warm-a.mjs" > "$cache_proj/out-a"
+  node "$cache_proj/proj/sub/warm-b.mjs" > "$cache_proj/out-b"
+  printf '52' > "$cache_proj/want-52"
+  cmp "$cache_proj/want-52" "$cache_proj/out-a"
+  cmp "$cache_proj/want-52" "$cache_proj/out-b"
+
+  # Missing external still fails even with warm cache
+  mv bin/ext.mjs bin/ext.mjs.bak
+  reject 'js-externals' compile --target=js -o "$cache_proj/warm-a.mjs" app
+  mv bin/ext.mjs.bak bin/ext.mjs
+
+  # 5. promote skips _stag/cache/ cleanly
+  run_build promote
+
+  # 6. Corrupting cache entries on disk recovers cleanly
+  for f in $(find _stag/cache/v1 -name '*.s2bc'); do
+    printf 'corrupt' > "$f"
+  done
+  run_build compile --target=js -o "$cache_proj/recovered.mjs" app
+  cmp "$cache_proj/nocache-a.mjs" "$cache_proj/recovered.mjs"
+)
+
+# 7. Moving a project copy to another absolute directory reuses cache keys
+cp -R "$cache_proj/proj" "$cache_reloc/moved"
+rm -rf "$cache_reloc/moved/_stag"
+(
+  cd "$cache_proj/proj"
+  STAG_CACHE_DIR="$cache_dir" run_build compile --target=llvm -o "$cache_proj/orig.ll" pure_app
+)
+count_before=$(find "$cache_dir/v1" -name '*.s2bc' | wc -l)
+(
+  cd "$cache_reloc/moved"
+  STAG_CACHE_DIR="$cache_dir" run_build compile --target=llvm -o "$cache_reloc/moved.ll" pure_app
+)
+count_after=$(find "$cache_dir/v1" -name '*.s2bc' | wc -l)
+test "$count_before" -eq "$count_after"
+cmp "$cache_proj/orig.ll" "$cache_reloc/moved.ll"
+rm -rf "$cache_proj" "$cache_reloc"
+
 echo 'Project discovery, checking, execution and JS compilation passed'

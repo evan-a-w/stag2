@@ -90,95 +90,214 @@ let executable manifest name =
     | Project.Stanza.Kind.Executable -> target
     | _ -> fail (S.append "Expected an executable: " name)
 
+let write_output path bytes =
+  match write_file path bytes with
+  | exception Sys_error msg -> fail msg
+  | () -> ()
+
 let run cmd =
   let project = checked (Discovery.load ()) in
-  let observe = Cli.observe_with (Correction.write project.root) in
   let manifest = project.manifest in
-  let plan t = checked (P.create manifest (T.stanza t).name) in
-  let files = F.create project.root in
-  let load ids =
-    let read id =
-      let path = Source.File_id.path id in
-      F.Disk (path, Some (Discovery.read project.root path))
-    in
-    F.apply files (L.map read ids)
-  in
   match cmd with
   | Promote ->
     (match Correction.promote project.root manifest with
      | true -> ()
      | false -> exit 1)
-  | Test options ->
-    (match Tests.run project files options with
-     | true -> ()
-     | false -> exit 1)
-  | Bench filters ->
-    (let targets = M.targets manifest in
-     let plans = L.map (fun t -> (t, plan t)) targets in
-     load (L.dedup Source.File_id.compare (L.concat_map T.files targets));
-     let run_one pair =
-       match pair with
-       | t, p ->
-         let request = F.project files p in
-         Cli.settle files;
-         match Cli.current request with
-         | F.Checked program -> Benchmarks.run filters t program
-         | F.Rejected ds ->
-           Correction.save project.root ds;
-           L.iter Cli.report ds;
-           false
-         | F.Missing id ->
-           prerr_endline (S.append "Missing source: " (Source.File_id.path id));
-           false
-     in
-     let results = L.map run_one plans in
-     match L.for_all (fun ok -> ok) results with
-     | true -> ()
-     | false -> exit 1)
-  | Build ->
-    let targets = M.targets manifest in
-    let plans = L.map plan targets in
-    load (L.dedup Source.File_id.compare (L.concat_map T.files targets));
-    L.iter
-      (fun p ->
-         let request = F.project files p in
-         Cli.settle files;
-         let _ = observe request in
-         ())
-      plans
-  | Executable (name, action) ->
-    let selected = plan (executable manifest name) in
-    let imports output =
-      let target t =
-        let resolve (entry : Project.Stanza.Name.t) =
-          let span = Source.Origin.primary entry.origin in
-          let file = Source.Snapshot.file (Source.Span.snapshot span) in
-          let base =
-            Discovery.join
-              project.root
-              (Source.File_id.path (Project.Path.directory file))
-          in
-          match Host.js_import base output entry.text with
-          | Ok url -> url
-          | Error msg ->
-            Cli.reject [Source.Diagnostic.error "js-externals" entry.origin msg]
-        in
-        L.map resolve (T.stanza t).js_externals
-      in
-      L.concat_map target (P.targets selected)
+  | _ ->
+    let observe = Cli.observe_with (Correction.write project.root) in
+    let plan t = checked (P.create manifest (T.stanza t).name) in
+    let cache = Cache.create project.root in
+    let files =
+      F.create_with_store
+        F.Limits.default
+        (Cache.workspace_store cache)
+        project.root
     in
-    load (P.files selected);
-    let request = F.project files selected in
-    Cli.settle files;
-    let program = observe request in
-    match action with
-    | Exec -> Cli.run program
-    | Jit_exec ->
-      (match Jit.run print_string program with
-       | Ok () -> ()
-       | Error message -> fail message)
-    | Compile (Llvm, path) -> Cli.llvm program path
-    | Compile (Js, path) -> Cli.compile_js (imports path) program path
+    let load ids = Cache.load_files cache files ids in
+    match cmd with
+    | Promote -> ()
+    | Test options ->
+      (match Tests.run project cache files options with
+       | true -> ()
+       | false -> exit 1)
+    | Bench filters ->
+      (let targets = M.targets manifest in
+       let plans = L.map (fun t -> (t, plan t)) targets in
+       let loaded = Ptr.make false in
+       let ensure_loaded (_ : unit) =
+         match loaded.* with
+         | true -> ()
+         | false ->
+           loaded.* <- true;
+           load (L.concat_map T.files targets)
+       in
+       let run_one pair =
+         match pair with
+         | t, p ->
+           let selected_files =
+             L.map (fun (u : T.Unit.t) -> u.implementation) (T.units t)
+           in
+           let pkey_opt = Cache.plan_key cache p in
+           let cached =
+             match pkey_opt with
+             | Some pkey -> Cache.read_series cache pkey selected_files
+             | None -> None
+           in
+           match cached with
+           | Some series -> Benchmarks.run_series filters t series
+           | None ->
+             ensure_loaded ();
+             let request = F.project files p in
+             Cli.settle files;
+             match Cli.current request with
+             | F.Checked program ->
+               (match Session.Compiler.benchmarks program selected_files with
+                | Error error ->
+                  prerr_endline
+                    (S.concat "" [T.name t; "/lowering: "; error]);
+                  false
+                | Ok series ->
+                  (match pkey_opt with
+                   | Some pkey ->
+                     Cache.write_series cache pkey selected_files series
+                   | None -> ());
+                  Benchmarks.run_series filters t series)
+             | F.Rejected ds ->
+               Correction.save project.root ds;
+               L.iter Cli.report ds;
+               false
+             | F.Missing id ->
+               prerr_endline
+                 (S.append "Missing source: " (Source.File_id.path id));
+               false
+       in
+       let results = L.map run_one plans in
+       match L.for_all (fun ok -> ok) results with
+       | true -> ()
+       | false -> exit 1)
+    | Build ->
+      let targets = M.targets manifest in
+      let plans = L.map plan targets in
+      load (L.concat_map T.files targets);
+      L.iter
+        (fun p ->
+           let request = F.project files p in
+           Cli.settle files;
+           let _ = observe request in
+           ())
+        plans
+    | Executable (name, action) ->
+      let selected = plan (executable manifest name) in
+      let imports output =
+        let target t =
+          let resolve (entry : Project.Stanza.Name.t) =
+            let span = Source.Origin.primary entry.origin in
+            let file = Source.Snapshot.file (Source.Span.snapshot span) in
+            let base =
+              Discovery.join
+                project.root
+                (Source.File_id.path (Project.Path.directory file))
+            in
+            match Host.js_import base output entry.text with
+            | Ok url -> url
+            | Error msg ->
+              Cli.reject [Source.Diagnostic.error "js-externals" entry.origin msg]
+          in
+          L.map resolve (T.stanza t).js_externals
+        in
+        L.concat_map target (P.targets selected)
+      in
+      let get_program pkey_opt =
+        let from_tier2 =
+          match pkey_opt with
+          | Some pkey -> Cache.read_program cache pkey
+          | None -> None
+        in
+        match from_tier2 with
+        | Some prog -> prog
+        | None ->
+          load (P.files selected);
+          let request = F.project files selected in
+          Cli.settle files;
+          let checked_prog = observe request in
+          match Session.Compiler.lower checked_prog with
+          | Error msg -> fail msg
+          | Ok prog ->
+            (match pkey_opt with
+             | Some pkey -> Cache.write_program cache pkey prog
+             | None -> ());
+            prog
+      in
+      match action with
+      | Exec ->
+        let pkey_opt = Cache.plan_key cache selected in
+        let prog = get_program pkey_opt in
+        (match Interpreter.Run.run_cli (argv ()) print_string prog with
+         | Ok 0 -> ()
+         | Ok code -> exit code
+         | Error msg -> fail msg)
+      | Jit_exec ->
+        let pkey_opt = Cache.plan_key cache selected in
+        let jit_key_opt =
+          Core.Option.map (fun k -> S.append "exec:" k) pkey_opt
+        in
+        let hit =
+          match jit_key_opt with
+          | Some k -> Cache.read_jit_suite cache k 0
+          | None -> None
+        in
+        let outcome =
+          match hit with
+          | Some (ir, table) -> Jit.run_compiled print_string ir table
+          | None ->
+            let prog = get_program pkey_opt in
+            Jit.run_program cache jit_key_opt print_string prog
+        in
+        (match outcome with
+         | Ok () -> ()
+         | Error message -> fail message)
+      | Compile (Llvm, path) ->
+        let pkey_opt = Cache.plan_key cache selected in
+        let hit =
+          match pkey_opt with
+          | Some pkey -> Cache.read_llvm cache pkey
+          | None -> None
+        in
+        let ir =
+          match hit with
+          | Some bytes -> bytes
+          | None ->
+            let prog = get_program pkey_opt in
+            match Native_emit.Emit.program prog with
+            | Error message -> fail message
+            | Ok bytes ->
+              (match pkey_opt with
+               | Some pkey -> Cache.write_llvm cache pkey bytes
+               | None -> ());
+              bytes
+        in
+        write_output path ir
+      | Compile (Js, path) ->
+        (* Always resolve js_externals against the live output path first! *)
+        let urls = imports path in
+        let pkey_opt = Cache.plan_key cache selected in
+        let hit =
+          match pkey_opt with
+          | Some pkey -> Cache.read_js cache pkey urls
+          | None -> None
+        in
+        let js =
+          match hit with
+          | Some bytes -> bytes
+          | None ->
+            let prog = get_program pkey_opt in
+            let bytes = Js.Emit.linked urls prog in
+            (match pkey_opt with
+             | Some pkey -> Cache.write_js cache pkey urls bytes
+             | None -> ());
+            bytes
+        in
+        write_output path js
 
 let main =
   match run (command (argv ())) with

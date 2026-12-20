@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { chmodSync, closeSync, openSync, readFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
   realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { isUtf8 } from 'node:buffer'
 import { createHash } from 'node:crypto'
 
@@ -30,6 +31,54 @@ export function canonicalDirectory() {
 
 export function digest(contents) {
   return createHash('sha256').update(bytes(contents)).digest('hex')
+}
+
+let cachedSelfDigest = null
+
+export function selfDigest() {
+  if (cachedSelfDigest !== null) return cachedSelfDigest
+  const h = createHash('sha256')
+  if (process.argv[1]) {
+    h.update(readFileSync(process.argv[1]))
+  }
+  h.update(Buffer.from([0]))
+  h.update(readFileSync(fileURLToPath(import.meta.url)))
+  cachedSelfDigest = h.digest('hex')
+  return cachedSelfDigest
+}
+
+export function readOptional(path) {
+  try {
+    return { $tag: 'Some', _0: text(readFileSync(bytes(path))) }
+  } catch {
+    return { $tag: 'None' }
+  }
+}
+
+export function writeCache(path, contents) {
+  try {
+    const target = bytes(path)
+    const slash = path.lastIndexOf('/')
+    const dir = slash >= 0 ? path.slice(0, slash) : '.'
+    mkdirSync(bytes(dir), { recursive: true })
+    const v1Idx = path.lastIndexOf('/v1/')
+    const tmpDir = v1Idx >= 0 ? path.slice(0, v1Idx) + '/tmp' : dir
+    mkdirSync(bytes(tmpDir), { recursive: true })
+    const rand = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    const tmpPath = bytes(`${tmpDir}/${rand}.tmp`)
+    try {
+      writeFileSync(tmpPath, bytes(contents), { flag: 'wx' })
+      renameSync(tmpPath, target)
+    } catch {
+      try { rmSync(tmpPath, { force: true }) } catch {}
+    }
+  } catch {}
+}
+
+export function envVar(name) {
+  const v = process.env[name]
+  if (v === undefined) return { $tag: 'None' }
+  return { $tag: 'Some', _0: Buffer.from(v, 'utf8').toString('latin1') }
 }
 
 export function ensureDirectory(path) {

@@ -12,6 +12,8 @@ module P = Project.Plan
 
 module R = Expect_runner.Run
 
+module I = Interpreter.Run
+
 module Cli = Driver.Cli
 
 type t = {names : list[string]; fuel : option[int]; jit : bool}
@@ -60,7 +62,7 @@ let targets manifest names =
   | [] -> L.filter has_tests (M.targets manifest)
   | _ -> L.map find names
 
-let run (project : Discovery.t) files options =
+let run (project : Discovery.t) cache files options =
   let failed = Ptr.make false in
   let selected = targets project.manifest options.names in
   let plan target =
@@ -69,26 +71,23 @@ let run (project : Discovery.t) files options =
     | Ok p -> (target, p)
   in
   let plans = L.map plan selected in
-  let ids =
-    L.concat_map (fun pair -> match pair with _, p -> P.files p) plans
+  let loaded = Ptr.make false in
+  let ensure_loaded (_ : unit) =
+    match loaded.* with
+    | true -> ()
+    | false ->
+      loaded.* <- true;
+      let ids =
+        L.concat_map (fun pair -> match pair with _, p -> P.files p) plans
+      in
+      Cache.load_files cache files ids
   in
-  let read id =
-    let path = Source.File_id.path id in
-    F.Disk (path, Some (Discovery.read project.root path))
-  in
-  F.apply files (L.map read (L.dedup Source.File_id.compare ids));
   let errors ds =
     Correction.save project.root ds;
     failed.* <- true;
     L.iter Cli.report ds
   in
-  let execute target program units =
-    let selected = L.map (fun (u : T.Unit.t) -> u.implementation) units in
-    let report =
-      match options.jit with
-      | true -> R.run_with Jit.prepare print_string program selected
-      | false -> R.run options.fuel print_string program selected
-    in
+  let report_result target (report : R.report) =
     (match report.diagnostics with
      | [] -> ()
      | ds -> errors ds);
@@ -112,24 +111,65 @@ let run (project : Discovery.t) files options =
          Correction.write project.root fix.original fix.corrected)
       report.corrections
   in
+  let execute_suites target pkey_opt res =
+    match res with
+    | None -> ()
+    | Some (first, suites) ->
+      let prepare =
+        match options.jit with
+        | true ->
+          Jit.prepare_cached
+            cache
+            (Core.Option.map (fun k -> S.append "test:" k) pkey_opt)
+        | false ->
+          fun ss ->
+            let runner suite =
+              {
+                R.execute =
+                  fun output start -> I.tests options.fuel output suite start;
+              }
+            in
+            Ok (L.map runner ss)
+      in
+      report_result target (R.run_suites prepare print_string first suites)
+  in
   let run_target pair =
     match pair with
     | target, p ->
       let units = T.units target in
+      let files_sel = L.map (fun (u : T.Unit.t) -> u.implementation) units in
       L.iter (Correction.clear project.root) (T.files target);
-      let sub = F.project files p in
-      Cli.settle files;
-      match Cli.current sub with
-      | F.Missing file ->
-        failed.* <- true;
-        prerr_endline (Source.File_id.path file)
-      | F.Rejected ds -> errors ds
-      | F.Checked program ->
-        match ((T.stanza target).compiled_only, options.jit) with
-        | true, false ->
-          print_endline
-            (S.append (T.name target) ": tests skipped (compiled_only)")
-        | _ -> execute target program units
+      let pkey_opt = Cache.plan_key cache p in
+      let cached =
+        match ((T.stanza target).compiled_only, options.jit, pkey_opt) with
+        | true, false, _ -> None
+        | _, _, Some pkey -> Cache.read_suites cache pkey files_sel
+        | _, _, None -> None
+      in
+      match cached with
+      | Some suites_opt -> execute_suites target pkey_opt suites_opt
+      | None ->
+        ensure_loaded ();
+        let sub = F.project files p in
+        Cli.settle files;
+        match Cli.current sub with
+        | F.Missing file ->
+          failed.* <- true;
+          prerr_endline (Source.File_id.path file)
+        | F.Rejected ds -> errors ds
+        | F.Checked program ->
+          match ((T.stanza target).compiled_only, options.jit) with
+          | true, false ->
+            print_endline
+              (S.append (T.name target) ": tests skipped (compiled_only)")
+          | _ ->
+            match Session.Compiler.tests program files_sel with
+            | Error d -> errors [d]
+            | Ok res ->
+              (match pkey_opt with
+               | None -> ()
+               | Some pkey -> Cache.write_suites cache pkey files_sel res);
+              execute_suites target pkey_opt res
   in
   L.iter run_target plans;
   Core.Bool.not failed.*

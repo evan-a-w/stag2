@@ -1,4 +1,38 @@
 module List = Core.List
+module W = Source.Binary.Writer
+
+type prelude_store = {
+  tool_id : string;
+  digest : string -> string;
+  read : string -> option[string];
+  write : string -> string -> unit;
+}
+
+let prelude_store_cell : ptr[option[prelude_store * string]] = Ptr.make None
+let prelude_cell : ptr[option[box[Typed.Body.t]]] = Ptr.make None
+
+let prelude_digest digest = Prelude.content_digest digest
+
+let set_prelude_store store =
+  match store with
+  | None -> prelude_store_cell.* <- None
+  | Some s ->
+    prelude_store_cell.* <- Some (s, prelude_digest s.digest)
+
+let snapshot_resolver workspace = {
+  Typed.Codec.snap_prelude = Prelude.foundation_snapshot;
+  snap_core = Prelude.module_snapshot;
+  snap_workspace = workspace;
+}
+
+let tier0_key (store : prelude_store) pkey kind name =
+  let w = W.create () in
+  W.string w kind;
+  W.u32le w Source.Binary.format_version;
+  W.string w store.tool_id;
+  W.string w pkey;
+  W.string w name;
+  store.digest (W.finish w)
 
 let run
     evaluator
@@ -78,6 +112,7 @@ let run
       prelude
       (List.map Prelude.body libraries)
       (Solver.identity scope.solver)
+      (Solver.mode_owner scope.solver)
       imports
       bindings
       tests
@@ -86,13 +121,88 @@ let run
       functors
       (Imports.freeze scope.solver exports functors)
 
-let prelude =
-  match Prelude.parsed.diagnostics with
+let check_foundation (_ : unit) =
+  let tree = Prelude.parsed () in
+  match tree.diagnostics with
   | Cons *(d, _) -> raise (Failure (Source.Diagnostic.message d))
   | [] ->
-    match run None None (Some []) [] [] [] Prelude.parsed None with
-    | body -> Some (Box.make body)
+    match run None None (Some []) [] [] [] tree None with
+    | body -> body
     | exception Solver.Failed d -> raise (Failure (Source.Diagnostic.message d))
+
+let prelude_box (_ : unit) =
+  match prelude_cell.* with
+  | Some p -> p
+  | None ->
+    let body =
+      match prelude_store_cell.* with
+      | None -> check_foundation ()
+      | Some (store, pkey) ->
+        let key = tier0_key store pkey "stag2-tier0-prelude-v1" "<prelude>" in
+        let loaded =
+          match store.read key with
+          | None -> None
+          | Some bytes ->
+            let env = {
+              Typed.Codec.digest = store.digest;
+              prelude = (fun (_ : unit) -> None);
+              core = (fun _ -> None);
+              deps = [];
+              snapshots = snapshot_resolver (fun _ -> None);
+            } in
+            match Typed.Codec.decode_prelude_unit env bytes with
+            | Ok ([], b) ->
+              (match List.equal String.equal (Typed.Body.path b) [] with
+               | true -> Some b
+               | false -> None)
+            | _ -> None
+        in
+        match loaded with
+        | Some b -> b
+        | None ->
+          let b = check_foundation () in
+          store.write key (Typed.Codec.encode_prelude_unit store.digest [] b);
+          b
+    in
+    let boxed = Box.make body in
+    prelude_cell.* <- Some boxed;
+    boxed
+
+let prelude (_ : unit) = (prelude_box ()).*
+
+let core_hooks (_ : unit) : Prelude.tier0_hooks =
+  match prelude_store_cell.* with
+  | None -> {Prelude.load = (fun _ -> None); save = (fun _ _ _ -> ())}
+  | Some (store, pkey) ->
+    let load key =
+      let cache_key = tier0_key store pkey "stag2-tier0-core-v1" key in
+      match store.read cache_key with
+      | None -> None
+      | Some bytes ->
+        let env = {
+          Typed.Codec.digest = store.digest;
+          prelude = (fun (_ : unit) -> Some (prelude ()));
+          core = ensure_core_component;
+          deps = [];
+          snapshots = snapshot_resolver (fun _ -> None);
+        } in
+        match Typed.Codec.decode_prelude_unit env bytes with
+        | Ok pair -> Some pair
+        | Error _ -> None
+    in
+    let save key names body =
+      let cache_key = tier0_key store pkey "stag2-tier0-core-v1" key in
+      store.write
+        cache_key
+        (Typed.Codec.encode_prelude_unit store.digest names body)
+    in
+    {Prelude.load = load; save = save}
+
+let check_core_unit path prefix dependencies tree =
+  run None (Some (prelude_box ())) (Some prefix) dependencies path [] tree None
+
+let ensure_core_component key =
+  Prelude.ensure_component (core_hooks ()) check_core_unit key
 
 let check_using
     evaluator
@@ -108,17 +218,17 @@ let check_using
   match problems with
   | Cons _ -> Error problems
   | [] ->
-    let library path prefix dependencies tree =
-      run None prelude (Some prefix) dependencies path [] tree None
-    in
     let declarations =
       match interface with
       | None -> source.declarations
       | Some api -> List.append source.declarations api.declarations
     in
     match
-      (let libraries = Prelude.select library declarations in
-       run evaluator prelude None libraries owner imports source interface)
+      (let p = prelude_box () in
+       let libraries =
+         Prelude.select (core_hooks ()) check_core_unit declarations
+       in
+       run evaluator (Some p) None libraries owner imports source interface)
     with
     | body -> Ok body
     | exception Solver.Failed diagnostic -> Error [diagnostic]

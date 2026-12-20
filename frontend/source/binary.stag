@@ -1,0 +1,292 @@
+module L = Core.List
+
+type tier = Prelude | Group | Program | Artefact
+
+let format_version = 1
+
+exception Corrupt of string
+
+let corrupt msg = raise (Corrupt msg)
+
+let tier_tag tier =
+  match tier with
+  | Prelude -> 0
+  | Group -> 1
+  | Program -> 2
+  | Artefact -> 3
+
+let byte_str =
+  let table = [||] in
+  let fill i =
+    match Int.lt i 256 with
+    | false -> ()
+    | true ->
+      Array.push table (Char.to_string (Core.Char.of_code_exn i));
+      fill (Int.add i 1)
+  in
+  fill 0;
+  table
+
+module Writer = struct
+  type t = {parts : array[string]}
+
+  let create (_ : unit) = {parts = [||]}
+
+  let u8 (w : t) b = Array.push w.parts byte_str.[Int.band b 255]
+
+  let u16le (w : t) v =
+    u8 w v;
+    u8 w (Unsafe.Int.lsr v 8)
+
+  let u32le (w : t) v =
+    u8 w v;
+    u8 w (Unsafe.Int.lsr v 8);
+    u8 w (Unsafe.Int.lsr v 16);
+    u8 w (Unsafe.Int.lsr v 24)
+
+  let i64le (w : t) v =
+    u8 w v;
+    u8 w (Unsafe.Int.lsr v 8);
+    u8 w (Unsafe.Int.lsr v 16);
+    u8 w (Unsafe.Int.lsr v 24);
+    u8 w (Unsafe.Int.lsr v 32);
+    u8 w (Unsafe.Int.lsr v 40);
+    u8 w (Unsafe.Int.lsr v 48);
+    u8 w (Unsafe.Int.lsr v 56)
+
+  let uvarint (w : t) n =
+    let loop v =
+      match Int.ult v 128 with
+      | true -> u8 w v
+      | false ->
+        u8 w (Int.bor (Int.band v 127) 128);
+        loop (Unsafe.Int.lsr v 7)
+    in
+    loop n
+
+  let svarint (w : t) n =
+    uvarint w (Int.bxor (Unsafe.Int.lsl n 1) (Unsafe.Int.asr n 63))
+
+  let bool (w : t) b =
+    match b with
+    | false -> u8 w 0
+    | true -> u8 w 1
+
+  let char (w : t) c = u8 w (Char.code c)
+
+  let raw (w : t) s =
+    match Int.equal (String.length s) 0 with
+    | true -> ()
+    | false -> Array.push w.parts s
+
+  let string (w : t) s =
+    uvarint w (String.length s);
+    raw w s
+
+  let option (w : t) write item =
+    match item with
+    | None -> u8 w 0
+    | Some x ->
+      u8 w 1;
+      write w x
+
+  let list (w : t) write xs =
+    uvarint w (L.length xs);
+    let loop rest =
+      match rest with
+      | [] -> ()
+      | Cons *(x, tail) ->
+        write w x;
+        loop tail
+    in
+    loop xs
+
+  let finish (w : t) = String.concat "" (Array.to_list w.parts)
+end
+
+module Reader = struct
+  type t = {buf : string; pos : ptr[int]; limit : int}
+
+  let create buf = {buf = buf; pos = Ptr.make 0; limit = String.length buf}
+
+  let slice buf offset len =
+    let total = String.length buf in
+    match (Int.lt offset 0, Int.lt len 0, Int.gt (Int.add offset len) total) with
+    | false, false, false ->
+      {buf = buf; pos = Ptr.make offset; limit = Int.add offset len}
+    | _ -> corrupt "slice out of bounds"
+
+  let remaining (r : t) = Int.sub r.limit r.pos.*
+
+  let check_eof (r : t) =
+    match Int.equal r.pos.* r.limit with
+    | true -> ()
+    | false -> corrupt "trailing bytes after payload"
+
+  let u8 (r : t) =
+    let i = r.pos.* in
+    match Int.lt i r.limit with
+    | false -> corrupt "unexpected end of input"
+    | true ->
+      r.pos.* <- Int.add i 1;
+      Char.code (String.get r.buf i)
+
+  let u16le (r : t) =
+    let b0 = u8 r in
+    let b1 = u8 r in
+    Int.bor b0 (Unsafe.Int.lsl b1 8)
+
+  let u32le (r : t) =
+    let b0 = u8 r in
+    let b1 = u8 r in
+    let b2 = u8 r in
+    let b3 = u8 r in
+    Int.bor
+      (Int.bor b0 (Unsafe.Int.lsl b1 8))
+      (Int.bor (Unsafe.Int.lsl b2 16) (Unsafe.Int.lsl b3 24))
+
+  let i64le (r : t) =
+    let lo = u32le r in
+    let hi = u32le r in
+    Int.bor lo (Unsafe.Int.lsl hi 32)
+
+  let uvarint (r : t) =
+    let loop acc shift =
+      let b = u8 r in
+      match Int.equal shift 63 with
+      | true ->
+        (match Int.gt b 1 with
+         | true -> corrupt "uvarint overflow"
+         | false -> Int.bor acc (Unsafe.Int.lsl b 63))
+      | false ->
+        let next = Int.bor acc (Unsafe.Int.lsl (Int.band b 127) shift) in
+        match Int.lt b 128 with
+        | true -> next
+        | false -> loop next (Int.add shift 7)
+    in
+    loop 0 0
+
+  let nat (r : t) =
+    let v = uvarint r in
+    match Int.lt v 0 with
+    | true -> corrupt "negative length or index"
+    | false -> v
+
+  let svarint (r : t) =
+    let u = uvarint r in
+    Int.bxor (Unsafe.Int.lsr u 1) (Int.neg (Int.band u 1))
+
+  let bool (r : t) =
+    match u8 r with
+    | 0 -> false
+    | 1 -> true
+    | _ -> corrupt "invalid boolean"
+
+  let char (r : t) = Core.Char.of_code_exn (u8 r)
+
+  let raw (r : t) len =
+    match (Int.lt len 0, Int.gt len (remaining r)) with
+    | false, false ->
+      let start = r.pos.* in
+      r.pos.* <- Int.add start len;
+      String.sub r.buf start len
+    | _ -> corrupt "truncated raw bytes"
+
+  let string (r : t) =
+    let len = nat r in
+    raw r len
+
+  let option (r : t) read =
+    match u8 r with
+    | 0 -> None
+    | 1 -> Some (read r)
+    | _ -> corrupt "invalid option tag"
+
+  let list (r : t) read =
+    let count = nat r in
+    match Int.gt count (remaining r) with
+    | true -> corrupt "list length exceeds remaining input"
+    | false ->
+      let loop n acc =
+        match Int.equal n 0 with
+        | true -> L.rev acc
+        | false ->
+          let item = read r in
+          loop (Int.sub n 1) (Cons (Box.make (item, acc)))
+      in
+      loop count []
+end
+
+let header_size = 80
+let magic = "S2BC"
+
+let wrap digest tier payload =
+  let len = String.length payload in
+  (match Int.gt len 4294967295 with
+   | true -> raise (Invalid_argument "Binary.wrap: payload exceeds u32")
+   | false -> ());
+  let hash = digest payload in
+  (match Int.equal (String.length hash) 64 with
+   | true -> ()
+   | false -> raise (Invalid_argument "Binary.wrap: expected 64-char hex digest"));
+  let w = Writer.create () in
+  Writer.raw w magic;
+  Writer.u32le w format_version;
+  Writer.u8 w (tier_tag tier);
+  Writer.u8 w 0;
+  Writer.u16le w 0;
+  Writer.raw w hash;
+  Writer.u32le w len;
+  Writer.raw w payload;
+  Writer.finish w
+
+let encode digest tier write =
+  let w = Writer.create () in
+  write w;
+  wrap digest tier (Writer.finish w)
+
+let decode digest expected_tier read bytes =
+  let run (_ : unit) =
+    let total = String.length bytes in
+    (match Int.lt total header_size with
+     | true -> corrupt "truncated envelope header"
+     | false -> ());
+    let hdr = Reader.slice bytes 0 header_size in
+    let got_magic = Reader.raw hdr 4 in
+    (match String.equal got_magic magic with
+     | true -> ()
+     | false -> corrupt "bad envelope magic");
+    let ver = Reader.u32le hdr in
+    (match Int.equal ver format_version with
+     | true -> ()
+     | false -> corrupt "unsupported envelope format version");
+    let tag = Reader.u8 hdr in
+    (match Int.equal tag (tier_tag expected_tier) with
+     | true -> ()
+     | false -> corrupt "unexpected envelope tier");
+    let flags = Reader.u8 hdr in
+    (match Int.equal flags 0 with
+     | true -> ()
+     | false -> corrupt "unsupported envelope flags");
+    let reserved = Reader.u16le hdr in
+    (match Int.equal reserved 0 with
+     | true -> ()
+     | false -> corrupt "non-zero envelope reserved field");
+    let expected_hash = Reader.raw hdr 64 in
+    let payload_len = Reader.u32le hdr in
+    (match Int.equal (Int.add header_size payload_len) total with
+     | true -> ()
+     | false -> corrupt "envelope payload length mismatch");
+    let payload = String.sub bytes header_size payload_len in
+    let actual_hash = digest payload in
+    (match String.equal actual_hash expected_hash with
+     | true -> ()
+     | false -> corrupt "envelope digest mismatch");
+    let body = Reader.create payload in
+    let value = read body in
+    Reader.check_eof body;
+    value
+  in
+  match run () with
+  | v -> Ok v
+  | exception Corrupt msg -> Error msg
