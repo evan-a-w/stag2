@@ -67,6 +67,8 @@ if [[ -n ${STAG2_JIT:-} ]]; then
   fi
   bash backends/native_emit_test/project.sh "$build_js" "$out/project-native"
   bash backends/native_emit_test/ir.sh "$out/cycle.ll" "$out/native"
+  "$host" "$build_js" test --jit language_tests core_tests core_derive_sexp_tests
+  echo 'All adopted language and Core test suites passed under --jit'
 fi
 if [[ -n ${STAG_ROOT:-} ]]; then
   root=$(cd "$STAG_ROOT" && pwd)
