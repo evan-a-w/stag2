@@ -1,0 +1,334 @@
+module F = Workspace.Files
+
+module L = Core.List
+
+module S = Core.String
+
+let file name = Source.File_id.create "test" name
+let snapshot path text = Source.Snapshot.create (file path) text
+
+let get res =
+  match res with
+  | Ok v -> v
+  | Error _ -> raise (Failure "bad fixture")
+
+let settle t =
+  match F.advance t 1024 with
+  | F.Paused -> settle t
+  | F.Stable -> ()
+
+let result o =
+  match F.observe o with
+  | F.Pending -> "pending"
+  | F.Closed -> "closed"
+  | F.Current (_, F.Missing id) -> Source.File_id.path id
+  | F.Current (_, F.Rejected problems) ->
+    S.concat "," (L.map Source.Diagnostic.code problems)
+  | F.Current (_, F.Checked program) ->
+    match Session.Compiler.lower program with
+    | Error message -> message
+    | Ok code ->
+      let outcome = Interpreter.Run.execute code in
+      match outcome.error with
+      | Some message -> message
+      | None -> outcome.output
+
+let plan_for manifest stanzas name =
+  let origin =
+    Source.Origin.direct (Source.Span.create (L.hd_exn stanzas) 0 0)
+  in
+  get
+    (Project.Plan.create
+       manifest
+       {Project.Stanza.Name.text = name; origin = origin})
+
+let show_stats (s : F.stats) =
+  S.concat
+    ""
+    [
+      "parsed=";
+      Int.to_string s.parsed;
+      " checked_groups=";
+      Int.to_string s.checked_groups;
+    ]
+
+let show_delta (before : F.stats) (after : F.stats) =
+  S.concat
+    ""
+    [
+      "parsed=+";
+      Int.to_string (Int.sub after.parsed before.parsed);
+      " checked_groups=+";
+      Int.to_string (Int.sub after.checked_groups before.checked_groups);
+    ]
+
+let edit path code = F.Disk (path, Some code)
+
+let%expect_test "diamond multi-target sharing and incremental reuse on edit" =
+  let stanzas = [
+    snapshot "base/stag" "(library (name base))";
+    snapshot "lib_a/stag" "(library (name lib_a) (libraries base))";
+    snapshot "lib_b/stag" "(library (name lib_b) (libraries base))";
+    snapshot "app1/stag" "(executable (name app1) (libraries lib_a lib_b))";
+    snapshot "app2/stag" "(executable (name app2) (libraries lib_a))";
+  ] in
+  let paths = [
+    "base/v.stag";
+    "base/v.stagi";
+    "lib_a/a.stag";
+    "lib_b/b.stag";
+    "app1/main.stag";
+    "app2/main.stag";
+  ] in
+  let manifest = get (Project.Manifest.load stanzas (L.map file paths)) in
+  let t = F.create "test" in
+  let app1 = F.project t (plan_for manifest stanzas "app1") in
+  let app2 = F.project t (plan_for manifest stanzas "app2") in
+  F.apply
+    t
+    [
+      edit "base/v.stag" "let n = 10";
+      edit "base/v.stagi" "val n : int";
+      edit "lib_a/a.stag" "let x = Int.add Base.V.n 1";
+      edit "lib_b/b.stag" "let y = Int.add Base.V.n 2";
+      edit "app1/main.stag" "let _ = print_int (Int.add Lib_a.A.x Lib_b.B.y)";
+      edit "app2/main.stag" "let _ = print_int Lib_a.A.x";
+    ];
+  settle t;
+  let s1 = F.stats t in
+  print_endline (S.concat " | " [show_stats s1; result app1; result app2]);
+  F.apply t [edit "lib_b/b.stag" "let y = Int.add Base.V.n 20"];
+  settle t;
+  let s2 = F.stats t in
+  print_endline
+    (S.concat " | " [show_delta s1 s2; result app1; result app2]);
+  F.apply
+    t
+    [
+      edit "lib_b/b.stag" "let y = Int.add Base.V.n 20";
+      edit "base/v.stag" "let n = 10";
+    ];
+  settle t;
+  let s3 = F.stats t in
+  print_endline
+    (S.concat " | " [show_delta s2 s3; result app1; result app2]);
+  F.apply t [edit "base/v.stag" "let n = 100"];
+  settle t;
+  let s4 = F.stats t in
+  print_endline
+    (S.concat " | " [show_delta s3 s4; result app1; result app2]);
+  F.close app1;
+  F.close app2;
+  [%expect {|
+    parsed=6 checked_groups=5 | 23 | 11
+    parsed=+1 checked_groups=+2 | 41 | 11
+    parsed=+0 checked_groups=+0 | 41 | 11
+    parsed=+1 checked_groups=+5 | 221 | 101
+    |}]
+
+let%expect_test "sibling dependency order invariance shares diamond libraries once" =
+  let stanzas = [
+    snapshot "left/stag" "(library (name left))";
+    snapshot "right/stag" "(library (name right))";
+    snapshot "mid/stag" "(library (name mid) (libraries left right))";
+    snapshot "app1/stag" "(executable (name app1) (libraries right mid))";
+    snapshot "app2/stag" "(executable (name app2) (libraries left mid))";
+  ] in
+  let paths = [
+    "left/l.stag";
+    "right/r.stag";
+    "mid/m.stag";
+    "app1/main.stag";
+    "app2/main.stag";
+  ] in
+  let manifest = get (Project.Manifest.load stanzas (L.map file paths)) in
+  let t = F.create "test" in
+  F.apply
+    t
+    [
+      edit "left/l.stag" "let a = 3";
+      edit "right/r.stag" "let b = 4";
+      edit "mid/m.stag" "let c = Int.add Left.L.a Right.R.b";
+      edit "app1/main.stag" "let _ = print_int (Int.add Right.R.b Mid.M.c)";
+      edit "app2/main.stag" "let _ = print_int (Int.add Left.L.a Mid.M.c)";
+    ];
+  let app1 = F.project t (plan_for manifest stanzas "app1") in
+  settle t;
+  let s1 = F.stats t in
+  let r1 = result app1 in
+  F.close app1;
+  settle t;
+  let app2 = F.project t (plan_for manifest stanzas "app2") in
+  settle t;
+  let s2 = F.stats t in
+  let r2 = result app2 in
+  F.close app2;
+  print_endline (S.concat " | " [show_stats s1; r1]);
+  print_endline (S.concat " | " [show_delta s1 s2; r2]);
+  [%expect {|
+    parsed=4 checked_groups=4 | 11
+    parsed=+1 checked_groups=+1 | 10
+    |}]
+
+let%expect_test "sequential build and close across more than 32 files keeps warm cache" =
+  let stanzas = [
+    snapshot "base/stag" "(library (name base))";
+    snapshot "app1/stag" "(executable (name app1) (libraries base))";
+    snapshot "app2/stag" "(executable (name app2) (libraries base))";
+  ] in
+  let count = 36 in
+  let make_paths i acc =
+    match Int.lt i 0 with
+    | true -> acc
+    | false ->
+      let path = S.concat "" ["base/m"; Int.to_string i; ".stag"] in
+      make_paths (Int.sub i 1) (Cons (Box.make (path, acc)))
+  in
+  let base_paths = make_paths (Int.sub count 1) [] in
+  let paths = L.append base_paths ["app1/main.stag"; "app2/main.stag"] in
+  let manifest = get (Project.Manifest.load stanzas (L.map file paths)) in
+  let make_edits i acc =
+    match Int.lt i 0 with
+    | true -> acc
+    | false ->
+      let path = S.concat "" ["base/m"; Int.to_string i; ".stag"] in
+      let body = S.append "let v = " (Int.to_string i) in
+      make_edits (Int.sub i 1) (Cons (Box.make (edit path body, acc)))
+  in
+  let edits =
+    L.append
+      (make_edits (Int.sub count 1) [])
+      [
+        edit "app1/main.stag" "let _ = print_int (Int.add Base.M0.v Base.M35.v)";
+        edit "app2/main.stag" "let _ = print_int (Int.add Base.M1.v Base.M35.v)";
+      ]
+  in
+  let t = F.create "test" in
+  F.apply t edits;
+  let app1 = F.project t (plan_for manifest stanzas "app1") in
+  settle t;
+  let s1 = F.stats t in
+  let r1 = result app1 in
+  F.close app1;
+  settle t;
+  let app2 = F.project t (plan_for manifest stanzas "app2") in
+  settle t;
+  let s2 = F.stats t in
+  let r2 = result app2 in
+  F.close app2;
+  print_endline (S.concat " | " [show_stats s1; r1]);
+  print_endline (S.concat " | " [show_delta s1 s2; r2]);
+  [%expect {|
+    parsed=37 checked_groups=2 | 35
+    parsed=+1 checked_groups=+1 | 36
+    |}]
+
+let%expect_test "plan changes allocate fresh interned groups without stale reuse" =
+  let t = F.create "test" in
+  F.apply
+    t
+    [
+      edit "base/v.stag" "let n = 1";
+      edit "base/extra.stag" "let e = 20";
+      edit "other/o.stag" "let k = 300";
+      edit "app/main.stag" "let _ = print_int Base.V.n";
+    ];
+  let stanzas1 = [
+    snapshot "base/stag" "(library (name base))";
+    snapshot "app/stag" "(executable (name app) (libraries base))";
+  ] in
+  let manifest1 =
+    get
+      (Project.Manifest.load
+         stanzas1
+         (L.map file ["base/v.stag"; "app/main.stag"]))
+  in
+  let sub1 = F.project t (plan_for manifest1 stanzas1 "app") in
+  settle t;
+  let s1 = F.stats t in
+  let r1 = result sub1 in
+  F.close sub1;
+  settle t;
+  (* Add a unit to base; app keeps its own name/units but depends on the new base. *)
+  let manifest2 =
+    get
+      (Project.Manifest.load
+         stanzas1
+         (L.map file ["base/v.stag"; "base/extra.stag"; "app/main.stag"]))
+  in
+  let sub2 = F.project t (plan_for manifest2 stanzas1 "app") in
+  settle t;
+  let s2 = F.stats t in
+  let r2 = result sub2 in
+  F.close sub2;
+  settle t;
+  (* Add a new dependency to app; base from manifest2 is reused, other + app are checked. *)
+  let stanzas3 = [
+    snapshot "base/stag" "(library (name base))";
+    snapshot "other/stag" "(library (name other))";
+    snapshot "app/stag" "(executable (name app) (libraries base other))";
+  ] in
+  let manifest3 =
+    get
+      (Project.Manifest.load
+         stanzas3
+         (L.map
+            file
+            ["base/v.stag"; "base/extra.stag"; "other/o.stag"; "app/main.stag"]))
+  in
+  F.apply
+    t
+    [
+      edit
+        "app/main.stag"
+        "let _ = print_int (Int.add (Int.add Base.V.n Base.Extra.e) Other.O.k)";
+    ];
+  let sub3 = F.project t (plan_for manifest3 stanzas3 "app") in
+  settle t;
+  let s3 = F.stats t in
+  let r3 = result sub3 in
+  F.close sub3;
+  print_endline (S.concat " | " [show_stats s1; r1]);
+  print_endline (S.concat " | " [show_delta s1 s2; r2]);
+  print_endline (S.concat " | " [show_delta s2 s3; r3]);
+  [%expect {|
+    parsed=2 checked_groups=2 | 1
+    parsed=+1 checked_groups=+2 | 1
+    parsed=+2 checked_groups=+2 | 321
+    |}]
+
+let%expect_test "library interface stays outside group memo and preserves origin" =
+  let stanzas = [
+    snapshot "api/stag" "(library (name api))";
+    snapshot "app/stag" "(executable (name app) (libraries api))";
+  ] in
+  let paths = ["api/api.stagi"; "api/m.stag"; "app/main.stag"] in
+  let manifest = get (Project.Manifest.load stanzas (L.map file paths)) in
+  let t = F.create "test" in
+  F.apply
+    t
+    [
+      edit "api/api.stagi" "val x : int";
+      edit "api/m.stag" "let x = 1";
+      edit "app/main.stag" "let _ = print_int Api.M.x";
+    ];
+  let app = F.project t (plan_for manifest stanzas "app") in
+  settle t;
+  let s = F.stats t in
+  let detail =
+    match F.observe app with
+    | F.Current (_, F.Rejected [d]) ->
+      let path =
+        Source.File_id.path
+          (Source.Snapshot.file
+             (Source.Span.snapshot
+                (Source.Origin.primary (Source.Diagnostic.origin d))))
+      in
+      S.concat ":" [Source.Diagnostic.code d; path]
+    | _ -> "unexpected"
+  in
+  F.close app;
+  print_endline (S.concat " | " [show_stats s; detail]);
+  [%expect {|
+    parsed=1 checked_groups=0 | library-interface:api/stag
+    |}]
