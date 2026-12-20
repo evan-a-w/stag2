@@ -8,6 +8,7 @@ type t = Node | Browser
 type capabilities = {
   fs : bool;
   io : bool;
+  stdin : bool;
   argv : bool;
   exit : bool;
   external_ : bool;
@@ -16,6 +17,7 @@ type capabilities = {
 let scan_blocks blocks =
   let fs = Ptr.make false in
   let io = Ptr.make false in
+  let stdin = Ptr.make false in
   let argv = Ptr.make false in
   let exit = Ptr.make false in
   let external_ = Ptr.make false in
@@ -28,11 +30,13 @@ let scan_blocks blocks =
        | B.Primitive p ->
          (match p with
           | P.Read_file | P.Write_file -> fs.* <- true
+          | P.Read_line -> stdin.* <- true
           | P.Print_endline
           | P.Prerr_endline
           | P.Print_int
           | P.Print_string
-          | P.Print_char ->
+          | P.Print_char
+          | P.Flush ->
             io.* <- true
           | P.Argv -> argv.* <- true
           | P.Exit -> exit.* <- true
@@ -50,6 +54,7 @@ let scan_blocks blocks =
   {
     fs = fs.*;
     io = io.*;
+    stdin = stdin.*;
     argv = argv.*;
     exit = exit.*;
     external_ = external_.*;
@@ -84,13 +89,13 @@ let imports host (caps : capabilities) =
   | Node ->
     let out = [||] in
     let add s = Array.push out s in
-    (match caps.fs with
+    (match or_ caps.fs caps.stdin with
      | true -> add (A.Import_ns ("nodeFs", "node:fs"))
      | false -> ());
     (match or_ caps.io (or_ caps.argv caps.exit) with
      | true -> add (A.Import_default ("process", "node:process"))
      | false -> ());
-    (match or_ caps.fs caps.argv with
+    (match or_ caps.fs (or_ caps.stdin caps.argv) with
      | true -> add (A.Import_named (["Buffer"], "node:buffer"))
      | false -> ());
     Array.to_list out
@@ -101,6 +106,33 @@ let node_exit = A.Raw {js|const $hostExit = code => { process.exit(code); };|js}
 let node_utf8 = A.Raw {js|const $utf8ToLatin1 = s => Buffer.from(s, "utf8").toString("latin1");|js}
 let node_fs = A.Raw {js|const $hostReadFile = p => nodeFs.readFileSync(Buffer.from(p, "latin1")).toString("latin1");
 const $hostWriteFile = (p, d) => { nodeFs.writeFileSync(Buffer.from(p, "latin1"), Buffer.from(d, "latin1")); };|js}
+let node_stdin = A.Raw {js|const $hostReadLine = () => {
+  const one = Buffer.allocUnsafe(1);
+  const bytes = [];
+  for (;;) {
+    let n;
+    try {
+      n = nodeFs.readSync(0, one, 0, 1, null);
+    } catch (err) {
+      if (err && (err.code === "EAGAIN" || err.code === "EINTR")) continue;
+      if (err && err.code === "EOF") {
+        n = 0;
+      } else {
+        throw err;
+      }
+    }
+    if (n === 0) {
+      if (bytes.length === 0) return null;
+      return Buffer.from(bytes).toString("latin1");
+    }
+    const b = one[0];
+    if (b === 0x0a) {
+      if (bytes.length > 0 && bytes[bytes.length - 1] === 0x0d) bytes.pop();
+      return Buffer.from(bytes).toString("latin1");
+    }
+    bytes.push(b);
+  }
+};|js}
 let node_argv = A.Raw {js|const $rawArgv = () => process.argv.slice(2);|js}
 
 let browser_stdout = A.Raw {js|const $writeStdout = s => {
@@ -140,6 +172,12 @@ const $hostWriteFile = (p, d) => {
   if (!host || typeof host.writeFile !== "function") sysError("filesystem unavailable");
   host.writeFile(p, d);
 };|js}
+let browser_stdin = A.Raw {js|const $hostReadLine = () => {
+  const host = globalThis.__stag_host;
+  if (!host || typeof host.readLine !== "function") sysError("stdin unavailable");
+  const line = host.readLine();
+  return line === null || line === undefined ? null : check(line, "string");
+};|js}
 let browser_argv = A.Raw {js|const $rawArgv = () => {
   const host = globalThis.__stag_host;
   return host && Array.isArray(host.argv) ? host.argv : [];
@@ -163,6 +201,9 @@ function printString(s) {
 }
 function printChar(c) {
   return printString(charToString(c));
+}
+function flush(_) {
+  return null;
 }|js}
 
 let shared_exit = A.Raw {js|function exitProcess(code) {
@@ -174,16 +215,17 @@ let shared_exit = A.Raw {js|function exitProcess(code) {
   $hostExit(Number(n));
 }|js}
 
-let shared_fs = A.Raw {js|function sysError(msg) {
+let shared_sys_error = A.Raw {js|function sysError(msg) {
   throw new Guest({tag: sysErrorTag, exceptionName: sysErrorName, _0: msg});
-}
-function requirePathNoNul(path) {
-  if (path.includes("\x00")) sysError("path contains NUL byte");
 }
 function sysErrorMessage(path, err) {
   const raw = err && typeof err.message === "string" ? err.message : String(err);
   const msg = $utf8ToLatin1(raw);
   return msg.includes(path) ? msg : path + ": " + msg;
+}|js}
+
+let shared_fs = A.Raw {js|function requirePathNoNul(path) {
+  if (path.includes("\x00")) sysError("path contains NUL byte");
 }
 function readFile(path) {
   const p = check(path, "string");
@@ -211,6 +253,18 @@ function $writeFile(path, data) {
 }
 const writeFile = curry2("string", $writeFile);|js}
 
+let shared_stdin = A.Raw {js|function readLine(_) {
+  let line;
+  try {
+    line = $hostReadLine();
+  } catch (err) {
+    if (err instanceof Guest) throw err;
+    sysError(sysErrorMessage("stdin", err));
+  }
+  if (line === null) return {tag: noneTag};
+  return {tag: someTag, _0: check(line, "string")};
+}|js}
+
 let shared_argv = A.Raw {js|function readArgv(_) {
   const args = $rawArgv();
   let list = {tag: nilTag};
@@ -229,7 +283,8 @@ let helpers host (caps : capabilities) =
     | false -> ()
   in
   let need_stderr = or_ caps.io caps.exit in
-  let need_utf8 = or_ caps.fs caps.argv in
+  let need_sys_error = or_ caps.fs caps.stdin in
+  let need_utf8 = or_ need_sys_error caps.argv in
   (match host with
    | Node ->
      add_if caps.io node_stdout;
@@ -237,6 +292,7 @@ let helpers host (caps : capabilities) =
      add_if caps.exit node_exit;
      add_if need_utf8 node_utf8;
      add_if caps.fs node_fs;
+     add_if caps.stdin node_stdin;
      add_if caps.argv node_argv
    | Browser ->
      add_if caps.io browser_stdout;
@@ -244,10 +300,13 @@ let helpers host (caps : capabilities) =
      add_if caps.exit browser_exit;
      add_if need_utf8 browser_utf8;
      add_if caps.fs browser_fs;
+     add_if caps.stdin browser_stdin;
      add_if caps.argv browser_argv);
   add_if caps.io shared_io;
   add_if caps.exit shared_exit;
+  add_if need_sys_error shared_sys_error;
   add_if caps.fs shared_fs;
+  add_if caps.stdin shared_stdin;
   add_if caps.argv shared_argv;
   Array.to_list out
 
@@ -270,6 +329,10 @@ const writeFile = curry2("string", (path, data) => {
   throw new Error("File I/O is not allowed during compile-time evaluation");
 });|js}
 
+let suite_stdin = A.Raw {js|function readLine(_) {
+  throw new Error("Stdin is not allowed during compile-time evaluation");
+}|js}
+
 let suite_argv = A.Raw {js|function readArgv(_) {
   return {tag: nilTag};
 }|js}
@@ -289,5 +352,6 @@ let suite_helpers (caps : capabilities) =
   add_if caps.io shared_io;
   add_if caps.exit suite_exit;
   add_if caps.fs suite_fs;
+  add_if caps.stdin suite_stdin;
   add_if caps.argv suite_argv;
   Array.to_list out

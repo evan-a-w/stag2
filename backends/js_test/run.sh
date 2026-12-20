@@ -389,4 +389,45 @@ check_integer_fault() {
 check_integer_fault 'Unsafe.Int.lsr (-1) 64' 'Unsafe.Int.lsr: shift amount out of range 0..63'
 check_integer_fault 'Unsafe.Int.udiv 1 0' 'Unsafe.Int.udiv: division by zero'
 check_integer_fault 'Unsafe.Int.srem (-9223372036854775808) (-1)' 'Unsafe.Int.srem: signed remainder overflow'
+
+cat > stdin_io.stag <<'STAG'
+let hex_digit n = String.sub "0123456789abcdef" (Int.band n 15) 1
+let hex_bytes s =
+  let loop i acc =
+    match Int.equal i (String.length s) with
+    | true -> String.concat "" (Core.List.rev acc)
+    | false ->
+      let c = Char.code (String.get s i) in
+      let pair = String.append (hex_digit (Unsafe.Int.lsr c 4)) (hex_digit c) in
+      loop (Int.add i 1) (Cons (Box.make (pair, acc)))
+  in
+  loop 0 []
+
+let loop (_ : unit) =
+  match read_line () with
+  | None ->
+    print_endline "EOF";
+    flush ()
+  | Some line ->
+    print_string "LINE:";
+    print_endline (hex_bytes line);
+    flush ();
+    loop ()
+
+let _ = loop ()
+STAG
+"$host" "$compiler" compile --target=js -o stdin_io.mjs stdin_io.stag
+printf 'a\nb\r\n\n\x00\x80\xff\nlast\r' | node stdin_io.mjs > stdin_io.actual
+cat > stdin_io.expected <<'EXPECTED'
+LINE:61
+LINE:62
+LINE:
+LINE:0080ff
+LINE:6c6173740d
+EOF
+EXPECTED
+cmp stdin_io.expected stdin_io.actual
+printf '' | node stdin_io.mjs > stdin_empty.actual
+printf 'EOF\n' > stdin_empty.expected
+cmp stdin_empty.expected stdin_empty.actual
 echo 'JS byte strings, overflow, deep calls, alternative bindings and collections passed'
