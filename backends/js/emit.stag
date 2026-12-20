@@ -1,273 +1,264 @@
+module A = Js_ast
 module B = Executable.Block
-
 module L = Core.List
 
 let reg id = Atom.register id
-
-let label text = Atom.literal (Syntax.Literal.String text)
+let reg_var id = A.var (reg id)
 
 let step item =
   match item with
-  | Types.Step.Index i -> Int.to_string i
-  | Types.Step.Label name -> label name
+  | Types.Step.Index i -> A.int i
+  | Types.Step.Label name -> A.string name
 
 let projection root index =
-  let suffix =
-    match index with
-    | Types.Step.Index _ -> "]"
-    | Types.Step.Label _ -> "]?.value"
-  in
-  String.concat "" [root; "?.fields?.["; step index; suffix]
+  let fields = A.opt_member root "fields" in
+  let item = A.opt_index fields (step index) in
+  match index with
+  | Types.Step.Index _ -> item
+  | Types.Step.Label _ -> A.opt_member item "value"
 
 let record base fields removed =
   let patch pair =
-    match pair with key, id -> String.concat "" ["["; label key; "]:"; reg id]
+    match pair with key, id -> A.key key (reg_var id)
   in
-  String.concat
-    ""
-    [
-      "record(";
-      base;
-      ", {";
-      String.concat ", " (L.map patch fields);
-      "}, [";
-      String.concat ", " (L.map label removed);
-      "])";
-    ]
+  A.call_id
+    "record"
+    [base; A.obj (L.map patch fields); A.array (L.map A.string removed)]
 
 let condition x test =
   match test with
   | B.Length (size, at_least) ->
-    String.concat
-      ""
-      [
-        "matchesLength(";
-        x;
-        ", ";
-        Int.to_string size;
-        ", ";
-        Core.Bool.to_string at_least;
-        ")";
-      ]
+    A.call_id "matchesLength" [x; A.int size; A.bool at_least]
   | B.Tag (B.Static tag) ->
-    String.concat "" [x; "?.tag === "; Int.to_string tag; "n"]
-  | B.Tag (B.Dynamic r) -> String.concat "" [x; "?.tag === "; reg r]
-  | B.Equals value -> String.concat "" [x; " === "; Atom.literal value]
+    A.binop A.Strict_eq (A.opt_member x "tag") (A.bigint tag)
+  | B.Tag (B.Dynamic r) ->
+    A.binop A.Strict_eq (A.opt_member x "tag") (reg_var r)
+  | B.Equals value -> A.binop A.Strict_eq x (Atom.literal value)
 
-let predicate line root tests =
-  let parts = [||] in
-  let add part = Array.push parts part in
-  let sequence value items =
-    let descend access nested =
-      let child = String.append "p" (Int.to_string (Array.length parts)) in
-      line ["let "; child; ";"];
-      add
-        (String.concat "" ["("; child; " = binding("; access; "), true) && "]);
-      sequence child nested
-    in
-    let part test =
+let predicate add_stmt root tests =
+  let next_temp = Ptr.make 0 in
+  let and_ acc expr =
+    match acc with
+    | None -> Some expr
+    | Some prev -> Some (A.binop A.And prev expr)
+  in
+  let finish acc =
+    match acc with
+    | None -> A.bool true
+    | Some expr -> expr
+  in
+  let step_all value acc items =
+    let step_one acc test =
+      let descend access nested =
+        let n = next_temp.* in
+        next_temp.* <- Int.add n 1;
+        let child = String.append "p" (Int.to_string n) in
+        add_stmt (A.Let_decl (child, None));
+        let bind_child =
+          A.seq (A.assign_var child (A.call_id "binding" [access])) (A.bool true)
+        in
+        step_all (A.var child) (and_ acc bind_child) nested
+      in
       match test with
-      | B.Check expected -> add (condition value expected)
+      | B.Check expected -> and_ acc (condition value expected)
       | B.Rest (removed, id) ->
-        add
-          (String.concat
-             ""
-             ["("; reg id; " = "; record value [] removed; ", true)"])
+        and_ acc (A.seq (A.assign_var (reg id) (record value [] removed)) (A.bool true))
       | B.Bind id ->
-        add (String.concat "" ["("; reg id; " = binding("; value; "), true)"])
-      | B.Deref nested ->
-        descend (String.concat "" ["load("; value; ")"]) nested
+        and_ acc (A.seq (A.assign_var (reg id) (A.call_id "binding" [value])) (A.bool true))
+      | B.Deref nested -> descend (A.call_id "load" [value]) nested
       | B.Field (index, nested) -> descend (projection value index) nested
       | B.Either (left, right) ->
-        add "(";
-        sequence value left;
-        add " || ";
-        sequence value right;
-        add ")"
+        let l = finish (step_all value None left) in
+        let r = finish (step_all value None right) in
+        and_ acc (A.binop A.Or l r)
     in
-    match items with
-    | Nil -> add "true"
-    | Cons *(head, rest) ->
-      part head;
-      L.iter (fun item -> add " && "; part item) rest
+    L.fold_left step_one acc items
   in
-  sequence root tests;
-  String.concat "" (Array.to_list parts)
+  finish (step_all root None tests)
 
-let fields args = String.concat ", " (L.map reg args)
+let emit_program uses_external uses_fs verified =
+  let emit_block (body : B.t) =
+    let out = [||] in
+    let add s = Array.push out s in
+    let rec_block (b : B.t) =
+      match b with
+      | B.Return id -> add (A.Return (Some (reg_var id)))
+      | B.Let (id, op, next) ->
+        let tail =
+          match (op, next.*) with
+          | B.Global _, B.Return result
+          | B.Call (_, _), B.Return result
+          | B.Handle (_, _, _), B.Return result
+          | B.Select (_, _), B.Return result ->
+            Int.equal result id
+          | _ -> false
+        in
+        let emit_pending expr =
+          match tail with
+          | true -> add (A.Return (Some (A.obj [A.key "tail" expr])))
+          | false -> add (A.Const (reg id, A.yield_ expr))
+        in
+        let emit_branches emit_into root arms =
+          L.iter
+            (fun (arm : B.arm) ->
+               let arm_stmts = [||] in
+               let add_arm s = Array.push arm_stmts s in
+               L.iter (fun r -> add_arm (A.Let_decl (reg r, None))) (B.bound arm.tests);
+               let test = predicate add_arm root arm.tests in
+               add_arm (A.If (test, emit_block arm.body, None));
+               emit_into (A.Block (Array.to_list arm_stmts)))
+            arms
+        in
+        let emit_const expr = add (A.Const (reg id, expr)) in
+        (match op with
+         | B.Global index -> emit_pending (A.call_id "force" [A.int index])
+         | B.Suspend _ | B.Transfer (_, _) ->
+           raise (Failure "Unconverted suspension")
+         | B.Reference (_, _) | B.Describe | B.Template _ ->
+           raise (Failure "Splice in verified application")
+         | B.Expect _ -> raise (Failure "Checkpoint in verified application")
+         | B.Offset path ->
+           emit_const (A.new_ (A.var "Offset") [A.array (L.map step path)])
+         | B.Layout (_, n) -> emit_const (Atom.literal (Syntax.Literal.Int n))
+         | B.Literal x -> emit_const (Atom.literal x)
+         | B.Foreign item ->
+           uses_external.* <- true;
+           emit_const (Foreign.expression item)
+         | B.Primitive p ->
+           (match p with
+            | Types.Primitive.Read_file | Types.Primitive.Write_file ->
+              uses_fs.* <- true
+            | _ -> ());
+           emit_const (Atom.primitive p)
+         | B.Project (target, index) ->
+           emit_const (A.call_id "binding" [projection (reg_var target) index])
+         | B.Cell x -> emit_const (A.call_id "cell" [reg_var x])
+         | B.Array_cell (value, index) ->
+           emit_const (A.call_id "arrayCell" [reg_var value; reg_var index])
+         | B.Field_cell (value, index) ->
+           emit_const (A.call_id "fieldCell" [reg_var value; step index])
+         | B.Load x -> emit_const (A.call_id "load" [reg_var x])
+         | B.Store (value, x) ->
+           emit_const (A.call_id "store" [reg_var value; reg_var x])
+         | B.Array args ->
+           emit_const (A.new_ (A.var "StagArray") [A.array (L.map reg_var args)])
+         | B.Index (value, index) ->
+           emit_const (A.call_id "arrayIndex" [reg_var value; reg_var index])
+         | B.Poly_record (base, patch, removed) ->
+           let original =
+             match base with
+             | None -> A.Null
+             | Some r -> reg_var r
+           in
+           emit_const (record original patch removed)
+         | B.Tuple args ->
+           emit_const (A.obj [A.key "fields" (A.array (L.map reg_var args))])
+         | B.Fresh_tag label ->
+           let args =
+             match label with
+             | None -> []
+             | Some name -> [A.string name]
+           in
+           emit_const (A.call_id "Symbol" args)
+         | B.Construct (tag, label, args) ->
+           let tag_expr =
+             match tag with
+             | B.Static n -> A.bigint n
+             | B.Dynamic r -> reg_var r
+           in
+           let fields_prop = A.key "fields" (A.array (L.map reg_var args)) in
+           let props =
+             match label with
+             | None -> [A.key "tag" tag_expr; fields_prop]
+             | Some name ->
+               [A.key "tag" tag_expr; A.key "exceptionName" (A.string name); fields_prop]
+           in
+           emit_const (A.obj props)
+         | B.Call (fn, arg) ->
+           emit_pending (A.call_id "call" [reg_var fn; reg_var arg])
+         | B.Closure (self, parameter, _, code) ->
+           let name =
+             match self with
+             | None -> None
+             | Some key -> Some (reg key)
+           in
+           emit_const (A.fn name [reg parameter] true (emit_block code.*))
+         | B.Handle (subject, values, raised) ->
+           let handler_stmts = [||] in
+           let add_h s = Array.push handler_stmts s in
+           add_h (A.Let_decl ("subject", None));
+           let try_body = [
+             A.Expr_stmt
+               (A.assign_var
+                  "subject"
+                  (A.yield_ (A.call (A.fn None [] true (emit_block subject.*)) [])));
+           ] in
+           let catch_stmts = [||] in
+           let add_c s = Array.push catch_stmts s in
+           add_c
+             (A.If
+                ( A.unop A.Not (A.binop A.Instanceof (A.var "error") (A.var "Guest")),
+                  [A.Throw (A.var "error")],
+                  None ));
+           emit_branches add_c (A.member (A.var "error") "value") raised;
+           add_c (A.Throw (A.var "error"));
+           add_h (A.Try (try_body, "error", Array.to_list catch_stmts));
+           emit_branches add_h (A.var "subject") values;
+           add_h (A.Throw (A.new_ (A.var "Error") [A.string "Match failure"]));
+           emit_pending (A.call (A.fn None [] true (Array.to_list handler_stmts)) [])
+         | B.Select (root, arms) ->
+           match tail with
+           | true ->
+             emit_branches add (reg_var root) arms;
+             add (A.Throw (A.new_ (A.var "Error") [A.string "Match failure"]))
+           | false ->
+             let sel_stmts = [||] in
+             let add_s s = Array.push sel_stmts s in
+             emit_branches add_s (reg_var root) arms;
+             add_s (A.Throw (A.new_ (A.var "Error") [A.string "Match failure"]));
+             emit_pending (A.call (A.fn None [] true (Array.to_list sel_stmts)) []));
+        match tail with
+        | true -> ()
+        | false -> rec_block next.*
+    in
+    rec_block body;
+    Array.to_list out
+  in
+  let stmts = [||] in
+  let add s = Array.push stmts s in
+  L.iter
+    (fun init ->
+       add
+         (A.Expr_stmt
+            (A.call
+               (A.member (A.var "globals") "push")
+               [A.obj [A.key "init" (A.fn None [] true (emit_block init))]])))
+    (Executable.Program.globals verified);
+  add
+    (A.Expr_stmt
+       (A.call_id
+          "run"
+          [A.call (A.fn None [] true (emit_block (Executable.Program.body verified))) []]));
+  Array.to_list stmts
+
+let body_stmts verified =
+  emit_program (Ptr.make false) (Ptr.make false) verified
 
 let linked urls verified =
   let uses_external = Ptr.make false in
   let uses_fs = Ptr.make false in
-  let lines = [||] in
-  let line parts = Array.push lines (String.concat "" parts) in
-  let block (body : B.t) =
-    match body with
-    | B.Return id -> line ["return "; reg id; ";"]
-    | B.Let (id, op, next) ->
-      let declare = String.concat "" ["const "; reg id; " = "] in
-      let tail =
-        match (op, next.*) with
-        | B.Global _, B.Return result
-        | B.Call (_, _), B.Return result
-        | B.Handle (_, _, _), B.Return result
-        | B.Select (_, _), B.Return result ->
-          Int.equal result id
-        | _ -> false
-      in
-      let pending =
-        match tail with
-        | true -> "return {tail: "
-        | false -> String.append declare "yield "
-      in
-      let finish =
-        match tail with
-        | true -> "};"
-        | false -> ";"
-      in
-      let branches root arms =
-        L.iter
-          (fun (arm : B.arm) ->
-             line ["{"];
-             L.iter (fun id -> line ["let "; reg id; ";"]) (B.bound arm.tests);
-             line ["if ("; predicate line root arm.tests; ") {"];
-             block arm.body;
-             line ["}"; "}"])
-          arms
-      in
-      (match op with
-       | B.Global index ->
-         line [pending; "force("; Int.to_string index; ")"; finish]
-       | B.Suspend _ | B.Transfer (_, _) -> raise (Failure "Unconverted suspension")
-       | B.Reference (_, _) | B.Describe | B.Template _ -> raise (Failure "Splice in verified application")
-       | B.Expect _ -> raise (Failure "Checkpoint in verified application")
-       | B.Offset path ->
-         line
-           [
-             declare;
-             "new Offset([";
-             String.concat ", " (L.map step path);
-             "]);";
-           ]
-       | B.Layout (_, n) -> line [declare; Atom.literal (Syntax.Literal.Int n); ";"]
-       | B.Literal x -> line [declare; Atom.literal x; ";"]
-       | B.Foreign item ->
-         uses_external.* <- true;
-         line [declare; Foreign.expression item; ";"]
-       | B.Primitive p ->
-         (match p with
-          | Types.Primitive.Read_file | Types.Primitive.Write_file ->
-            uses_fs.* <- true
-          | _ -> ());
-         line [declare; Atom.primitive p; ";"]
-       | B.Project (record, index) ->
-         line [declare; "binding("; projection (reg record) index; ");"]
-       | B.Cell x -> line [declare; "cell("; reg x; ");"]
-       | B.Array_cell (value, index) ->
-         line [declare; "arrayCell("; reg value; ", "; reg index; ");"]
-       | B.Field_cell (value, index) ->
-         line [declare; "fieldCell("; reg value; ", "; step index; ");"]
-       | B.Load x -> line [declare; "load("; reg x; ");"]
-       | B.Store (value, x) ->
-         line [declare; "store("; reg value; ", "; reg x; ");"]
-       | B.Array args -> line [declare; "new StagArray(["; fields args; "]);"]
-       | B.Index (value, index) ->
-         line [declare; "arrayIndex("; reg value; ", "; reg index; ");"]
-       | B.Poly_record (base, patch, removed) ->
-         let original =
-           match base with
-           | None -> "null"
-           | Some id -> reg id
-         in
-         line [declare; record original patch removed; ";"]
-       | B.Tuple args -> line [declare; "{fields: ["; fields args; "]};"]
-       | B.Fresh_tag label ->
-         line
-           [
-             declare;
-             "Symbol(";
-             (match label with
-              | None -> ""
-              | Some name -> Atom.literal (Syntax.Literal.String name));
-             ");";
-           ]
-       | B.Construct (tag, label, args) ->
-         line
-           [
-             declare;
-             "{tag: ";
-             (match tag with
-              | B.Static n -> String.append (Int.to_string n) "n"
-              | B.Dynamic r -> reg r);
-             ", ";
-             (match label with
-              | None -> ""
-              | Some name ->
-                String.concat
-                  ""
-                  [
-                    "exceptionName: ";
-                    Atom.literal (Syntax.Literal.String name);
-                    ", ";
-                  ]);
-             "fields: [";
-             fields args;
-             "]};";
-           ]
-       | B.Call (fn, arg) ->
-         line [pending; "call("; reg fn; ", "; reg arg; ")"; finish]
-       | B.Closure (self, parameter, _, code) ->
-         let name =
-           match self with
-           | None -> ""
-           | Some key -> reg key
-         in
-         line [declare; "function* "; name; "("; reg parameter; ") {"];
-         block code.*;
-         line ["};"]
-       | B.Handle (subject, values, raised) ->
-         line [pending; "(function* () {"];
-         line ["let subject;"];
-         line ["try { subject = yield (function* () {"];
-         block subject.*;
-         line ["})(); } catch (error) {"];
-         line ["if (!(error instanceof Guest)) throw error;"];
-         branches "error.value" raised;
-         line ["throw error; }"];
-         branches "subject" values;
-         line ["throw new Error(\"Match failure\");"];
-         line ["})()"; finish]
-       | B.Select (root, arms) ->
-         (match tail with
-          | true -> ()
-          | false -> line [pending; "(function* () {"]);
-         branches (reg root) arms;
-         line ["throw new Error(\"Match failure\");"];
-         match tail with
-         | true -> ()
-         | false -> line ["})()"; finish]);
-      match tail with
-      | true -> ()
-      | false -> block next.*
-  in
-  line [Runtime.source];
-  L.iter
-    (fun init ->
-       line ["globals.push({init: function* () {"];
-       block init;
-       line ["}});"])
-    (Executable.Program.globals verified);
-  line ["run((function* () {"];
-  block (Executable.Program.body verified);
-  line ["})());"];
-  let source = String.concat "\n" (Array.to_list lines) in
+  let body = emit_program uses_external uses_fs verified in
+  let parts = L.append Runtime.stmts body in
   let with_ext =
     match (uses_external.*, urls) with
-    | false, [] -> source
-    | _ -> String.concat "\n" [Foreign.prelude urls; source]
+    | false, [] -> parts
+    | _ -> L.append (Foreign.prelude urls) parts
   in
-  match uses_fs.* with
-  | false -> with_ext
-  | true -> String.concat "\n" [Runtime.fs_import; with_ext]
+  let full =
+    match uses_fs.* with
+    | false -> with_ext
+    | true -> Cons (Box.make (Runtime.fs_import, with_ext))
+  in
+  Print.program full
 
 let program verified = linked [] verified
