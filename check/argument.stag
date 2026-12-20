@@ -395,21 +395,29 @@ let bind
   let local = Scope.define env name child in
   {local with supplied = supplied.*}
 
+let is_ground (ob : Pending_implicits.obligation[Scope.t]) =
+  match T.variables (Solver.apply ob.env.solver ob.domain) with
+  | [] -> true
+  | Cons _ -> false
+
 let settle_choice (ob : Pending_implicits.obligation[Scope.t]) choice =
   let dict = supply ob.env ob.span [] ob.domain choice () in
   Flow.move ob.env.solver ob.span Mode.Value.Same ob.domain dict.mode ob.mode;
   ob.slot.* <- Some dict
 
-let settle_list items =
-  let try_non_fallback list =
+let settle_list (q : Pending_implicits.t[Scope.t]) items =
+  let try_pass only_ground list =
     let step acc (ob : Pending_implicits.obligation[Scope.t]) =
       match acc with
       | settled, remaining ->
-        match Instances.try_select false ob.env ob.span ob.domain with
-        | Some choice ->
-          settle_choice ob choice;
-          (true, remaining)
-        | None -> (settled, Cons (Box.make (ob, remaining)))
+        match (only_ground, is_ground ob) with
+        | true, false -> (settled, Cons (Box.make (ob, remaining)))
+        | _ ->
+          match Instances.try_select false ob.env ob.span ob.domain with
+          | Some choice ->
+            settle_choice ob choice;
+            (true, remaining)
+          | None -> (settled, Cons (Box.make (ob, remaining)))
     in
     match L.fold_left step (false, []) list with
     | progress, rev -> (progress, L.rev rev)
@@ -431,15 +439,28 @@ let settle_list items =
     match remaining with
     | [] -> ()
     | Cons *(first, rest) ->
-      match try_non_fallback remaining with
-      | true, more -> loop more
-      | false, stuck ->
-        match try_one_fallback stuck with
-        | true, more -> loop more
-        | false, _ ->
-          let choice = Instances.select first.env first.span first.domain in
-          settle_choice first choice;
-          loop rest
+      match try_pass true remaining with
+      | true, more ->
+        let _ = Pending_implicits.run_ready_checks q in
+        loop more
+      | false, _ ->
+        match try_pass false remaining with
+        | true, more ->
+          let _ = Pending_implicits.run_ready_checks q in
+          loop more
+        | false, stuck ->
+          match Pending_implicits.run_ready_checks q with
+          | true -> loop stuck
+          | false ->
+            match try_one_fallback stuck with
+            | true, more ->
+              let _ = Pending_implicits.run_ready_checks q in
+              loop more
+            | false, _ ->
+              let choice = Instances.select first.env first.span first.domain in
+              settle_choice first choice;
+              let _ = Pending_implicits.run_ready_checks q in
+              loop rest
   in
   loop items
 
@@ -452,7 +473,7 @@ let settle_all (q : Pending_implicits.t[Scope.t]) =
        | true -> loop ()
        | false -> ())
     | items ->
-      settle_list items;
+      settle_list q items;
       loop ()
   in
   loop ()
@@ -465,28 +486,106 @@ let settle_ready (q : Pending_implicits.t[Scope.t]) =
       let step acc (ob : Pending_implicits.obligation[Scope.t]) =
         match acc with
         | progress, rev ->
-          match Instances.try_select false ob.env ob.span ob.domain with
-          | Some choice ->
-            settle_choice ob choice;
-            (true, rev)
-          | None -> (progress, Cons (Box.make (ob, rev)))
+          match is_ground ob with
+          | false -> (progress, Cons (Box.make (ob, rev)))
+          | true ->
+            match Instances.try_select false ob.env ob.span ob.domain with
+            | Some choice ->
+              settle_choice ob choice;
+              (true, rev)
+            | None -> (progress, Cons (Box.make (ob, rev)))
       in
       match L.fold_left step (false, []) items with
       | progress, rev ->
         Pending_implicits.requeue q (L.rev rev);
-        match progress with
-        | true -> loop ()
-        | false -> ()
+        let ran = Pending_implicits.run_ready_checks q in
+        match (progress, ran) with
+        | false, false -> ()
+        | _ -> loop ()
   in
   loop ()
 
+let add_component s map id =
+  match Core.Map.mem Int.compare map id with
+  | true -> map
+  | false ->
+    L.fold_left
+      (fun acc j -> Core.Map.add Int.compare acc j ())
+      map
+      (Solver.component s id)
+
 let settle_for_var (env : Scope.t) ty =
   let s = env.solver in
+  let intersects map vars =
+    L.exists (fun id -> Core.Map.mem Int.compare map id) vars
+  in
+  let add_vars map vars = L.fold_left (add_component s) map vars in
+  let collect_connected map items =
+    let step acc (ob : Pending_implicits.obligation[Scope.t]) =
+      match acc with
+      | changed, vars_map, rel, unrel ->
+        let vs = T.variables (Solver.apply s ob.domain) in
+        match intersects vars_map vs with
+        | true ->
+          (true, add_vars vars_map vs, Cons (Box.make (ob, rel)), unrel)
+        | false ->
+          (changed, vars_map, rel, Cons (Box.make (ob, unrel)))
+    in
+    match L.fold_left step (false, map, [], []) items with
+    | true, next_map, rel, unrel ->
+      (match collect_connected next_map (L.rev unrel) with
+       | more_rel, final_unrel -> (L.rev_append rel more_rel, final_unrel))
+    | false, _, rel, unrel -> (L.rev rel, L.rev unrel)
+  in
+  let settle_queue q =
+    let loop (_ : unit) =
+      match Solver.view s ty with
+      | T.Var _ ->
+        (match Pending_implicits.drain q with
+         | [] -> ()
+         | items ->
+           let seeds =
+             add_vars Core.Map.empty (T.variables (Solver.apply s ty))
+           in
+           match collect_connected seeds items with
+           | [], unrel -> Pending_implicits.requeue q unrel
+           | rel, unrel ->
+             let try_pass only_ground list =
+               let step acc (ob : Pending_implicits.obligation[Scope.t]) =
+                 match acc with
+                 | progress, rev ->
+                   match (only_ground, is_ground ob) with
+                   | true, false -> (progress, Cons (Box.make (ob, rev)))
+                   | _ ->
+                     match Instances.try_select false ob.env ob.span ob.domain with
+                     | Some choice ->
+                       settle_choice ob choice;
+                       (true, rev)
+                     | None -> (progress, Cons (Box.make (ob, rev)))
+               in
+               match L.fold_left step (false, []) list with
+               | progress, rev -> (progress, L.rev rev)
+             in
+             match
+               match try_pass true rel with
+               | true, rem -> (true, rem)
+               | false, rem -> try_pass false rem
+             with
+             | progress, remaining ->
+               Pending_implicits.requeue q (L.append unrel remaining);
+               let ran = Pending_implicits.run_ready_checks q in
+               match (progress, ran) with
+               | false, false -> ()
+               | _ -> loop ())
+      | _ -> ()
+    in
+    loop ()
+  in
   match Solver.view s ty with
   | T.Var _ ->
     let walk q =
       (match Pending_implicits.has_obligations q with
-       | true -> settle_ready q
+       | true -> settle_queue q
        | false -> ());
       match Solver.view s ty with
       | T.Var _ ->
@@ -498,14 +597,27 @@ let settle_for_var (env : Scope.t) ty =
     walk env.implicits
   | _ -> ()
 
-let add_component s map id =
-  match Core.Map.mem Int.compare map id with
-  | true -> map
-  | false ->
-    L.fold_left
-      (fun acc j -> Core.Map.add Int.compare acc j ())
-      map
-      (Solver.component s id)
+let outermost_queue_for (s : Solver.t) (q : Pending_implicits.t[Scope.t]) ty =
+  match T.variables (Solver.apply s ty) with
+  | [] -> None
+  | vars ->
+    let target = L.fold_left (add_component s) Core.Map.empty vars in
+    let mentions (ob : Pending_implicits.obligation[Scope.t]) =
+      L.exists
+        (fun id -> Core.Map.mem Int.compare target id)
+        (T.variables (Solver.apply s ob.domain))
+    in
+    let walk cur found =
+      let next =
+        match Pending_implicits.exists_obligation mentions cur with
+        | true -> Some cur
+        | false -> found
+      in
+      match Pending_implicits.parent cur with
+      | Some outer -> walk outer next
+      | None -> next
+    in
+    walk q None
 
 let outer_vars s (weak : list[S.value]) (extra_tys : list[T.t]) =
   let add_var = add_component s in
@@ -589,29 +701,28 @@ let settle_or_bubble
     in
     match close_outer outer [] items with
     | to_bubble, to_settle ->
-      settle_list to_settle;
-      match Pending_implicits.has_obligations child with
-      | true ->
+      match to_settle with
+      | Cons _ ->
+        settle_list child to_settle;
+        let _ = Pending_implicits.run_ready_checks child in
         Pending_implicits.requeue child to_bubble;
         settle_or_bubble s weak extra_tys rigid child parent
-      | false ->
-        match to_bubble with
-        | [] ->
-          Pending_implicits.run_checks child;
-          Pending_implicits.forward child parent;
-          []
-        | _ ->
+      | [] ->
+        let ran = Pending_implicits.run_ready_checks child in
+        match (ran, Pending_implicits.has_obligations child) with
+        | true, _ | _, true ->
           Pending_implicits.requeue child to_bubble;
-          Pending_implicits.forward child parent;
-          L.map
-            (fun (ob : Pending_implicits.obligation[Scope.t]) ->
-               {
-                 S.access = S.Immutable;
-                 binder =
-                   Scope.binder
-                     ob.env
-                     {Syntax.Name.text = ""; span = ob.span};
-                 scheme = Solver.mono_at ob.mode ob.domain;
-                 sealed_frames = [];
-               })
+          settle_or_bubble s weak extra_tys rigid child parent
+        | false, false ->
+          match to_bubble with
+          | [] ->
+            Pending_implicits.run_checks child;
+            (match Pending_implicits.has_pending child with
+             | true -> settle_or_bubble s weak extra_tys rigid child parent
+             | false ->
+               Pending_implicits.forward child parent;
+               [])
+          | Cons _ ->
+            Pending_implicits.requeue child to_bubble;
+            Pending_implicits.forward child parent;
             to_bubble
