@@ -369,10 +369,31 @@ let facts c =
   | None -> c.needs
   | Some f -> Cons (Box.make (f, c.needs))
 
+let strip_unlocated c xs =
+  let drop_one rest =
+    match rest with
+    | [] -> []
+    | Cons *(x, tail) ->
+      match (Clause_hash.equal x c, x.why.span) with
+      | true, None -> tail
+      | _ -> Cons (Box.make (x, drop_one tail))
+  in
+  drop_one xs
+
 let remember g c =
-  match H.mem g.clause_set c with
-  | true -> ()
-  | false ->
+  match H.find g.clause_set c with
+  | Some index ->
+    let old = g.clauses.[index] in
+    (match (old.why.span, c.why.span) with
+     | None, Some _ ->
+       g.clauses.[index] <- c;
+       List.iter
+         (fun f ->
+            let w = (state g f.node).waiting in
+            w.* <- strip_unlocated c w.*)
+         c.needs
+     | _ -> ())
+  | None ->
     let index = Array.length g.clauses in
     H.set g.clause_set c index;
     Array.push g.clauses c;
@@ -398,14 +419,32 @@ let index_caps spend g clauses changed =
       | true -> s.excluded
       | false -> s.uncertain
     in
+    let revisit index =
+      spend ();
+      let c = g.clauses.[index] in
+      match c.gives with
+      | None -> ()
+      | Some target ->
+        match same target.node f.node with
+        | true -> schedule c
+        | false -> ()
+    in
     match reached bound f.point with
     | true ->
-      (match (certain, s.excluded.*, s.excluded_why.*) with
-       | true, Some q, Some old ->
-         (match (A.same q f.point, old.span, why.span) with
-          | true, None, Some _ -> s.excluded_why.* <- Some why
+      (match (certain, s.excluded.*, s.excluded_why.*, why.span) with
+       | true, Some q, Some old, Some _ ->
+         (match (A.same q f.point, old.span) with
+          | true, None ->
+            s.excluded_why.* <- Some why;
+            List.iter revisit s.incident.*
           | _ -> ())
-       | true, Some q, None ->
+       | true, Some q, None, Some _ ->
+         (match A.same q f.point with
+          | true ->
+            s.excluded_why.* <- Some why;
+            List.iter revisit s.incident.*
+          | false -> ())
+       | true, Some q, None, None ->
          (match A.same q f.point with
           | true -> s.excluded_why.* <- Some why
           | false -> ())
@@ -415,16 +454,6 @@ let index_caps spend g clauses changed =
       (match certain with
        | true -> s.excluded_why.* <- Some why
        | false -> ());
-      let revisit index =
-        spend ();
-        let c = g.clauses.[index] in
-        match c.gives with
-        | None -> ()
-        | Some target ->
-          match same target.node f.node with
-          | true -> schedule c
-          | false -> ()
-      in
       List.iter revisit s.incident.*
   in
   let propagate c =
@@ -494,28 +523,61 @@ let filter_clauses g clauses =
     match is_tautology c with
     | true -> false
     | false ->
-      let redundant =
+      let dead =
         match c.gives with
         | None -> false
-        | Some f -> A.le f.point (lower g f.node)
+        | Some f ->
+          match A.le f.point (lower g f.node) with
+          | true -> true
+          | false ->
+            List.exists
+              (fun p -> reached (state g p.node).excluded p.point)
+              c.needs
       in
-      match redundant with
+      match dead with
       | true -> false
-      | false -> Core.Bool.not (H.mem g.clause_set c)
+      | false ->
+        match H.find g.clause_set c with
+        | None -> true
+        | Some idx ->
+          match (g.clauses.[idx].why.span, c.why.span) with
+          | None, Some _ -> true
+          | _ -> false
   in
   let kept = List.filter live clauses in
   match kept with
   | [] | [_] -> kept
   | Cons *(_, Cons *(_, Cons *(_, Cons *(_, Cons *(_, _))))) ->
-    let seen : H.t[clause, unit] = H.create {Clause_hash} (List.length kept) in
-    List.filter (fun c -> H.add seen c ()) kept
-  | _ ->
-    let step acc c =
-      match List.exists (fun x -> Clause_hash.equal x c) acc with
-      | true -> acc
-      | false -> Cons (Box.make (c, acc))
+    let out : array[clause] = [||] in
+    let seen : H.t[clause, int] = H.create {Clause_hash} (List.length kept) in
+    let put c =
+      match H.find seen c with
+      | None ->
+        H.set seen c (Array.length out);
+        Array.push out c
+      | Some i ->
+        match (out.[i].why.span, c.why.span) with
+        | None, Some _ -> out.[i] <- c
+        | _ -> ()
     in
-    List.rev (List.fold_left step [] kept)
+    List.iter put kept;
+    Array.to_list out
+  | _ ->
+    let put_small acc c =
+      let go xs =
+        match xs with
+        | [] -> [c]
+        | Cons *(x, rest) ->
+          match Clause_hash.equal x c with
+          | false -> Cons (Box.make (x, go rest))
+          | true ->
+            match (x.why.span, c.why.span) with
+            | None, Some _ -> Cons (Box.make (c, rest))
+            | _ -> xs
+      in
+      go acc
+    in
+    List.fold_left put_small [] kept
 
 let propagate spend g commit clauses observe =
   let active = filter_clauses g clauses in
@@ -585,8 +647,17 @@ let propagate spend g commit clauses observe =
              List.iter schedule s.waiting.*);
           loop ()
   in
-  List.iter install active;
-  let result = loop () in
+  let run (_ : unit) =
+    List.iter install active;
+    loop ()
+  in
+  let result =
+    match run () with
+    | r -> r
+    | exception exn ->
+      List.iter undo trail.*;
+      raise exn
+  in
   (match observe with
    | No_observe -> ()
    | Observe_node (n, output) -> output.* <- lower g n
@@ -754,14 +825,19 @@ let freeze_since first shared_roots g roots outer =
   let stamp = next_gen g in
   let locals = Ptr.make [] in
   let shared = Ptr.make [] in
-  let body = Ptr.make [] in
-  let emitted : H.t[clause, unit] = H.create {Clause_hash} 4 in
+  let body : array[clause] = [||] in
+  let emitted : H.t[clause, int] = H.create {Clause_hash} 4 in
   let work = [||] in
   let add_clause c =
-    match H.add emitted c () with
-    | false -> false
-    | true ->
-      body.* <- Cons (Box.make (c, body.*));
+    match H.find emitted c with
+    | Some i ->
+      (match (body.[i].why.span, c.why.span) with
+       | None, Some _ -> body.[i] <- c
+       | _ -> ());
+      false
+    | None ->
+      H.set emitted c (Array.length body);
+      Array.push body c;
       true
   in
   List.iter
@@ -847,7 +923,7 @@ let freeze_since first shared_roots g roots outer =
     roots = roots;
     shared = shared.*;
     locals = locals.*;
-    body = body.*;
+    body = Array.to_list body;
     context = None;
     capture = None;
   }
@@ -975,9 +1051,10 @@ let compact g s =
         walk_bwd ()
     in
     walk_bwd ();
-    let seen_clause : H.t[clause, unit] =
+    let seen_clause : H.t[clause, int] =
       H.create {Clause_hash} (List.length body1)
     in
+    let body_out : array[clause] = [||] in
     let keep_clause c =
       let live =
         match c.gives with
@@ -985,9 +1062,18 @@ let compact g s =
         | Some f -> in_bwd.[id_of f.node]
       in
       match live with
-      | false -> false
-      | true -> H.add seen_clause c ()
+      | false -> ()
+      | true ->
+        match H.find seen_clause c with
+        | None ->
+          H.set seen_clause c (Array.length body_out);
+          Array.push body_out c
+        | Some i ->
+          match (body_out.[i].why.span, c.why.span) with
+          | None, Some _ -> body_out.[i] <- c
+          | _ -> ()
     in
+    List.iter keep_clause body1;
     let keep_local n =
       let i = id_of n in
       match in_fwd.[i] with
@@ -995,7 +1081,7 @@ let compact g s =
       | true -> in_bwd.[i]
     in
     {s with
-      body = List.filter keep_clause body1;
+      body = Array.to_list body_out;
       locals = List.filter keep_local s.locals;
     }
 
@@ -1527,11 +1613,7 @@ module Projection = struct
       let prune xs =
         List.filter (fun old -> Core.Bool.not (dominates next old)) xs
       in
-      let redundant old =
-        spend ();
-        weaker old
-      in
-      match List.exists redundant set.alternatives.* with
+      match List.exists weaker set.alternatives.* with
       | true -> false
       | false ->
         match next.seeds with
@@ -1703,7 +1785,12 @@ module Projection = struct
         prohibitions;
       H.iter
         (fun _ v ->
-           match (v.outputs.*, v.derived.*) with
+           let source =
+             match v.boundary.* with
+             | true -> v.derived.*
+             | false -> Some v.supports
+           in
+           match (v.outputs.*, source) with
            | Some outs, Some d ->
              H.iter
                (fun _ target ->
