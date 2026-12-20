@@ -1,0 +1,219 @@
+module List = Core.List
+
+module A = Axis
+
+module C = Clause
+
+module S = Solver
+
+module Sch = Scheme
+
+module Eq = Equivalence
+
+module P = Projection
+
+module H = Core.Hashtbl
+
+type outcome =
+  | Subsumed
+  | Counterexample of list[A.point] * list[C.fact]
+  | Budget_exceeded
+
+exception Stop of outcome
+
+(* Compare in a private solver. Quantified slots are local to each
+   scheme, whereas shared slots have precisely one copy in the model. *)
+let model spend ambient frame actual required =
+  let actual_shared = Sch.shared actual in
+  let required_shared = Sch.shared required in
+  let approx =
+    Int.add (List.length actual_shared) (List.length required_shared)
+  in
+  let seen : H.t[int, unit] = H.create approx in
+  let distinct (n : C.node) =
+    S.require_owned ambient n;
+    H.add seen n.slot ()
+  in
+  let shared = List.filter distinct (List.append actual_shared required_shared) in
+  let context = frame shared in
+  let g = S.create () in
+  let copy scheme outer =
+    match Sch.instantiate_with spend g scheme outer with
+    | Ok nodes -> nodes
+    | Error _ -> raise (Failure "Inconsistent frozen mode constraints")
+  in
+  let empty : H.t[int, C.node] = H.create 4 in
+  let parameters = copy context empty in
+  let bindings = List.zip_exn shared parameters in
+  let outer : H.t[int, C.node] = H.create (List.length bindings) in
+  List.iter
+    (fun (pair : C.node * C.node) ->
+       match pair with source, target -> H.set outer source.slot target)
+    bindings;
+  let roots = copy required outer in
+  let witness (_ : unit) =
+    let point pair =
+      match pair with
+      | source, target -> {C.node = source; point = S.lower g target}
+    in
+    (List.map (S.lower g) roots, List.map point bindings)
+  in
+  (g, roots, outer, witness)
+
+type cached_model =
+  | Infeasible
+  | Base
+  | Feasible of option[H.t[int, A.point]]
+
+(* A counterexample is the least required model above the assumptions
+   of an actual derivation, provided it violates that derivation's head.
+   Memoise each seed set's least model so many heads share one propagation. *)
+let make_challenger spend g witness =
+  let cache : H.t[list[C.fact], cached_model] = H.create {C.Seeds_hash} 16 in
+  let canonical_seeds seeds =
+    let insert acc (f : C.fact) =
+      let go (xs : list[C.fact]) =
+        match xs with
+        | [] -> [f]
+        | Cons *(x, rest) ->
+          match Int.lt f.node.slot x.node.slot with
+          | true -> Cons (Box.make (f, xs))
+          | false -> Cons (Box.make (x, go rest))
+      in
+      go acc
+    in
+    List.fold_left insert [] seeds
+  in
+  let compute seeds =
+    let why = {C.message = "mode implication"; span = None} in
+    let assume f = {C.needs = []; gives = Some f; why = why} in
+    let inputs = List.map assume seeds in
+    match S.probe_changes spend g inputs with
+    | Error _ -> Infeasible
+    | Ok overrides -> Feasible overrides
+  in
+  let model_for seeds =
+    match seeds with
+    | [] -> Base
+    | _ ->
+      let key = canonical_seeds seeds in
+      match H.find cache key with
+      | Some cached -> cached
+      | None ->
+        let res = compute key in
+        H.set cache key res;
+        res
+  in
+  let level_in overrides (n : C.node) =
+    match overrides with
+    | None -> S.lower g n
+    | Some map ->
+      match H.find map n.slot with
+      | Some p -> p
+      | None -> S.lower g n
+  in
+  let refute seeds =
+    let why = {C.message = "mode implication"; span = None} in
+    let assume f = {C.needs = []; gives = Some f; why = why} in
+    match S.solve_metered spend g true (List.map assume seeds) with
+    | Error _ -> raise (Failure "Mode witness disappeared")
+    | Ok () ->
+      match witness () with
+      | points, outer -> raise (Stop (Counterexample (points, outer)))
+  in
+  fun seeds (head : option[C.fact]) ->
+    spend ();
+    match model_for seeds with
+    | Infeasible -> ()
+    | Base ->
+      (match head with
+       | None -> refute seeds
+       | Some f ->
+         match A.le f.point (S.lower g f.node) with
+         | true -> ()
+         | false -> refute seeds)
+    | Feasible overrides ->
+      match head with
+      | None -> refute seeds
+      | Some f ->
+        match A.le f.point (level_in overrides f.node) with
+        | true -> ()
+        | false -> refute seeds
+
+let project budget ambient polarities actual required =
+  (match Int.lt budget 0 with
+   | true -> raise (Invalid_argument "Negative comparison budget")
+   | false -> ());
+  let remaining = Ptr.make budget in
+  let spend (_ : unit) =
+    match Int.equal remaining.* 0 with
+    | true -> raise (Stop Budget_exceeded)
+    | false -> remaining.* <- Int.sub remaining.* 1
+  in
+  let actual_roots_raw = Sch.roots actual in
+  let required_roots_raw = Sch.roots required in
+  let actual_roots =
+    match List.zip actual_roots_raw polarities with
+    | Some pairs -> pairs
+    | None -> raise (Invalid_argument "Mode polarity arity")
+  in
+  let validate (a : C.node) (b : C.node) =
+    match A.equal a.dimension b.dimension with
+    | true -> ()
+    | false -> raise (Invalid_argument "Incompatible mode axes")
+  in
+  (match List.iter2 validate actual_roots_raw required_roots_raw with
+   | None -> raise (Invalid_argument "Mode scheme arity")
+   | Some () -> ());
+  let attempt frame =
+    remaining.* <- budget;
+    match model spend ambient frame actual required with
+    | g, roots, outer, witness ->
+      let pairs =
+        match List.zip actual_roots roots with
+        | Some pairs -> pairs
+        | None -> raise (Invalid_argument "Mode scheme arity")
+      in
+      let canonical = Eq.representatives spend g in
+      let challenge = make_challenger spend g witness in
+      let output seeds gives _ = challenge seeds gives in
+      P.enumerate spend true actual pairs outer canonical (S.require g) output
+  in
+  (* The ambient constraints on shared nodes can span a whole unit.
+     Their separate bounds are a weaker context: inclusion under them
+     implies inclusion under the full context. Only a failure needs the
+     relations between shared nodes. *)
+  let full shared = Sch.freeze ambient shared [] in
+  let bounds shared =
+    let reason = {C.span = None; message = "shared mode bounds"} in
+    let clauses_of n =
+      let lo = S.lower ambient n in
+      let hi = S.upper ambient n in
+      let lower_part =
+        match C.lower_clause n lo reason with
+        | None -> []
+        | Some c -> [c]
+      in
+      let upper_part =
+        match C.upper_clause n hi reason with
+        | None -> []
+        | Some c -> [c]
+      in
+      List.append lower_part upper_part
+    in
+    Sch.make_closed shared (List.concat_map clauses_of shared)
+  in
+  match (Sch.shared actual, Sch.shared required) with
+  | [], [] -> attempt full
+  | _ ->
+    match attempt bounds with
+    | () -> ()
+    | exception Stop _ -> attempt full
+
+let subsumes_with_budget budget ambient polarities actual required =
+  match project budget ambient polarities actual required with
+  | () -> Subsumed
+  | exception Stop outcome -> outcome
+
+let subsumes ambient polarities actual required =
+  subsumes_with_budget 500000 ambient polarities actual required
