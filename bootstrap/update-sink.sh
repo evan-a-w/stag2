@@ -19,4 +19,4 @@ fi
 mkdir "$out/target"
 git -C "$root" archive "$revision" sink | tar -x -C "$out/target"
 compare_tree "$out/target/sink"
-printf '# Optional reference-only pin for harness/compatibility & harness/bench\nstag=%s\nsink=%s\nstdlib=%s\n' "$stag" "$revision" "$stdlib" > bootstrap/pins
+printf '# Optional reference-only pin for harness/compatibility & harness/bench\nstag=%s\n# Vendored library pins\nsink=%s\nstdlib=%s\n' "$stag" "$revision" "$stdlib" > bootstrap/pins

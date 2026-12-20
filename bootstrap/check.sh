@@ -6,6 +6,7 @@ seed=$PWD/bootstrap/seed/stag2_build.mjs
 source bootstrap/pins
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+export STAG_CACHE_DIR="$out/cache"
 if [[ -n ${SINK_ROOT:-} ]]; then
   git -C "$SINK_ROOT" archive "$sink" sink | tar -x -C "$out"
   git -c core.fileMode=true diff --no-index --exit-code --no-ext-diff --no-textconv "$out/sink" vendor/sink

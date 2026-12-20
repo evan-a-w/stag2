@@ -225,6 +225,26 @@ if node --input-type=module -e '
 fi
 grep -Fq 'Invalid primitive argument' ext_bad_scalar.err
 
+cat > ext_boxed.stag <<'STAG'
+external boxed_int : box[int] = "boxedInt" [@@js]
+external coerce : 'a -> 'b = "id" [@@js]
+let _ =
+  print_endline (Int.to_string boxed_int.*);
+  let p : ptr[int] = coerce boxed_int in
+  p.* <- 99
+STAG
+"$host" "$compiler" compile --target=js -o ext_boxed.mjs ext_boxed.stag
+if node --input-type=module -e '
+  globalThis.__stag_externals = { boxedInt: { $box: 42n }, id: x => x };
+  await import("./ext_boxed.mjs");
+' > ext_boxed.out 2> ext_boxed.err; then
+  echo "JS allowed mutation through an imported box[int]" >&2
+  exit 1
+fi
+printf '42\n' > ext_boxed.expected
+cmp ext_boxed.expected ext_boxed.out
+grep -Fq 'Read-only pointer' ext_boxed.err
+
 cat > either.stag <<'STAG'
 let choose pair =
   match pair with
