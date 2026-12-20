@@ -1,12 +1,10 @@
 # Native emission tests
 
-Build the Stag 2 CLI and the LLVM worker following the project README and [worker instructions](../native/jit/README.md). With the pinned Stag 1 checkout in `STAG_ROOT`, run the following from the repository root, using a fresh output directory.
+Build the Stag 2 CLI and the LLVM worker following the [project README](../../README.md) and [worker instructions](../native/jit/README.md). Run the following from the repository root, using a fresh output directory (no Stag 1 checkout or runtime archive is required):
 
 ```sh
-"$STAG_ROOT/_build/default/bin/stag_build/main.exe" test -js native_emit_test
-bash backends/native_emit_test/run.sh _build/stag2.mjs _build/stag-jit \
-  "$STAG_ROOT/_build/default/stag_runtime/archive/stag_runtime_archive.a" \
-  _build/native_emit
+bootstrap/node bootstrap/seed/stag2_build.mjs test --js native_emit_test
+bash backends/native_emit_test/run.sh _build/stag2.mjs _build/stag-jit _build/native_emit
 ```
 
 The runner uses Stag 2 for both interpretation and LLVM emission. It checks each module’s output byte for byte using the worker’s file offsets across two passes in one worker. The worker verifies every LLVM module before execution.

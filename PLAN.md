@@ -14,7 +14,7 @@ Assumptions for planning
 
 ## Bootstrap baseline
 
-The current revisions are recorded in [bootstrap/pins](bootstrap/pins). Sink e751897 adds incremental binding macros on the `stag2-macros` branch. The original merged baseline was Stag 355ac33a and Sink 5e700384. The Incr session confirmed the full Sink suite on the interpreter, LLVM and JS. The regression with the sealed Reader and request types is resolved on this pair. [bootstrap/check.sh](bootstrap/check.sh) builds the probe twice and checks the generated JS for reproducibility, layout consistency, file I/O and the expected result of 3. The Stag 2 sources still require Stag 1 to build.
+The current revisions are recorded in [bootstrap/pins](bootstrap/pins). Sink e751897 adds incremental binding macros on the `stag2-macros` branch. The original merged baseline was Stag 355ac33a and Sink 5e700384. The Incr session confirmed the full Sink suite on the interpreter, LLVM and JS. The regression with the sealed Reader and request types is resolved on this pair. Stag 2 is now self-hosted on Node from the checked-in JS seed [bootstrap/seed/stag2_build.mjs](bootstrap/seed/stag2_build.mjs) (refreshed via [bootstrap/update-seed.sh](bootstrap/update-seed.sh)). [bootstrap/check.sh](bootstrap/check.sh) runs offline with Node alone, verifying the self-hosted `stag2_build` fixed point, reproducible probe emission, all library and test suites under `--js`, macros, stdlib and backends; Stag 1 is now optional and used only for reference comparisons and cross-backend benchmarks.
 
 ## Historical evidence and dependencies
 

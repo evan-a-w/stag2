@@ -13,11 +13,22 @@ let step item =
   | Types.Step.Label name -> A.string name
 
 let projection root index =
-  let fields = A.opt_member root "fields" in
-  let item = A.opt_index fields (step index) in
   match index with
-  | Types.Step.Index _ -> item
-  | Types.Step.Label _ -> A.opt_member item "value"
+  | Types.Step.Index i -> A.opt_index root (A.int i)
+  | Types.Step.Label name ->
+    A.opt_member (A.opt_index (A.opt_member root "fields") (A.string name)) "value"
+
+type value_shape = Tuple_shape | Construct_shape | Array_shape
+
+let field_access shape root index =
+  match index with
+  | Types.Step.Label name ->
+    A.opt_member (A.opt_index (A.opt_member root "fields") (A.string name)) "value"
+  | Types.Step.Index i ->
+    match shape with
+    | Tuple_shape -> A.opt_index root (A.int i)
+    | Array_shape -> A.index (A.member root "$buf") (A.int i)
+    | Construct_shape -> A.member root (String.append "_" (Int.to_string i))
 
 let record base fields removed =
   let patch pair =
@@ -32,7 +43,7 @@ let condition x test =
   | B.Length (size, at_least) ->
     A.call_id "matchesLength" [x; A.int size; A.bool at_least]
   | B.Tag (B.Static tag) ->
-    A.binop A.Strict_eq (A.opt_member x "tag") (A.bigint tag)
+    A.binop A.Strict_eq (A.opt_member x "tag") (A.int tag)
   | B.Tag (B.Dynamic r) ->
     A.binop A.Strict_eq (A.opt_member x "tag") (reg_var r)
   | B.Equals value -> A.binop A.Strict_eq x (Atom.literal value)
@@ -49,34 +60,57 @@ let predicate add_stmt root tests =
     | None -> A.bool true
     | Some expr -> expr
   in
-  let step_all value acc items =
-    let step_one acc test =
-      let descend access nested =
-        let n = next_temp.* in
-        next_temp.* <- Int.add n 1;
-        let child = String.append "p" (Int.to_string n) in
-        add_stmt (A.Let_decl (child, None));
-        let bind_child =
-          A.seq (A.assign_var child (A.call_id "binding" [access])) (A.bool true)
+  let step_all init_shape value acc items =
+    let step_one state test =
+      match state with
+      | acc, shape ->
+        let descend access nested =
+          match nested with
+          | [B.Bind id] ->
+            ( and_
+                acc
+                (A.seq (A.assign_var (reg id) (A.call_id "binding" [access])) (A.bool true)),
+              shape )
+          | _ ->
+            let n = next_temp.* in
+            next_temp.* <- Int.add n 1;
+            let child = String.append "p" (Int.to_string n) in
+            add_stmt (A.Let_decl (child, None));
+            let bind_child =
+              A.seq (A.assign_var child (A.call_id "binding" [access])) (A.bool true)
+            in
+            match step_all Tuple_shape (A.var child) (and_ acc bind_child) nested with
+            | next_acc, _ -> (next_acc, shape)
         in
-        step_all (A.var child) (and_ acc bind_child) nested
-      in
-      match test with
-      | B.Check expected -> and_ acc (condition value expected)
-      | B.Rest (removed, id) ->
-        and_ acc (A.seq (A.assign_var (reg id) (record value [] removed)) (A.bool true))
-      | B.Bind id ->
-        and_ acc (A.seq (A.assign_var (reg id) (A.call_id "binding" [value])) (A.bool true))
-      | B.Deref nested -> descend (A.call_id "load" [value]) nested
-      | B.Field (index, nested) -> descend (projection value index) nested
-      | B.Either (left, right) ->
-        let l = finish (step_all value None left) in
-        let r = finish (step_all value None right) in
-        and_ acc (A.binop A.Or l r)
+        match test with
+        | B.Check expected ->
+          let next_shape =
+            match expected with
+            | B.Tag _ -> Construct_shape
+            | B.Length (_, _) -> Array_shape
+            | B.Equals _ -> shape
+          in
+          (and_ acc (condition value expected), next_shape)
+        | B.Rest (removed, id) ->
+          ( and_ acc (A.seq (A.assign_var (reg id) (record value [] removed)) (A.bool true)),
+            shape )
+        | B.Bind id ->
+          ( and_ acc (A.seq (A.assign_var (reg id) (A.call_id "binding" [value])) (A.bool true)),
+            shape )
+        | B.Deref nested -> descend (A.call_id "load" [value]) nested
+        | B.Field (index, nested) -> descend (field_access shape value index) nested
+        | B.Either (left, right) ->
+          let l =
+            match step_all shape value None left with e, _ -> finish e
+          in
+          let r =
+            match step_all shape value None right with e, _ -> finish e
+          in
+          (and_ acc (A.binop A.Or l r), shape)
     in
-    L.fold_left step_one acc items
+    L.fold_left step_one (acc, init_shape) items
   in
-  finish (step_all root None tests)
+  match step_all Tuple_shape root None tests with e, _ -> finish e
 
 type dest = Tail | Assign of A.ident * A.ident
 
@@ -333,7 +367,7 @@ let make_emitter on_expect =
             in
             finish_expr (record original patch removed)
           | B.Tuple args ->
-            finish_expr (A.obj [A.key "fields" (A.array (L.map reg_var args))])
+            finish_expr (A.array (L.map reg_var args))
           | B.Fresh_tag label ->
             let args =
               match label with
@@ -344,15 +378,23 @@ let make_emitter on_expect =
           | B.Construct (tag, label, args) ->
             let tag_expr =
               match tag with
-              | B.Static n -> A.bigint n
+              | B.Static n -> A.int n
               | B.Dynamic r -> reg_var r
             in
-            let fields_prop = A.key "fields" (A.array (L.map reg_var args)) in
+            let field_props =
+              L.mapi
+                (fun i r -> A.key (String.append "_" (Int.to_string i)) (reg_var r))
+                args
+            in
             let props =
               match label with
-              | None -> [A.key "tag" tag_expr; fields_prop]
+              | None -> Cons (Box.make (A.key "tag" tag_expr, field_props))
               | Some name ->
-                [A.key "tag" tag_expr; A.key "exceptionName" (A.string name); fields_prop]
+                Cons
+                  (Box.make
+                     ( A.key "tag" tag_expr,
+                       Cons
+                         (Box.make (A.key "exceptionName" (A.string name), field_props)) ))
             in
             finish_expr (A.obj props)
           | B.Call (fn, arg) ->
@@ -410,12 +452,12 @@ let make_emitter on_expect =
                     emit_return
                       add
                       dest
-                      (A.call_id "$run" [A.call_id "call" [reg_var fn; reg_var arg]]))
+                      (A.call_id "$run" [A.call (reg_var fn) [reg_var arg]]))
                | false ->
                  add
                    (A.Const
                       ( reg id,
-                        A.call_id "$run" [A.call_id "call" [reg_var fn; reg_var arg]] ));
+                        A.call_id "$run" [A.call (reg_var fn) [reg_var arg]] ));
                  rec_block kn next.*)
           | B.Closure (self, parameter, _, code) ->
             let closure_expr =

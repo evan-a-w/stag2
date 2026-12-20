@@ -1,6 +1,6 @@
 # Stag 1 compatibility inventory
 
-From Stag 2, set STAG_ROOT and SINK_ROOT to the pinned checkouts as in [the build instructions](../../README.md). Build the Stag 1 CLI first. Use a clean Stag checkout so Dune only sees the intended inputs.
+From Stag 2, set `STAG_ROOT` and `SINK_ROOT` to the clean checkouts pinned in [bootstrap/pins](../../bootstrap/pins) and build the Stag 1 CLI (`(cd "$STAG_ROOT" && nix develop -c dune build bin/stag/main.exe bin/stag_build/main.exe)`). Use a clean Stag checkout so Dune only sees the intended inputs.
 
 ```sh
 mkdir -p _build
@@ -20,7 +20,7 @@ The inventory command is a discovery tool. It does not run tests or give credit 
 Run all shared implementations and paired interfaces in one Node process. Reuse the compiled parser while checking fixture diagnostics. Rebuild it after changing the syntax library.
 
 ```sh
-"$STAG_ROOT/_build/default/bin/stag_build/main.exe" compile --target=js syntax_corpus -o _build/corpus.mjs
+bootstrap/node bootstrap/seed/stag2_build.mjs compile --target=js -o _build/corpus.mjs syntax_corpus
 node frontend/syntax_test/corpus/run.mjs _build/corpus.mjs --shared > _build/shared-syntax.json
 ```
 
@@ -31,14 +31,14 @@ This checks the pinned sources for parser errors and recovery nodes. A clean par
 Use Node 24 and the inventory above. Build the Stag 2 project driver from the revision under test.
 
 ```sh
-"$STAG_ROOT/_build/default/bin/stag_build/main.exe" compile --target=js stag2_build -o _build/stag2_build.mjs
+bootstrap/node bootstrap/seed/stag2_build.mjs compile --target=js -o _build/stag2_build.mjs stag2_build
 node --test harness/compatibility/result.test.mjs
 node harness/compatibility/compare.mjs _build/inventory.json _build/stag2_build.mjs > _build/comparison.json
 ```
 
 The comparison covers every top-level `tests/*.stag` in pinned Stag 1, including companion interfaces. Each compiler gets a separate temporary project populated directly from Git. The reference runs `stag test` with the Dune suite's interpreter limits and writes any proposed correction to disk. Stag 2 runs `test` on the single target with the same fuel setting. Each child has a five-minute timeout. Set `STAG_COMPARE_TIMEOUT_MS` to adjust the wall-clock limit without changing the instruction budget. Append paths such as `tests/basics.stag` to rerun selected fixtures. Filtered reports set `fullCorpus` to false.
 
-To compare Stag 2's LLVM backend against the same reference interpreter, set `STAG2_JIT` and `STAG2_RUNTIME` as in the [project instructions](../../README.md) and add `--jit` immediately after the driver path. The JIT has no instruction fuel limit. The per-file process timeout still applies.
+To compare Stag 2's LLVM backend against the same reference interpreter, set `STAG2_JIT` as in the [project instructions](../../README.md) (no `STAG2_RUNTIME` is required) and add `--jit` immediately after the driver path. The JIT has no instruction fuel limit. The per-file process timeout still applies.
 
 The command prints a summary to stderr and exits nonzero for any difference or failed run. JSON includes the host, compiler SHA-256 digests, exact arguments and declaration locations. For each run, stdout, stderr and proposed corrections are base64 encoded. The diagnostics field also renders stderr as UTF-8, preserving any reported positions.
 
