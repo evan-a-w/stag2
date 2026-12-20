@@ -14,6 +14,22 @@ type checked =
 
 type stats = {parsed : int; checked_groups : int}
 
+module Limits = struct
+  type t = {
+    visible : int;
+    implementations : int;
+    interfaces : int;
+    groups : int;
+  }
+
+  let default : t = {
+    visible = 16384;
+    implementations = 8192;
+    interfaces = 8192;
+    groups = 4096;
+  }
+end
+
 module Entry = struct
   type t = {disk : I.Var.t[option[string]]; overlay : I.Var.t[option[string]]}
 
@@ -74,6 +90,33 @@ module Group_spec = struct
       | false -> false
       | true -> list_equal unit_equal a.units b.units
 
+  let option_compare
+      (cmp : 'a -> 'a -> int)
+      (a : option['a])
+      (b : option['a]) =
+    match (a, b) with
+    | None, None -> 0
+    | None, Some _ -> -1
+    | Some _, None -> 1
+    | Some x, Some y -> cmp x y
+
+  let unit_compare (a : Project.Target.Unit.t) (b : Project.Target.Unit.t) =
+    match String.compare a.name b.name with
+    | 0 ->
+      (match Source.File_id.compare a.implementation b.implementation with
+       | 0 ->
+         option_compare
+           (fun x y -> Source.File_id.compare x y)
+           a.interface_file
+           b.interface_file
+       | order -> order)
+    | order -> order
+
+  let compare_key (a : t) (b : t) =
+    match Core.List.compare String.compare a.namespace b.namespace with
+    | 0 -> Core.List.compare unit_compare a.units b.units
+    | order -> order
+
   let list_hash
       (elem : 'a @ local read_only -> int)
       (init : int)
@@ -119,19 +162,162 @@ end
 
 module Group_action = struct
   type t =
-    | Check_memo of list[string] * Shared.t[int]
-    | Check_uncached of list[string]
+    | Check of list[string] * Shared.t[int]
     | Reject_library_interface of Source.Origin.t
+end
+
+(* Topologically-closed cache of checked library/target groups.
+   Invariant: whenever an entry is cached, every dependency in [dep_ids]
+   is also cached with the exact same Sink node, and every active
+   subscription pins the full transitive closure of its plan.
+   Trimming only peels idle leaves (pins = 0, no cached dependents), so
+   a dependency can never be evicted while any cached dependent holds
+   a reference to its node and generative type identities. *)
+module Group_cache = struct
+  type entry = {
+    id : int;
+    spec : Group_spec.t;
+    node : I.t[group_result];
+    dep_ids : list[int];
+    dependents : ptr[list[int]];
+    pins : ptr[int];
+    last_used : ptr[int];
+  }
+
+  type t = {
+    warm : int;
+    next_id : ptr[int];
+    clock : ptr[int];
+    by_spec : H.t[Group_spec.t, entry];
+    by_id : H.t[int, entry];
+    idle_count : ptr[int];
+  }
+
+  let create warm = {
+    warm = warm;
+    next_id = Ptr.make 0;
+    clock = Ptr.make 0;
+    by_spec = H.create {Group_spec.Hash} 16;
+    by_id = H.create 16;
+    idle_count = Ptr.make 0;
+  }
+
+  let tick (t : t) =
+    let n = Int.add t.clock.* 1 in
+    t.clock.* <- n;
+    n
+
+  let get_or_create
+      (t : t)
+      (spec : Group_spec.t)
+      (dep_entries : list[entry])
+      (make_node : array[I.t[group_result]] -> I.t[group_result]) =
+    match H.find t.by_spec spec with
+    | Some e ->
+      e.last_used.* <- tick t;
+      e
+    | None ->
+      let id = t.next_id.* in
+      t.next_id.* <- Int.add id 1;
+      let dep_nodes =
+        Array.of_list (Core.List.map (fun (d : entry) -> d.node) dep_entries)
+      in
+      let node = make_node dep_nodes in
+      let e = {
+        id = id;
+        spec = spec;
+        node = node;
+        dep_ids = spec.dep_ids;
+        dependents = Ptr.make [];
+        pins = Ptr.make 0;
+        last_used = Ptr.make (tick t);
+      } in
+      H.set t.by_spec spec e;
+      H.set t.by_id id e;
+      t.idle_count.* <- Int.add t.idle_count.* 1;
+      Core.List.iter
+        (fun (d : entry) ->
+           d.dependents.* <- Cons (Box.make (id, d.dependents.*)))
+        dep_entries;
+      e
+
+  let pin (t : t) (e : entry) =
+    e.last_used.* <- tick t;
+    let prev = e.pins.* in
+    e.pins.* <- Int.add prev 1;
+    match Int.equal prev 0 with
+    | true -> t.idle_count.* <- Int.sub t.idle_count.* 1
+    | false -> ()
+
+  let remove_id target xs =
+    Core.List.filter (fun x -> Core.Bool.not (Int.equal x target)) xs
+
+  let is_idle_leaf (e : entry) =
+    match (Int.equal e.pins.* 0, e.dependents.*) with
+    | true, Nil -> true
+    | _ -> false
+
+  let evict_leaf (t : t) (e : entry) =
+    H.remove t.by_spec e.spec;
+    H.remove t.by_id e.id;
+    t.idle_count.* <- Int.sub t.idle_count.* 1;
+    Core.List.iter
+      (fun dep_id ->
+         match H.find t.by_id dep_id with
+         | None -> ()
+         | Some dep ->
+           dep.dependents.* <- remove_id e.id dep.dependents.*)
+      e.dep_ids
+
+  let trim (t : t) =
+    let step (_ : unit) =
+      match Int.gt t.idle_count.* t.warm with
+      | false -> ()
+      | true ->
+        let oldest : ptr[option[entry]] = Ptr.make None in
+        H.iter
+          (fun _ (e : entry) ->
+             match is_idle_leaf e with
+             | false -> ()
+             | true ->
+               match oldest.* with
+               | None -> oldest.* <- Some e
+               | Some best ->
+                 match Int.lt e.last_used.* best.last_used.* with
+                 | true -> oldest.* <- Some e
+                 | false -> ())
+          t.by_id;
+        match oldest.* with
+        | None -> ()
+        | Some victim ->
+          evict_leaf t victim;
+          step ()
+    in
+    step ()
+
+  let unpin_all (t : t) (entries : list[entry]) =
+    let now = tick t in
+    Core.List.iter
+      (fun (e : entry) ->
+         e.last_used.* <- now;
+         let next = Int.sub e.pins.* 1 in
+         e.pins.* <- next;
+         match Int.equal next 0 with
+         | true -> t.idle_count.* <- Int.add t.idle_count.* 1
+         | false -> ())
+      entries;
+    trim t
 end
 
 module Resolved = struct
   type t =
-    | Cached of int * I.t[group_result]
+    | Cached of Group_cache.entry
     | Uncached of I.t[group_result]
 
   let node r =
     match r with
-    | Cached (_, n) | Uncached n -> n
+    | Cached e -> e.node
+    | Uncached n -> n
 end
 
 type t = {
@@ -141,16 +327,18 @@ type t = {
   visible : Sink.Memo.t[string, option[Source.Snapshot.t]];
   implementations : Sink.Memo.t[string, parsed_file];
   interfaces : Sink.Memo.t[string, parsed_file];
-  group_ids : H.t[Group_spec.t, int];
-  group_specs : array[Group_spec.t];
-  groups : Sink.Memo.t[int, group_result];
+  groups : Group_cache.t;
   parsed_count : Shared.t[int];
   checked_groups_count : Shared.t[int];
   revision : ptr[int];
   pending : ptr[bool];
 }
 
-type subscription['a] = {owner : t; observer : ptr[option[I.Observer.t['a]]]}
+type subscription['a] = {
+  owner : t;
+  observer : ptr[option[I.Observer.t['a]]];
+  pinned : list[Group_cache.entry];
+}
 
 let bump (counter : Shared.t[int]) =
   Shared.set counter (Int.add (Shared.get counter) 1)
@@ -229,16 +417,7 @@ let group_body
                         origin
                         "Library interfaces are not supported yet";
                     ])
-             | Group_action.Check_uncached namespace ->
-               (match
-                  Session.Compiler.check_group
-                    namespace
-                    (Shared.get shared_dep_groups)
-                    (Core.List.rev (Shared.get acc))
-                with
-                | Error problems -> Error (Rejected problems)
-                | Ok group -> Ok group)
-             | Group_action.Check_memo (namespace, counter) ->
+             | Group_action.Check (namespace, counter) ->
                bump counter;
                match
                  Session.Compiler.check_group
@@ -287,7 +466,84 @@ let group_body
       in
       read_units 0 (Shared.make [])
 
-let create (root : string) =
+(* Deterministic canonical topological order over a target's dependencies,
+   breaking ties by [(namespace, units)] rather than interning history. *)
+let canonical_deps (deps : list[Group_cache.entry]) =
+  let member : H.t[int, unit] = H.create 16 in
+  Core.List.iter (fun (e : Group_cache.entry) -> H.set member e.id ()) deps;
+  let in_deg : H.t[int, int] = H.create 16 in
+  let children : H.t[int, list[int]] = H.create 16 in
+  let by_id : H.t[int, Group_cache.entry] = H.create 16 in
+  Core.List.iter
+    (fun (e : Group_cache.entry) ->
+       H.set by_id e.id e;
+       let count = Ptr.make 0 in
+       Core.List.iter
+         (fun dep_id ->
+            match H.mem member dep_id with
+            | false -> ()
+            | true ->
+              count.* <- Int.add count.* 1;
+              let prev =
+                match H.find children dep_id with
+                | None -> []
+                | Some xs -> xs
+              in
+              H.set children dep_id (Cons (Box.make (e.id, prev))))
+         e.dep_ids;
+       H.set in_deg e.id count.*)
+    deps;
+  let pick_min (ready : list[Group_cache.entry]) =
+    let loop (best : Group_cache.entry) (rest : list[Group_cache.entry]) =
+      match rest with
+      | Nil -> best
+      | Cons *(e, tail) ->
+        let next =
+          match Int.lt (Group_spec.compare_key e.spec best.spec) 0 with
+          | true -> e
+          | false -> best
+        in
+        loop next tail
+    in
+    match ready with
+    | Nil -> None
+    | Cons *(first, tail) -> Some (loop first tail)
+  in
+  let initial_ready =
+    Core.List.filter
+      (fun (e : Group_cache.entry) -> Int.equal (H.find_exn in_deg e.id) 0)
+      deps
+  in
+  let loop ready acc =
+    match pick_min ready with
+    | None -> Core.List.rev acc
+    | Some chosen ->
+      let remaining =
+        Core.List.filter
+          (fun (e : Group_cache.entry) ->
+             Core.Bool.not (Int.equal e.id chosen.id))
+          ready
+      in
+      let unlocked =
+        match H.find children chosen.id with
+        | None -> remaining
+        | Some child_ids ->
+          Core.List.fold_left
+            (fun acc_ready child_id ->
+               let next_deg = Int.sub (H.find_exn in_deg child_id) 1 in
+               H.set in_deg child_id next_deg;
+               match Int.equal next_deg 0 with
+               | true ->
+                 Cons (Box.make (H.find_exn by_id child_id, acc_ready))
+               | false -> acc_ready)
+            remaining
+            child_ids
+      in
+      loop unlocked (Cons (Box.make (chosen, acc)))
+  in
+  loop initial_ready []
+
+let create_with_limits (limits : Limits.t) (root : string) =
   let state = I.State.create () in
   let files : H.t[string, Entry.t] = H.create 16 in
   let parsed_count = Shared.make 0 in
@@ -295,7 +551,7 @@ let create (root : string) =
   let visible =
     Sink.Memo.create
       state
-      {Sink.Memo.Config.warm = 1024}
+      {Sink.Memo.Config.warm = limits.visible}
       (fun (path : string) ->
          let entry : Entry.t = H.find_exn files path in
          let overlay = I.Var.watch entry.overlay in
@@ -312,10 +568,10 @@ let create (root : string) =
            | None -> None
            | Some bytes -> Some (Source.Snapshot.create id bytes))
   in
-  let parsed kind =
+  let parsed warm kind =
     Sink.Memo.create
       state
-      {Sink.Memo.Config.warm = 1024}
+      {Sink.Memo.Config.warm = warm}
       (fun (path : string) ->
          let node = Sink.Memo.get visible path in
          fun (reader : I.Reader.t) =>
@@ -329,64 +585,23 @@ let create (root : string) =
                 | Implementation -> Some (Syntax.Parser.parse s)
                 | Interface -> Some (Syntax.Parser.parse_interface s)))
   in
-  let implementations = parsed Implementation in
-  let interfaces = parsed Interface in
-  let group_ids : H.t[Group_spec.t, int] =
-    H.create {Group_spec.Hash} 16
-  in
-  let group_specs : array[Group_spec.t] = [||] in
-  let groups_ref : ptr[option[Sink.Memo.t[int, group_result]]] =
-    Ptr.make None
-  in
-  let groups =
-    Sink.Memo.create
-      state
-      {Sink.Memo.Config.warm = 256}
-      (fun (id : int) ->
-         let spec = group_specs.[id] in
-         let memo =
-           match groups_ref.* with
-           | Some m -> m
-           | None -> raise (Failure "groups memo not initialised")
-         in
-         let dep_nodes =
-           Array.of_list
-             (Core.List.map (fun dep_id -> Sink.Memo.get memo dep_id) spec.dep_ids)
-         in
-         let unit_nodes =
-           resolve_units root files state implementations interfaces spec.units
-         in
-         group_body
-           dep_nodes
-           unit_nodes
-           (Group_action.Check_memo (spec.namespace, checked_groups_count)))
-  in
-  groups_ref.* <- Some groups;
   {
     root = root;
     state = state;
     files = files;
     visible = visible;
-    implementations = implementations;
-    interfaces = interfaces;
-    group_ids = group_ids;
-    group_specs = group_specs;
-    groups = groups;
+    implementations = parsed limits.implementations Implementation;
+    interfaces = parsed limits.interfaces Interface;
+    groups = Group_cache.create limits.groups;
     parsed_count = parsed_count;
     checked_groups_count = checked_groups_count;
     revision = Ptr.make 0;
     pending = Ptr.make false;
   }
 
-let entry (t : t) path = ensure_entry t.files t.state path
+let create (root : string) = create_with_limits Limits.default root
 
-let intern_group (t : t) (spec : Group_spec.t) =
-  let id = Array.length t.group_specs in
-  match H.add t.group_ids spec id with
-  | true ->
-    Array.push t.group_specs spec;
-    id
-  | false -> H.find_exn t.group_ids spec
+let entry (t : t) path = ensure_entry t.files t.state path
 
 let apply (t : t) edits =
   I.State.cancel t.state;
@@ -399,13 +614,13 @@ let apply (t : t) edits =
   t.revision.* <- Int.add t.revision.* 1;
   t.pending.* <- true
 
-let watch (t : t) memo (path : string) =
-  let _ = entry t path in
-  let node = Sink.Memo.get memo path in
+let observe_node (t : t) pinned node =
   t.pending.* <- true;
-  {owner = t; observer = Ptr.make (Some (I.Observer.create node))}
+  {owner = t; observer = Ptr.make (Some (I.Observer.create node)); pinned = pinned}
 
-let subscribe (t : t) path = watch t t.visible path
+let subscribe (t : t) path =
+  let _ = entry t path in
+  observe_node t [] (Sink.Memo.get t.visible path)
 
 let parse (t : t) kind path =
   let memo =
@@ -414,13 +629,7 @@ let parse (t : t) kind path =
     | Interface -> t.interfaces
   in
   let _ = entry t path in
-  let node = I.map (Sink.Memo.get memo path) Shared.get in
-  t.pending.* <- true;
-  {owner = t; observer = Ptr.make (Some (I.Observer.create node))}
-
-let observe_check (t : t) node =
-  t.pending.* <- true;
-  {owner = t; observer = Ptr.make (Some (I.Observer.create node))}
+  observe_node t [] (I.map (Sink.Memo.get memo path) Shared.get)
 
 let check (t : t) units =
   let unit_nodes =
@@ -429,7 +638,10 @@ let check (t : t) units =
   let group_node =
     I.node
       t.state
-      (group_body [||] unit_nodes (Group_action.Check_uncached []))
+      (group_body
+         [||]
+         unit_nodes
+         (Group_action.Check ([], t.checked_groups_count)))
   in
   let node =
     I.map
@@ -439,10 +651,11 @@ let check (t : t) units =
          | Error problem -> problem
          | Ok group -> Checked (Session.Compiler.assemble [group]))
   in
-  observe_check t node
+  observe_node t [] node
 
 let project (t : t) plan =
   let resolved : H.t[string, Resolved.t] = H.create 16 in
+  let pinned : ptr[list[Group_cache.entry]] = Ptr.make [] in
   let wire target =
     let stanza = Project.Target.stanza target in
     let namespace =
@@ -456,24 +669,53 @@ let project (t : t) plan =
         (fun dep -> H.find_exn resolved (Project.Target.name dep))
         dep_targets
     in
-    let collect_ids rest acc =
+    let collect_cached rest acc =
       match rest with
-      | Nil -> Some (Core.List.sort Int.compare acc)
-      | Cons *(Resolved.Cached (id, _), tail) ->
-        collect_ids tail (Cons (Box.make (id, acc)))
-      | Cons *(Resolved.Uncached _, _) -> None
+      | Nil -> Ok (canonical_deps acc)
+      | Cons *(Resolved.Cached e, tail) ->
+        collect_cached tail (Cons (Box.make (e, acc)))
+      | Cons *(Resolved.Uncached node, _) -> Error node
     in
     let entry_node =
-      match (Project.Target.library_interface target, collect_ids dep_resolved []) with
-      | None, Some dep_ids ->
+      match
+        (Project.Target.library_interface target, collect_cached dep_resolved [])
+      with
+      | None, Ok dep_entries ->
+        let units = Project.Target.units target in
+        let dep_ids =
+          Core.List.map (fun (d : Group_cache.entry) -> d.id) dep_entries
+        in
         let spec = {
           Group_spec.namespace = namespace;
-          units = Project.Target.units target;
+          units = units;
           dep_ids = dep_ids;
         } in
-        let id = intern_group t spec in
-        Resolved.Cached (id, Sink.Memo.get t.groups id)
-      | api, _ ->
+        let e =
+          Group_cache.get_or_create
+            t.groups
+            spec
+            dep_entries
+            (fun dep_nodes ->
+               let unit_nodes =
+                 resolve_units
+                   t.root
+                   t.files
+                   t.state
+                   t.implementations
+                   t.interfaces
+                   units
+               in
+               I.node
+                 t.state
+                 (group_body
+                    dep_nodes
+                    unit_nodes
+                    (Group_action.Check (namespace, t.checked_groups_count))))
+        in
+        Group_cache.pin t.groups e;
+        pinned.* <- Cons (Box.make (e, pinned.*));
+        Resolved.Cached e
+      | Some _, _ ->
         let dep_nodes = Array.of_list (Core.List.map Resolved.node dep_resolved) in
         let unit_nodes =
           resolve_units
@@ -484,12 +726,14 @@ let project (t : t) plan =
             t.interfaces
             (Project.Target.units target)
         in
-        let action =
-          match api with
-          | Some _ -> Group_action.Reject_library_interface stanza.name.origin
-          | None -> Group_action.Check_uncached namespace
-        in
-        Resolved.Uncached (I.node t.state (group_body dep_nodes unit_nodes action))
+        Resolved.Uncached
+          (I.node
+             t.state
+             (group_body
+                dep_nodes
+                unit_nodes
+                (Group_action.Reject_library_interface stanza.name.origin)))
+      | None, Error uncached_dep -> Resolved.Uncached uncached_dep
     in
     H.set resolved (Project.Target.name target) entry_node
   in
@@ -522,7 +766,7 @@ let project (t : t) plan =
          in
          loop 0 (Shared.make []))
   in
-  observe_check t result
+  observe_node t pinned.* result
 
 let advance (t : t) fuel =
   match I.State.stabilize_with_fuel t.state fuel with
@@ -545,7 +789,10 @@ let close (s : subscription['a]) =
   | None -> ()
   | Some o ->
     I.Observer.disallow_future_use o;
-    s.observer.* <- None
+    s.observer.* <- None;
+    match s.pinned with
+    | [] -> ()
+    | entries -> Group_cache.unpin_all s.owner.groups entries
 
 let stats (t : t) = {
   parsed = Shared.get t.parsed_count;
