@@ -1,0 +1,554 @@
+module List = Core.List
+
+module S = Types.Signature
+
+module T = Types.Ty
+
+module D = Syntax.Ast.Declaration
+
+let apply_declaration expand (env : Scope.t) span (d : S.declaration) args arity =
+  match List.zip d.parameters args with
+  | None -> arity ()
+  | Some pairs ->
+    let modes = Solver.instantiate_modes env.solver d in
+    let arg pair =
+      match pair with
+      | key, resolve ->
+        match List.assoc Int.equal key modes with
+        | None -> resolve false
+        | Some formal ->
+          let actual = resolve true in
+          Solver.unify env.solver span actual formal;
+          actual
+    in
+    let concrete = List.map arg pairs in
+    match (expand, d.definition) with
+    | true, S.Alias ty -> Solver.specialise_type env.solver d concrete ty
+    | _ -> Solver.make env.solver (T.Named (d.id, concrete))
+
+let path_declaration (env : Scope.t) (path : Syntax.Path.t) =
+  let unavailable _ =
+    Solver.fail path.span "unbound-type" "Unknown reflected type"
+  in
+  match path.reference with
+  | Some (Names.Reference.Builtin _) -> None
+  | Some (Names.Reference.Declared id) ->
+    (match Scope.declaration env id with
+     | Some d -> Some d
+     | None -> unavailable ())
+  | Some _ -> unavailable ()
+  | None ->
+    let lookup (d : S.declaration) = String.equal d.id.name path.name.text in
+    Scope.visible env path (fun api -> List.exists lookup api.declarations);
+    match Scope.signature env path with
+    | None -> None
+    | Some api ->
+      match List.find lookup api.declarations with
+      | Some d -> Some d
+      | None ->
+        match (path.modules, lookup Scope.never) with
+        | [], true -> Some Scope.never
+        | _ -> None
+
+let path_type
+    expand
+    (env : Scope.t)
+    modes
+    (path : Syntax.Path.t)
+    args
+    (held : option[Syntax.Mode.t]) =
+  let found = path_declaration env path in
+  let arity (_ : unit) =
+    Solver.fail path.span "type-arity" "Wrong number of type arguments"
+  in
+  let builtin_args _ = List.map (fun arg -> arg false) args in
+  match (found, path.modules, path.name.text, held) with
+  | None, [], "offset", _ ->
+    (match builtin_args () with
+     | [a; b] ->
+       Solver.make
+         env.solver
+         (T.Offset (a, b, Annotation_mode.offset modes path.span held))
+     | _ -> arity ())
+  | None, [], "ptr", _ ->
+    (match builtin_args () with
+     | [x] ->
+       Solver.make
+         env.solver
+         (T.Ptr (x, Annotation_mode.cell modes path.span held))
+     | _ -> arity ())
+  | _, _, _, Some m ->
+    Solver.fail
+      m.span
+      "invalid-mode"
+      "A content modality requires a pointer or offset"
+  | Some d, _, _, None -> apply_declaration expand env path.span d args arity
+  | None, _, _, None ->
+    let args = builtin_args () in
+    let base ty =
+      match args with
+      | [] -> Solver.make env.solver ty
+      | _ -> arity ()
+    in
+    let unary ctor =
+      match args with
+      | [x] -> Solver.make env.solver (ctor x)
+      | _ -> arity ()
+    in
+    match (path.modules, path.name.text) with
+    | [], "list" -> unary (fun x -> T.List x)
+    | [], "box" -> unary (fun x -> T.Box x)
+    | [], "array" -> unary (fun x -> T.Array x)
+    | [], "int" -> base T.Int
+    | [], "unit" -> base T.Unit
+    | [], "exn" -> base T.Exn
+    | [], "bool" -> base T.Bool
+    | [], "string" -> base T.String
+    | [], "char" -> base T.Char
+    | _ ->
+      Solver.fail
+        path.span
+        "unbound-type"
+        (String.append "Unbound type " path.name.text)
+
+let resolve_type expand (env : Scope.t) modes reference args held =
+  match reference with
+  | Annotation.Package (path, fields) ->
+    (let api = Scope.lookup_type env path in
+     Package_checks.check env.package_checks env.layouts path.span api fields;
+     match S.package_key api with
+     | S.Module id -> Solver.make env.solver (T.Package (id, fields))
+     | _ ->
+       Solver.fail path.span "unsupported-package" "Expected a named signature")
+  | Annotation.Path path -> path_type expand env modes path args held
+  | Annotation.Applied (base, label) ->
+    let api = Scope.projection env base in
+    let named (d : S.declaration) = String.equal d.id.name label.text in
+    let arity _ =
+      Solver.fail label.span "type-arity" "Wrong number of type arguments"
+    in
+    match List.find named api.declarations with
+    | None ->
+      Solver.fail
+        label.span
+        "unbound-type"
+        (String.append "Unbound type " label.text)
+    | Some d -> apply_declaration expand env label.span d args arity
+
+let named_type = resolve_type true
+
+let parameters (env : Scope.t) =
+  let all = Cons (Box.make (env.globals, env.parents)) in
+  List.concat_map (fun (api : S.t) -> api.provider_params) all
+
+let declaration_type expand (env : Scope.t) =
+  Annotation.declaration
+    env.solver
+    (parameters env)
+    (resolve_type expand env)
+    (env.type_expression env)
+
+let elaborate = declaration_type true
+
+let annotation (env : Scope.t) =
+  Annotation.binding
+    env.solver
+    (parameters env)
+    (named_type env)
+    (env.type_expression env)
+
+let signature_annotation (env : Scope.t) bind =
+  Annotation.signature
+    env.solver
+    (parameters env)
+    named_type
+    env.type_expression
+    bind
+    env
+
+let declare_exception (env : Scope.t) (c : D.constructor) =
+  Scope.check_tag env c.name;
+  let ty = elaborate env [] in
+  let fields =
+    List.map
+      (fun a -> {S.argument_ty = ty a; argument_mode = S.Fixed []})
+      c.arguments
+  in
+  let item = {S.tag = Scope.binder env c.name; fields = fields} in
+  let exceptions = Cons (Box.make (item, env.globals.exceptions)) in
+  ({env with globals = {env.globals with exceptions = exceptions}}, item)
+
+let bind_parameters (env : Scope.t) parameters =
+  let vars = Ptr.make [] in
+  let modes = Ptr.make [] in
+  let parameter (p : D.type_parameter) =
+    let n = p.parameter in
+    match List.assoc String.equal n.text vars.* with
+    | Some _ ->
+      Solver.fail n.span "duplicate-type-parameter" "Duplicate type parameter"
+    | None ->
+      let key = Solver.fresh_id env.solver in
+      let ty =
+        match p.kind with
+        | D.Sized | D.Unsized -> Solver.make env.solver (T.Var key)
+        | D.Mode ->
+          let mode = Solver.fresh_mode env.solver in
+          modes.* <- Cons (Box.make ((key, mode), modes.*));
+          mode
+      in
+      vars.* <- Cons (Box.make ((n.text, ty), vars.*));
+      key
+  in
+  let keys = List.map parameter parameters in
+  (keys, vars.*, modes.*)
+
+let alias (env : Scope.t) enclosing (old : S.declaration) names rhs =
+  let formal pair =
+    match pair with
+    | name, is_mode ->
+      let kind =
+        match is_mode with
+        | true -> D.Mode
+        | false -> D.Sized
+      in
+      {D.parameter = name; kind = kind}
+  in
+  let formals = List.map formal (List.zip_exn names (S.kinds old)) in
+  match bind_parameters env formals with
+  | keys, vars, modes ->
+    ({old with
+       parameters = keys;
+       parameter_names = List.map (fun (n : Syntax.Name.t) -> n.text) names;
+       mode_parameters = modes;
+     },
+     Annotation.constraint_
+       env.solver
+       (parameters env)
+       (resolve_type true env)
+       (env.type_expression env)
+       vars
+       enclosing
+       rhs)
+
+let include_items (env : Scope.t) span (api : S.t) =
+  let name text = {Syntax.Name.text = text; span = span} in
+  let check env (c : S.constructor) = Scope.check_tag env (name c.tag.name) in
+  let declaration env (d : S.declaration) =
+    Scope.check_type env (name d.id.name);
+    (match d.definition with
+     | S.Variant cs -> List.iter (check env) cs
+     | _ -> ());
+    Scope.add_declaration env d
+  in
+  let exception_ (env : Scope.t) c =
+    check env c;
+    let exceptions = Cons (Box.make (c, env.globals.exceptions)) in
+    {env with globals = {env.globals with exceptions = exceptions}}
+  in
+  let insert f env pair =
+    match pair with label, entry -> f env (name label) entry
+  in
+  let types = List.fold_left declaration env (List.rev api.declarations) in
+  let tags = List.fold_left exception_ types (List.rev api.exceptions) in
+  let modules =
+    List.fold_left (insert Scope.define) tags (List.rev api.modules)
+  in
+  let result =
+    List.fold_left (insert Scope.define_type) modules (List.rev api.module_types)
+  in
+  let add contracts id =
+    match List.mem S.same id contracts with
+    | true -> contracts
+    | false -> Cons (Box.make (id, contracts))
+  in
+  let contracts =
+    List.fold_left add result.globals.inherited (S.contracts api)
+  in
+  {result with globals = {result.globals with inherited = contracts}}
+
+let header (env : Scope.t) interface =
+  let tags = Ptr.make [] in
+  let tag (name : Syntax.Name.t) =
+    Scope.check_tag env name;
+    match List.mem String.equal name.text tags.* with
+    | true ->
+      Solver.fail name.span "duplicate-constructor" "Duplicate constructor"
+    | false ->
+      tags.* <- Cons (Box.make (name.text, tags.*));
+      Scope.binder env name
+  in
+  let prepare (scope : Scope.t) recursion (name : Syntax.Name.t) parameters definition =
+    Scope.check_type scope name;
+    let id =
+      match (env.in_prelude, env.globals.identity, name.text) with
+      | true, S.File [], "step" -> Names.Binder.step
+      | _ -> Scope.type_binder env name
+    in
+    match bind_parameters env parameters with
+    | keys, vars, mode_parameters ->
+      let header = {(Layout.describe scope.layouts id keys S.Abstract) with
+        parameter_names =
+          List.map (fun (p : D.type_parameter) -> p.parameter.text) parameters;
+        mode_parameters = mode_parameters;
+      } in
+      let resolve (all : Scope.t) =
+        let inner =
+          match recursion with
+          | D.Recursive -> all
+          | D.Nonrecursive ->
+            let other (d : S.declaration) =
+              Core.Bool.not (Names.Binder.equal id d.id)
+            in
+            {all with
+              globals = {all.globals with
+                declarations = List.filter other all.globals.declarations;
+              };
+            }
+        in
+        let ty = declaration_type false inner vars in
+        let def =
+          match definition with
+          | D.Abstract -> S.Abstract
+          | D.Abstract_unsized ->
+            (match interface with
+             | true -> S.Unsized
+             | false ->
+               Solver.fail
+                 name.span
+                 "unsized-in-structure"
+                 "An unsized abstract type is only allowed in a signature")
+          | D.Alias rhs -> S.Alias (ty rhs)
+          | D.Record fields ->
+            let labels = Ptr.make [] in
+            let make (f : D.field) =
+              let label = f.field_name.text in
+              (match List.mem String.equal label labels.* with
+               | true ->
+                 Solver.fail
+                   f.field_span
+                   "duplicate-field"
+                   "Duplicate record field"
+               | false -> labels.* <- Cons (Box.make (label, labels.*)));
+              match Annotation_mode.member parameters f.field_type with
+              | item, modality ->
+                {S.label = label; field_ty = ty item; modality = modality}
+            in
+            S.Record (List.map make fields)
+          | D.Variant cases ->
+            let make (c : D.constructor) =
+              let argument arg =
+                match Annotation_mode.member parameters arg with
+                | item, modality ->
+                  {S.argument_ty = ty item; argument_mode = modality}
+              in
+              let tag_id = tag c.name in
+              let canonical =
+                match
+                  (Names.Binder.equal id Names.Binder.step, c.name.text)
+                with
+                | true, "Yield" -> Names.Binder.step_yield
+                | true, "Return" -> Names.Binder.step_return
+                | _ -> tag_id
+              in
+              {S.tag = canonical; fields = List.map argument c.arguments}
+            in
+            S.Variant (List.map make cases)
+        in
+        (name.span, {header with definition = def})
+      in
+      (Scope.add_declaration scope header, resolve)
+  in
+  prepare
+
+(* A recursive data family can span several nested structures. Collect
+   all nominal headers before resolving any payload, then check the whole
+   group for illegal by-value cycles, including through type aliases. *)
+let structure_types (env : Scope.t) (items : list[D.t]) =
+  let owner =
+    match (Scope.file env).identity with
+    | S.File path -> path
+    | S.Module _ -> raise (Failure "Expected a file scope")
+  in
+  let nonrec items = Forward_types.select owner env.nested items in
+  let nested (d : D.t) =
+    match d.desc with
+    | D.Type (_, _, _, _) -> true
+    | D.Module (_, None, expr) ->
+      (match expr.expr_desc.* with
+       | D.Structure body -> List.exists nested body
+       | _ -> false)
+    | _ -> false
+  in
+  let subtree (d : D.t) =
+    match d.desc with
+    | D.Module (_, _, _) -> nested d
+    | D.Module_type (_, _) -> List.exists nested items
+    | _ -> false
+  in
+  let signature_header (scope : Scope.t) name (spec : D.module_type) =
+    let local = Scope.child scope name in
+    Package_checks.reserve scope.package_checks local.globals.identity;
+    match spec.type_desc.* with
+    | D.Signature body ->
+      (* A package may constrain abstract members before the signature's
+         value specifications can be elaborated. Reserve only those names. *)
+      let prepare = header local true in
+      let register env (d : D.t) =
+        match d.desc with
+        | D.Type (r, n, parameters, (D.Abstract | D.Abstract_unsized)) ->
+          (match prepare env r n parameters D.Abstract with next, _ -> next)
+        | _ -> env
+      in
+      (List.fold_left register local body).globals
+    | D.Named expr ->
+      (let known =
+         match expr.expr_desc.* with
+         | D.Module_path p ->
+           let%apply.Macros.Bind.some api = Scope.signature scope p in
+           List.assoc String.equal p.name.text api.module_types
+         | _ -> None
+       in
+       match known with
+       | None -> local.globals
+       | Some template ->
+         {local.globals with
+           declarations = template.declarations;
+           package_origin = Some (S.package_key template);
+         })
+    | _ -> local.globals
+  in
+  let collect (initial : Scope.t) declarations :
+      Scope.t * (Scope.t -> list[Source.Span.t * S.declaration]) =
+    let prepare = header initial false in
+    let register acc (d : D.t) =
+      match acc with
+      | scope, rev ->
+        match d.desc with
+        | D.Type (r, n, params, definition) ->
+          (match prepare scope r n params definition with
+           | next, resolve ->
+             (next, Cons (Box.make ((fun all -> [resolve all]), rev))))
+        | D.Module_type (n, spec) ->
+          (Scope.define_type scope n (signature_header scope n spec), rev)
+        | D.Module (n, None, expr) ->
+          (match expr.expr_desc.* with
+           | D.Structure body ->
+             (let local = Scope.structure_scope scope n [] in
+              match collect local body with
+              | child, complete ->
+                let entry = {
+                  S.sharing = S.View;
+                  priority = S.Ordinary;
+                  api = child.globals;
+                } in
+                let resolve (all : Scope.t) =
+                  let inner = {child with
+                    parents = Cons (Box.make (all.globals, all.parents));
+                    layouts = all.layouts;
+                    file_view = fun _ -> Scope.file all;
+                  } in
+                  complete inner
+                in
+                (Scope.define scope n entry, Cons (Box.make (resolve, rev))))
+           | D.Module_path path ->
+             let entry = {
+               S.sharing = S.Alias_of;
+               priority = S.Ordinary;
+               api = Scope.resolve scope path;
+             } in
+             (Scope.define scope n entry, rev)
+           | _ -> acc)
+        | _ -> acc
+    in
+    match List.fold_left register (initial, []) declarations with
+    | scope, rev ->
+      let complete all =
+        List.concat_map (fun resolve -> resolve all) (List.rev rev)
+      in
+      (scope, complete)
+  in
+  match List.exists subtree items with
+  | true ->
+    (match collect env items with
+     | scope, complete ->
+       let layouts = Layout.expose env.layouts scope.globals in
+       let group = complete {scope with layouts = layouts} in
+       let declarations = Recursive_types.complete env.solver layouts group in
+       let add acc (d : S.declaration) =
+         Core.Map.add Names.Binder.compare acc d.id d
+       in
+       let types = List.fold_left add Core.Map.empty declarations in
+       let replace (d : S.declaration) =
+         match Core.Map.find Names.Binder.compare types d.id with
+         | None -> raise (Failure "Missing type definition")
+         | Some typed -> typed
+       in
+       let finish (api : S.t) =
+         let child pair =
+           match pair with
+           | name, entry ->
+             let item : S.child = entry in
+             match item.sharing with
+             (* Aliases resolve against the completed structures during
+                elaboration. Their header views must not enter the layout. *)
+             | S.Alias_of -> None
+             | S.View -> Some (name, {item with api = finish item.api})
+         in
+         {api with
+           declarations = List.map replace api.declarations;
+           modules = List.filter_map child api.modules;
+         }
+       in
+       Some (finish scope.globals))
+  | _ -> None
+
+let prepared (env : Scope.t) (api : S.t) (n : Syntax.Name.t) =
+  let same (d : S.declaration) = String.equal d.id.name n.text in
+  match List.find same api.declarations with
+  | None -> raise (Failure "Missing prepared type")
+  | Some d ->
+    (match d.definition with
+     | S.Variant cs ->
+       List.iter
+         (fun (c : S.constructor) ->
+            Scope.check_tag env {n with text = c.tag.name})
+         cs
+     | _ -> ());
+    Scope.add_declaration env d
+
+let type_group (env : Scope.t) interface (items : list[D.t]) =
+  let prepare = header env interface in
+  let collect scope rev deferred pending =
+    let finish _ =
+      let group = List.map (fun f -> f scope) (List.rev rev) in
+      let types = Recursive_types.complete env.solver env.layouts group in
+      (List.fold_left Scope.add_declaration env types,
+       List.rev_append deferred pending)
+    in
+    match pending with
+    | [] -> finish ()
+    | Cons *(item, rest) ->
+      match item.D.desc with
+      | D.Type (recursion, name, parameters, definition) ->
+        (match prepare scope recursion name parameters definition with
+         | next, resolve ->
+           collect next (Cons (Box.make (resolve, rev))) deferred rest)
+      | D.Let _
+      | D.Val (_, _)
+      | D.Val_mut (_, _)
+      | D.Bench (_, _, _)
+      | D.Expect_test (_, _) ->
+        collect scope rev (Cons (Box.make (item, deferred))) rest
+      | _ -> finish ()
+  in
+  collect env [] [] items
+
+let fold_items interface item env items =
+  match items with
+  | [] -> env
+  | Cons *(d, rest) ->
+    match d.D.desc with
+    | D.Type (_, _, _, _) ->
+      (match type_group env interface items with
+       | next, pending -> fold_items interface item next pending)
+    | _ -> fold_items interface item (item env d) rest
