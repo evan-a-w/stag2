@@ -94,28 +94,36 @@ static int run(LLJIT &jit, const char *archive, char *path, unsigned index, bool
 }
 
 int main(int argc, char **argv) {
+  auto usage = []() {
+    errs() << "usage: stag-jit [--offsets] (--no-runtime | RUNTIME.a) PROGRAM.ll... (offsets require seekable stdout)\n";
+    return 1;
+  };
   bool offsets = false;
   bool no_runtime = false;
   int argi = 1;
   while (argi < argc) {
     StringRef arg(argv[argi]);
-    if (arg == "--offsets" && !offsets) {
+    if (arg == "--offsets") {
+      if (offsets) return usage();
       offsets = true;
       ++argi;
-    } else if (arg == "--no-runtime" && !no_runtime) {
+    } else if (arg == "--no-runtime") {
+      if (no_runtime) return usage();
       no_runtime = true;
       ++argi;
+    } else if (arg.starts_with("--")) {
+      return usage();
     } else {
       break;
     }
   }
   const char *archive = nullptr;
-  if (!no_runtime && argi < argc)
+  if (!no_runtime) {
+    if (argi >= argc) return usage();
     archive = argv[argi++];
-  if (argi >= argc || (offsets && lseek(STDOUT_FILENO, 0, SEEK_CUR) < 0)) {
-    errs() << "usage: stag-jit [--offsets] (--no-runtime | RUNTIME.a) PROGRAM.ll... (offsets require seekable stdout)\n";
-    return 1;
   }
+  if (argi >= argc || (offsets && lseek(STDOUT_FILENO, 0, SEEK_CUR) < 0))
+    return usage();
   if (InitializeNativeTarget() || InitializeNativeTargetAsmPrinter() || InitializeNativeTargetAsmParser())
     return 1;
   ExitOnError check("stag-jit: ");
