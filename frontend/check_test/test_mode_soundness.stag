@@ -1,0 +1,216 @@
+let check source =
+  match Fixture.check "Main" [] source None with
+  | Ok _ -> print_endline "ok"
+  | Error ds ->
+    Core.List.iter (fun d -> print_endline (Source.Diagnostic.code d)) ds
+
+let ext = "let ext (x : string) = let y @ external = x in y\n"
+
+let%expect_test "pointee modality soundness: ptr[t @@ m] vs ptr[t] @ m" =
+  (* A pointer's own mode cannot let it store external values into a gc cell *)
+  check (String.append ext {|
+    let put (q : ptr[string] @ external) (e : string @ external) = q.* <- e
+  |});
+  (* Weak toplevel Ptr.make cannot be both written external and read as gc *)
+  check (String.append ext {|
+    let put (q : ptr[string @@ external]) (e : string @ external) = q.* <- e
+    let p = Ptr.make "a"
+    let alias u = put p (ext "b")
+    let read_gc u = let s @ gc = p.* in s
+  |});
+  (* ptr[string @@ external] accepts and reads external values *)
+  check (String.append ext {|
+    let cell : ptr[string @@ external] = Ptr.make "a"
+    let set u = cell.* <- ext "b"
+    let get u = cell.*
+  |});
+  (* Reading ptr[string @@ external] as @ gc is rejected *)
+  check (String.append ext {|
+    let first (p : ptr[string @@ external]) = match p with *s -> s
+    let gc_only (p : ptr[string @@ external]) = let s @ gc = first p in s
+  |});
+  (* Ptr.make infers cell modality from init, store, and read *)
+  check (String.append ext {|
+    let from_init u = Ptr.make (ext "a")
+    let from_store u = let p = Ptr.make "a" in p.* <- ext "b"; p
+    let from_read u = let p = Ptr.make "a" in let s @ gc = p.* in p
+    let weak_ext = Ptr.make (ext "a")
+  |});
+  (* Fixed ptr[string] (gc) rejects external store *)
+  check (String.append ext {|
+    let weak : ptr[string] = Ptr.make "a"
+    let later u = weak.* <- ext "b"
+  |});
+  (* Init as external + read as gc clashes *)
+  check (String.append ext {|
+    let clash u = let p = Ptr.make (ext "a") in let s @ gc = p.* in s
+  |});
+  (* Locality and stage still enforced on ptr[t @@ external] *)
+  check {|
+    let cell : ptr[(int -> int) @@ external] = Ptr.make (fun (x : int) -> x)
+    let local_store u = cell.* <- stack_ (fun (x : int) -> Int.add x 1)
+  |};
+  check {|
+    let c : ptr[int @@ external] @ portable = Ptr.make 1
+  |};
+  (* Invalid modality positions rejected *)
+  check {|
+    type t = { cell : ptr[list[string @@ external]] }
+  |};
+  (* Pointee modality inside quotes *)
+  check (String.append ext {|
+    let code = .< (fun (p : ptr[string @@ external]) -> p.*) (Ptr.make (ext "a")) >.
+    let poly = .< fun (p : ptr[string @@ 'm]) (v : string) -> p.* <- v; p.* >.
+  |});
+  [%expect {|
+    mode-mismatch
+    mode-mismatch
+    ok
+    mode-mismatch
+    ok
+    mode-mismatch
+    mode-mismatch
+    mode-mismatch
+    mode-mismatch
+    invalid-mode
+    ok
+  |}]
+
+let%expect_test "layout crossing: polymorphic functions cross at pointer-free types, not pointers" =
+  let polymorphic = {|
+    let ident x = x
+    let mk x = fun u -> x
+    let get (b : box['a]) = b.*
+    let put (x : 'a) (k : 'a @ global -> unit) = k x
+    let pair (p : 'a * 'a) = p
+  |} in
+  (* Pointer-free int crosses locality everywhere *)
+  check (String.append polymorphic {|
+    let use_ident (x : int @ local) = let r @ global = ident x in r
+    let use_mk (x : int @ local) = let f = mk x in let r @ global = f () in r
+    let use_closure (x : int @ local) = let f @ global = mk x in f
+    let use_get (x : int @ local) = let b = stack_ (Box.make x) in let r @ global = get b in r
+    let use_put (x : int @ local) = put x (fun (y @ global) -> ())
+    let use_pair (x : int @ local) = let p @ global = pair (x, x) in p
+  |});
+  (* Types with pointers (string, ptr[int]) cannot cross locality *)
+  check (String.append polymorphic {|
+    let bad (x : string @ local) = let r @ global = ident x in r
+  |});
+  check (String.append polymorphic {|
+    let bad (x : string @ local) = let f = mk x in let r @ global = f () in r
+  |});
+  check (String.append polymorphic {|
+    let bad (x : string @ local) = let f @ global = mk x in f
+  |});
+  check (String.append polymorphic {|
+    let bad (x : string @ local) = let b = stack_ (Box.make x) in let r @ global = get b in r
+  |});
+  check (String.append polymorphic {|
+    let bad (x : string @ local) = put x (fun (y @ global) -> ())
+  |});
+  check (String.append polymorphic {|
+    let bad (x : ptr[int] @ local) = let p @ global = pair (x, x) in p
+  |});
+  (* Crossing independent of unification order (delayed type resolution) *)
+  check {|
+    let g x = let p = Ptr.make x in p
+    let ok_int (x : int @ local) = g x
+  |};
+  check {|
+    let g x = let p = Ptr.make x in p
+    let bad_str (x : string @ local) = g x
+  |};
+  check {|
+    let f x = let y @ global = x in y
+    let ok_before (x : t @ local) = f x
+    type t = { a : int; b : bool }
+  |};
+  check {|
+    let f x = let y @ global = x in y
+    let bad_before (x : t @ local) = f x
+    type t = { a : int; b : string }
+  |};
+  [%expect {|
+    ok
+    mode-mismatch
+    mode-mismatch
+    mode-mismatch
+    mode-mismatch
+    mode-mismatch
+    mode-mismatch
+    ok
+    mode-mismatch
+    ok
+    mode-mismatch
+  |}]
+
+let%expect_test "multi-error recovery: reports errors in source order without cascading poison" =
+  let report source =
+    match Fixture.check "Main" [] source None with
+    | Ok _ -> print_endline "ok"
+    | Error ds ->
+      Core.List.iter
+        (fun d ->
+           let span = Source.Origin.primary (Source.Diagnostic.origin d) in
+           print_endline
+             (Core.String.concat
+                " "
+                [Source.Diagnostic.code d; Source.Span.text span]))
+        ds
+  in
+  (* Multiple independent errors in one file *)
+  report {|let a : int = "a"
+let b = Int.add 1 true
+let c = nope
+let d = 1
+|};
+  print_endline "---";
+  (* Uses of a broken binding do not cascade errors *)
+  report {|let broken = nope 1
+let f x = Int.add broken x
+let g = broken.field
+let h = match broken with Some x -> x | None -> 0
+let j : string = broken
+|};
+  print_endline "---";
+  (* Failed type annotation is ignored cleanly, subsequent errors still reported *)
+  report {|let f (x : nope) : int = Int.add x 1
+let y : string = f 1
+|};
+  print_endline "---";
+  (* Fields of a broken record type do not cascade, unrelated record error reported *)
+  report {|type t = {x : nope}
+type s = {z : int}
+let r = {x = 1}
+let v = r.x
+let u = {z = 1}.y
+|};
+  print_endline "---";
+  (* Duplicates reported while keeping first definition *)
+  report {|type t = A | B | A
+let x = 1
+let x = "x"
+let a : t = B
+let b : int = x
+|};
+  print_endline "---";
+  (* Broken exception declaration does not cascade into uses *)
+  report {|exception E of
+let f _ = raise (E 1)
+let g x = match x with | E n -> n | _ -> 0
+let b : int = "b"
+|};
+  [%expect {|
+    type-mismatch "a"
+    ---
+    unbound-value nope
+    ---
+    unbound-type nope
+    ---
+    unbound-type nope
+    ---
+    duplicate-value x
+    ---
+    syntax let
+  |}]
