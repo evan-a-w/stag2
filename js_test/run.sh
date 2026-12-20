@@ -7,7 +7,7 @@ mkdir "$2"
 for name in places exceptions modes integers scalars implicits offsets variants records arrays; do
   cp "$(dirname "$0")/$name.stag.in" "$2/$name.stag"
 done
-for name in record_shadow code structure contexts coroutines sealed_frames; do
+for name in record_shadow code structure contexts coroutines sealed_frames local_exceptions; do
   cp "$(dirname "$0")/stag2/$name.stag.in" "$2/$name.stag"
 done
 cd "$2"
@@ -38,6 +38,13 @@ env-vals: c=1 f=2
 9 9 2 5 1 3 sealed_size_ok 42
 EXPECTED
 printf 'local_sz_ok 10 77 20 5 10\n' > sealed_frames.expected
+cat > local_exceptions.expected <<'EXPECTED'
+TFFTF
+2:b
+missing
+42 1 0 35
+T 115 130 T 8 -1 10 TFFT
+EXPECTED
 printf '4\n4\n8\nempty\n24\nArray.make\nArray.make\n42\nindex out of bounds\nindex out of bounds\n' > arrays.expected
 printf '1500\n42\n0\n12\n' > variants.expected
 printf '274\n1234\nhello\n22\n' > records.expected
@@ -173,7 +180,7 @@ String.sub: invalid substring (position 0, length -1) of a string of length 4
 String.sub: invalid substring (position 2, length 9223372036854775807) of a string of length 4
 EXPECTED
 printf 'explicit 122explicit 12\n42\nexplicit 5\n7\n8\n999\nexplicit 10\ncopied\n17\ncustom 19\n11\n22\n14\n' > implicits.expected
-for name in exceptions places modes integers scalars implicits offsets variants records record_shadow arrays code structure contexts coroutines sealed_frames either wide collections shortlist longlist; do
+for name in exceptions places modes integers scalars implicits offsets variants records record_shadow arrays code structure contexts coroutines sealed_frames local_exceptions either wide collections shortlist longlist; do
   "$host" "$compiler" run "$name.stag" > "$name.interpreted"
   cmp "$name.expected" "$name.interpreted"
   "$host" "$compiler" compile --target=js -o "$name.mjs" "$name.stag"
@@ -200,6 +207,24 @@ for engine in interpreted compiled; do
     exit 1
   fi
   grep -Fq 'Uncaught exception Uncaught.Custom.Stop' uncaught.err
+done
+cat > uncaught_local.stag <<'STAG'
+let main : unit =
+  let module Local = struct exception Boom of int end in
+  raise (Local.Boom 7)
+STAG
+"$host" "$compiler" compile --target=js -o uncaught_local.mjs uncaught_local.stag
+for engine in interpreted compiled; do
+  if [ "$engine" = interpreted ]; then
+    command=("$host" "$compiler" run uncaught_local.stag)
+  else
+    command=(node uncaught_local.mjs)
+  fi
+  if "${command[@]}" > uncaught_local.out 2> uncaught_local.err; then
+    echo "$engine swallowed an unhandled local exception" >&2
+    exit 1
+  fi
+  grep -Fq 'Uncaught exception Uncaught_local.Local.Boom' uncaught_local.err
 done
 for i in -1 1 9223372036854775807; do
   printf 'let read i = [|7|].[i]\nlet _ = print_int (read (%s))\n' "$i" > bounds.stag

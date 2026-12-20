@@ -1,0 +1,347 @@
+let run text = Test_providers.run [Test_providers.unit_ "Main" text]
+
+let%expect_test "generativity: repeated evaluations mint distinct exception tags" =
+  run {|
+    type key = {token : exn; matches : exn -> bool}
+
+    let make_key (_ : unit) =
+      let module Key = struct
+        exception Token
+
+        let matches token =
+          match token with
+          | Token -> true
+          | _ -> false
+      end in
+      {token = Key.Token; matches = Key.matches}
+
+    let show b =
+      match b with
+      | true -> print_endline "true"
+      | false -> print_endline "false"
+
+    let _ =
+      let k1 = make_key () in
+      let k2 = make_key () in
+      show (k1.matches k1.token);
+      show (k1.matches k2.token);
+      show (k2.matches k1.token);
+      show (k2.matches k2.token);
+      show (k1.matches (Failure "other"))
+  |};
+  [%expect {|
+    true
+    false
+    false
+    true
+    false
+    |}]
+
+let%expect_test "local exceptions with payloads across recursive calls and boundaries" =
+  run {|
+    let search target items =
+      let module Done = struct
+        exception Found of int * string
+      end in
+      let walk xs =
+        match xs with
+        | [] -> ()
+        | Cons *((k, v), rest) ->
+          match Int.equal k target with
+          | true -> raise (Done.Found (k, v))
+          | false -> walk rest
+      in
+      match walk items with
+      | () -> "missing"
+      | exception Done.Found (k, v) ->
+        String.concat ":" [Int.to_string k; v]
+
+    (* Nested recursive calls isolate their own local exception tags *)
+    let nested depth target =
+      let module Esc = struct
+        exception Stop of int
+      end in
+      let go d =
+        match Int.equal d 0 with
+        | true -> raise (Esc.Stop 100)
+        | false ->
+          match Int.equal d target with
+          | true ->
+            let module Inner = struct
+              exception Stop of int
+            end in
+            (match go (Int.sub d 1) with
+             | v -> v
+             | exception Inner.Stop n -> Int.add n 1)
+          | false -> go (Int.sub d 1)
+      in
+      match go depth with
+      | v -> v
+      | exception Esc.Stop n -> n
+
+    let _ =
+      print_endline (search 2 [(1, "a"); (2, "b"); (3, "c")]);
+      print_endline (search 9 [(1, "a"); (2, "b")]);
+      print_endline (Int.to_string (nested 3 2))
+  |};
+  [%expect {|
+    2:b
+    missing
+    100
+    |}]
+
+let%expect_test "sealing, hiding, aliasing, nested local modules and or-patterns" =
+  run {|
+    let sealed_test n =
+      let module M : sig
+        exception E of int
+        val wrap : int -> exn
+      end = struct
+        exception E of int
+        let wrap x = E x
+      end in
+      match raise (M.wrap n) with
+      | _ -> 0
+      | exception M.E k -> k
+
+    let hidden_test (_ : unit) =
+      let module M : sig
+        val token : exn
+        val matches : exn -> bool
+      end = struct
+        exception Secret of int
+        let token = Secret 77
+        let matches e =
+          match e with
+          | Secret _ -> true
+          | _ -> false
+      end in
+      M.matches M.token
+
+    let alias_test n =
+      let module M1 = struct
+        exception E of int
+      end in
+      let module M2 = M1 in
+      match raise (M1.E n) with
+      | _ -> 0
+      | exception M2.E k -> Int.add k 1
+
+    let nested_and_or a b =
+      let module Outer = struct
+        module Left = struct
+          exception Tag of int
+        end
+        module Right = struct
+          exception Tag of int
+        end
+      end in
+      let read e =
+        match e with
+        | Outer.Left.Tag n | Outer.Right.Tag n -> n
+        | _ -> -1
+      in
+      Int.add (read (Outer.Left.Tag a)) (read (Outer.Right.Tag b))
+
+    let _ =
+      print_endline (Int.to_string (sealed_test 42));
+      print_endline (match hidden_test () with true -> "yes" | false -> "no");
+      print_endline (Int.to_string (alias_test 9));
+      print_endline (Int.to_string (nested_and_or 10 25))
+  |};
+  [%expect {|
+    42
+    yes
+    10
+    35
+    |}]
+
+let%expect_test "coroutines with local exceptions across yield, copy, free, size_of and local suspending helpers" =
+  run {|
+    let size_of_val (_ : 'a) : int =
+      Stag.Layout.size_of (type 'a : Stag.Type.t['a])
+
+    (* Outer local exception captured across yield + copy + free + size_of *)
+    let run_outer (_ : unit) =
+      let module M = struct
+        exception Boom of int
+      end in
+      let co = fun (x : int) =>
+        let y = yield x in
+        match (let _ = yield y in raise (M.Boom (Int.add x y))) with
+        | v -> v
+        | exception M.Boom n -> Int.add n 100
+      in
+      let sz = size_of_val co in
+      let mut c1 = co in
+      let _ = resume &c1 10 in
+      let mut c2 = copy c1 in
+      let _ = resume &c1 5 in
+      let _ = resume &c2 20 in
+      let r1 = match resume &c1 0 with Return n -> n | Yield _ -> -1 in
+      let r2 = match resume &c2 0 with Return n -> n | Yield _ -> -1 in
+      free c1;
+      free c2;
+      (Int.gt sz 0, r1, r2)
+
+    (* Inner local exception declared inside coroutine before yield, used after *)
+    let run_inner (_ : unit) =
+      let make_co x = fun (_ : exn) =>
+        let module M = struct
+          exception Ping of int
+        end in
+        let e = M.Ping x in
+        let y = yield e in
+        match y with
+        | M.Ping n -> Int.add n 1
+        | _ -> -1
+      in
+      let co1 = make_co 7 in
+      let co2 = make_co 9 in
+      let sz = size_of_val co1 in
+      let mut c1 = co1 in
+      let mut c2 = co2 in
+      let e1 =
+        match resume &c1 (Failure "start") with
+        | Yield e -> e
+        | Return _ -> Failure "bad"
+      in
+      let e2 =
+        match resume &c2 (Failure "start") with
+        | Yield e -> e
+        | Return _ -> Failure "bad"
+      in
+      (* Each coroutine instance minted its own distinct M.Ping tag! *)
+      let mut c1_dup = copy c1 in
+      let same1 = match resume &c1 e1 with Return n -> n | Yield _ -> -9 in
+      let cross = match resume &c1_dup e2 with Return n -> n | Yield _ -> -9 in
+      let same2 = match resume &c2 e2 with Return n -> n | Yield _ -> -9 in
+      free c1;
+      free c1_dup;
+      free c2;
+      (Int.gt sz 0, same1, cross, same2)
+
+    (* Local suspending function containing a local exception called twice:
+       Frame_normalise must refresh Fresh_tag and Dynamic Construct/Pattern *)
+    let run_refreshed (_ : unit) =
+      let co = fun (_ : unit) =>
+        let make_pair n =
+          let module Tok = struct
+            exception Mark
+            let is_mine e =
+              match e with
+              | Mark -> true
+              | _ -> false
+          end in
+          let _ = yield n in
+          (Tok.Mark, Tok.is_mine)
+        in
+        match (make_pair 1, make_pair 2) with
+        | (t1, m1), (t2, m2) ->
+          (m1 t1, m1 t2, m2 t1, m2 t2)
+      in
+      let mut c = co in
+      let _ = resume &c () in
+      let _ = resume &c () in
+      match resume &c () with
+      | Return (a, b, d, e) -> (a, b, d, e)
+      | Yield _ -> (false, false, false, false)
+
+    let b2s b = match b with true -> "T" | false -> "F"
+
+    let _ =
+      (match run_outer () with
+       | ok, r1, r2 ->
+         print_endline
+           (String.concat " " [b2s ok; Int.to_string r1; Int.to_string r2]));
+      (match run_inner () with
+       | ok, a, b, c ->
+         print_endline
+           (String.concat
+              " "
+              [b2s ok; Int.to_string a; Int.to_string b; Int.to_string c]));
+      (match run_refreshed () with
+       | a, b, c, d ->
+         print_endline (String.concat "" [b2s a; b2s b; b2s c; b2s d]))
+  |};
+  [%expect {|
+    T 115 130
+    T 8 -1 10
+    TFFT
+    |}]
+
+let%expect_test "compile-time splice can use a local exception internally" =
+  run {|
+    let v = .~(
+      let module M = struct
+        exception Found of int
+      end in
+      let n =
+        match raise (M.Found 123) with
+        | _ -> 0
+        | exception M.Found x -> x
+      in
+      Stag.Expr.int n
+    )
+    let _ = print_endline (Int.to_string v)
+  |};
+  [%expect {| 123 |}]
+
+let check_code text =
+  match Session.Compiler.check [Test_providers.unit_ "Main" text] with
+  | Error ds ->
+    Core.List.iter
+      (fun d ->
+         print_endline
+           (String.concat
+              ""
+              [Source.Diagnostic.code d; ": "; Source.Diagnostic.message d]))
+      ds
+  | Ok _ -> print_endline "ok"
+
+let%expect_test "generator functions cannot smuggle local exceptions or local module bindings across stages" =
+  (* With a top-level module M of the same name *)
+  check_code {|
+    module M = struct exception E end
+    let f (_ : unit) =
+      .~(
+        let module M = struct exception E end in
+        let h e = match e with M.E -> true | _ -> false in
+        .< h M.E >.
+      )
+  |};
+  (* Without a top-level module M *)
+  check_code {|
+    let f (_ : unit) =
+      .~(
+        let module M = struct exception E end in
+        let h e = match e with M.E -> true | _ -> false in
+        .< h (Failure "x") >.
+      )
+  |};
+  (* Generator-local module value referenced by a persisted function *)
+  check_code {|
+    module M = struct let x = 99 end
+    let f (_ : unit) =
+      .~(
+        let module M = struct let x = 1 end in
+        let h (_ : unit) = M.x in
+        .< h () >.
+      )
+  |};
+  (* Outer stage-0 local exception used in a stage-0 quote inside a splice is allowed *)
+  run {|
+    let f (_ : unit) =
+      let module M = struct exception E of int end in
+      let e = .~(let h x = x in .< h (M.E 42) >.) in
+      match e with
+      | M.E n -> n
+      | _ -> 0
+    let _ = print_endline (Int.to_string (f ()))
+  |};
+  [%expect {|
+    stage-mismatch: A quoted expression cannot capture a local exception
+    stage-mismatch: A quoted expression cannot capture a local exception
+    stage-mismatch: A quoted expression cannot capture a local module binding
+    42
+    |}]

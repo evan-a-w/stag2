@@ -48,14 +48,33 @@ run_tests
 cat >> a.stag <<'EOF'
 exception E
 let%expect_test "raises" = raise E
+let%expect_test "raises local" =
+  let module Local = struct exception Boom of int end in
+  raise (Local.Boom 7)
 let%expect_test "after" = State.bump (); [%expect {| 3 |}]
 EOF
 reject 'Uncaught exception A.E'
-grep -F '1 of 6 test(s) failed' err
+grep -F 'Uncaught exception A.Local.Boom' err
+grep -F '2 of 7 test(s) failed' err
 test ! -e _stag/a.stag.corrected
 echo '(test (name demo) (compiled_only))' > stag
 "$host" "$tool" test demo | grep -F 'tests skipped'
 reject 'Uncaught exception A.E'
+grep -F 'Uncaught exception A.Local.Boom' err
+cat > bin/main.stag <<'EOF'
+let main : unit =
+  let module Local = struct exception Boom of int end in
+  raise (Local.Boom 7)
+EOF
+status_interp=0
+"$host" "$tool" exec hello > /dev/null 2> interp.err || status_interp=$?
+test "$status_interp" = 1
+status_jit=0
+"$host" "$tool" exec --jit hello > /dev/null 2> jit.err || status_jit=$?
+test "$status_jit" = 1
+grep -Fq 'Uncaught exception Main.Local.Boom' interp.err
+grep -Fq 'Uncaught exception Main.Local.Boom' jit.err
+cmp interp.err jit.err
 cat > a.stag <<'EOF'
 let%expect_test "invalid shift bypasses handlers" =
   match Unsafe.Int.lsl 1 64 with
