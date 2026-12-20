@@ -2425,8 +2425,16 @@ let read_step (d : dec) r =
 
 let read_modality (d : dec) r =
   match R.u8 r with
-  | 0 -> Mod.Fixed (point_of_u8 (R.u8 r))
-  | 1 -> Mod.Dynamic (read_mode_node d r)
+  | 0 ->
+    let p = point_of_u8 (R.u8 r) in
+    (match A.equal (A.axis p) A.Layout with
+     | true -> corrupt "Layout point not allowed in modality"
+     | false -> Mod.Fixed p)
+  | 1 ->
+    let n = read_mode_node d r in
+    (match A.equal (G.axis n) A.Layout with
+     | true -> corrupt "Layout node not allowed in modality"
+     | false -> Mod.Dynamic n)
   | _ -> corrupt "invalid Modality tag"
 
 let read_foreign (d : dec) r : Fgn.t[B.t] =
@@ -2523,7 +2531,10 @@ let read_scheme (d : dec) r =
         (fun r ->
            let physical = read_mode_node d r in
            let permission = read_mode_node d r in
-           {Sch.physical = physical; permission = permission})
+           match (G.axis physical, G.axis permission) with
+           | A.Layout, A.Layout ->
+             {Sch.physical = physical; permission = permission}
+           | _ -> corrupt "scheme guard must have Layout axis")
     in
     {Sch.id = id; pointer_free = pointer_free; guards = guards}
   in
@@ -2541,7 +2552,15 @@ let read_sig_identity (d : dec) r =
 
 let read_sig_modality r =
   match R.u8 r with
-  | 0 -> Sig.Fixed (R.list r (fun r -> point_of_u8 (R.u8 r)))
+  | 0 ->
+    Sig.Fixed
+      (R.list
+         r
+         (fun r ->
+            let p = point_of_u8 (R.u8 r) in
+            match A.equal (A.axis p) A.Layout with
+            | true -> corrupt "Layout point not allowed in signature modality"
+            | false -> p))
   | 1 -> Sig.Parameter (R.svarint r)
   | _ -> corrupt "invalid Signature.modality tag"
 
@@ -3901,12 +3920,17 @@ let read_tables (env : decode_env) r =
    | true -> corrupt "mode_node_table count exceeds remaining input"
    | false -> ());
   let mode_nodes = [||] in
+  let seen_mn : H.t[int * int, unit] = H.create {Pair_hash} (Int.add mn_count 1) in
   let read_mn_loop n =
     match Int.equal n 0 with
     | true -> ()
     | false ->
       let u = get_arr units (R.nat r) "mode_node unit out of bounds" in
       let slot = R.nat r in
+      let mn_key = (G.Codec.owner_key u.mode_owner, slot) in
+      (match H.mem seen_mn mn_key with
+       | true -> corrupt "duplicate mode_node (owner, slot)"
+       | false -> H.set seen_mn mn_key ());
       let axis = axis_of_u8 (R.u8 r) in
       let source =
         R.option
@@ -3915,9 +3939,16 @@ let read_tables (env : decode_env) r =
              let src =
                get_arr mode_nodes (R.nat r) "mode_node source out of bounds"
              in
-             match A.equal (G.axis src) axis with
-             | true -> src
-             | false -> corrupt "mode_node proxy axis mismatch")
+             (match A.equal (G.axis src) axis with
+              | true -> ()
+              | false -> corrupt "mode_node proxy axis mismatch");
+             (match G.Codec.node_source src with
+              | None -> ()
+              | Some _ -> corrupt "multi-hop mode_node proxy");
+             (match G.same_owner (G.Codec.node_owner src) u.mode_owner with
+              | true -> corrupt "self-owned mode_node proxy"
+              | false -> ());
+             src)
       in
       Array.push mode_nodes (G.Codec.restore_node u.mode_owner slot axis source);
       read_mn_loop (Int.sub n 1)
@@ -3929,6 +3960,7 @@ let read_tables (env : decode_env) r =
    | true -> corrupt "ty_table count exceeds remaining input"
    | false -> ());
   let tys = [||] in
+  let seen_ty : H.t[int * int, unit] = H.create {Pair_hash} (Int.add ty_count 1) in
   let prev_ty r = get_arr tys (R.nat r) "ty forward/out-of-bounds reference" in
   let mn_at r = get_arr mode_nodes (R.nat r) "ty mode_node out of bounds" in
   let mv_at r =
@@ -3960,6 +3992,10 @@ let read_tables (env : decode_env) r =
     | false ->
       let u = get_arr units (R.nat r) "ty unit out of bounds" in
       let index = R.nat r in
+      let ty_key = (Ty.Codec.identity_key u.ty_identity, index) in
+      (match H.mem seen_ty ty_key with
+       | true -> corrupt "duplicate ty (unit, index)"
+       | false -> H.set seen_ty ty_key ());
       let desc =
         match R.u8 r with
         | 0 -> Ty.Int
@@ -4182,7 +4218,7 @@ let decode_prelude_unit (env : decode_env) (bytes : string) =
          | _ -> corrupt "expected exactly one prelude unit")
     bytes
 
-let decode_group (env : decode_env) (bytes : string) =
+let decode_group (env : decode_env) (expected_paths : list[list[string]]) (bytes : string) =
   Bin.decode
     env.digest
     Bin.Group
@@ -4193,6 +4229,9 @@ let decode_group (env : decode_env) (bytes : string) =
          (match Int.equal count (Array.length local_units) with
           | true -> ()
           | false -> corrupt "group body count mismatch");
+         (match Int.equal count (L.length expected_paths) with
+          | true -> ()
+          | false -> corrupt "decoded group count does not match expected units");
          let loop i acc =
            match Int.lt i count with
            | false -> L.rev acc
@@ -4204,6 +4243,14 @@ let decode_group (env : decode_env) (bytes : string) =
          (match L.for_all (fun b -> Core.Option.is_some (Body.Codec.prelude b)) bodies with
           | true -> ()
           | false -> corrupt "decoded group body missing prelude");
+         let same_path = L.equal String.equal in
+         let actual_paths = L.map Body.path bodies in
+         (match
+            (L.for_all (fun p -> L.mem same_path p expected_paths) actual_paths,
+             L.for_all (fun p -> L.mem same_path p actual_paths) expected_paths)
+          with
+          | true, true -> ()
+          | _ -> corrupt "decoded group paths do not match expected units");
          (match Body.validate (L.append env.deps bodies) with
           | true -> bodies
           | false -> corrupt "decoded group failed Body.validate"))

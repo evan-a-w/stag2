@@ -43,7 +43,7 @@ let write_tier (t : t) tier key bytes =
   | true -> Host.write_cache (tier_path t.cache_root tier key) bytes
 
 let create root =
-  let is_enabled =
+  let requested =
     match Host.env "STAG_CACHE" with
     | Some "0" -> false
     | _ -> true
@@ -57,11 +57,15 @@ let create root =
     | None -> Discovery.join root "_stag/cache"
   in
   match
-    (match is_enabled with
-     | false -> ("", "")
-     | true -> (Host.self_digest (), Session.Compiler.prelude_digest Host.digest))
+    (match requested with
+     | false -> (false, "", "")
+     | true ->
+       let tid = Host.self_digest () in
+       match S.is_empty tid with
+       | true -> (false, "", "")
+       | false -> (true, tid, Session.Compiler.prelude_digest Host.digest))
   with
-  | tool_id, prelude_key ->
+  | is_enabled, tool_id, prelude_key ->
     let t = {
       root = root;
       is_enabled = is_enabled;
@@ -112,19 +116,18 @@ let load_file_entry (t : t) path =
 
 let read_source (t : t) path = (load_file_entry t path).cf_bytes
 
-let snapshot_for (t : t) path =
-  let cf = load_file_entry t path in
-  match cf.cf_snapshot.* with
-  | Some s -> s
-  | None ->
-    let s = Source.Snapshot.create (Source.File_id.create t.root path) cf.cf_bytes in
-    cf.cf_snapshot.* <- Some s;
-    s
-
+(* Strictly restricted to files already loaded for the active plan — never
+   reads arbitrary untrusted paths from cache files. *)
 let snapshot_lookup (t : t) path =
-  match snapshot_for t path with
-  | s -> Some s
-  | exception Sys_error _ -> None
+  match H.find t.files path with
+  | None -> None
+  | Some cf ->
+    match cf.cf_snapshot.* with
+    | Some s -> Some s
+    | None ->
+      let s = Source.Snapshot.create (Source.File_id.create t.root path) cf.cf_bytes in
+      cf.cf_snapshot.* <- Some s;
+      Some s
 
 let snaps_resolver (t : t) =
   Session.Compiler.snapshot_resolver (snapshot_lookup t)
@@ -137,91 +140,16 @@ let load_files (t : t) files ids =
   in
   F.apply files (L.map edit unique)
 
-let kind_code (k : Project.Stanza.Kind.t) =
-  match k with
-  | Project.Stanza.Kind.Library -> 0
-  | Project.Stanza.Kind.Executable -> 1
-  | Project.Stanza.Kind.Test -> 2
-
-let compare_unit (a : T.Unit.t) (b : T.Unit.t) =
-  match String.compare a.name b.name with
-  | 0 ->
-    String.compare
-      (Source.File_id.path a.implementation)
-      (Source.File_id.path b.implementation)
-  | order -> order
-
 let plan_key (t : t) (plan : P.t) =
   match t.is_enabled with
   | false -> None
   | true ->
-    let targets = P.targets plan in
-    let target_keys : H.t[string, string] = H.create 16 in
-    let compute_target target =
-      let stanza = T.stanza target in
-      match (T.library_interface target, stanza.compile_time_c_calls) with
-      | Some _, _ | _, true -> None
-      | None, false ->
-        let namespace =
-          match stanza.kind with
-          | Project.Stanza.Kind.Library -> [S.capitalize stanza.name.text]
-          | _ -> []
-        in
-        let w = W.create () in
-        W.string w "stag2-plan-target-v1";
-        W.u32le w Bin.format_version;
-        W.string w t.tool_id;
-        W.string w t.prelude_key;
-        W.list w W.string namespace;
-        W.u8 w (kind_code stanza.kind);
-        W.bool w stanza.compiled_only;
-        W.bool w stanza.runtime_codegen;
-        W.bool w stanza.compile_time_c_calls;
-        W.u8 w 0;
-        let units = L.sort compare_unit (T.units target) in
-        W.list
-          w
-          (fun w (u : T.Unit.t) ->
-             let impl_path = Source.File_id.path u.implementation in
-             let impl_digest = (load_file_entry t impl_path).cf_digest in
-             W.string w u.name;
-             W.string w impl_path;
-             W.string w impl_digest;
-             match u.interface_file with
-             | None -> W.u8 w 0
-             | Some api_id ->
-               let api_path = Source.File_id.path api_id in
-               let api_digest = (load_file_entry t api_path).cf_digest in
-               W.u8 w 1;
-               W.string w api_path;
-               W.string w api_digest)
-          units;
-        let dep_keys =
-          L.map
-            (fun dep -> H.find_exn target_keys (T.name dep))
-            (P.dependencies plan target)
-        in
-        W.list w W.string dep_keys;
-        let k = Host.digest (W.finish w) in
-        H.set target_keys (T.name target) k;
-        Some k
-    in
-    let loop rest acc =
-      match rest with
-      | [] ->
-        let w = W.create () in
-        W.string w "stag2-plan-v1";
-        W.u32le w Bin.format_version;
-        W.string w t.tool_id;
-        W.string w t.prelude_key;
-        W.list w W.string (L.rev acc);
-        Some (Host.digest (W.finish w))
-      | Cons *(target, tail) ->
-        match compute_target target with
-        | None -> None
-        | Some k -> loop tail (Cons (Box.make (k, acc)))
-    in
-    loop targets []
+    Workspace.Cache_key.plan_key
+      Host.digest
+      t.tool_id
+      t.prelude_key
+      (fun path -> (load_file_entry t path).cf_digest)
+      plan
 
 let derived_key (t : t) domain parts =
   let w = W.create () in
@@ -354,47 +282,11 @@ let write_llvm (t : t) pkey ll =
 let jit_suite_key t key idx =
   derived_key t "stag2-tier3-jit-v1" [key; Int.to_string idx]
 
-let write_span_raw w (sp : Source.Span.t) =
-  let snap = Source.Span.snapshot sp in
-  let fid = Source.Snapshot.file snap in
-  let root = Source.File_id.root fid in
-  let path = Source.File_id.path fid in
-  (match (String.equal root "", String.equal path "<prelude>") with
-   | true, true -> W.u8 w 0
-   | true, false ->
-     W.u8 w 1;
-     W.string w path
-   | false, _ ->
-     W.u8 w 2;
-     W.string w path;
-     W.uvarint w (Source.Snapshot.length snap));
-  W.uvarint w (Source.Span.start sp);
-  W.uvarint w (Source.Span.stop sp)
-
-let read_span_raw (t : t) r =
-  let snap =
-    match R.u8 r with
-    | 2 ->
-      let path = R.string r in
-      let expected_len = R.nat r in
-      (match snapshot_lookup t path with
-       | None -> Bin.corrupt "missing workspace snapshot in jit artefact"
-       | Some s ->
-         match Int.equal (Source.Snapshot.length s) expected_len with
-         | true -> s
-         | false -> Bin.corrupt "snapshot length mismatch in jit artefact")
-    | _ -> Bin.corrupt "invalid snapshot tag in jit artefact"
-  in
-  let start = R.nat r in
-  let stop = R.nat r in
-  match (Int.le start stop, Int.le stop (Source.Snapshot.length snap)) with
-  | true, true -> Source.Span.create snap start stop
-  | _ -> Bin.corrupt "span out of bounds in jit artefact"
-
 let read_jit_suite (t : t) key idx =
   match read_tier t "t3" (jit_suite_key t key idx) with
   | None -> None
   | Some bytes ->
+    let snaps = snaps_resolver t in
     let res =
       Bin.decode
         Host.digest
@@ -413,8 +305,8 @@ let read_jit_suite (t : t) key idx =
                   | 0 -> E.Initialised
                   | 1 ->
                     let text = R.string r in
-                    let payload = read_span_raw t r in
-                    let span = read_span_raw t r in
+                    let payload = Executable.Codec.decode_span snaps r in
+                    let span = Executable.Codec.decode_span snaps r in
                     E.Hit {Syntax.Expectation.text = text; payload = payload; span = span}
                   | 2 -> E.Completed
                   | 3 -> E.Failed
@@ -447,8 +339,8 @@ let write_jit_suite (t : t) key idx ir (table : array[E.event]) =
                 | E.Hit ex ->
                   W.u8 w 1;
                   W.string w ex.text;
-                  write_span_raw w ex.payload;
-                  write_span_raw w ex.span
+                  Executable.Codec.encode_span w ex.payload;
+                  Executable.Codec.encode_span w ex.span
                 | E.Completed -> W.u8 w 2
                 | E.Failed -> W.u8 w 3
                 | E.Diagnostic -> W.u8 w 4)

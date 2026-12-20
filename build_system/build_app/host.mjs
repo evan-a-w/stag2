@@ -5,7 +5,7 @@ import { chmodSync, closeSync, openSync, readFileSync, lstatSync, mkdirSync, mkd
 import { dirname, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isUtf8 } from 'node:buffer'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 
 const bytes = path => Buffer.from(path, 'latin1')
 const text = path => path.toString('latin1')
@@ -37,14 +37,21 @@ let cachedSelfDigest = null
 
 export function selfDigest() {
   if (cachedSelfDigest !== null) return cachedSelfDigest
-  const h = createHash('sha256')
-  if (process.argv[1]) {
-    h.update(readFileSync(process.argv[1]))
+  if (!process.argv[1]) {
+    cachedSelfDigest = ''
+    return ''
   }
-  h.update(Buffer.from([0]))
-  h.update(readFileSync(fileURLToPath(import.meta.url)))
-  cachedSelfDigest = h.digest('hex')
-  return cachedSelfDigest
+  try {
+    const h = createHash('sha256')
+    h.update(readFileSync(process.argv[1]))
+    h.update(Buffer.from([0]))
+    h.update(readFileSync(fileURLToPath(import.meta.url)))
+    cachedSelfDigest = h.digest('hex')
+    return cachedSelfDigest
+  } catch {
+    cachedSelfDigest = ''
+    return ''
+  }
 }
 
 export function readOptional(path) {
@@ -61,15 +68,11 @@ export function writeCache(path, contents) {
     const slash = path.lastIndexOf('/')
     const dir = slash >= 0 ? path.slice(0, slash) : '.'
     mkdirSync(bytes(dir), { recursive: true })
-    const v1Idx = path.lastIndexOf('/v1/')
-    const tmpDir = v1Idx >= 0 ? path.slice(0, v1Idx) + '/tmp' : dir
-    mkdirSync(bytes(tmpDir), { recursive: true })
-    const rand = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`
-    const tmpPath = bytes(`${tmpDir}/${rand}.tmp`)
+    const tmpPath = bytes(`${dir}/.${process.pid}-${randomBytes(8).toString('hex')}.tmp`)
     try {
       writeFileSync(tmpPath, bytes(contents), { flag: 'wx' })
       renameSync(tmpPath, target)
-    } catch {
+    } finally {
       try { rmSync(tmpPath, { force: true }) } catch {}
     }
   } catch {}
