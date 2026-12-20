@@ -26,6 +26,46 @@ end
 
 module R = Register
 
+(* Buffers instructions with root-save markers, then validates all blocks via
+   Llvm_ir.Builder independently of whether root saves are retained. *)
+module Body = struct
+  type item =
+    | Label of string
+    | Instr of bool * IR.instr
+    | Term of IR.terminator
+
+  type t = {items : array[item]}
+
+  let create _ = {items = [||]}
+  let label b name = Array.push b.items (Label name)
+  let instr b ins = Array.push b.items (Instr (false, ins))
+  let root_instr b ins = Array.push b.items (Instr (true, ins))
+  let term b t = Array.push b.items (Term t)
+
+  let replay items prologue keep_roots =
+    let builder = IR.Builder.create () in
+    L.iter
+      (fun item ->
+         match item with
+         | Label name -> IR.Builder.label builder name
+         | Instr (true, ins) ->
+           (match keep_roots with
+            | true -> IR.Builder.instr builder ins
+            | false -> ())
+         | Instr (false, ins) -> IR.Builder.instr builder ins
+         | Term t -> IR.Builder.term builder t)
+      items;
+    IR.Builder.finish builder prologue
+
+  let finish b prologue keep_roots =
+    let items = Array.to_list b.items in
+    match keep_roots with
+    | true -> replay items prologue true
+    | false ->
+      let _ = replay items prologue true in
+      replay items prologue false
+end
+
 (* Dynamic exception tags start at 2^60, disjoint from small static
    constructor tags (including negative builtin tags) and above canonical
    48-/57-bit user-space heap addresses so conservative GC scanning never
@@ -92,13 +132,13 @@ let lower verified cases =
     counter.* <- Core.Int.succ counter.*;
     String.append prefix (Int.to_string counter.*)
   in
-  let emit b ins = IR.Builder.instr b ins in
-  let mark b label = IR.Builder.label b label in
-  let jump b label = IR.Builder.term b (IR.br label) in
-  let branch b cond yes no = IR.Builder.term b (IR.cond_br cond yes no) in
-  let ret b value = IR.Builder.term b (IR.ret IR.I64 value) in
+  let emit b ins = Body.instr b ins in
+  let mark b label = Body.label b label in
+  let jump b label = Body.term b (IR.br label) in
+  let branch b cond yes no = Body.term b (IR.cond_br cond yes no) in
+  let ret b value = Body.term b (IR.ret IR.I64 value) in
   let send b id =
-    emit b (IR.call_void IR.Void (IR.Global "stag2_checkpoint") [(IR.I64, id)])
+    emit b (IR.call_void (IR.Global "stag2_checkpoint") [(IR.I64, id)])
   in
   let literal x =
     match x with
@@ -119,7 +159,7 @@ let lower verified cases =
       IR.ptr_to_int_const (IR.Global name) IR.I64
   in
   let function_body name generate =
-    let b = IR.Builder.create () in
+    let b = Body.create () in
     generate b;
     define
       (IR.define
@@ -127,7 +167,7 @@ let lower verified cases =
          IR.I64
          name
          [(IR.I64, "self"); (IR.I64, "arg")]
-         (IR.Builder.finish b [] true))
+         (Body.finish b [] true))
   in
   let temp b mk =
     let v = fresh "v" in
@@ -295,7 +335,7 @@ let lower verified cases =
   let copy b target source count =
     emit
       b
-      (IR.call_void
+      (IR.call_discard
          IR.Ptr
          (IR.Global "memcpy")
          [(IR.Ptr, target); (IR.Ptr, source); (IR.I64, count)])
@@ -356,16 +396,13 @@ let lower verified cases =
         more
         (fun b ->
            let x = load b self_op 1 in
-           ret
+           Body.term
              b
-             (temp
-                b
-                (fun v ->
-                   IR.musttail_call
-                     v
-                     IR.I64
-                     (IR.Global direct)
-                     [(IR.I64, x); (IR.I64, arg_op)])))
+             (IR.musttail_ret
+                (fresh "v")
+                IR.I64
+                (IR.Global direct)
+                [(IR.I64, x); (IR.I64, arg_op)]))
     in
     let unary first = function_body name (fun b -> ret b (first b)) in
     (match p with
@@ -459,7 +496,7 @@ let lower verified cases =
        unary
          (fun b ->
             let c = temp b (fun v -> IR.trunc v IR.I64 arg_op IR.I32) in
-            emit b (IR.call_void IR.I32 (IR.Global "putchar") [(IR.I32, c)]);
+            emit b (IR.call_discard IR.I32 (IR.Global "putchar") [(IR.I32, c)]);
             zero)
      | P.Int_to_string -> unary (fun b -> decimal b arg_op)
      | P.Print_string | P.Print_endline | P.Print_int ->
@@ -470,12 +507,15 @@ let lower verified cases =
               | P.Print_int -> decimal b arg_op
               | _ -> arg_op
             in
-            emit b (IR.call_void IR.Void (IR.Global "print") [(IR.I64, s)]);
+            emit b (IR.call_void (IR.Global "print") [(IR.I64, s)]);
             (match p with
              | P.Print_endline ->
                emit
                  b
-                 (IR.call_void IR.I32 (IR.Global "putchar") [(IR.I32, IR.Int 10)])
+                 (IR.call_discard
+                    IR.I32
+                    (IR.Global "putchar")
+                    [(IR.I32, IR.Int 10)])
              | _ -> ());
             zero)
      | P.String_length | P.Array_length -> unary (fun b -> load b arg_op 0)
@@ -552,7 +592,6 @@ let lower verified cases =
             emit
               b
               (IR.call_void
-                 IR.Void
                  (IR.Global "push")
                  [(IR.I64, array); (IR.I64, arg_op)]);
             jump b "fill";
@@ -576,7 +615,6 @@ let lower verified cases =
             emit
               b
               (IR.call_void
-                 IR.Void
                  (IR.Global "push")
                  [(IR.I64, x); (IR.I64, arg_op)]);
             zero)
@@ -724,17 +762,17 @@ let lower verified cases =
      Each activation therefore needs at most one slot per definition.
      Link a fully initialised frame only while a guest call is pending. *)
   let managed name generate =
-    let b = IR.Builder.create () in
+    let b = Body.create () in
     let count = Ptr.make 2 in
     let needed = Ptr.make false in
     let save value =
       let i = Int.add count.* 2 in
       count.* <- Core.Int.succ count.*;
       let slot = fresh "v" in
-      IR.Builder.root_instr
+      Body.root_instr
         b
         (IR.gep slot IR.I64 (IR.Local "frame") [(IR.I64, IR.Int i)]);
-      IR.Builder.root_instr b (IR.store IR.I64 value (IR.Local slot))
+      Body.root_instr b (IR.store IR.I64 value (IR.Local slot))
     in
     let invoke spec =
       needed.* <- true;
@@ -749,7 +787,6 @@ let lower verified cases =
     let pro ins = Array.push prologue ins in
     pro
       (IR.call_void
-         IR.Void
          (IR.Global "poll")
          [(IR.I64, self_op); (IR.I64, arg_op)]);
     (match needed.* with
@@ -774,7 +811,7 @@ let lower verified cases =
          IR.I64
          name
          [(IR.I64, "self"); (IR.I64, "arg")]
-         (IR.Builder.finish b (Array.to_list prologue) needed.*))
+         (Body.finish b (Array.to_list prologue) needed.*))
   in
   let global index = String.append "global" (Int.to_string index) in
   let block b frame env handler destination (code : B.t) =
@@ -881,7 +918,7 @@ let lower verified cases =
            let args = [(IR.I64, self); (IR.I64, argument)] in
            match (result, handler, destination) with
            | true, None, None ->
-             ret b (t (fun v -> IR.musttail_call v IR.I64 callee args))
+             Body.term b (IR.musttail_ret (fresh "v") IR.I64 callee args)
            | _ -> continue (checked (invoke (IR.call_spec IR.I64 callee args)))
          in
          match get env fn with
@@ -1031,7 +1068,7 @@ let lower verified cases =
       (global i)
       (fun b frame ->
          let current = temp b (fun v -> IR.load v IR.I8 (IR.Global state)) in
-         IR.Builder.term
+         Body.term
            b
            (IR.switch
               IR.I8
@@ -1086,7 +1123,6 @@ let lower verified cases =
            "entry"
            [
              IR.call_void
-               IR.Void
                (IR.Global "scan")
                [
                  (IR.Ptr, IR.Local "index");
@@ -1201,7 +1237,7 @@ let lower verified cases =
             in
             emit
               b
-              (IR.call_void IR.Void (IR.Global "print") [(IR.I64, message)]);
+              (IR.call_void (IR.Global "print") [(IR.I64, message)]);
             send b (event Diagnostic);
             emit b (IR.store IR.I64 zero (IR.Global "fault_message"));
             emit b (IR.store IR.I1 (IR.Bool false) (IR.Global "raised"))
