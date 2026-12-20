@@ -76,12 +76,9 @@ def generate():
         + "end\n"
         + (ROOT / "bootstrap/int_of_string.stag.in").read_text()
         + (ROOT / "bootstrap/array.stag.in").read_text()
-        + section("  let empty (_ : unit) = [| |]", "  implicit module Eq {E : Eq}")
-        + "end\n"
+        + section("  let empty (_ : unit) = [| |]", "\nimplicit module Unit_ord :")
         + section("module Shared = struct", "module Offset = struct")
-        + section("implicit module Unit_ord :", "implicit module Option_eq {")
-        + section("implicit module List_free {", "implicit module List_eq {")
-        + section("implicit module Result_free {", "implicit module Result_eq {")
+        + section("implicit module Unit_ord :", "module Stag = struct\n")
         + section("module Stag = struct\n", "  module Internal = struct")
         + section("  module Lit = struct", "  module Code = struct")
         + section("  module Type = struct", "  module Layout = struct")
