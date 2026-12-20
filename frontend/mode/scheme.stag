@@ -6,6 +6,8 @@ module C = Clause
 
 module S = Solver
 
+module P = Projection
+
 module H = Core.Hashtbl
 
 type capture = {
@@ -49,61 +51,47 @@ let freeze_since first shared_roots g roots outer =
       true
   in
   List.iter (fun n -> S.mark_boundary g stamp n) outer;
-  let is_boundary (n : C.node) =
-    match S.is_boundary g stamp n.slot with
-    | true -> true
-    | false ->
-      match (shared_roots, n.source) with
-      | true, Some _ -> true
-      | true, None -> S.is_retained g n
-      | false, _ -> false
-  in
   let visit is_root (n : C.node) =
-    S.require_owned g n;
-    match S.mark_visited g stamp n.slot with
-    | true -> ()
-    | false ->
-      match is_boundary n with
-      | true -> shared.* <- Cons (Box.make (n, shared.*))
-      | false ->
-        match S.fixed_point g n with
-        | Some p ->
-          (match is_root with
-           | false -> ()
-           | true ->
-             locals.* <- Cons (Box.make (n, locals.*));
-             (match A.same p (A.bottom n.dimension) with
-              | true -> ()
-              | false ->
-                let _ =
-                  add_clause
-                    {
-                      C.needs = [];
-                      gives = Some {C.node = n; point = p};
-                      why = S.proof_reason g n;
-                    }
-                in
-                ());
-             match A.succ p with
-             | None -> ()
-             | Some next ->
-               let _ =
-                 add_clause
-                   {
-                     C.needs = [{C.node = n; point = next}];
-                     gives = None;
-                     why = S.excluded_reason g n;
-                   }
-               in
-               ())
-        | None ->
-          locals.* <- Cons (Box.make (n, locals.*));
-          List.iter
-            (fun i ->
-               match Int.lt i first with
-               | true -> ()
-               | false -> Array.push work i)
-            (S.incident g n)
+    match S.inspect_for_freeze g stamp shared_roots n with
+    | S.Already_visited -> ()
+    | S.Boundary -> shared.* <- Cons (Box.make (n, shared.*))
+    | S.Fixed p ->
+      (match is_root with
+       | false -> ()
+       | true ->
+         locals.* <- Cons (Box.make (n, locals.*));
+         (match A.same p (A.bottom (C.axis n)) with
+          | true -> ()
+          | false ->
+            let _ =
+              add_clause
+                {
+                  C.needs = [];
+                  gives = Some {C.node = n; point = p};
+                  why = S.proof_reason g n;
+                }
+            in
+            ());
+         match A.succ p with
+         | None -> ()
+         | Some next ->
+           let _ =
+             add_clause
+               {
+                 C.needs = [{C.node = n; point = next}];
+                 gives = None;
+                 why = S.excluded_reason g n;
+               }
+           in
+           ())
+    | S.Variable incident ->
+      locals.* <- Cons (Box.make (n, locals.*));
+      List.iter
+        (fun i ->
+           match Int.lt i first with
+           | true -> ()
+           | false -> Array.push work i)
+        incident
   in
   let walk (_ : unit) =
     match Array.pop work with
@@ -117,7 +105,8 @@ let freeze_since first shared_roots g roots outer =
          | Some c ->
            match add_clause c with
            | false -> ()
-           | true -> List.iter (fun (f : C.fact) -> visit false f.node) (C.facts c));
+           | true ->
+             List.iter (fun (f : C.fact) -> visit false f.node) (C.facts c));
       walk ()
   in
   List.iter (visit true) roots;
@@ -142,8 +131,10 @@ let compact g s =
   match s.body with
   | [] ->
     let boundary : H.t[int, unit] = H.create (List.length s.roots) in
-    List.iter (fun (n : C.node) -> H.set boundary n.slot ()) s.roots;
-    {s with locals = List.filter (fun (n : C.node) -> H.mem boundary n.slot) s.locals}
+    List.iter (fun (n : C.node) -> H.set boundary (C.slot n) ()) s.roots;
+    {s with
+      locals = List.filter (fun (n : C.node) -> H.mem boundary (C.slot n)) s.locals;
+    }
   | _ ->
     let approx = Int.add (List.length s.locals) (List.length s.shared) in
     let ids : H.t[int, int] = H.create approx in
@@ -152,11 +143,12 @@ let compact g s =
     let in_fwd : array[bool] = [||] in
     let in_bwd : array[bool] = [||] in
     let id_of (n : C.node) =
-      match H.find ids n.slot with
+      let idx = C.slot n in
+      match H.find ids idx with
       | Some i -> i
       | None ->
         let i = Array.length fwd_adj in
-        H.set ids n.slot i;
+        H.set ids idx i;
         Array.push fwd_adj [];
         Array.push bwd_adj [];
         Array.push in_fwd false;
@@ -288,14 +280,122 @@ let compact g s =
       locals = List.filter keep_local s.locals;
     }
 
+exception Exceeded
+
+(* Eliminate hidden variables by the same implication projection used
+   for subsumption. On expensive joins retain the exact original scheme. *)
+let summarise g s =
+  let nonrec s = compact g s in
+  let public : H.t[int, unit] =
+    H.create (Int.add (List.length s.roots) (List.length s.shared))
+  in
+  List.iter (fun (n : C.node) -> H.set public (C.slot n) ()) s.shared;
+  List.iter (fun (n : C.node) -> H.set public (C.slot n) ()) s.roots;
+  match List.for_all (fun (n : C.node) -> H.mem public (C.slot n)) s.locals with
+  | true -> s
+  | false ->
+    let size (c : C.clause) = Core.Int.succ (List.length c.needs) in
+    let cost = List.fold_left (fun n c -> Int.add n (size c)) 0 s.body in
+    let available = Ptr.make (Int.mul 128 cost) in
+    let space = Ptr.make cost in
+    let spend _ =
+      match Int.equal available.* 0 with
+      | true -> raise Exceeded
+      | false -> available.* <- Int.sub available.* 1
+    in
+    let outer : H.t[int, C.node] = H.create (List.length s.shared) in
+    List.iter (fun (n : C.node) -> H.set outer (C.slot n) n) s.shared;
+    let pairs = List.map (fun n -> ((n, P.Invariant), n)) s.roots in
+    let body = Ptr.make [] in
+    let output seeds gives why =
+      let c = {C.needs = seeds; gives = gives; why = why} in
+      space.* <- Int.sub space.* (size c);
+      match Int.lt space.* 0 with
+      | true -> raise Exceeded
+      | false -> body.* <- Cons (Box.make (c, body.*))
+    in
+    let identity x = x in
+    match
+      P.enumerate
+        spend
+        false
+        s.shared
+        s.locals
+        s.body
+        pairs
+        outer
+        identity
+        (S.require g)
+        output
+    with
+    | () ->
+      let keep (n : C.node) = H.mem public (C.slot n) in
+      {s with body = body.*; locals = List.filter keep s.locals}
+    | exception Exceeded -> s
+
+let publish g roots outer = summarise g (freeze g roots outer)
+
+let generalise g roots outer =
+  let s = freeze_since 0 true g roots outer in
+  let members = Ptr.make [] in
+  let fixed_roots = Ptr.make [] in
+  List.iter
+    (fun n ->
+       match S.fixed_point g n with
+       | Some _ -> fixed_roots.* <- Cons (Box.make (n, fixed_roots.*))
+       | None -> members.* <- Cons (Box.make (n, members.*)))
+    s.locals;
+  let capture = {
+    limit = S.clause_count g;
+    members = members.*;
+    fixed_roots = fixed_roots.*;
+    boundary = outer;
+  } in
+  {(summarise g s) with capture = Some capture}
+
+let rebind g roots introduced s =
+  match s.capture with
+  | None -> publish g roots (List.append introduced s.shared)
+  | Some snapshot ->
+    generalise g roots (List.append introduced snapshot.boundary)
+
+let capture_clean g snapshot =
+  let clean_member n = S.unchanged_since g snapshot.limit n in
+  let clean_fixed n = Core.Bool.not (S.is_retained g n) in
+  match List.for_all clean_member snapshot.members with
+  | false -> false
+  | true -> List.for_all clean_fixed snapshot.fixed_roots
+
+let capture_unchanged g s =
+  match s.capture with
+  | None -> false
+  | Some snapshot -> capture_clean g snapshot
+
+(* At the final unit boundary, also freeze the constraints of weak roots.
+   In the receiving graph each weak variable is shared across all exports
+   of this source identity, including transparent aliases. *)
+let drop_capture s = {s with capture = None}
+
+(* Appending constraints can change even a hidden variable's implications.
+   Every new path into the captured component touches one of its original
+   members. Shared nodes remain parameters and are published separately. *)
+let republish g roots s =
+  let rebuild _ = drop_capture (rebind g roots [] s) in
+  match (s.capture, List.equal C.same roots s.roots) with
+  | Some snapshot, true ->
+    (match capture_clean g snapshot with
+     | true -> {s with capture = None; context = None}
+     | false -> rebuild ())
+  | _ -> rebuild ()
+
 let materialise spend g scheme shared allocate =
   let nodes : H.t[int, C.node] =
     H.create (Int.add (H.length shared) (List.length scheme.locals))
   in
   H.iter (fun k v -> H.set nodes k v) shared;
-  List.iter (fun (n : C.node) -> H.set nodes n.slot (allocate n)) scheme.locals;
+  List.iter (fun (n : C.node) -> H.set nodes (C.slot n) (allocate n)) scheme.locals;
   let rename (n : C.node) =
-    match H.find nodes n.slot with
+    match H.find nodes (C.slot n) with
     | Some x -> x
     | None -> raise (Failure "Incomplete mode scheme")
   in
@@ -310,19 +410,14 @@ let materialise spend g scheme shared allocate =
     {c with needs = List.map fact c.needs; gives = result}
   in
   let%apply.Macros.Bind.ok _ =
-    S.solve_metered spend g true (List.map clause scheme.body)
+    S.add_clauses_metered spend g (List.map clause scheme.body)
   in
   Ok (List.map rename scheme.roots)
 
 let instantiate_with spend g scheme shared =
-  materialise spend g scheme shared (fun (n : C.node) -> S.fresh g n.dimension)
+  materialise spend g scheme shared (fun (n : C.node) -> S.fresh g (C.axis n))
 
 let outer scheme = scheme.shared
-
-(* At the final unit boundary, also freeze the constraints of weak roots.
-   In the receiving graph each weak variable is shared across all exports
-   of this source identity, including transparent aliases. *)
-let drop_capture s = {s with capture = None}
 
 let close g scheme =
   let nonrec scheme = drop_capture scheme in
@@ -334,51 +429,19 @@ let close g scheme =
       context = Some (Box.make {context with roots = context.locals});
     }
 
-let known g n =
-  match S.owns g n with
-  | true -> Some n
-  | false ->
-    let key = C.source n in
-    match S.owns g key with
-    | true -> Some key
-    | false -> List.assoc C.same key (S.import_bucket g key.slot)
-
-let proxy g (n : C.node) =
-  match known g n with
-  | Some x -> x
-  | None -> C.with_source (S.fresh g n.dimension) (C.source n)
-
-let register g pair =
-  match pair with
-  | n, target ->
-    match known g n with
-    | Some _ -> ()
-    | None ->
-      let key = C.source n in
-      let entries = Cons (Box.make ((key, target), S.import_bucket g key.slot)) in
-      S.set_import_bucket g key.slot entries
-
-let imported g =
-  let nodes = Ptr.make [] in
-  let add pair =
-    match pair with _, n -> nodes.* <- Cons (Box.make (n, nodes.*))
-  in
-  S.iter_imports (fun _ xs -> List.iter add xs) g;
-  nodes.*
-
 let import_context g scheme =
   let mapped (_ : unit) =
     let map : H.t[int, C.node] = H.create (List.length scheme.shared) in
     List.iter
       (fun (n : C.node) ->
-         match known g n with
+         match S.known g n with
          | None -> raise (Invalid_argument "Foreign mode variable")
-         | Some x -> H.set map n.slot x)
+         | Some x -> H.set map (C.slot n) x)
       scheme.shared;
     Ok map
   in
   let missing n =
-    match known g n with
+    match S.known g n with
     | None -> true
     | Some _ -> false
   in
@@ -386,33 +449,34 @@ let import_context g scheme =
   | Some context, true ->
     let empty : H.t[int, C.node] = H.create 4 in
     let%apply.Macros.Bind.ok copies =
-      materialise C.unlimited g context.* empty (proxy g)
+      materialise S.unlimited g context.* empty (S.proxy g)
     in
-    List.iter (register g) (List.zip_exn context.*.roots copies);
+    List.iter (S.register_import g) (List.zip_exn context.*.roots copies);
     mapped ()
   | _ -> mapped ()
 
 let instantiate g scheme =
   let%apply.Macros.Bind.ok shared = import_context g scheme in
-  instantiate_with C.unlimited g scheme shared
+  instantiate_with S.unlimited g scheme shared
 
 (* Rewriting typed DAGs should not depend on walking them in the same
    order twice. Only the published roots are observable across solvers. *)
 let instantiate_map g scheme =
   let%apply.Macros.Bind.ok shared = import_context g scheme in
-  let%apply.Macros.Bind.ok roots = instantiate_with C.unlimited g scheme shared in
+  let%apply.Macros.Bind.ok roots = instantiate_with S.unlimited g scheme shared in
   let map : H.t[int, C.node * C.node] =
     H.create (Int.add (List.length scheme.shared) (List.length scheme.roots))
   in
   List.iter
     (fun (n : C.node) ->
-       match H.find shared n.slot with
-       | Some copy -> H.set map n.slot (n, copy)
+       let idx = C.slot n in
+       match H.find shared idx with
+       | Some copy -> H.set map idx (n, copy)
        | None -> raise (Failure "Missing shared root"))
     scheme.shared;
   List.iter
     (fun (pair : C.node * C.node) ->
-       match pair with source, target -> H.set map source.slot (source, target))
+       match pair with source, target -> H.set map (C.slot source) (source, target))
     (List.zip_exn scheme.roots roots);
   Ok map
 
@@ -420,7 +484,7 @@ let relocate map (n : C.node) =
   let missing (_ : unit) =
     raise (Invalid_argument "Unknown mode scheme root")
   in
-  match H.find map n.slot with
+  match H.find map (C.slot n) with
   | None -> missing ()
   | Some (source, target) ->
     match C.same source n with
@@ -431,84 +495,31 @@ let relocate map (n : C.node) =
    additions to their shared modes, including effects of private code. *)
 let export_unit g roots =
   let first = S.imported_until g in
-  let touched n =
-    List.exists (fun i -> Core.Bool.not (Int.lt i first)) (S.incident g n)
-  in
-  let ports = List.append roots (List.filter touched (imported g)) in
+  let ports = List.append roots (S.touched_imports g) in
   Snapshot (compact g (freeze_since first false g ports []))
 
 let import_unit g snapshot =
-  (match Int.equal (S.imported_until g) (S.clause_count g) with
-   | true -> ()
-   | false -> raise (Invalid_argument "Import after local constraints"));
+  S.require_import_phase g;
   let s = match snapshot with Snapshot s -> s in
   let public : H.t[int, unit] = H.create (List.length s.roots) in
-  List.iter (fun (n : C.node) -> H.set public n.slot ()) s.roots;
+  List.iter (fun (n : C.node) -> H.set public (C.slot n) ()) s.roots;
   let allocate (n : C.node) =
-    match H.mem public n.slot with
-    | true -> proxy g n
-    | false -> S.fresh g n.dimension
+    match H.mem public (C.slot n) with
+    | true -> S.proxy g n
+    | false -> S.fresh g (C.axis n)
   in
   let empty : H.t[int, C.node] = H.create 4 in
   let%apply.Macros.Bind.ok copies =
-    materialise C.unlimited g s empty allocate
+    materialise S.unlimited g s empty allocate
   in
-  S.set_imported_until g (S.clause_count g);
+  S.mark_imported_until g;
   let map : H.t[int, C.node * C.node] = H.create (List.length s.roots) in
   List.iter
     (fun pair ->
-       register g pair;
-       match pair with n, _ -> H.set map n.slot pair)
+       S.register_import g pair;
+       match pair with n, _ -> H.set map (C.slot n) pair)
     (List.zip_exn s.roots copies);
   Ok map
-
-let record_capture g outer s =
-  let members = Ptr.make [] in
-  let fixed_roots = Ptr.make [] in
-  List.iter
-    (fun n ->
-       match S.fixed_point g n with
-       | Some _ -> fixed_roots.* <- Cons (Box.make (n, fixed_roots.*))
-       | None -> members.* <- Cons (Box.make (n, members.*)))
-    s.locals;
-  {
-    limit = S.clause_count g;
-    members = members.*;
-    fixed_roots = fixed_roots.*;
-    boundary = outer;
-  }
-
-let with_capture capture s = {s with capture = Some capture}
-
-let capture_boundary s =
-  match s.capture with
-  | None -> None
-  | Some snapshot -> Some snapshot.boundary
-
-let capture_clean g snapshot =
-  let clean_member n =
-    match (S.is_retained g n, S.incident g n) with
-    | true, _ -> false
-    | false, [] -> true
-    | false, Cons *(latest, _) -> Int.lt latest snapshot.limit
-  in
-  let clean_fixed n = Core.Bool.not (S.is_retained g n) in
-  match List.for_all clean_member snapshot.members with
-  | false -> false
-  | true -> List.for_all clean_fixed snapshot.fixed_roots
-
-let capture_unchanged g s =
-  match s.capture with
-  | None -> false
-  | Some snapshot -> capture_clean g snapshot
-
-let try_reuse_capture g roots s =
-  match (s.capture, List.equal C.same roots s.roots) with
-  | Some snapshot, true ->
-    (match capture_clean g snapshot with
-     | true -> Some {s with capture = None; context = None}
-     | false -> None)
-  | _ -> None
 
 let clause_count s = List.length s.body
 let local_count s = List.length s.locals
@@ -527,8 +538,6 @@ let context (s : t) =
   | Some ctx -> Some ctx.*
 
 let has_capture (s : t) = Core.Option.is_some s.capture
-
-let with_body_and_locals s body locals = {s with body = body; locals = locals}
 
 let make_closed nodes body = {
   roots = nodes;
