@@ -7,14 +7,14 @@ type defer = option[Names.Binder.t] -> obligation -> unit
 type synth = Scope.t -> Source.Span.t -> S.sealed_frame -> S.frame_witness -> unit
 
 type mode =
-  | Generative of synth
+  | Generative of synth * (Typed.Expr.binding -> unit)
   | Package of synth
   | Prototype of synth
   | Non_generative
 
 let check_only mode =
   match mode with
-  | Generative synth | Package synth | Prototype synth -> Prototype synth
+  | Generative (synth, _) | Package synth | Prototype synth -> Prototype synth
   | Non_generative -> Non_generative
 
 let rewrite reveal api =
@@ -22,6 +22,21 @@ let rewrite reveal api =
     {v with scheme = {v.scheme with body = reveal v.scheme.body}}
   in
   Signature_map.apply reveal (fun d -> d) value api
+
+let rewrite_with solver (link : Correspondence.t) api =
+  let declare (d : S.declaration) =
+    match (link.actual d.id, d.definition) with
+    | Some _, (S.Abstract | S.Unsized) ->
+      let ty =
+        Solver.make solver (Types.Ty.Named (d.id, Solver.formal_args solver d))
+      in
+      {d with definition = S.Alias (link.reveal ty)}
+    | _ -> d
+  in
+  let value (v : S.value) =
+    {v with scheme = {v.scheme with body = link.reveal v.scheme.body}}
+  in
+  Signature_map.apply link.reveal declare value api
 
 (* Match each parameter in the opposite direction to results, substituting
    earlier arguments into the remaining parameter and result signatures. *)
@@ -33,7 +48,7 @@ let specialise mode (scope : Scope.t) span (defer : defer) (arrow : S.arrow) arg
     | Cons *(formal, rest), Cons *(actual, more) ->
       let update =
         match align_under [] check_mode scope span defer actual formal with
-        | _, link -> rewrite link.Correspondence.reveal
+        | _, link -> rewrite_with scope.services.solver link
       in
       loop (List.map update rest) more (update result)
     | _ -> Solver.fail span "functor-arity" "Wrong number of functor arguments"
@@ -56,13 +71,13 @@ let align_under_with_spans
   let solver = scope.services.solver in
   let purpose =
     match mode with
-    | Generative _ -> Correspondence.Seal
+    | Generative (_, _) -> Correspondence.Seal
     | Package _ | Prototype _ | Non_generative -> Correspondence.Check
   in
   let require_sized =
     match mode with
     | Package _ -> false
-    | Generative _ | Prototype _ | Non_generative -> true
+    | Generative (_, _) | Prototype _ | Non_generative -> true
   in
   let link =
     Correspondence.align_under
@@ -214,7 +229,7 @@ let align_under_with_spans
                  | None -> None
                  | Some witness ->
                    (match mode with
-                    | Generative synth ->
+                    | Generative (synth, _) ->
                       Layout.record_frame eval_scope.modules.layouts witness;
                       synth eval_scope item_span item.sf witness
                     | Package synth | Prototype synth ->
@@ -247,7 +262,145 @@ let align_under_with_spans
               "signature-mutability"
               "Value mutability does not match signature"
         in
-        {wanted with binder = v.binder; access = access}
+        (match (exact, v.access) with
+         | false, (S.Mutable | S.Read_only) ->
+           Flow.require
+             solver
+             item_span
+             "A mutable binding is nonportable"
+             [
+               Mode.Graph.Lower
+                 (Mode.Value.component wanted.scheme.value Mode.Axis.Stage,
+                  Mode.Axis.Nonportable);
+             ]
+         | _ -> ());
+        match
+          (exact,
+           mode,
+           scope.options.in_prelude,
+           access,
+           Solver.view solver wanted.scheme.body)
+        with
+        | false, Generative (_, emit_binding), false, S.Immutable, Types.Ty.Code fn ->
+          (match Solver.view solver fn with
+           | Types.Ty.Arrow (pair, arrow_modes) ->
+             (match pair.* with
+              | domain, result ->
+                let wanted_ty = wanted.scheme.body in
+                let wanted_mode = wanted.scheme.value in
+                let orig_ref =
+                  Flow.reference
+                    solver
+                    item_span
+                    (Typed.Expr.Var v.binder)
+                    wanted_ty
+                    wanted_mode
+                in
+                let orig_callable =
+                  Flow.reference
+                    solver
+                    item_span
+                    (Typed.Expr.Field
+                       (orig_ref,
+                        Typed.Template.field Typed.Template.Callable))
+                    fn
+                    wanted_mode
+                in
+                let dict = Scope.symbol scope "" in
+                let dict_var =
+                  Flow.reference
+                    solver
+                    item_span
+                    (Typed.Expr.Var dict)
+                    domain
+                    arrow_modes.domain
+                in
+                let wrapper_body =
+                  Flow.reference
+                    solver
+                    item_span
+                    (Typed.Expr.Apply (orig_callable, dict_var))
+                    result
+                    arrow_modes.result
+                in
+                let wrapper_fn =
+                  Flow.reference
+                    solver
+                    item_span
+                    (Typed.Expr.Fun ([Some dict], wrapper_body))
+                    fn
+                    wanted_mode
+                in
+                let inner_id = Scope.symbol scope "" in
+                let inner_ref =
+                  Flow.reference
+                    solver
+                    item_span
+                    (Typed.Expr.Var inner_id)
+                    wanted_ty
+                    wanted_mode
+                in
+                let sealed_tag = Syntax_value.constructor scope ["Expr"] "Sealed" in
+                let expr_decl = Syntax_value.declaration scope ["Expr"] in
+                let expr_ty =
+                  Solver.make solver (Types.Ty.Named (expr_decl.id, []))
+                in
+                let sealed_expr =
+                  Flow.reference
+                    solver
+                    item_span
+                    (Typed.Expr.Construct
+                       (Typed.Pattern.Static sealed_tag, [inner_ref]))
+                    expr_ty
+                    wanted_mode
+                in
+                let seal_key = Scope.symbol scope "" in
+                let wrapped =
+                  Flow.reference
+                    solver
+                    item_span
+                    (Typed.Expr.Construct
+                       (Typed.Pattern.Static seal_key, [sealed_expr]))
+                    (Solver.make solver Types.Ty.Exn)
+                    wanted_mode
+                in
+                let origin = {
+                  Typed.Template.source = {
+                    Syntax.Ast.Expr.desc = Box.make (Syntax.Ast.Expr.Tuple []);
+                    span = item_span;
+                  };
+                  viewpoint = seal_key;
+                  executable = Some dict;
+                  exported = Some wanted.binder;
+                  lexical = [];
+                  symbols = [];
+                  captured = [];
+                } in
+                let template = {
+                  Typed.Template.slot = Typed.Template.Published origin;
+                  children = [];
+                  captures = [];
+                  thunk = Some wrapper_fn;
+                } in
+                let code_expr =
+                  Flow.reference
+                    solver
+                    item_span
+                    (Typed.Expr.Code (inner_id, template, wrapped))
+                    wanted_ty
+                    wanted_mode
+                in
+                emit_binding
+                  {
+                    Typed.Expr.name = Some wanted.binder;
+                    kind = Syntax.Ast.Expr.Nonrecursive;
+                    value = code_expr;
+                    scheme = wanted.scheme;
+                    binding_span = item_span;
+                  };
+                {wanted with access = access})
+           | _ -> {wanted with binder = v.binder; access = access})
+        | _ -> {wanted with binder = v.binder; access = access}
     in
     let nested pair =
       match pair with
