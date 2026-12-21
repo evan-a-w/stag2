@@ -27,7 +27,10 @@ type options = {
 
 type peer = Preparing of Types.Signature.t | Ready of Types.Signature.t
 
+type reservation = Projection | File_implementation
+
 type module_env = {
+  implementations : Typed.Body.file_capture;
   scc_peers : list[list[string]];
   prepare_peer : list[string] -> option[peer];
   imports : list[Imports.t];
@@ -38,7 +41,7 @@ type module_env = {
   nested : list[string];
   origin : Names.Binder.scope;
   next : ptr[int];
-  reservation : option[Types.Signature.t];
+  reservation : option[reservation * Types.Signature.t];
   arguments_in_scope : list[Types.Signature.t * Types.Signature.t];
   generating : option[Types.Signature.identity];
   viewpoints : list[Names.Binder.t];
@@ -177,6 +180,31 @@ let empty key = {
 
 let file (env : t) = env.modules.file_view env.modules.globals
 
+(* Peer schemes stay public. Interpret references back to this file only
+   after instantiation, inside its own implementation. *)
+let local_types (env : t) =
+  let entries = Typed.Body.file_bindings env.modules.implementations in
+  match Core.Map.is_empty entries with
+  | true -> None
+  | false ->
+    let owner = (file env).identity in
+    let find (id : Names.Binder.t) =
+      match S.same owner (S.File id.owner) with
+      | false -> None
+      | true ->
+        match Core.Map.find Names.Binder.compare entries id with
+        | None -> None
+        | Some (span, actual) ->
+          Core.Option.map (fun d -> (span, d)) (Layout.declaration env.modules.layouts actual)
+    in
+    let solver = env.services.solver in
+    Some (Alias_expansion.implementation solver find)
+
+let local_type (env : t) ty =
+  match local_types env with
+  | None -> ty
+  | Some resolve -> Solver.reveal env.services.solver resolve ty
+
 let included (env : t) =
   with_modules env (fun m -> {m with
     file_view = fun _ -> file env;
@@ -198,7 +226,7 @@ let child (env : t) (name : Syntax.Name.t) =
    A later executable instance claims those identities before elaboration. *)
 let reserve (env : t) (prior : S.t) =
   with_modules env (fun m -> {m with
-    reservation = Some prior;
+    reservation = Some (Projection, prior);
     globals = {m.globals with
       identity =
         match (m.globals.identity, prior.identity) with
@@ -208,14 +236,24 @@ let reserve (env : t) (prior : S.t) =
     };
   })
 
+(* A peer may pass a public nominal type back into its defining file.
+   Its implementation shares only concrete type identities. Keep module
+   views and abstract representations private. *)
+let reserve_file env api =
+  with_modules env (fun m -> {m with reservation = Some (File_implementation, api)})
+
 let member (env : t) (name : Syntax.Name.t) =
   let local = child env name in
   match env.modules.reservation with
   | None -> local
-  | Some api ->
-    match List.assoc String.equal name.text api.modules with
-    | Some entry -> reserve local entry.api
-    | None -> local
+  | Some (kind, api) ->
+    match (kind, List.assoc String.equal name.text api.modules) with
+    | _, None -> local
+    | Projection, Some entry -> reserve local entry.api
+    | File_implementation, Some entry ->
+      match entry.sharing with
+      | S.Alias_of -> local
+      | S.View -> reserve_file local entry.api
 
 let provider_parameters (env : t) (name : Syntax.Name.t) parameters =
   let seen = Ptr.make Core.Map.empty in
@@ -306,17 +344,18 @@ let never = {
   written = None;
 }
 
+let import_layouts solver imports =
+  List.fold_left
+    (fun index (body : Imports.t) -> Layout.expose index body.api)
+    (Solver.layouts solver)
+    imports
+
 let create owner imports =
   let base_with_syntax = Layout.add (Layout.empty ()) never in
   let solver = Solver.create owner base_with_syntax in
   let closure = Closure.create imports in
   let nonrec imports = List.map (Imports.load solver) imports in
-  let layouts =
-    List.fold_left
-      (fun index (body : Imports.t) -> Layout.expose index body.api)
-      base_with_syntax
-      imports
-  in
+  let layouts = import_layouts solver imports in
   {
     file_owner = owner;
     services = {
@@ -333,6 +372,7 @@ let create owner imports =
       in_expect_test = false;
     };
     modules = {
+      implementations = Typed.Body.Live (Ptr.make Core.Map.empty);
       scc_peers = [];
       prepare_peer = fun _ -> None;
       imports = imports;
@@ -376,6 +416,7 @@ let for_file (env : t) owner paths =
   {env with
     file_owner = owner;
     modules = {env.modules with
+      implementations = Typed.Body.Live (Ptr.make Core.Map.empty);
       scc_peers = peers;
       globals = empty (S.File owner);
       next = Ptr.make 0;
@@ -448,14 +489,33 @@ let symbol (env : t) text =
 
 let binder (env : t) (name : Syntax.Name.t) = symbol env name.text
 
-let type_binder (env : t) (name : Syntax.Name.t) =
+let type_binder (env : t) (name : Syntax.Name.t) kinds =
   match env.modules.reservation with
   | None -> binder env name
-  | Some api ->
+  | Some (kind, api) ->
     let same (d : S.declaration) = String.equal name.text d.id.name in
+    let fresh = binder env name in
     match List.find same api.declarations with
-    | Some d -> Names.Binder.member (binder env name) d.id
-    | None -> binder env name
+    | None -> fresh
+    | Some d ->
+      (match kind with
+       | Projection -> ()
+       | File_implementation ->
+         match List.equal Core.Bool.equal kinds (S.kinds d) with
+         | true -> ()
+         | false ->
+           Solver.fail name.span "signature-type" "Type declaration does not match signature");
+      match (kind, d.definition) with
+      | Projection, _ | File_implementation, (S.Record _ | S.Variant _) ->
+        Names.Binder.member fresh d.id
+      | File_implementation, _ ->
+        (* Register the identity before any declaration splice runs. The
+           lexical layout determines whether its definition is visible. *)
+        match env.modules.implementations with
+        | Typed.Body.Frozen _ -> raise (Failure "Cannot reserve an imported file")
+        | Typed.Body.Live entries ->
+          entries.* <- Core.Map.add Names.Binder.compare entries.* d.id (name.span, fresh);
+          fresh
 
 let sealed (env : t) =
   let key = symbol env "" in
