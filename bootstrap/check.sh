@@ -54,7 +54,7 @@ cp -R stag-project frontend/macros frontend/macros_test "$out/macros-project/"
 echo 'Stag 2 expanded and tested its own binding macros'
 python3 -B bootstrap/update-stdlib.py --check
 bash bootstrap/test-stdlib.sh "$out/stag2.mjs" "$out/stdlib"
-bash backends/js_test/run.sh "$out/stag2.mjs" "$out/js_test"
+bash backends/js_test/run.sh "$out/stag2.mjs" "$out/js_test" "$build_js"
 if [[ -n ${STAG2_JIT:-} ]]; then
   export STAG2_JIT="$(cd "$(dirname "$STAG2_JIT")" && pwd)/$(basename "$STAG2_JIT")"
   "$host" "$build_js" compile --target=js -o "$out/ir.mjs" native_ir_probe
@@ -67,8 +67,8 @@ if [[ -n ${STAG2_JIT:-} ]]; then
   fi
   bash backends/native_emit_test/project.sh "$build_js" "$out/project-native"
   bash backends/native_emit_test/ir.sh "$out/cycle.ll" "$out/native"
-  "$host" "$build_js" test --jit language_tests core_tests core_derive_sexp_tests
-  echo 'All adopted language and Core test suites passed under --jit'
+  "$host" "$build_js" test --jit language_tests core_tests core_derive_sexp_tests semantics_tests
+  echo 'All adopted language, Core, and semantic parity test suites passed under --jit'
 fi
 if [[ -n ${STAG_ROOT:-} ]]; then
   root=$(cd "$STAG_ROOT" && pwd)

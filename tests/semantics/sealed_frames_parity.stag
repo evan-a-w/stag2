@@ -1,0 +1,798 @@
+(* Cross-backend sealed frames, generic frame Copy/Free, capture ownership,
+   recursive evidence, and local instances parity:
+   Interpreter, JS, and --no-runtime LLVM JIT *)
+
+let size_of_val (_ : 'a) : int = Stag.Layout.size_of (type 'a : Stag.Type.t['a])
+
+let show_step_int (s : step[int, int]) =
+  match s with
+  | Yield n -> print_endline (String.append "yield " (Int.to_string n))
+  | Return n -> print_endline (String.append "return " (Int.to_string n))
+
+(* --- 1. Generic frame Copy/Free witnesses --- *)
+
+type once_g['a] = {started : bool; v : 'a}
+
+implicit module Once_g_copy ['a] : Copy with type t = once_g['a] = struct
+  type t = once_g['a]
+  let free (_ : t @ local) = ()
+  let copy (x : t) = x
+end
+
+implicit module Once_g_coro ['a] {D : Copy with type t = 'a} :
+  Coroutine
+    with type t = once_g['a]
+    with type arg = unit
+    with type yield = int
+    with type ret = 'a = struct
+  type t = once_g['a]
+  type arg = unit
+  type yield = int
+  type ret = 'a
+
+  let resume (c : ptr[t] @ local) (_ : unit) : step[int, 'a] =
+    match c.*.started with
+    | false ->
+      c.*.started <- true;
+      Yield 1
+    | true -> Return c.*.v
+end
+
+module Sealed_handle : sig
+  type t['a]
+  implicit module T_copy ['a] : Copy with type t = t['a]
+  val make : 'a -> t['a]
+  val read : t['a] -> (unit =[int]=> 'a)[_ : Copy]
+end = struct
+  type t['a] = {cell : ptr['a]}
+
+  implicit module T_copy ['a] : Copy with type t = t['a] = struct
+    type nonrec t = t['a]
+    let free (_ : t @ local) = ()
+    let copy (x : t) = x
+  end
+
+  let make (x : 'a) : t['a] = {cell = Ptr.make x}
+
+  let read (n : t['a]) =
+    fun (_ : unit) =>
+      yield 0;
+      n.cell.*
+end
+
+let%expect_test "generic frame Copy/Free witnesses and yield_from generic Coroutine" =
+  let body1 =
+    fun (_ : unit) =>
+      let c = {started = true; v = "x"} in
+      yield 0;
+      match c.started with
+      | true -> 1
+      | false -> 2
+  in
+  let mut a1 = body1 in
+  show_step_int (resume (&a1) ());
+  let mut b1 = copy a1 in
+  show_step_int (resume (&a1) ());
+  show_step_int (resume (&b1) ());
+  free a1;
+  free b1;
+  let body2 =
+    fun (_ : unit) =>
+      let s = yield_from {started = false; v = "x"} () in
+      String.append s "!"
+  in
+  let mut a2 = body2 in
+  let _ = resume (&a2) () in
+  (match resume (&a2) () with
+   | Return s -> print_endline s
+   | Yield _ -> ());
+  free a2;
+  let h = Sealed_handle.make 5 in
+  let run_gen {C : Copy with type t = (unit =[int]=> int)['k]} (body : C.t) =
+    let mut co = C.copy body in
+    let _ = resume (&co) () in
+    let snap = Box.make (C.copy co) in
+    C.free snap.*;
+    (match resume (&co) () with
+     | Return n -> print_endline (Int.to_string n)
+     | Yield _ -> ());
+    C.free co
+  in
+  run_gen
+    (fun (_ : unit) =>
+       let x = yield_from (Sealed_handle.read h) () in
+       Int.add x 1);
+  [%expect {|
+    yield 0
+    return 1
+    return 1
+    x!
+    6
+    |}]
+
+type counted_id = {id : int}
+
+implicit module Counted_id_copy : Copy with type t = counted_id = struct
+  type t = counted_id
+
+  let free (x : t @ local) =
+    print_endline (String.append "free " (Int.to_string x.id))
+
+  let copy (x : t) =
+    print_endline (String.append "copy " (Int.to_string x.id));
+    {id = Int.add x.id 10}
+end
+
+let%expect_test "copying/freeing frames holding polymorphic locals" =
+  let pair x = (x, x) in
+  let n = {id = 1} in
+  let mut a =
+    fun (_ : unit) =>
+      match pair 5 with
+      | i, _ ->
+        match pair "s" with
+        | t, _ ->
+          let s = {id = 2} in
+          yield (Int.add i n.id);
+          print_endline t;
+          Int.add s.id n.id
+  in
+  let mut b = copy a in
+  show_step_int (resume (&b) ());
+  let mut c = copy b in
+  show_step_int (resume (&c) ());
+  show_step_int (resume (&b) ());
+  free a;
+  free b;
+  free c;
+  [%expect {|
+    copy 1
+    yield 16
+    copy 11
+    copy 2
+    s
+    return 33
+    s
+    return 13
+    free 1
+    free 11
+    free 21
+    |}]
+
+(* --- 2. Finished-frame & exception-left capture ownership --- *)
+
+module Tracked = struct
+  type t = {id : int; frees : ptr[int]; copies : ptr[int]}
+
+  implicit module Copy : Copy with type t = t = struct
+    type nonrec t = t
+    let free (t : t @ local) = t.frees.* <- Int.add t.frees.* 1
+
+    let copy (t : t) =
+      t.copies.* <- Int.add t.copies.* 1;
+      {id = t.id; frees = t.frees; copies = t.copies}
+  end
+end
+
+let report_tracked (t : Tracked.t) (what : string) =
+  print_endline
+    (Core.String.concat
+       ""
+       [
+         what;
+         ": c=";
+         Int.to_string t.copies.*;
+         " f=";
+         Int.to_string t.frees.*;
+       ])
+
+exception Boom_frame
+
+let%expect_test "frame capture ownership across fresh, suspended, returned, and exception states" =
+  let go
+      {C : Copy with type t = (unit =[int]=> int)['k]}
+      (c : C.t)
+      (t : Tracked.t) =
+    report_tracked t "before";
+    let c2 = C.copy c in
+    report_tracked t "after copy";
+    C.free c2;
+    report_tracked t "after free copy";
+    let q = Ptr.make (C.copy c) in
+    let _ = resume q () in
+    C.free q.*;
+    report_tracked t "after free suspended";
+    let r = Ptr.make (C.copy c) in
+    let loop (_ : unit) =
+      match resume r () with
+      | Yield _ -> loop ()
+      | Return _ -> report_tracked t "returned"
+    in
+    loop ();
+    C.free r.*;
+    report_tracked t "after free returned"
+  in
+  let t1 = {Tracked.id = 1; frees = Ptr.make 0; copies = Ptr.make 0} in
+  go (fun (_ : unit) => yield 1; Int.add t1.id 1) t1;
+  let t2 = {Tracked.id = 1; frees = Ptr.make 0; copies = Ptr.make 0} in
+  let mut c =
+    fun (_ : unit) =>
+      yield 1;
+      match Int.equal t2.id 1 with
+      | true -> raise Boom_frame
+      | false -> 0
+  in
+  let mut d = copy c in
+  let _ = resume (&d) () in
+  (match resume (&d) () with
+   | _ -> report_tracked t2 "returned"
+   | exception Boom_frame -> report_tracked t2 "raised");
+  free d;
+  report_tracked t2 "freed after exception";
+  free c;
+  report_tracked t2 "freed fresh";
+  let t3 = {Tracked.id = 1; frees = Ptr.make 0; copies = Ptr.make 0} in
+  let mut e = fun (_ : unit) => (yield 1; t3.id) in
+  let _ = resume (&e) () in
+  let _ = resume (&e) () in
+  let f = copy e in
+  free e;
+  report_tracked t3 "freed finished";
+  free f;
+  report_tracked t3 "freed copy of finished";
+  [%expect {|
+    before: c=0 f=0
+    after copy: c=1 f=0
+    after free copy: c=1 f=1
+    after free suspended: c=2 f=2
+    returned: c=3 f=2
+    after free returned: c=3 f=3
+    raised: c=1 f=0
+    freed after exception: c=1 f=1
+    freed fresh: c=1 f=2
+    freed finished: c=1 f=1
+    freed copy of finished: c=1 f=2
+    |}]
+
+(* --- 3. Recursive evidence & instance members --- *)
+
+type silent_counted = {sid : int}
+
+implicit module Silent_counted : Copy with type t = silent_counted = struct
+  type t = silent_counted
+  let free (_ : t @ local) = ()
+  let copy (x : t) = {sid = Int.add x.sid 10}
+end
+
+let rec_ev {C : Copy with type t = silent_counted} (x : silent_counted) (n : int) =
+  (match n with
+   | 0 -> ()
+   | _ ->
+     let implicit module L : Copy with type t = silent_counted = struct
+       type t = silent_counted
+       let free (_ : t @ local) = ()
+       let copy (x : t) = {sid = Int.add x.sid n}
+     end in
+     let mut co = rec_ev x (match n with 2 -> 1 | _ -> 0) in
+     let _ = resume (&co) () in
+     let mut co2 = copy co in
+     let a = match resume (&co) () with Return v -> v | Yield v -> v in
+     let b = match resume (&co2) () with Return v -> v | Yield v -> v in
+     free co2;
+     print_endline (Int.to_string (Int.add a b)));
+  fun (_ : unit) =>
+    yield 0;
+    C.free x;
+    x.sid
+
+module type Three_ops = sig
+  type t
+  val a : t -> int
+  val b : t -> int
+  val c : t -> int
+end
+
+module Int_three : Three_ops with type t = int = struct
+  type t = int
+  let a (x : t) = Int.add x 1
+  let b (x : t) = Int.add x 2
+  let c (x : t) = Int.add x 3
+end
+
+let finish_co (co : (unit =[int]=> int)['k]) =
+  let mut co = co in
+  let _ = resume (&co) () in
+  match resume (&co) () with
+  | Return v -> print_endline (Int.to_string v)
+  | Yield _ -> ()
+
+let%expect_test "recursive evidence and selective instance member captures" =
+  let mut co = rec_ev {sid = 1} 3 in
+  let _ = resume (&co) () in
+  let mut co2 = copy co in
+  let a = match resume (&co) () with Return v -> v | Yield v -> v in
+  let b = match resume (&co2) () with Return v -> v | Yield v -> v in
+  free co2;
+  print_endline (Int.to_string (Int.add a b));
+  finish_co (rec_ev {sid = 1} 2);
+  let one_op {T : Three_ops} (x : T.t) =
+    fun (_ : unit) =>
+      yield 0;
+      T.c x
+  in
+  let all {T : Three_ops} (x : T.t) =
+    fun (_ : unit) =>
+      yield 0;
+      Int.add (T.a x) (Int.add (T.b x) (T.c x))
+  in
+  let nested {T : Three_ops} (x : T.t) =
+    fun (_ : unit) =>
+      yield 0;
+      let mut inner =
+        fun (_ : unit) =>
+          yield 0;
+          T.b x
+      in
+      let _ = resume (&inner) () in
+      match resume (&inner) () with Return v -> v | Yield v -> v
+  in
+  let show_flag name b =
+    print_endline
+      (String.append name (match b with true -> ": yes" | false -> ": no"))
+  in
+  show_flag
+    "one_lt_all"
+    (Int.lt
+       (size_of_val (one_op {Int_three} 1))
+       (size_of_val (all {Int_three} 1)));
+  show_flag
+    "nested_lt_all"
+    (Int.lt
+       (size_of_val (nested {Int_three} 1))
+       (size_of_val (all {Int_three} 1)));
+  finish_co (one_op {Int_three} 10);
+  finish_co (all {Int_three} 10);
+  finish_co (nested {Int_three} 10);
+  let by_name {C : Copy with type t = silent_counted} (x : silent_counted) =
+    let k tag (z : silent_counted) =
+      let _ = tag in
+      let w = C.copy z in
+      w.sid
+    in
+    fun (_ : unit) =>
+      yield 0;
+      Int.add (k 1 x) (k "s" x)
+  in
+  let by_choice {C : Copy with type t = silent_counted} (x : silent_counted) =
+    let k tag (z : silent_counted) =
+      let _ = tag in
+      let w = copy z in
+      w.sid
+    in
+    fun (_ : unit) =>
+      yield 0;
+      Int.add (k 1 x) (k "s" x)
+  in
+  let neither {C : Copy with type t = silent_counted} (x : silent_counted) =
+    let k tag (z : silent_counted) =
+      let _ = tag in
+      z.sid
+    in
+    fun (_ : unit) =>
+      yield 0;
+      Int.add (k 1 x) (k "s" x)
+  in
+  let sc = {sid = 1} in
+  show_flag
+    "by_name_gt_neither"
+    (Int.lt (size_of_val (neither sc)) (size_of_val (by_name sc)));
+  show_flag
+    "by_choice_gt_neither"
+    (Int.lt (size_of_val (neither sc)) (size_of_val (by_choice sc)));
+  finish_co (by_name sc);
+  finish_co (by_choice sc);
+  finish_co (neither sc);
+  let base = 5 in
+  let implicit module Local_sc : Copy with type t = silent_counted = struct
+    type t = silent_counted
+    let free (_ : t @ local) = ()
+    let copy (x : t) = {sid = Int.add x.sid base}
+  end in
+  finish_co (by_name sc);
+  finish_co (by_choice sc);
+  finish_co (neither sc);
+  [%expect {|
+    5
+    12
+    3
+    4
+    1
+    one_lt_all: yes
+    nested_lt_all: yes
+    13
+    36
+    12
+    by_name_gt_neither: yes
+    by_choice_gt_neither: yes
+    22
+    22
+    2
+    12
+    12
+    2
+    |}]
+
+(* --- 4. Abstract parameter frames & local instances in coroutine body --- *)
+
+module type Mk = sig
+  type t
+  val make : 'b -> t
+  val get : 'b -> t -> int
+end
+
+module Big_mk = struct
+  type t = {a : int; b : int; c : int; d : int; e : int}
+  let make (_ : 'b) = {a = 1; b = 2; c = 3; d = 4; e = 5}
+  let get (_ : 'b) (x : t) =
+    Int.add x.a (Int.add x.b (Int.add x.c (Int.add x.d x.e)))
+end
+
+module Small_mk = struct
+  type t = int
+  let make (_ : 'b) = 7
+  let get (_ : 'b) (x : t) = x
+end
+
+let rec_mk_go {K : Mk} (n : int) =
+  (match n with 0 -> () | _ -> rec_mk_helper ());
+  fun (_ : unit) =>
+    let y = K.make () in
+    yield 0;
+    K.get () y
+
+let rec_mk_helper (_ : unit) : unit =
+  let mut a = rec_mk_go {Big_mk} 0 in
+  let mut b = rec_mk_go {Small_mk} 0 in
+  let _ = resume (&a) () in
+  let _ = resume (&b) () in
+  let ra = match resume (&a) () with Return v -> v | Yield v -> v in
+  let rb = match resume (&b) () with Return v -> v | Yield v -> v in
+  print_endline (Int.to_string (Int.add ra rb))
+
+type local_counted = {n : int; copies : ptr[int]}
+
+let%expect_test "abstract parameter frames and local instance inside coroutine body" =
+  rec_mk_helper ();
+  let copies = Ptr.make 0 in
+  let implicit module Local_counted_copy : Copy with type t = local_counted = struct
+    type t = local_counted
+    let free (_ : t @ local) = ()
+
+    let copy (t : t) =
+      copies.* <- Int.add copies.* 1;
+      {n = Int.add t.n 10; copies = t.copies}
+  end in
+  let x = {n = 1; copies = copies} in
+  let mut c = fun (_ : unit) => (yield 0; copy x) in
+  let _ = resume (&c) () in
+  let r = match resume (&c) () with Return v -> v | Yield _ -> x in
+  print_endline
+    (Core.String.concat
+       ", "
+       [Int.to_string r.n; "copies"; Int.to_string r.copies.*]);
+  [%expect {|
+    22
+    11, copies, 1
+    |}]
+
+(* --- 5. Sealed frames across interfaces, nested functors, and implicit results --- *)
+
+module type Sealed_s = sig
+  val make : int -> (unit =[int]=> int)[_ : Copy]
+end
+
+module type Has_k = sig
+  val k : int
+end
+
+module Outer_f (Y : Has_k) = struct
+  module Inner_f (X : Sealed_s) : Sealed_s = struct
+    let make (n : int) = X.make (Int.add n Y.k)
+  end
+end
+
+type u_wrap = U of int
+
+module M_sealed : Sealed_s = struct
+  implicit module U_copy : Copy with type t = u_wrap = struct
+    type t = u_wrap
+    let free (_ : t @ local) = print_endline "M free"
+
+    let copy (x : t) =
+      print_endline "M copy";
+      x
+  end
+
+  let make (n : int) =
+    fun (_ : unit) =>
+      let p = U n in
+      yield 0;
+      match p with U k -> k
+end
+
+module K10 = struct
+  let k = 10
+end
+
+module R_nested = Outer_f(K10).Inner_f(M_sealed)
+
+module Generic_hold : sig
+  val hold : 'a -> (unit =[int]=> int)[_ : Copy]
+end = struct
+  let hold x =
+    fun (_ : unit) =>
+      yield 0;
+      let _ = x in
+      1
+end
+
+type v_box = V of box[int]
+type w_int = W of int
+
+let free_box_int (b : box[int] @ local) = free b
+
+implicit module V_box_copy : Copy with type t = v_box = struct
+  type t = v_box
+
+  let free (x : t @ local) =
+    match x with
+    | V b ->
+      print_endline "free v";
+      free_box_int b
+
+  let copy (x : t) =
+    match x with
+    | V b ->
+      print_endline "copy v";
+      V (Box.make b.*)
+end
+
+implicit module W_int_copy : Copy with type t = w_int = struct
+  type t = w_int
+  let free (_ : t @ local) = print_endline "free w"
+
+  let copy (x : t) =
+    print_endline "copy w";
+    x
+end
+
+let%expect_test "nested functor sealed frame and generic sealed frame copied at two types" =
+  let mut a = R_nested.make 4 in
+  let _ = resume (&a) () in
+  let mut b = copy a in
+  (match resume (&b) () with
+   | Return n -> print_endline (Int.to_string n)
+   | Yield _ -> ());
+  free a;
+  free b;
+  let mut ga = Generic_hold.hold (V (Box.make 1)) in
+  let _ = resume (&ga) () in
+  let mut gb = copy ga in
+  let mut gc = Generic_hold.hold (W 1) in
+  let mut gd = copy gc in
+  free ga;
+  free gb;
+  free gc;
+  free gd;
+  [%expect {|
+    M copy
+    14
+    M free
+    copy v
+    copy w
+    free v
+    free v
+    free w
+    free w
+    |}]
+
+type once_str = {sv : string}
+
+type once_box = {bv : box[int]}
+
+implicit module Once_box_copy : Copy with type t = once_box = struct
+  type t = once_box
+
+  let free (x : t @ local) =
+    print_endline "free once";
+    free_box_int x.bv
+
+  let copy (x : t) =
+    print_endline "copy once";
+    {bv = Box.make x.bv.*}
+end
+
+implicit module Count_coro :
+  Coroutine
+    with type t = once_box
+    with type arg = unit
+    with type yield = int
+    with type ret = int = struct
+  let calls = Ptr.make 0
+  type t = once_box
+  type arg = unit
+  type yield = int
+  type ret = int
+
+  let resume (c : ptr[t] @ local) (_ : unit) : step[int, int] =
+    calls.* <- Int.add calls.* 1;
+    match Int.lt calls.* 4 with
+    | true -> Yield calls.*
+    | false -> Return c.*.bv.*
+end
+
+let%expect_test "yield_from of local instance escaping scope and static instance with module state" =
+  let mk (prefix : string) =
+    let counter = Ptr.make 0 in
+    let implicit module C :
+      Coroutine
+        with type t = once_str
+        with type arg = unit
+        with type yield = int
+        with type ret = string = struct
+      type t = once_str
+      type arg = unit
+      type yield = int
+      type ret = string
+
+      let resume (c : ptr[t] @ local) (_ : unit) : step[int, string] =
+        counter.* <- Int.add counter.* 1;
+        match Int.lt counter.* 3 with
+        | true -> Yield counter.*
+        | false -> Return (String.append prefix c.*.sv)
+    end in
+    fun (_ : unit) =>
+      let s = yield_from {sv = "x"} () in
+      String.append s "!"
+  in
+  let drain_str (c : ptr[(unit =[int]=> string)[_]] @ local) =
+    match resume c () with
+    | Yield n ->
+      print_endline (Int.to_string n);
+      drain_str c
+    | Return s -> print_endline s
+  in
+  let mut a = mk "pre-" in
+  let mut b = mk "other-" in
+  drain_str (&a);
+  drain_str (&b);
+  free a;
+  free b;
+  let body =
+    fun (_ : unit) =>
+      let n = yield_from {bv = Box.make 7} () in
+      Int.add n 1
+  in
+  let drain_int (name : string) (c : ptr[(unit =[int]=> int)[_]] @ local) =
+    match resume c () with
+    | Yield n ->
+      print_endline (String.append name (Int.to_string n));
+      drain_int name c
+    | Return n -> print_endline (String.append name (Int.to_string n))
+  in
+  let mut sa = body in
+  (match resume (&sa) () with
+   | Yield n -> print_endline (Int.to_string n)
+   | Return n -> print_endline (Int.to_string n));
+  let mut sb = copy sa in
+  drain_int "a " (&sa);
+  drain_int "b " (&sb);
+  free sa;
+  free sb;
+  [%expect {|
+    1
+    2
+    pre-x!
+    1
+    2
+    other-x!
+    1
+    copy once
+    a 2
+    a 3
+    a 8
+    b 8
+    |}]
+
+module Sealed_implicit : sig
+  val hold : {C : Copy} -> C.t -> (unit =[int]=> C.t)[_ : Copy]
+end = struct
+  let hold {C : Copy} (x : C.t) : (unit =[int]=> C.t)[_] =
+    fun (_ : unit) =>
+      yield 0;
+      copy x
+end
+
+module Copy_plus100 = struct
+  type t = int
+  let free (_ : t @ local) = ()
+  let copy (x : t) = Int.add x 100
+end
+
+module Copy_plus200 = struct
+  type t = int
+  let free (_ : t @ local) = ()
+  let copy (x : t) = Int.add x 200
+end
+
+module type Picky = sig
+  type t
+  val get : t -> int
+  val pick : 'b -> 'b -> 'b
+end
+
+module Sealed_picky : sig
+  val hold : {P : Picky} -> P.t -> (unit =[int]=> int)[_ : Copy]
+end = struct
+  let hold {P : Picky} (x : P.t) : (unit =[int]=> int)[_] =
+    fun (_ : unit) =>
+      yield 0;
+      P.pick (P.get x) 0
+end
+
+implicit module Picky_int : Picky with type t = int = struct
+  type t = int
+  let get (x : t) = Int.add x 3
+  let pick (a : 'b) (_ : 'b) = a
+end
+
+let%expect_test "sealed implicit results: global, caller generic, local, two instances, and polymorphic member" =
+  let mut a = Sealed_implicit.hold 3 in
+  let mut b = copy a in
+  let _ = resume (&a) () in
+  let _ = resume (&b) () in
+  let ra = match resume (&a) () with Return v -> v | Yield n -> n in
+  let rb = match resume (&b) () with Return v -> v | Yield n -> n in
+  free a;
+  free b;
+  print_endline (Core.String.concat ", " [Int.to_string ra; Int.to_string rb]);
+  let f_local (k : int) =
+    let implicit module L : Copy with type t = int = struct
+      type t = int
+      let free (_ : t @ local) = ()
+      let copy (x : t) = Int.add x k
+    end in
+    let mut la = Sealed_implicit.hold 1 in
+    let mut lb = copy la in
+    let _ = resume (&la) () in
+    let _ = resume (&lb) () in
+    let rla = match resume (&la) () with Return v -> v | Yield n -> n in
+    let rlb = match resume (&lb) () with Return v -> v | Yield n -> n in
+    free la;
+    free lb;
+    Core.String.concat ", " [Int.to_string rla; Int.to_string rlb]
+  in
+  print_endline (f_local 5);
+  let mut c1 = Sealed_implicit.hold {Copy_plus100} 1 in
+  let mut c2 = Sealed_implicit.hold {Copy_plus200} 1 in
+  let _ = resume (&c1) () in
+  let _ = resume (&c2) () in
+  let r1 = match resume (&c1) () with Return v -> v | Yield n -> n in
+  let r2 = match resume (&c2) () with Return v -> v | Yield n -> n in
+  free c1;
+  free c2;
+  print_endline (Core.String.concat ", " [Int.to_string r1; Int.to_string r2]);
+  let mut pa = Sealed_picky.hold 1 in
+  let _ = resume (&pa) () in
+  let mut pb = copy pa in
+  let rpa = match resume (&pa) () with Return v -> v | Yield n -> n in
+  let rpb = match resume (&pb) () with Return v -> v | Yield n -> n in
+  free pa;
+  free pb;
+  print_endline (Core.String.concat ", " [Int.to_string rpa; Int.to_string rpb]);
+  [%expect {|
+    3, 3
+    6, 11
+    101, 201
+    4, 4
+    |}]
