@@ -145,23 +145,36 @@ let inference (env : Scope.t) sealed_bindings deferred shared plans =
 
 (* Collect the value graph before inference. Structure bodies share the
    file's solver and SCC stack. Module declarations add no runtime nodes. *)
+type application = {
+  emit : Names.Binder.scope -> E.binding -> unit;
+  defer : Seal.defer;
+  schedule : Seal.defer;
+  sealed_bindings : ptr[list[list[string] * Names.Binder.scope * E.binding]];
+  deferred : ptr[list[obligation]];
+  record_scope : scope_phase -> list[D.t] -> S.t -> unit;
+  changes : Inline.t;
+  shared : ptr[list[S.value]];
+  enclosing : unit -> list[S.t] * list[plan];
+}
+
+let scheduling (app : application) = (app.defer, app.schedule)
+
+let emission (app : application) origin =
+  let emit = app.emit origin in
+  Seal.generative emit emit
+
 let prepare
-    emit
-    defer
-    schedule
-    sealed_bindings
-    deferred
-    record_scope
-    changes
+    (app : application)
     forward
-    shared
-    enclosing
     (tree : option[S.t])
     generated
     (scope : Scope.t)
     declarations =
   let nonrec declarations = Macro_block.expand declarations in
   let origins = Ptr.make generated in
+  let record phase api =
+    app.record_scope phase (List.map Staging.source origins.*) api
+  in
   let nonrec tree =
     match (tree, S.parameterised scope.modules.globals) with
     | None, false -> Type_elaboration.structure_types scope declarations
@@ -202,7 +215,7 @@ let prepare
       | None -> raise (Failure "Missing provisional value")
   in
   let available env rev rest later generating =
-    match enclosing () with
+    match app.enclosing () with
     | parents, outer ->
       match
         Forward_values.preview
@@ -214,6 +227,9 @@ let prepare
           (List.append rest later)
       with
       | active, pending ->
+        (* Each frame supplies its own splice history, including enclosing
+           frames visited while preparing a nested declaration. *)
+        record Preview active.modules.globals;
         let prior = List.concat_map (fun plan -> plan active) (List.rev rev) in
         let ahead item =
           match item with header, view, b -> binding header view b view
@@ -225,32 +241,10 @@ let prepare
     | active, plans ->
       (Cons (Box.make (active.modules.globals, active.modules.parents)), plans)
   in
-  let bodies = Ptr.make Core.Map.empty in
-  let remember (name : Syntax.Name.t) body =
-    bodies.* <- Core.Map.add String.compare bodies.* name.text body
-  in
-  let expanded (d : D.t) =
-    match d.desc with
-    | D.Module (n, spec, expr) ->
-      (match Core.Map.find String.compare bodies.* n.text with
-       | None -> d
-       | Some body ->
-         let desc =
-           match expr.expr_desc.* with
-           | D.Functor (ps, t, _) -> D.Functor (ps, t, body)
-           | _ -> D.Structure body
-         in
-         {d with
-           desc = D.Module (n, spec, {expr with expr_desc = Box.make desc});
-         })
-    | _ -> d
-  in
   let add_module
       later
-      loop
       (env : Scope.t)
       rev
-      rest
       priority
       implicit_params
       parameters
@@ -259,10 +253,11 @@ let prepare
       (expr : D.module_expr) =
     match Template.provider_context env name parameters implicit_params annot expr with
     | outer, ids, evidence ->
+      let context = {app with enclosing = parent env rev [] later} in
       let result =
         match (expr.expr_desc.*, annot, priority) with
         | D.Module_path path, None, S.Ordinary ->
-          (S.Alias_of, Scope.alias_target env path, [])
+          (S.Alias_of, Scope.alias_target env path, [], expr)
         | D.Structure body, _, _ ->
           (let implementation =
              match annot with
@@ -287,25 +282,17 @@ let prepare
            in
            match
              prepare
-               emit
-               defer
-               schedule
-               sealed_bindings
-               deferred
-               record_scope
-               changes
+               context
                (Forward_values.child forward name)
-               shared
-               (parent env rev rest later)
                child
                (Staging.children origins.* name)
                scope
                body
            with
            | api, nodes, items ->
-             remember name items;
+             let expanded = {expr with expr_desc = Box.make (D.Structure items)} in
              match evidence with
-             | [] -> (S.View, api, nodes)
+             | [] -> (S.View, api, nodes, expanded)
              | _ ->
                let nonrec api : S.t = api in
                let ids = List.map (fun (v : S.value) -> v.binder) api.values in
@@ -319,57 +306,12 @@ let prepare
                    Binding {n with evidence = evidence; scope = scope}
                  | _ -> item
                in
-               (S.View, api, List.map bind nodes))
+               (S.View, api, List.map bind nodes, expanded))
         | _ ->
-          (* Prototype bindings participate in inference and signature checks
-             even if there are no applications. They have no runtime values. *)
-          let abstract nodes =
-            let mark item =
-              match item with
-              | Binding n -> Some (Binding {n with prototype = true})
-              | _ -> None
-            in
-            List.filter_map mark nodes
-          in
-          let check emit local body =
-            match
-              prepare
-                emit
-                defer
-                schedule
-                sealed_bindings
-                deferred
-                record_scope
-                changes
-                (Forward_values.create ())
-                shared
-                (parent env rev rest later)
-                None
-                []
-                local
-                body
-            with
-            | api, nodes, items ->
-              (match expr.expr_desc.* with
-               | D.Functor (_, _, _) -> remember name items
-               | _ -> ());
-              (api, nodes)
-          in
-          Applications.build
-            (check emit)
-            (fun local body ->
-               (* Prototype seals are checked, but produce no runtime bindings. *)
-               match check (fun _ _ -> ()) local body with
-               | api, nodes -> (api, abstract nodes))
-            (fun origin -> Seal.generative (emit origin) (emit origin))
-            defer
-            schedule
-            env
-            name
-            expr
+          Applications.build (Applications.Group context) env name expr
       in
       match result with
-      | sharing, api, nodes ->
+      | sharing, api, nodes, expanded ->
         let public =
           match annot with
           | None -> {S.sharing = sharing; priority = priority; api = api}
@@ -384,9 +326,9 @@ let prepare
             let view =
               Seal.prepare
                 outer
-                (emit env.modules.origin)
+                (app.emit env.modules.origin)
                 spec.type_span
-                schedule
+                app.schedule
                 api
                 required
             in
@@ -411,8 +353,8 @@ let prepare
         let next = Scope.define env name public in
         (match next.modules.scc_peers with
          | [] -> ()
-         | _ -> record_scope Preview next.modules.globals);
-        loop next (Cons (Box.make (finish, rev))) rest
+         | _ -> record Preview next.modules.globals);
+        (next, Cons (Box.make (finish, rev)), expanded)
   in
   (* Keep the source order of each segment for generated interfaces.
      Type groups reorder deferred bindings during elaboration. *)
@@ -420,91 +362,79 @@ let prepare
     match items with
     | [] -> (List.rev prefix, None, [])
     | Cons *(d, rest) ->
-      match Macro_block.generates d with
-      | true -> (List.rev prefix, Some (d.span, d), rest)
-      | false -> split (Cons (Box.make (d, prefix))) rest
+      match d.desc, Macro_block.generates d with
+      | D.Module (_, _, _), _ | D.Implicit_module (_, _, _, _), _ | _, true ->
+        (List.rev prefix, Some d, rest)
+      | _ -> split (Cons (Box.make (d, prefix))) rest
   in
   let segment initial plans source declarations =
     match split [] declarations with
-    | items, splice, later ->
+    | items, boundary, later ->
       let prior = List.rev_append items source in
       let loop (env : Scope.t) rev (items : list[D.t]) =
         match items with
         | [] ->
-          (match splice with
+          (match boundary with
            | None ->
              Exception_views.check
                env.modules.imports
                env.modules.parents
                env.modules.globals;
-             record_scope Complete env.modules.globals;
+             record Complete env.modules.globals;
              let nodes =
                List.concat_map (fun plan -> plan env) (List.rev rev)
              in
-             (env.modules.globals, nodes, List.map expanded (List.rev prior))
-           | Some (span, body) ->
-             let rest = later in
-             match available env rev rest [] true with
-             | active, plans ->
-               record_scope Preview active.modules.globals;
-               List.iter (record_scope Preview) active.modules.parents;
-               match
-                 inference active sealed_bindings deferred shared plans
-               with
-               | _, (_, _, local) ->
-                 let items = Infer.declarations (local active) span body in
-                 origins.* <- List.append items origins.*;
-                 let generated = List.map Staging.source items in
-                 (match body.desc with
-                  | D.Include_inline (expression, written) ->
-                    defer
-                      []
-                      (fun _ _ ->
-                         Inline.check
-                           changes
-                           active
-                           span
-                           expression
-                           written
-                           generated)
-                  | _ -> ());
-                 let next =
-                   List.fold_left Forward_values.register env generated
-                 in
-                 (* Named source bindings are already registered, including forward
-                    references. Generated values enter scope only after the include. *)
-                 let record acc (v : S.value) =
-                   Core.Map.add Names.Binder.compare acc v.binder ()
-                 in
-                 let old =
-                   List.fold_left record Core.Map.empty env.modules.globals.values
-                 in
-                 let added acc (v : S.value) =
-                   match Core.Map.find Names.Binder.compare old v.binder with
-                   | Some _ -> acc
-                   | None -> record acc v
-                 in
-                 let hidden =
-                   List.fold_left
-                     added
-                     Core.Map.empty
-                     next.modules.globals.values
-                 in
-                 let visible (v : S.value) =
-                   match Core.Map.find Names.Binder.compare hidden v.binder with
-                   | None -> true
-                   | Some _ -> false
-                 in
-                 let previous plans (final : Scope.t) =
-                   let values = List.filter visible final.modules.globals.values in
-                   let scope =
-                     Scope.with_globals
-                       final
-                       {final.modules.globals with values = values}
+             (env.modules.globals, nodes, List.rev prior)
+           | Some body ->
+             let push next plans desc =
+               segment next plans (Cons (Box.make ({body with desc = desc}, prior))) later
+             in
+             match body.desc with
+             | D.Module (name, annot, expr) ->
+               (match S.parameterised env.modules.globals with
+                | true -> push (Argument.bind env app.defer name expr) rev body.desc
+                | false ->
+                  match add_module later env rev S.Ordinary [] [] name annot expr with
+                  | next, plans, expanded -> push next plans (D.Module (name, annot, expanded)))
+             | D.Implicit_module (h, annot, expr, fallback) ->
+               (match add_module later env rev (Template.priority fallback)
+                        h.implicit_params h.type_params h.module_name annot expr with
+                | next, plans, expanded ->
+                  push next plans (D.Implicit_module (h, annot, expanded, fallback)))
+             | _ ->
+               let span = body.span in
+               let rest = later in
+               match available env rev rest [] true with
+               | active, plans ->
+                 match
+                   inference active app.sealed_bindings app.deferred app.shared plans
+                 with
+                 | _, (_, _, local) ->
+                   let items = Infer.declarations (local active) span body in
+                   origins.* <- List.append items origins.*;
+                   let generated = List.map Staging.source items in
+                   (match body.desc with
+                    | D.Include_inline (expression, written) ->
+                      app.defer
+                        []
+                        (fun _ _ ->
+                           Inline.check
+                             app.changes
+                             active
+                             span
+                             expression
+                             written
+                             generated)
+                    | _ -> ());
+                   let next =
+                     List.fold_left Forward_values.register env generated
                    in
-                   List.concat_map (fun plan -> plan scope) (List.rev plans)
-                 in
-                 segment next [previous rev] prior (List.append generated rest))
+                   let previous plans (final : Scope.t) =
+                     let view = Generated.visible_from generated env.modules.globals final.modules.globals in
+                     let scope = Scope.with_globals final view in
+                     List.concat_map (fun plan -> plan scope) (List.rev plans)
+                   in
+                   segment next [previous rev] prior (List.append generated rest))
         | Cons *(d, rest) ->
           match d.desc with
           | D.External x ->
@@ -525,19 +455,6 @@ let prepare
           | D.Let b ->
             let plan final = [binding forward env b final] in
             loop env (Cons (Box.make (plan, rev))) rest
-          | D.Implicit_module (h, annot, expr, fallback) ->
-            add_module
-              later
-              loop
-              env
-              rev
-              rest
-              (Template.priority fallback)
-              h.implicit_params
-              h.type_params
-              h.module_name
-              annot
-              expr
           | D.Exception c ->
             (match Type_elaboration.declare_exception env c with
              | next, _ -> loop next rev rest)
@@ -554,22 +471,6 @@ let prepare
                | [] -> sequential ())
           | D.Module_type (name, spec) ->
             loop (Template.define_type env tree name spec) rev rest
-          | D.Module (name, annot, expr) ->
-            (match S.parameterised env.modules.globals with
-             | true -> loop (Argument.bind env defer name expr) rev rest
-             | false ->
-               add_module
-                 later
-                 loop
-                 env
-                 rev
-                 rest
-                 S.Ordinary
-                 []
-                 []
-                 name
-                 annot
-                 expr)
           | _ ->
             Solver.fail d.span "invalid-declaration" "Invalid implementation"
       in
@@ -581,6 +482,27 @@ let prepare
     []
     []
     declarations
+
+(* Prototypes participate in inference but never emit runtime bindings. *)
+let application_body (app : application) real scope body =
+  let abstract nodes =
+    let mark item =
+      match item with
+      | Binding n -> Some (Binding {n with prototype = true})
+      | _ -> None
+    in
+    List.filter_map mark nodes
+  in
+  let context =
+    match real with
+    | true -> app
+    | false -> {app with emit = fun _ _ -> ()}
+  in
+  match prepare context (Forward_values.create ()) None [] scope body with
+  | api, nodes, items ->
+    match real with
+    | true -> (api, nodes, items)
+    | false -> (api, abstract nodes, items)
 
 type member = {
   scope : Scope.t;
@@ -600,26 +522,29 @@ let check_scc members =
   let deferred = Ptr.make [] in
   let sealed_bindings = Ptr.make [] in
   let scopes = Ptr.make Core.Map.empty in
-  let record_scope phase (api : S.t) =
+  let record_scope phase generated (api : S.t) =
     match (phase, Core.Map.find S.compare scopes.* api.identity) with
-    | Preview, Some (Complete, _) -> ()
-    | _ -> scopes.* <- Core.Map.add S.compare scopes.* api.identity (phase, api)
+    | Preview, Some (Complete, _, _) -> ()
+    | _ -> scopes.* <- Core.Map.add S.compare scopes.* api.identity (phase, generated, api)
   in
   (* A splice can preview a scope before a later functor captures it.
      Only the finished scope can safely replace that lexical capture. *)
-  let lookup phase (view : S.t) =
-    match (phase, Core.Map.find S.compare scopes.* view.identity) with
-    | Complete, Some (Preview, _) | _, None -> view
-    | _, Some (_, fresh) -> fresh
+  let latest_scope (view : S.t) =
+    match Core.Map.find S.compare scopes.* view.identity with
+    | None -> view
+    | Some (_, _, fresh) -> fresh
   in
-  let latest_scope = lookup Preview in
-  let completed_scope = lookup Complete in
+  let lexical allow_preview (view : S.t) =
+    match allow_preview, Core.Map.find S.compare scopes.* view.identity with
+    | false, Some (Preview, _, _) | _, None -> view
+    | _, Some (_, generated, fresh) -> Generated.visible_from generated view fresh
+  in
   let applications =
-    Application_cache.create s first.scope.modules.imports completed_scope
+    Application_cache.create s first.scope.modules.imports (lexical false)
   in
   let rebase_scope (scope : Scope.t) =
     Scope.with_modules (Scope.with_peers scope peers.*) (fun m ->
-      let parents = List.map latest_scope m.parents in
+      let parents = List.map (lexical true) m.parents in
       {m with
         parents = parents;
         layouts = List.fold_left Layout.expose m.layouts parents;
@@ -705,17 +630,20 @@ let check_scc members =
             | Some api -> Scope.reserve_file env api
             | None -> env
           in
+          let context = {
+            emit = emit;
+            defer = defer;
+            schedule = schedule;
+            sealed_bindings = sealed_bindings;
+            deferred = deferred;
+            record_scope = record_scope;
+            changes = changes;
+            shared = shared;
+            enclosing = fun _ -> ([], []);
+          } in
           prepare
-            emit
-            defer
-            schedule
-            sealed_bindings
-            deferred
-            record_scope
-            changes
+            context
             forward
-            shared
-            (fun _ -> ([], []))
             implementation
             []
             body_scope
