@@ -22,16 +22,69 @@ type t = {
   diagnostics : list[D.t];
 }
 
+type delim_group = D_paren | D_bracket | D_brace | D_quote
+
+let opener_group (k : K.t) =
+  match k with
+  | K.Lparen -> Some D_paren
+  | K.Lbracket | K.Lbracket_bar | K.Expect_open | K.Generated_open | K.Dot_lbracket ->
+    Some D_bracket
+  | K.Lbrace | K.Dot_lbrace -> Some D_brace
+  | K.Quote_open -> Some D_quote
+  | _ -> None
+
+let closer_group (k : K.t) =
+  match k with
+  | K.Rparen -> Some D_paren
+  | K.Rbracket | K.Bar_rbracket -> Some D_bracket
+  | K.Rbrace -> Some D_brace
+  | K.Quote_close -> Some D_quote
+  | _ -> None
+
+let same_group a b =
+  match (a, b) with
+  | D_paren, D_paren
+  | D_bracket, D_bracket
+  | D_brace, D_brace
+  | D_quote, D_quote ->
+    true
+  | _ -> false
+
+(* Single O(N) stack pass identifying delimiters with no matching closer anywhere
+   in the token stream. Empty for every syntactically balanced file. *)
+let compute_unclosed (tokens : list[Token.t]) =
+  let step stack (tok : Token.t) =
+    match opener_group tok.kind with
+    | Some g -> Cons (Box.make ((g, Span.start tok.span), stack))
+    | None ->
+      match closer_group tok.kind with
+      | None -> stack
+      | Some g ->
+        match stack with
+        | Cons *((top_g, _), rest) ->
+          (match same_group top_g g with
+           | true -> rest
+           | false -> stack)
+        | [] -> []
+  in
+  let remaining = List.fold_left step [] tokens in
+  List.fold_left
+    (fun acc pair ->
+       match pair with
+       | _, off -> Core.Map.add Int.compare acc off true)
+    Core.Map.empty
+    remaining
+
 module Cursor = struct
   type t = {
     snapshot : Source.Snapshot.t;
     rest : ptr[list[Token.t]];
     previous : ptr[option[Token.t]];
     errors : ptr[list[D.t]];
-    limit : ptr[int];
+    unclosed : ptr[option[Core.Map.t[int, bool, gc]]];
+    delim_depth : ptr[int];
+    all_tokens : list[Token.t];
   }
-
-  let no_limit snapshot = Int.add (Source.Snapshot.length snapshot) 1
 
   let create snapshot tokens =
     let keep (tok : Token.t) =
@@ -39,43 +92,35 @@ module Cursor = struct
       | K.Invalid -> false
       | _ -> Core.Bool.not (K.is_trivia tok.kind)
     in
+    let filtered = List.filter keep tokens in
     {
       snapshot = snapshot;
-      rest = Ptr.make (List.filter keep tokens);
+      rest = Ptr.make filtered;
       previous = Ptr.make None;
       errors = Ptr.make [];
-      limit = Ptr.make (no_limit snapshot);
+      unclosed = Ptr.make None;
+      delim_depth = Ptr.make 0;
+      all_tokens = filtered;
     }
 
   let fork (p : t) = {p with
     rest = Ptr.make p.rest.*;
     previous = Ptr.make p.previous.*;
     errors = Ptr.make [];
-    limit = Ptr.make p.limit.*;
+    delim_depth = Ptr.make p.delim_depth.*;
   }
 
-  let raw_token (p : t) = List.hd_exn p.rest.*
-
-  let at_limit (p : t) = Int.ge (Span.start (raw_token p).span) p.limit.*
-
-  let token (p : t) = raw_token p
+  let token (p : t) = List.hd_exn p.rest.*
 
   let advance p =
-    match at_limit p with
-    | true -> ()
-    | false ->
-      let tok = raw_token p in
-      match tok.kind with
-      | K.Eof -> ()
-      | _ ->
-        p.previous.* <- Some tok;
-        p.rest.* <- List.tl_exn p.rest.*
+    let tok = token p in
+    match tok.kind with
+    | K.Eof -> ()
+    | _ ->
+      p.previous.* <- Some tok;
+      p.rest.* <- List.tl_exn p.rest.*
 
-  let peek p =
-    match at_limit p with
-    | true -> K.Eof
-    | false -> (raw_token p).kind
-
+  let peek p = (token p).kind
   let start p = Span.start (token p).span
 
   let since (p : t) first =
@@ -87,15 +132,43 @@ module Cursor = struct
     Span.create p.snapshot first stop
 
   let next (p : t) =
-    match at_limit p with
-    | true -> K.Eof
-    | false ->
-      match List.tl_exn p.rest.* with
-      | [] -> K.Eof
-      | Cons *(tok, _) ->
-        match Int.ge (Span.start tok.span) p.limit.* with
-        | true -> K.Eof
-        | false -> tok.kind
+    match List.tl_exn p.rest.* with
+    | [] -> K.Eof
+    | Cons *(tok, _) -> tok.kind
+
+  let ensure_unclosed (p : t) =
+    match p.unclosed.* with
+    | Some m -> m
+    | None ->
+      let m = compute_unclosed p.all_tokens in
+      p.unclosed.* <- Some m;
+      m
+
+  let is_unclosed (p : t) offset =
+    match p.unclosed.* with
+    | None ->
+      (match Int.ge p.delim_depth.* 24 with
+       | false -> false
+       | true ->
+         let m = ensure_unclosed p in
+         match Core.Map.find Int.compare m offset with
+         | Some true -> true
+         | _ -> false)
+    | Some m ->
+      match Core.Map.find Int.compare m offset with
+      | Some true -> true
+      | _ -> false
+
+  let with_delim (p : t) f =
+    let prev = p.delim_depth.* in
+    p.delim_depth.* <- Int.add prev 1;
+    match f () with
+    | result ->
+      p.delim_depth.* <- prev;
+      result
+    | exception e ->
+      p.delim_depth.* <- prev;
+      raise e
 end
 
 exception Failed of D.t
@@ -1208,84 +1281,109 @@ let atom p : Expr.t * list[Expr.t] =
   match peek p with
   | K.Label _ -> single (Expr.Poly_variant (tag p, None))
   | K.Quote_open ->
-    advance p;
-    let body =
-      match peek p with
-      | K.Struct ->
-        advance p;
-        Expr.Quote_structure (declarations p false true)
-      | _ -> Expr.Quote (expression p)
-    in
-    (match peek p with
-     | K.Quote_close -> advance p
-     | _ -> fail p "Expected '>.'");
-    single body
+    (match Cursor.is_unclosed p first with
+     | true -> fail p "Expected '>.'"
+     | false -> ());
+    Cursor.with_delim
+      p
+      (fun _ ->
+         advance p;
+         let body =
+           match peek p with
+           | K.Struct ->
+             advance p;
+             Expr.Quote_structure (declarations p false true)
+           | _ -> Expr.Quote (expression p)
+         in
+         (match peek p with
+          | K.Quote_close -> advance p
+          | _ -> fail p "Expected '>.'");
+         single body)
   | K.Expect_open -> single (Expr.Expect (expectation p))
   | K.Lbracket | K.Lbracket_bar ->
     (let opener = peek p in
-     let item q = expression_mode q false in
-     match collection p item false with
-     | items, _ ->
-       match opener with
-       | K.Lbracket -> single (Expr.List items)
-       | _ -> single (Expr.Array items))
+     (match (Cursor.is_unclosed p first, opener) with
+      | true, K.Lbracket -> fail p "Expected ']'"
+      | true, _ -> fail p "Expected '|]'"
+      | false, _ -> ());
+     Cursor.with_delim
+       p
+       (fun _ ->
+          let item q = expression_mode q false in
+          match collection p item false with
+          | items, _ ->
+            match opener with
+            | K.Lbracket -> single (Expr.List items)
+            | _ -> single (Expr.Array items)))
   | K.Int _ | K.String _ | K.Char _ | K.True | K.False ->
     let value = literal p in
     single (Expr.Literal value)
   | K.Lbrace ->
-    (advance p;
-     match peek p with
-     | K.Label _ | K.Rbrace -> single (poly_record p)
-     | _ ->
-       let base =
-         match nominal_ahead p with
-         | true -> None
-         | false ->
-           let original = match application p with e, _ -> e in
-           match peek p with
-           | K.With ->
-             advance p;
-             Some original
-           | _ -> fail p "Expected 'with' or a record field"
-       in
-       let item q =
-         let key = field_assignment q in
-         (key, expression_mode q false)
-       in
-       match (base, peek p) with
-       | Some original, K.Label _ ->
-         let items = record_fields p poly_item in
-         single (Expr.Poly_update (original, items))
-       | _ ->
-         let items = record_fields p item in
-         single (Expr.Record (base, items)))
+    (match Cursor.is_unclosed p first with
+     | true -> fail p "Expected '}'"
+     | false -> ());
+    Cursor.with_delim
+      p
+      (fun _ ->
+         advance p;
+         match peek p with
+         | K.Label _ | K.Rbrace -> single (poly_record p)
+         | _ ->
+           let base =
+             match nominal_ahead p with
+             | true -> None
+             | false ->
+               let original = match application p with e, _ -> e in
+               match peek p with
+               | K.With ->
+                 advance p;
+                 Some original
+               | _ -> fail p "Expected 'with' or a record field"
+           in
+           let item q =
+             let key = field_assignment q in
+             (key, expression_mode q false)
+           in
+           match (base, peek p) with
+           | Some original, K.Label _ ->
+             let items = record_fields p poly_item in
+             single (Expr.Poly_update (original, items))
+           | _ ->
+             let items = record_fields p item in
+             single (Expr.Record (base, items)))
   | K.Lident _ | K.Uident _ | K.Root ->
     (match path p with
      | ref, false -> single (Expr.Var ref)
      | ref, true -> single (Expr.Construct (ref, [])))
   | K.Lparen ->
-    (advance p;
-     match offset_literal p with
-     | Some fields -> single (Expr.Offset fields)
-     | None ->
-       match peek p with
-       | K.Module ->
+    (match Cursor.is_unclosed p first with
+     | true -> fail p "Expected ')'"
+     | false -> ());
+    Cursor.with_delim
+      p
+      (fun _ ->
          advance p;
-         let body = local_module p in
-         let seal = module_seal p in
-         close p;
-         single (Expr.Pack (body, seal))
-       | K.Rparen ->
-         advance p;
-         single (Expr.Literal Literal.Unit)
-       | _ ->
-         match expression_parts p true with
-         | inner, items ->
-           let annot = annotation p in
-           close p;
-           match annot with
-           | Some a -> single (Expr.Annotated (inner, a))
-           | None -> (expr p first inner.desc.*, items))
+         match offset_literal p with
+         | Some fields -> single (Expr.Offset fields)
+         | None ->
+           match peek p with
+           | K.Module ->
+             advance p;
+             let body = local_module p in
+             let seal = module_seal p in
+             close p;
+             single (Expr.Pack (body, seal))
+           | K.Rparen ->
+             advance p;
+             single (Expr.Literal Literal.Unit)
+           | _ ->
+             match expression_parts p true with
+             | inner, items ->
+               let annot = annotation p in
+               close p;
+               match annot with
+               | Some a -> single (Expr.Annotated (inner, a))
+               | None -> (expr p first inner.desc.*, items))
   | _ -> fail p "Expected an expression"
 
 let postfix p : Expr.t * list[Expr.t] =
@@ -2569,7 +2667,7 @@ let recover p first nested =
     (* A pack or unpack opener on the same line cannot start a new declaration. *)
     (match (Int.equal (start p) first, p.previous.*, peek p) with
      | false, Some prev, (K.Module | K.Val) ->
-       (match (prev.kind, is_first_on_line p (Cursor.raw_token p)) with
+       (match (prev.kind, is_first_on_line p (Cursor.token p)) with
         | K.Lparen, false ->
           advance p;
           recover p first nested
@@ -2608,57 +2706,64 @@ let starts_toplevel_token (tok : Token.t) (rest : list[Token.t]) =
      | [] -> false)
   | _ -> false
 
-let next_toplevel_limit (p : Cursor.t) (outer_limit : int) (nested : bool) =
-  let first_tok = Cursor.raw_token p in
-  match is_first_on_line p first_tok with
-  | false -> outer_limit
-  | true ->
+(* Invoked ONLY after a real parse failure: if the failed declaration skipped
+   past a line-initial declaration starter (at or left of its starting column,
+   outside balanced struct/sig blocks), rewind to that starter so trailing
+   valid declarations are preserved instead of swallowed. *)
+let find_crossed_boundary
+  (p : Cursor.t)
+  (saved_rest : list[Token.t])
+  (fail_offset : int)
+  (nested : bool)
+  =
+  match saved_rest with
+  | [] -> None
+  | Cons *(first_tok, tail) ->
     let decl_col = token_col p (Span.start first_tok.span) in
     let first_line = token_line p (Span.stop first_tok.span) in
-    let scan prev_line (tokens : list[Token.t]) =
+    let scan depth prev_line prev_tok (tokens : list[Token.t]) =
       match tokens with
-      | [] -> outer_limit
+      | [] -> None
       | Cons *(tok, rest) ->
         let off = Span.start tok.span in
-        match (Int.ge off outer_limit, tok.kind) with
-        | true, _ | _, K.Eof -> outer_limit
+        match (Int.ge off fail_offset, tok.kind) with
+        | true, _ | _, K.Eof -> None
         | false, _ ->
           let line = token_line p off in
           let first_here = Int.gt line prev_line in
+          let next_depth =
+            match tok.kind with
+            | K.Struct | K.Sig -> Int.add depth 1
+            | K.End ->
+              (match Int.gt depth 0 with
+               | true -> Int.sub depth 1
+               | false -> 0)
+            | _ -> depth
+          in
           let stop_here =
-            match first_here with
-            | false -> false
-            | true ->
+            match (Int.equal depth 0, first_here) with
+            | true, true ->
               let col = token_col p off in
-              match (nested, tok.kind) with
-              | true, K.End -> Int.lt col decl_col
-              | _ ->
-                match Int.le col decl_col with
-                | false -> false
-                | true -> starts_toplevel_token tok rest
+              (match (nested, tok.kind) with
+               | true, K.End -> Int.lt col decl_col
+               | _ ->
+                 match Int.le col decl_col with
+                 | false -> false
+                 | true -> starts_toplevel_token tok rest)
+            | _ -> false
           in
           match stop_here with
-          | true -> off
-          | false -> scan (token_line p (Span.stop tok.span)) rest
+          | true -> Some (prev_tok, tokens)
+          | false ->
+            scan next_depth (token_line p (Span.stop tok.span)) tok rest
     in
-    match p.rest.* with
-    | [] -> outer_limit
-    | Cons *(_, tail) -> scan first_line tail
+    scan 0 first_line first_tok tail
 
 let declarations (p : Cursor.t) interface nested : list[Declaration.t] =
-  let outer_limit = p.limit.* in
-  let block_limit =
-    match (nested, Cursor.at_limit p) with
-    | true, true -> Cursor.no_limit p.snapshot
-    | _ -> outer_limit
-  in
-  p.limit.* <- block_limit;
   let loop rev =
-    p.limit.* <- block_limit;
     match (peek p, nested) with
     | K.End, true ->
       advance p;
-      p.limit.* <- outer_limit;
       List.rev rev
     | K.Eof, _ ->
       (match nested with
@@ -2670,39 +2775,37 @@ let declarations (p : Cursor.t) interface nested : list[Declaration.t] =
               "syntax"
               (Source.Origin.direct (Cursor.token p).span)
               "Expected 'end'"));
-      p.limit.* <- outer_limit;
       List.rev rev
     | _ ->
       let first = start p in
-      let decl_limit = next_toplevel_limit p block_limit nested in
+      let saved_rest = p.rest.* in
       let add desc =
         let decl = {Declaration.desc = desc; span = since p first} in
         loop (Cons (Box.make (decl, rev)))
       in
       let parse _ =
-        p.limit.* <- decl_limit;
-        let desc =
-          match (peek p, interface, nested) with
-          | K.Generated_open, true, false ->
-            advance p;
-            let label =
-              match peek p with
-              | K.Uident _ -> Some (upper p)
-              | K.Lident _ | K.Yield -> Some (type_name p)
-              | _ -> None
-            in
-            Declaration.Generated (label, expansion p true)
-          | _ -> declaration p interface
-        in
-        p.limit.* <- block_limit;
-        desc
+        match (peek p, interface, nested) with
+        | K.Generated_open, true, false ->
+          advance p;
+          let label =
+            match peek p with
+            | K.Uident _ -> Some (upper p)
+            | K.Lident _ | K.Yield -> Some (type_name p)
+            | _ -> None
+          in
+          Declaration.Generated (label, expansion p true)
+        | _ -> declaration p interface
       in
       match parse () with
       | desc -> add desc
       | exception Failed d ->
-        p.limit.* <- block_limit;
         report p d;
-        recover p first nested;
+        (match find_crossed_boundary p saved_rest (start p) nested with
+         | Some (prev_tok, boundary_rest) ->
+           let _ = Cursor.ensure_unclosed p in
+           p.previous.* <- Some prev_tok;
+           p.rest.* <- boundary_rest
+         | None -> recover p first nested);
         add Declaration.Error
   in
   loop []
