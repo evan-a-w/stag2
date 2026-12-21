@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path'
 
 const root = resolve(process.env.STAG_ROOT ?? process.argv[2] ?? '.')
 const pins = Object.fromEntries(readFileSync(new URL('../../bootstrap/pins', import.meta.url), 'utf8')
-  .trim().split('\n').map(line => line.split('=')))
+  .trim().split('\n').filter(line => line && !line.startsWith('#')).map(line => line.split('=')))
 function run(cmd, args, cwd = root, timeout = 60000) {
   return execFileSync(cmd, args, { cwd, timeout, encoding: 'utf8', maxBuffer: 32 << 20 })
 }

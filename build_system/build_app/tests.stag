@@ -16,30 +16,65 @@ module I = Interpreter.Run
 
 module Cli = Driver.Cli
 
-type t = {names : list[string]; fuel : option[int]; jit : bool}
+type backend = Interpret of option[int] | Jit | Js
+
+type t = {names : list[string]; backend : backend; jobs : int}
+
+let parse_jobs count =
+  match Core.Int.of_string count with
+  | Some n ->
+    (match Int.ge n 1 with
+     | true -> Some n
+     | false -> None)
+  | None -> None
 
 let parse args =
-  let loop rest names fuel jit =
-    match (rest, fuel) with
-    | [], _ -> Some {names = L.rev names; fuel = fuel; jit = jit}
-    | Cons *("--jit", tail), None ->
-      (match jit with
-       | true -> None
-       | false -> loop tail names None true)
-    | Cons *("-fuel", Cons *(count, tail)), None ->
-      (match Core.Int.of_string count with
-       | Some n ->
-         (match (jit, Int.lt n 0) with
-          | true, _ | _, true -> None
-          | false, false -> loop tail names (Some n) false)
-       | None -> None)
-    | Cons *(name, tail), _ ->
-      match (S.starts_with "-" name, L.mem S.equal name names) with
-      | true, _ -> None
-      | _, true -> loop tail names fuel jit
-      | _, false -> loop tail (Cons (Box.make (name, names))) fuel jit
+  let loop rest names backend_opt jobs_opt =
+    match rest with
+    | [] ->
+      (match (backend_opt, jobs_opt) with
+       | Some Js, None -> Ok {names = L.rev names; backend = Js; jobs = 1}
+       | Some Js, Some n -> Ok {names = L.rev names; backend = Js; jobs = n}
+       | Some b, None -> Ok {names = L.rev names; backend = b; jobs = 1}
+       | None, None ->
+         Ok {names = L.rev names; backend = Interpret None; jobs = 1}
+       | (None | Some (Interpret _) | Some Jit), Some _ ->
+         Error (Some "-j/--jobs is only supported with --js"))
+    | Cons *("--js", tail) | Cons *("-js", tail) ->
+      (match backend_opt with
+       | Some _ -> Error None
+       | None -> loop tail names (Some Js) jobs_opt)
+    | Cons *("--jit", tail) ->
+      (match backend_opt with
+       | Some _ -> Error None
+       | None -> loop tail names (Some Jit) jobs_opt)
+    | Cons *("-fuel", Cons *(count, tail)) ->
+      (match (backend_opt, Core.Int.of_string count) with
+       | None, Some n ->
+         (match Int.lt n 0 with
+          | true -> Error None
+          | false -> loop tail names (Some (Interpret (Some n))) jobs_opt)
+       | _ -> Error None)
+    | Cons *("-j", Cons *(count, tail))
+    | Cons *("--jobs", Cons *(count, tail)) ->
+      (match (jobs_opt, parse_jobs count) with
+       | None, Some n -> loop tail names backend_opt (Some n)
+       | _ -> Error None)
+    | Cons *(arg, tail) ->
+      match S.starts_with "--jobs=" arg with
+      | true ->
+        let count = String.sub arg 7 (Int.sub (String.length arg) 7) in
+        (match (jobs_opt, parse_jobs count) with
+         | None, Some n -> loop tail names backend_opt (Some n)
+         | _ -> Error None)
+      | false ->
+        match (S.starts_with "-" arg, L.mem S.equal arg names) with
+        | true, _ -> Error None
+        | _, true -> loop tail names backend_opt jobs_opt
+        | _, false ->
+          loop tail (Cons (Box.make (arg, names))) backend_opt jobs_opt
   in
-  loop args [] None false
+  loop args [] None None
 
 let targets manifest names =
   let has_tests target =
@@ -111,27 +146,38 @@ let run (project : Discovery.t) cache files options =
          Correction.write project.root fix.original fix.corrected)
       report.corrections
   in
-  let execute_suites target pkey_opt res =
+  let is_compiled =
+    match options.backend with
+    | Interpret _ -> false
+    | Jit | Js -> true
+  in
+  let execute_suites target p suite_key_opt res =
     match res with
     | None -> ()
     | Some (first, suites) ->
-      let prepare =
-        match options.jit with
-        | true ->
-          Jit.prepare_cached
-            cache
-            (Core.Option.map (fun k -> S.append "test:" k) pkey_opt)
-        | false ->
-          fun ss ->
-            let runner suite =
-              {
-                R.execute =
-                  fun output start -> I.tests options.fuel output suite start;
-              }
-            in
-            Ok (L.map runner ss)
-      in
-      report_result target (R.run_suites prepare print_string first suites)
+      match options.backend with
+      | Js ->
+        (match Discovery.resolve_js_externals project.root Host.js_import_url p with
+         | Error d -> errors [d]
+         | Ok urls ->
+           let prepare =
+             Js_test.prepare_cached cache suite_key_opt urls options.jobs
+           in
+           report_result target (R.run_suites prepare print_string first suites))
+      | Jit ->
+        let prepare = Jit.prepare_cached cache suite_key_opt in
+        report_result target (R.run_suites prepare print_string first suites)
+      | Interpret fuel ->
+        let prepare ss =
+          let runner suite =
+            {
+              R.execute =
+                fun output start -> I.tests fuel output suite start;
+            }
+          in
+          Ok (L.map runner ss)
+        in
+        report_result target (R.run_suites prepare print_string first suites)
   in
   let run_target pair =
     match pair with
@@ -140,25 +186,30 @@ let run (project : Discovery.t) cache files options =
       let files_sel = L.map (fun (u : T.Unit.t) -> u.implementation) units in
       L.iter (Correction.clear project.root) (T.files target);
       let pkey_opt = Cache.plan_key cache p in
+      let suite_key_opt =
+        Core.Option.map (fun pkey -> Cache.suites_key cache pkey files_sel) pkey_opt
+      in
       let cached =
-        match ((T.stanza target).compiled_only, options.jit, pkey_opt) with
+        match ((T.stanza target).compiled_only, is_compiled, pkey_opt) with
         | true, false, _ -> None
         | _, _, Some pkey -> Cache.read_suites cache pkey files_sel
         | _, _, None -> None
       in
       match cached with
-      | Some suites_opt -> execute_suites target pkey_opt suites_opt
+      | Some suites_opt -> execute_suites target p suite_key_opt suites_opt
       | None ->
         ensure_loaded ();
         let sub = F.project files p in
         Cli.settle files;
-        match Cli.current sub with
+        let checked = Cli.current sub in
+        F.close sub;
+        match checked with
         | F.Missing file ->
           failed.* <- true;
           prerr_endline (Source.File_id.path file)
         | F.Rejected ds -> errors ds
         | F.Checked program ->
-          match ((T.stanza target).compiled_only, options.jit) with
+          match ((T.stanza target).compiled_only, is_compiled) with
           | true, false ->
             print_endline
               (S.append (T.name target) ": tests skipped (compiled_only)")
@@ -169,7 +220,7 @@ let run (project : Discovery.t) cache files options =
               (match pkey_opt with
                | None -> ()
                | Some pkey -> Cache.write_suites cache pkey files_sel res);
-              execute_suites target pkey_opt res
+              execute_suites target p suite_key_opt res
   in
   L.iter run_target plans;
   Core.Bool.not failed.*

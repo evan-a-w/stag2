@@ -1,0 +1,724 @@
+(* Cross-backend coroutine semantics parity: Interpreter, JS, and --no-runtime LLVM JIT *)
+
+let show_step s =
+  match s with
+  | Yield n -> print_endline (String.append "Y:" (Int.to_string n))
+  | Return n -> print_endline (String.append "R:" (Int.to_string n))
+
+let%expect_test "bidirectional yield/resume and yielding local tail loops" =
+  let gen n =
+    fun (init_step : int) =>
+      let loop i step_size =
+        match Int.lt i n with
+        | true ->
+          let delta = yield i in
+          loop (Int.add i delta) delta
+        | false -> "finished"
+      in
+      loop 0 init_step
+  in
+  let mut c = gen 10 in
+  let go step_size =
+    match resume (&c) step_size with
+    | Yield v ->
+      print_endline (String.append "Y:" (Int.to_string v));
+      go (Int.add step_size 1)
+    | Return s -> print_endline (String.append "R:" s)
+  in
+  go 1;
+  let summer =
+    fun (first : int) =>
+      let loop total =
+        let next = yield total in
+        match Int.equal next 0 with
+        | true -> total
+        | false -> loop (Int.add total next)
+      in
+      loop first
+  in
+  let mut s = summer in
+  show_step (resume (&s) 10);
+  show_step (resume (&s) 5);
+  show_step (resume (&s) 7);
+  show_step (resume (&s) 0);
+  [%expect {|
+    Y:0
+    Y:2
+    Y:5
+    Y:9
+    R:finished
+    Y:10
+    Y:15
+    Y:22
+    R:22
+    |}]
+
+let%expect_test "yielding tail-recursive loops run in constant stack" =
+  let counter =
+    fun (n : int) =>
+      let loop i acc =
+        match Int.lt i n with
+        | true ->
+          (match Int.equal (Int.rem i 5000) 0 with
+           | true ->
+             let _ = yield i in
+             loop (Int.add i 1) (Int.add acc i)
+           | false -> loop (Int.add i 1) (Int.add acc 1))
+        | false -> acc
+      in
+      loop 0 0
+  in
+  let mut c = counter in
+  let go (k : int) =
+    match resume (&c) 20000 with
+    | Yield i ->
+      print_endline (String.append "yield " (Int.to_string i));
+      go (Int.add k 1)
+    | Return s ->
+      print_endline (String.append "resumes " (Int.to_string k));
+      print_endline (String.append "return " (Int.to_string s))
+  in
+  go 0;
+  let every =
+    fun (_ : unit) =>
+      let loop i =
+        match Int.lt i 5000 with
+        | true ->
+          yield i;
+          loop (Int.add i 1)
+        | false -> i
+      in
+      loop 0
+  in
+  let mut e = every in
+  let drain (total : int) =
+    match resume (&e) () with
+    | Yield i -> drain (Int.add total i)
+    | Return n ->
+      print_endline (Int.to_string n);
+      print_endline (Int.to_string total)
+  in
+  drain 0;
+  [%expect {|
+    yield 0
+    yield 5000
+    yield 10000
+    yield 15000
+    resumes 4
+    return 49996
+    5000
+    12497500
+    |}]
+
+module type Step_co = sig
+  type t : unsized
+  val step : ptr[t] @ local -> step[int, int]
+  val state : ptr[t]
+end
+
+let pack_step_co
+    {C : Coroutine with type arg = unit with type yield = int with type ret = int}
+    (c : ptr[C.t])
+    : (module Step_co) =
+  (module struct
+    type t = C.t
+    let step (p : ptr[t] @ local) = C.resume p ()
+    let state = c
+  end : Step_co)
+
+let rec_co_a (n : int) : (module Step_co) =
+  pack_step_co
+    (Ptr.make
+       (fun (_ : unit) =>
+          match Int.equal n 0 with
+          | true -> 0
+          | false ->
+            yield n;
+            let pkg = rec_co_b (Int.sub n 1) in
+            let module B = (val pkg : Step_co) in
+            let loop (_ : unit) =
+              match B.step B.state with
+              | Yield y ->
+                yield y;
+                loop ()
+              | Return r -> r
+            in
+            loop ()))
+
+let rec_co_b (n : int) : (module Step_co) =
+  pack_step_co
+    (Ptr.make
+       (fun (_ : unit) =>
+          let pkg = rec_co_a n in
+          let module A = (val pkg : Step_co) in
+          let loop (_ : unit) =
+            match A.step A.state with
+            | Yield y ->
+              yield y;
+              loop ()
+            | Return r -> r
+          in
+          loop ()))
+
+let%expect_test "mutual frames holding each other via packages and yielding loops" =
+  let pkg = rec_co_a 3 in
+  let module M = (val pkg : Step_co) in
+  show_step (M.step M.state);
+  show_step (M.step M.state);
+  show_step (M.step M.state);
+  show_step (M.step M.state);
+  [%expect {|
+    Y:3
+    Y:2
+    Y:1
+    R:0
+    |}]
+
+let%expect_test "yield_from chains run child coroutines to completion" =
+  let count from upto =
+    fun (_ : unit) =>
+      let loop i =
+        match Int.lt i upto with
+        | true ->
+          yield i;
+          loop (Int.add i 1)
+        | false -> Int.mul i 10
+      in
+      loop from
+  in
+  let combined =
+    fun (_ : unit) =>
+      let a = yield_from (count 1 4) () in
+      yield 100;
+      let b = yield_from (count 5 7) () in
+      Int.add a b
+  in
+  let mut c = combined in
+  let go (_ : unit) =
+    match resume (&c) () with
+    | Yield n ->
+      print_endline (Int.to_string n);
+      go ()
+    | Return r -> print_endline (String.append "ret:" (Int.to_string r))
+  in
+  go ();
+  [%expect {|
+    1
+    2
+    3
+    100
+    5
+    6
+    ret:110
+    |}]
+
+let%expect_test "over-applied yielding local functions and evaluation order" =
+  let side (n : int) =
+    print_endline (String.append "side " (Int.to_string n));
+    n
+  in
+  let co1 =
+    fun (_ : int) =>
+      let f x =
+        let _ = yield x in
+        fun y -> Int.add x y
+      in
+      let g1 = f 1 in
+      let a = g1 (side 10) in
+      let g2 = f 2 in
+      let b = g2 (yield 100) in
+      Int.add a b
+  in
+  let mut c1 = co1 in
+  let go1 (_ : unit) =
+    match resume (&c1) 5 with
+    | Yield n ->
+      print_endline (String.append "yield " (Int.to_string n));
+      go1 ()
+    | Return n -> print_endline (String.append "returned " (Int.to_string n))
+  in
+  go1 ();
+  let co2 =
+    fun (x : int) =>
+      let twice y =
+        let a = yield y in
+        let b = yield a in
+        Int.add a b
+      in
+      let first = twice x in
+      let second = twice first in
+      Int.add first second
+  in
+  let mut c2 = co2 in
+  show_step (resume (&c2) 1);
+  show_step (resume (&c2) 10);
+  show_step (resume (&c2) 20);
+  show_step (resume (&c2) 100);
+  show_step (resume (&c2) 200);
+  [%expect {|
+    yield 1
+    side 10
+    yield 2
+    yield 100
+    returned 18
+    Y:1
+    Y:10
+    Y:30
+    Y:100
+    R:330
+    |}]
+
+type eval_rec = {a : int; b : int; c : int}
+
+let%expect_test "evaluation order around suspensions in apps, records, arrays" =
+  let say (s : string) (n : int) =
+    print_endline s;
+    n
+  in
+  let pair (a : int) (b : int) = Int.add (Int.mul a 10) b in
+  let apps = fun (_ : int) => pair (yield 1) (yield 2) in
+  let record =
+    fun (_ : int) =>
+      let r = {a = say "a" 1; b = yield (say "b" 2); c = say "c" 3} in
+      Int.add r.a (Int.add r.b r.c)
+  in
+  let arr =
+    fun (_ : int) =>
+      let xs = [|0; 0; 0|] in
+      xs.[say "index" 1] <- yield (say "value" 7);
+      xs.[1]
+  in
+  let run_all (name : string) (c : ptr[(int =[int]=> int)['k]] @ local) =
+    let go (i : int) =
+      match resume c (say (String.append name " resume") i) with
+      | Yield n ->
+        print_endline (String.append "yield " (Int.to_string n));
+        go (Int.add i 1)
+      | Return n -> print_endline (String.append "return " (Int.to_string n))
+    in
+    go 5 [@nontail]
+  in
+  let mut a = apps in
+  run_all "apps" (&a);
+  let mut r = record in
+  run_all "record" (&r);
+  let mut x = arr in
+  run_all "arr" (&x);
+  [%expect {|
+    apps resume
+    yield 1
+    apps resume
+    yield 2
+    apps resume
+    return 67
+    record resume
+    a
+    b
+    yield 2
+    record resume
+    c
+    return 10
+    arr resume
+    index
+    value
+    yield 7
+    arr resume
+    return 6
+    |}]
+
+exception Stop of int
+
+let reentrant_attempts : ptr[list[unit -> unit]] = Ptr.make []
+
+let run_all_attempts (fs : list[unit -> unit]) =
+  match fs with
+  | [] -> ()
+  | Cons *(f, fs) ->
+    f ();
+    run_all_attempts fs
+
+let%expect_test "exceptions across yield/yield_from, Done, and Coroutine_running" =
+  let with_handler =
+    fun (_ : int) =>
+      match
+        let _ = yield 1 in
+        let x = yield 2 in
+        match Int.lt x 0 with
+        | true -> raise (Stop x)
+        | false -> Int.mul x 10
+      with
+      | v -> v
+      | exception Stop n ->
+        let _ = yield 999 in
+        Int.neg n
+  in
+  let mut c = with_handler in
+  show_step (resume (&c) 0);
+  show_step (resume (&c) 0);
+  show_step (resume (&c) (-7));
+  show_step (resume (&c) 0);
+  (match resume (&c) 0 with
+   | _ -> print_endline "WRONG"
+   | exception Coroutine_done -> print_endline "done_caught");
+  let inner_raise =
+    fun (_ : unit) =>
+      let _ = yield 11 in
+      raise (Stop 55);
+      0
+  in
+  let outer_catch =
+    fun (_ : unit) =>
+      match yield_from inner_raise () with
+      | v -> v
+      | exception Stop k ->
+        let _ = yield 22 in
+        Int.add k 1
+  in
+  let mut oc = outer_catch in
+  show_step (resume (&oc) ());
+  show_step (resume (&oc) ());
+  show_step (resume (&oc) ());
+  let escaping =
+    fun (_ : unit) =>
+      yield 1;
+      raise (Failure "oops");
+      0
+  in
+  let mut e = escaping in
+  show_step (resume (&e) ());
+  (match resume (&e) () with
+   | _ -> print_endline "WRONG"
+   | exception Failure msg -> print_endline (String.append "esc:" msg));
+  (match resume (&e) () with
+   | _ -> print_endline "WRONG"
+   | exception Coroutine_done -> print_endline "esc_now_done");
+  let reentrant_co =
+    fun (_ : unit) =>
+      run_all_attempts reentrant_attempts.*;
+      yield 1;
+      2
+  in
+  let attempt (what : string) (f : unit -> unit) =
+    match f () with
+    | () -> print_endline (String.append what ": ok")
+    | exception Coroutine_running ->
+      print_endline (String.append what ": Coroutine_running")
+  in
+  let rc = Ptr.make reentrant_co in
+  reentrant_attempts.* <-
+    [
+      (fun _ -> attempt "resume" (fun _ -> match resume rc () with _ -> ()));
+      (fun _ -> attempt "copy" (fun _ -> free (copy rc.*)));
+      (fun _ -> attempt "free" (fun _ -> free rc.*));
+    ];
+  show_step (resume rc ());
+  reentrant_attempts.* <- [];
+  [%expect {|
+    Y:1
+    Y:2
+    Y:999
+    R:7
+    done_caught
+    Y:11
+    Y:22
+    R:56
+    Y:1
+    esc:oops
+    esc_now_done
+    resume: Coroutine_running
+    copy: Coroutine_running
+    free: Coroutine_running
+    Y:1
+    |}]
+
+let%expect_test "coroutine state isolation, multi-shot divergence, and partial prim across yield_from" =
+  let stateful =
+    fun (init : int) =>
+      let mut acc = init in
+      let a = yield acc in
+      acc <- Int.add acc a;
+      let b = yield acc in
+      acc <- Int.add acc b;
+      acc
+  in
+  let mut c1 = stateful in
+  show_step (resume (&c1) 10);
+  let mut c2 = copy c1 in
+  show_step (resume (&c1) 5);
+  show_step (resume (&c1) 100);
+  show_step (resume (&c2) 1000);
+  show_step (resume (&c2) 2000);
+  free c1;
+  free c2;
+  let child =
+    fun (_ : unit) =>
+      yield 1;
+      2
+  in
+  let body = fun (_ : unit) => Int.add 1000 (yield_from child ()) in
+  let mut a = body in
+  show_step (resume (&a) ());
+  let mut b = copy a in
+  show_step (resume (&a) ());
+  show_step (resume (&b) ());
+  free a;
+  free b;
+  [%expect {|
+    Y:10
+    Y:15
+    R:115
+    Y:1010
+    R:3010
+    Y:1
+    R:1002
+    R:1002
+    |}]
+
+type free_order_tracked = {tag : string}
+
+implicit module Free_order_tracked : Free with type t = free_order_tracked = struct
+  type t = free_order_tracked
+  let free x = print_endline (String.append "free:" x.tag)
+end
+
+let%expect_test "coroutine Free order: captures before live locals" =
+  let make_co (cap : free_order_tracked) =
+    fun (_ : unit) =>
+      let live = {tag = "live_local"} in
+      let _ = yield () in
+      (cap, live)
+  in
+  let mut c = make_co {tag = "captured"} in
+  let _ = resume (&c) () in
+  free c;
+  [%expect {|
+    free:captured
+    free:live_local
+    |}]
+
+type once_co = {started : bool}
+
+implicit module Once_co_copy : Copy with type t = once_co = struct
+  type t = once_co
+  let free (_ : t @ local) = ()
+  let copy (x : t) = x
+end
+
+implicit module Once_co_coro :
+  Coroutine
+    with type t = once_co
+    with type arg = unit
+    with type yield = int
+    with type ret = string = struct
+  type t = once_co
+  type arg = unit
+  type yield = int
+  type ret = string
+
+  let resume (c : ptr[t] @ local) (_ : unit) : step[int, string] =
+    match c.*.started with
+    | false ->
+      c.*.started <- true;
+      Yield 1
+    | true -> Return "done"
+end
+
+let%expect_test "yield_from of hand-written Coroutine keeps frame copyable" =
+  let body =
+    fun (_ : unit) =>
+      let s = yield_from {started = false} () in
+      String.append s "!"
+  in
+  let show_s (s : step[int, string]) =
+    match s with
+    | Yield n -> print_endline (String.append "yield " (Int.to_string n))
+    | Return r -> print_endline (String.append "return " r)
+  in
+  let mut a = body in
+  show_s (resume (&a) ());
+  let mut b = copy a in
+  show_s (resume (&a) ());
+  show_s (resume (&b) ());
+  free a;
+  free b;
+  [%expect {|
+    yield 1
+    return done!
+    return done!
+    |}]
+
+let%expect_test "borrowed local read across yield_from and never-returning step" =
+  let read_local (p : ptr[int]) : (unit =[int]=> ptr[int] @ local read_only)[_] =
+    fun (_ : unit) =>
+      yield 0;
+      p
+  in
+  let pa = Ptr.make 3 in
+  let pb = Ptr.make 4 in
+  let total =
+    fun (_ : unit) =>
+      let xv = yield_from (read_local pa) () in
+      let nonrec xv = xv.* in
+      let yv = yield_from (read_local pb) () in
+      Int.add xv yv.*
+  in
+  let mut t = total in
+  show_step (resume (&t) ());
+  show_step (resume (&t) ());
+  show_step (resume (&t) ());
+  let step_never
+      {F : Free with type t = (unit =[int]=> never)['k]}
+      (p : ptr[F.t] @ local)
+      : int =
+    match resume p () with Yield v -> v
+  in
+  let forever =
+    fun (_ : unit) =>
+      let mut n = 0 in
+      let loop (_ : unit) =
+        n <- Int.add n 1;
+        yield n;
+        loop ()
+      in
+      loop ()
+  in
+  let mut fc = forever in
+  print_int (step_never (&fc));
+  print_int (step_never (&fc));
+  print_endline "";
+  free fc;
+  [%expect {|
+    Y:0
+    Y:0
+    R:7
+    12
+    |}]
+
+let%expect_test "recursive local functions and wildcard bindings across suspension" =
+  let drive (co : unit =[int]=> int) =
+    let mut c = co in
+    let loop (_ : unit) =
+      match resume (&c) () with
+      | Yield y ->
+        print_endline (Int.to_string y);
+        loop ()
+      | Return r -> print_endline (Int.to_string r)
+    in
+    loop ()
+  in
+  let captured (x : int) =
+    fun (_ : unit) =>
+      let a = Int.add x 1 in
+      yield 6;
+      let h (n : int) =
+        match n with
+        | 0 -> a
+        | _ -> Int.add a (h (Int.sub n 1))
+      in
+      yield (h 1);
+      h 2
+  in
+  let wild (n : int) : (unit =[int]=> int)[_] =
+    fun (_ : unit) =>
+      let x = n in
+      yield x;
+      let _ = 0 in
+      yield (Int.add x 1);
+      x
+  in
+  let two_matches =
+    fun (n : int) =>
+      let a =
+        match Int.gt n 0 with
+        | true -> 10
+        | false -> 20
+      in
+      let b =
+        match Int.equal (Int.rem n 2) 0 with
+        | true -> 1
+        | false -> 2
+      in
+      let from_top = Int.add (Int.add a b) 100 in
+      let k = yield from_top in
+      Int.add from_top (Int.mul k 3)
+  in
+  drive (captured 4);
+  drive (wild 5);
+  let mut tm = two_matches in
+  show_step (resume (&tm) 4);
+  show_step (resume (&tm) 7);
+  [%expect {|
+    6
+    10
+    15
+    5
+    6
+    5
+    Y:111
+    R:132
+    |}]
+
+type heap_node = {value : int; label : string}
+
+let build_nodes (n : int) (acc : list[heap_node]) =
+  match Int.equal n 0 with
+  | true -> acc
+  | false ->
+    build_nodes
+      (Int.sub n 1)
+      (Cons (Box.make ({value = n; label = Int.to_string n}, acc)))
+
+let sum_nodes (l : list[heap_node]) (acc : int) =
+  match l with
+  | Nil -> acc
+  | Cons *(n, rest) -> sum_nodes rest (Int.add acc n.value)
+
+let%expect_test "suspended frames keep heap values across allocation churn" =
+  let churn (rounds : int) =
+    let go i acc =
+      match Int.equal i 0 with
+      | true -> acc
+      | false -> go (Int.sub i 1) (Int.add acc (sum_nodes (build_nodes 40 Nil) 0))
+    in
+    go rounds 0
+  in
+  let holder (seed : int) =
+    fun (_ : int) =>
+      let kept = build_nodes 20 Nil in
+      let boxed = Box.make (Int.mul seed 3) in
+      let name = String.append "seed-" (Int.to_string seed) in
+      let add (x : int) = Int.add x seed in
+      let loop i total =
+        match Int.lt i 10 with
+        | true ->
+          let _ = churn 5 in
+          let fresh = build_nodes (Int.add i 1) Nil in
+          let got = yield (add (sum_nodes kept 0)) in
+          loop (Int.add i 1) (Int.add total (Int.add got (sum_nodes fresh 0)))
+        | false -> String.append name (Int.to_string (Int.add total boxed.*))
+      in
+      loop 0 0
+  in
+  let mut a = holder 7 in
+  let mut b = holder 11 in
+  let go (i : int) =
+    let ra = resume (&a) i in
+    let rb = resume (&b) i in
+    match (ra, rb) with
+    | Yield x, Yield y ->
+      (match Int.equal (Int.rem i 5) 0 with
+       | true -> print_endline (Int.to_string (Int.add x y))
+       | false -> ());
+      go (Int.add i 1)
+    | Return s, Return t ->
+      print_endline s;
+      print_endline t
+    | _, _ -> print_endline "mismatch"
+  in
+  go 0;
+  [%expect {|
+    438
+    438
+    seed-7296
+    seed-11308
+    |}]

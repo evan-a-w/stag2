@@ -1,17 +1,14 @@
 # Stag 2
 
-A compiler written in Stag, under development. See [the plan](PLAN.md) and [the code design](DESIGN.md). Stag 1 currently builds the compiler. The checked-in JS seed and the self-hosting fixed point are still to come.
+A compiler written in Stag, under development. See [the plan](PLAN.md) and [the code design](DESIGN.md). Stag 2 is self-hosted on Node from a checked-in JS seed ([bootstrap/seed/stag2_build.mjs](bootstrap/seed/stag2_build.mjs)); Stag 1 is optional and used only as a reference for compatibility and benchmarks.
 
 ## Running the compiler
 
-Use a clean checkout of [Stag](https://github.com/evan-a-w/stag) at the revision in [bootstrap/pins](bootstrap/pins). The commands below assume the compiler repository is the current directory and Node is on PATH.
+The commands below assume the compiler repository is the current directory and Node is on PATH. No Stag 1 checkout is required.
 
 ```sh
-export STAG_ROOT=/absolute/path/to/stag
-(cd "$STAG_ROOT" && nix develop -c dune build bin/stag/main.exe bin/stag_build/main.exe)
-build="$STAG_ROOT/_build/default/bin/stag_build/main.exe"
 mkdir -p _build
-"$build" compile --target=js stag2 -o _build/stag2.mjs
+bootstrap/node bootstrap/seed/stag2_build.mjs compile --target=js -o _build/stag2.mjs stag2
 printf 'let twice f x = f (f x)\nlet _ = print_int (twice (Int.add 1) 40)\n' > _build/example.stag
 bootstrap/node _build/stag2.mjs check _build/example.stag
 bootstrap/node _build/stag2.mjs run _build/example.stag
@@ -21,9 +18,9 @@ node _build/example.mjs
 
 [`bootstrap/node`](bootstrap/node) runs a JS-hosted tool with a deep stack: the hosted compiler recurses over syntax trees, and its JS frames overflow Node's default stack on inputs such as a 256-element list literal. Use it for `stag2.mjs` and `stag2_build.mjs`; generated programs run under plain `node`.
 
-Commands accept explicit .stag and .stagi files. The parse command reports syntax errors without typechecking. The current subset supports functions, tuples, records, variants, pattern matching, lists, arrays, boxes, mutable bindings, writable pointers, exceptions, nested modules, aliases and signatures. The checker tracks stage, provenance, locality and access, including across module interfaces. Mode inference and layout checking are still under development. Stag 2 checks and applies functors, with gaps in recursive and cross-unit applications. It executes expression macros, evaluates splices, and checks generated declarations. The bootstrap check runs the compiler's own `macros_test` project under Stag 2. Stag 1 still builds the compiler, including the Sink bindings in `build_system/workspace/files.stag` and the generated mode tables in `frontend/mode/axis.stag`. Keep Stag 1 as the reference for program validity. The interpreter, JS emitter and experimental LLVM emitter consume the same verified IR. The interpreter and JS emitter initialise globals on first demand and force the remaining bindings in source order.
+Commands accept explicit .stag and .stagi files. The parse command reports syntax errors without typechecking. The current subset supports functions, tuples, records, variants, pattern matching, lists, arrays, boxes, mutable bindings, writable pointers, exceptions, nested modules, aliases and signatures. The checker tracks stage, provenance, locality and access, including across module interfaces. Mode inference and layout checking are still under development. Stag 2 checks and applies functors, with gaps in recursive and cross-unit applications. It executes expression macros, evaluates splices, and checks generated declarations. Stag 2 builds and tests itself under Node, including the Sink bindings in `build_system/workspace/files.stag`, the generated mode tables in `frontend/mode/axis.stag` and `macros_test`. Stag 1 remains available as an optional reference for program validity. The interpreter, JS emitter and experimental LLVM emitter consume the same verified IR. The interpreter and JS emitter initialise globals on first demand and force the remaining bindings in source order.
 
-Build the project driver with `"$build" compile --target=js stag2_build -o _build/stag2_build.mjs`. Run it with Node from a directory in a Stag project. It accepts `build`, `bench [FILTER ...]`, `test [--jit|-fuel N] [NAME ...]`, `promote`, `exec [--jit] NAME` and `compile --target=js|--target=llvm -o OUT NAME`. It currently uses a Node adapter for filesystem discovery. Per-file interfaces work. Whole-library interfaces remain unsupported. JS compilation links `[@@js]` declarations using `js_externals` from the target and its dependencies. See the [standard library notes](bootstrap/stdlib.md) for Core coverage.
+Build a fresh project driver with `bootstrap/node bootstrap/seed/stag2_build.mjs compile --target=js -o _build/stag2_build.mjs stag2_build` (or invoke the checked-in seed directly). Run it with `bootstrap/node` from a directory in a Stag project. It accepts `build`, `bench [FILTER ...]`, `test [--js [-j N]|--jit|-fuel N] [NAME ...]`, `promote`, `exec [--jit] NAME` and `compile --target=js|--target=llvm -o OUT NAME`. It currently uses a Node adapter for filesystem discovery. Per-file interfaces work. Whole-library interfaces remain unsupported. JS compilation links `[@@js]` declarations using `js_externals` from the target and its dependencies. See the [standard library notes](bootstrap/stdlib.md) for Core coverage.
 
 Run `test` without names for all libraries and test targets, or give specific target names. Each file starts with fresh globals. Tests in that file share state in source order. Use `-fuel N` to limit interpreter steps separately for initialisation and each test. A mismatch writes a proposed source file under `_stag/` with the suffix `.corrected`. Review the changes before running `promote`, which verifies both the original source and the proposed correction against their saved digests before replacing each file. Rerunning tests clears old proposals for the selected files.
 
@@ -50,11 +47,10 @@ nix develop "$STAG_ROOT" -c node backends/native/jit/corpus.mjs _build/stag-jit 
 
 `_build/stag-jit RUNTIME.a PROGRAM.ll...` executes trusted, normally returning programs sequentially at code generation level O0. It writes guest output to stdout and per-program compilation time, execution time and status to stderr. A nonzero return stops the batch. Use the standalone executable path for process effects, callbacks that outlive a program, timeouts and crashes. JIT symbol isolation does not isolate process state.
 
-For Stag 2 programs, use the project driver with the built worker and a runtime archive.
+For Stag 2 programs, use the project driver with the built worker. Generated Stag 2 modules call libc directly, so no Stag 1 runtime archive is required (`STAG2_RUNTIME` is optional and defaults to `--no-runtime`).
 
 ```sh
 export STAG2_JIT="$PWD/_build/stag-jit"
-export STAG2_RUNTIME="$STAG_ROOT/_build/default/c_runtime/libstag_rt.a"
 bootstrap/node _build/stag2_build.mjs test --jit
 bootstrap/node _build/stag2_build.mjs exec --jit my_executable
 ```
@@ -66,16 +62,22 @@ The [reference JIT fixture suite](backends/native/jit/README.md) uses Stag 1 to 
 ## Verification
 
 ```sh
-"$build" build
-"$build" test
-"$build" test -js
+bootstrap/node bootstrap/seed/stag2_build.mjs build
+bootstrap/node bootstrap/seed/stag2_build.mjs test --js
 bootstrap/check.sh
-"$build" compile --target=js syntax_corpus -o _build/corpus.mjs
+```
+
+`bootstrap/check.sh` runs offline with Node alone (no `STAG_ROOT` required). It checks the self-hosted `stag2_build` fixed point (`Seed -> Gen1 -> Gen2 [-> Gen3]` with `STAG_CACHE=0`), verifies compiler layering, parses the syntax corpus, checks reproducible JS emission, builds all targets, runs all library and test suites under `--js`, and exercises the project driver, binding macros, stdlib, JS backend and CLI smoke tests.
+
+With `STAG2_JIT` set, `bootstrap/check.sh` also exercises native LLVM emission and project JIT tests (using `--no-runtime` unless `STAG2_RUNTIME` is set). With `STAG_ROOT` optionally set to the pinned Stag 1 checkout in [bootstrap/pins](bootstrap/pins), it additionally compares emitted JS against Stag 1 on the shared fixtures; you can also compare the syntax corpus against Stag 1:
+
+```sh
+bootstrap/node bootstrap/seed/stag2_build.mjs compile --target=js -o _build/corpus.mjs syntax_corpus
 node frontend/syntax_test/corpus/compare.mjs "$STAG_ROOT" _build/corpus.mjs
 node frontend/syntax_test/corpus/run.mjs _build/corpus.mjs > _build/corpus.json
 ```
 
-With `STAG2_JIT` set, the shell check also exercises native emission and project tests against both runtime archives. The shell check builds the compiler under Stag 1, runs it under Node and executes the JS it generates for sample programs. It also checks compiler dependencies and tests diagnostics, sealing, byte strings, initialisation, recursion and or-patterns. Fixtures compare the interpreter and emitted JS with Stag 1 on exceptions, local and global pointers in a single record, and element pointers that outlive array reallocation. Running tests under both Stag 1 backends helps distinguish compiler errors from host differences.
+To refresh the checked-in seed after compiler changes, run `bootstrap/update-seed.sh`. It performs a clean fixed-point rebuild (`STAG_CACHE=0`) and verifies byte-for-byte self-reproduction before replacing `bootstrap/seed/stag2_build.mjs`.
 
 [Sink](https://github.com/evan-a-w/sink) is vendored unchanged under vendor/sink. Set SINK_ROOT to a local clone when running bootstrap/check.sh to compare it with the pinned Git tree. Only the library sources are needed to build. To refresh, run `SINK_ROOT=/path/to/sink bootstrap/update-sink.sh COMMIT` from the repository root. The script checks the old and new trees against Git archives. Review the diff including removals and commit `bootstrap/pins` and `vendor/sink` together. The current pin includes `Sink.Let_syntax` from the `stag2-macros` branch.
 

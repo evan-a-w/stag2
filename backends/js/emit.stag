@@ -13,11 +13,28 @@ let step item =
   | Types.Step.Label name -> A.string name
 
 let projection root index =
-  let fields = A.opt_member root "fields" in
-  let item = A.opt_index fields (step index) in
   match index with
-  | Types.Step.Index _ -> item
-  | Types.Step.Label _ -> A.opt_member item "value"
+  | Types.Step.Index i -> A.opt_index root (A.int i)
+  | Types.Step.Label name ->
+    A.opt_member (A.opt_index (A.opt_member root "fields") (A.string name)) "value"
+
+type value_shape = Tuple_shape | Construct_shape | Array_shape
+
+let unify_shape a b =
+  match (a, b) with
+  | Construct_shape, Construct_shape -> Construct_shape
+  | Array_shape, Array_shape -> Array_shape
+  | _ -> Tuple_shape
+
+let field_access shape root index =
+  match index with
+  | Types.Step.Label name ->
+    A.opt_member (A.opt_index (A.opt_member root "fields") (A.string name)) "value"
+  | Types.Step.Index i ->
+    match shape with
+    | Tuple_shape -> A.opt_index root (A.int i)
+    | Array_shape -> A.index (A.member root "$buf") (A.int i)
+    | Construct_shape -> A.member root (String.append "_" (Int.to_string i))
 
 let record base fields removed =
   let patch pair =
@@ -32,7 +49,7 @@ let condition x test =
   | B.Length (size, at_least) ->
     A.call_id "matchesLength" [x; A.int size; A.bool at_least]
   | B.Tag (B.Static tag) ->
-    A.binop A.Strict_eq (A.opt_member x "tag") (A.bigint tag)
+    A.binop A.Strict_eq (A.opt_member x "tag") (A.int tag)
   | B.Tag (B.Dynamic r) ->
     A.binop A.Strict_eq (A.opt_member x "tag") (reg_var r)
   | B.Equals value -> A.binop A.Strict_eq x (Atom.literal value)
@@ -49,34 +66,55 @@ let predicate add_stmt root tests =
     | None -> A.bool true
     | Some expr -> expr
   in
-  let step_all value acc items =
-    let step_one acc test =
-      let descend access nested =
-        let n = next_temp.* in
-        next_temp.* <- Int.add n 1;
-        let child = String.append "p" (Int.to_string n) in
-        add_stmt (A.Let_decl (child, None));
-        let bind_child =
-          A.seq (A.assign_var child (A.call_id "binding" [access])) (A.bool true)
+  let step_all init_shape value acc items =
+    let step_one state test =
+      match state with
+      | acc, shape ->
+        let descend access nested =
+          match nested with
+          | [B.Bind id] ->
+            ( and_
+                acc
+                (A.seq (A.assign_var (reg id) (A.call_id "binding" [access])) (A.bool true)),
+              shape )
+          | _ ->
+            let n = next_temp.* in
+            next_temp.* <- Int.add n 1;
+            let child = String.append "p" (Int.to_string n) in
+            add_stmt (A.Let_decl (child, None));
+            let bind_child =
+              A.seq (A.assign_var child (A.call_id "binding" [access])) (A.bool true)
+            in
+            match step_all Tuple_shape (A.var child) (and_ acc bind_child) nested with
+            | next_acc, _ -> (next_acc, shape)
         in
-        step_all (A.var child) (and_ acc bind_child) nested
-      in
-      match test with
-      | B.Check expected -> and_ acc (condition value expected)
-      | B.Rest (removed, id) ->
-        and_ acc (A.seq (A.assign_var (reg id) (record value [] removed)) (A.bool true))
-      | B.Bind id ->
-        and_ acc (A.seq (A.assign_var (reg id) (A.call_id "binding" [value])) (A.bool true))
-      | B.Deref nested -> descend (A.call_id "load" [value]) nested
-      | B.Field (index, nested) -> descend (projection value index) nested
-      | B.Either (left, right) ->
-        let l = finish (step_all value None left) in
-        let r = finish (step_all value None right) in
-        and_ acc (A.binop A.Or l r)
+        match test with
+        | B.Check expected ->
+          let next_shape =
+            match expected with
+            | B.Tag _ -> Construct_shape
+            | B.Length (_, _) -> Array_shape
+            | B.Equals _ -> shape
+          in
+          (and_ acc (condition value expected), next_shape)
+        | B.Rest (removed, id) ->
+          ( and_ acc (A.seq (A.assign_var (reg id) (record value [] removed)) (A.bool true)),
+            shape )
+        | B.Bind id ->
+          ( and_ acc (A.seq (A.assign_var (reg id) (A.call_id "binding" [value])) (A.bool true)),
+            shape )
+        | B.Deref nested -> descend (A.call_id "load" [value]) nested
+        | B.Field (index, nested) -> descend (field_access shape value index) nested
+        | B.Either (left, right) ->
+          match step_all shape value None left with
+          | le, ls ->
+            match step_all shape value None right with
+            | re, rs ->
+              (and_ acc (A.binop A.Or (finish le) (finish re)), unify_shape ls rs)
     in
-    L.fold_left step_one acc items
+    L.fold_left step_one (acc, init_shape) items
   in
-  finish (step_all root None tests)
+  match step_all Tuple_shape root None tests with e, _ -> finish e
 
 type dest = Tail | Assign of A.ident * A.ident
 
@@ -199,7 +237,7 @@ let emit_return add dest expr =
     add (A.Expr_stmt (A.assign_var target expr));
     add (A.Break (Some label))
 
-let body_stmts verified =
+let make_emitter on_expect =
   let next_id = Ptr.make 0 in
   let fresh prefix =
     let n = next_id.* in
@@ -291,7 +329,11 @@ let body_stmts verified =
             raise (Failure "Unconverted suspension")
           | B.Reference (_, _) | B.Describe | B.Template _ ->
             raise (Failure "Splice in verified application")
-          | B.Expect _ -> raise (Failure "Checkpoint in verified application")
+          | B.Expect marker ->
+            (match on_expect with
+             | None -> raise (Failure "Checkpoint in verified application")
+             | Some record ->
+               finish_expr (A.call_id "$checkpoint" [A.int (record marker)]))
           | B.Global index -> finish_expr (A.call_id "force" [A.int index])
           | B.Offset path ->
             finish_expr (A.new_ (A.var "Offset") [A.array (L.map step path)])
@@ -329,7 +371,7 @@ let body_stmts verified =
             in
             finish_expr (record original patch removed)
           | B.Tuple args ->
-            finish_expr (A.obj [A.key "fields" (A.array (L.map reg_var args))])
+            finish_expr (A.array (L.map reg_var args))
           | B.Fresh_tag label ->
             let args =
               match label with
@@ -340,15 +382,23 @@ let body_stmts verified =
           | B.Construct (tag, label, args) ->
             let tag_expr =
               match tag with
-              | B.Static n -> A.bigint n
+              | B.Static n -> A.int n
               | B.Dynamic r -> reg_var r
             in
-            let fields_prop = A.key "fields" (A.array (L.map reg_var args)) in
+            let field_props =
+              L.mapi
+                (fun i r -> A.key (String.append "_" (Int.to_string i)) (reg_var r))
+                args
+            in
             let props =
               match label with
-              | None -> [A.key "tag" tag_expr; fields_prop]
+              | None -> Cons (Box.make (A.key "tag" tag_expr, field_props))
               | Some name ->
-                [A.key "tag" tag_expr; A.key "exceptionName" (A.string name); fields_prop]
+                Cons
+                  (Box.make
+                     ( A.key "tag" tag_expr,
+                       Cons
+                         (Box.make (A.key "exceptionName" (A.string name), field_props)) ))
             in
             finish_expr (A.obj props)
           | B.Call (fn, arg) ->
@@ -406,12 +456,12 @@ let body_stmts verified =
                     emit_return
                       add
                       dest
-                      (A.call_id "$run" [A.call_id "call" [reg_var fn; reg_var arg]]))
+                      (A.call_id "$run" [A.call (reg_var fn) [reg_var arg]]))
                | false ->
                  add
                    (A.Const
                       ( reg id,
-                        A.call_id "$run" [A.call_id "call" [reg_var fn; reg_var arg]] ));
+                        A.call_id "$run" [A.call (reg_var fn) [reg_var arg]] ));
                  rec_block kn next.*)
           | B.Closure (self, parameter, _, code) ->
             let closure_expr =
@@ -492,8 +542,9 @@ let body_stmts verified =
     in
     emit_block Tail loop_ctx M.empty root_body
   in
-  let stmts = [||] in
-  let add s = Array.push stmts s in
+  emit_fn_body
+
+let emit_globals add emit_fn_body verified =
   L.iter
     (fun init ->
        add
@@ -509,13 +560,194 @@ let body_stmts verified =
                      A.key "init" (A.arrow_block [] (emit_fn_body init None));
                    ];
                ])))
-    (Executable.Program.globals verified);
+    (Executable.Program.globals verified)
+
+let body_stmts verified =
+  let emit_fn_body = make_emitter None in
+  let stmts = [||] in
+  let add s = Array.push stmts s in
+  emit_globals add emit_fn_body verified;
   add
     (A.Expr_stmt
        (A.call_id
           "$run"
           [A.call (A.arrow_block [] (emit_fn_body (Executable.Program.body verified) None)) []]));
   Array.to_list stmts
+
+let bundle_stmts setup case_groups =
+  let events = [||] in
+  let record ev =
+    let id = Array.length events in
+    Array.push events ev;
+    id
+  in
+  let failed_id = record Executable.Program.Failed in
+  let diag_id = record Executable.Program.Diagnostic in
+  let init_id = record Executable.Program.Initialised in
+  let completed_id = record Executable.Program.Completed in
+  let emit_fn_body =
+    make_emitter (Some (fun m -> record (Executable.Program.Hit m)))
+  in
+  let stmts = [||] in
+  let add s = Array.push stmts s in
+  add (A.Let_decl ("$events", Some (A.array [])));
+  add (A.Let_decl ("$chunks", Some (A.array [])));
+  add
+    (A.Raw
+       {js|function $checkpoint(id) { $events.push([id, $chunks.join("")]); $chunks.length = 0; return null; }|js});
+  add
+    (A.Const
+       ( "$fail",
+         A.arrow_block
+           ["e"]
+           [
+             A.Expr_stmt (A.call_id "$checkpoint" [A.int failed_id]);
+             A.Let_decl ("msg", None);
+             A.Try
+               ( [
+                   A.If
+                     ( A.binop A.Instanceof (A.var "e") (A.var "Guest"),
+                       [A.Expr_stmt (A.assign_var "msg" (A.member (A.var "e") "message"))],
+                       Some
+                         [
+                           A.If
+                             ( A.binop
+                                 A.And
+                                 (A.binop A.Instanceof (A.var "e") (A.var "Error"))
+                                 (A.binop
+                                    A.Strict_eq
+                                    (A.unop A.Typeof (A.member (A.var "e") "message"))
+                                    (A.string "string")),
+                               [
+                                 A.Expr_stmt
+                                   (A.assign_var
+                                      "msg"
+                                      (A.call_id
+                                         "$utf8ToLatin1"
+                                         [A.member (A.var "e") "message"]));
+                               ],
+                               Some
+                                 [
+                                   A.Expr_stmt
+                                     (A.assign_var
+                                        "msg"
+                                        (A.call_id
+                                           "$utf8ToLatin1"
+                                           [A.call_id "String" [A.var "e"]]));
+                                 ] );
+                         ] );
+                 ],
+                 "$err",
+                 [
+                   A.Expr_stmt
+                     (A.assign_var "msg" (A.string "Uncaught non-Error exception"));
+                 ] );
+             A.Expr_stmt
+               (A.call (A.member (A.var "$chunks") "push") [A.var "msg"]);
+             A.Expr_stmt (A.call_id "$checkpoint" [A.int diag_id]);
+           ] ));
+  let run_thunk block =
+    A.Expr_stmt
+      (A.call_id "$run" [A.call (A.arrow_block [] (emit_fn_body block None)) []])
+  in
+  let emit_cases cases =
+    L.map
+      (fun (item : Executable.Program.case) ->
+         A.Try
+           ( [
+               run_thunk item.code;
+               A.Expr_stmt (A.call_id "$checkpoint" [A.int completed_id]);
+             ],
+             "e",
+             [A.Expr_stmt (A.call_id "$fail" [A.var "e"])] ))
+      cases
+  in
+  let global_inits =
+    L.map
+      (fun init -> A.arrow_block [] (emit_fn_body init None))
+      (Executable.Program.globals setup)
+  in
+  add (A.Const ("$globalInits", A.array global_inits));
+  add
+    (A.Const
+       ("$setup", A.arrow_block [] (emit_fn_body (Executable.Program.body setup) None)));
+  add
+    (A.Const
+       ( "$suites",
+         A.array
+           (L.map (fun cases -> A.arrow_block [] (emit_cases cases)) case_groups) ));
+  let make_cell =
+    A.arrow_expr
+      ["init"]
+      (A.obj
+         [
+           A.key "state" (A.int 0);
+           A.key "value" A.Undefined;
+           A.key "failed" A.Undefined;
+           A.key "init" (A.var "init");
+         ])
+  in
+  let detach_return = [
+    A.Const ("out", A.var "$events");
+    A.Expr_stmt (A.assign_var "$events" (A.array []));
+    A.Return (Some (A.var "out"));
+  ] in
+  let run_body = [
+    A.Expr_stmt
+      (A.assign_var
+         "globals"
+         (A.call (A.member (A.var "$globalInits") "map") [make_cell]));
+    A.Expr_stmt (A.assign_var "$events" (A.array []));
+    A.Expr_stmt (A.assign_var "$chunks" (A.array []));
+    A.Try_finally
+      ( L.concat
+          [
+            [
+              A.Try
+                ( [A.Expr_stmt (A.call_id "$run" [A.call_id "$setup" []])],
+                  "e",
+                  Cons (Box.make (A.Expr_stmt (A.call_id "$fail" [A.var "e"]), detach_return)) );
+              A.Expr_stmt (A.call_id "$checkpoint" [A.int init_id]);
+              A.Expr_stmt
+                (A.call
+                   (A.index (A.var "$suites") (A.binop A.Nullish (A.var "idx") (A.int 0)))
+                   []);
+            ];
+            detach_return;
+          ],
+        [
+          A.Expr_stmt (A.assign_var "globals" (A.array []));
+          A.Expr_stmt (A.assign_var "$chunks" (A.array []));
+        ] );
+  ] in
+  add (A.Export_default_fn ("run", ["idx"], run_body));
+  (Array.to_list stmts, events)
+
+let emit_suite_module urls setup case_groups =
+  let caps = Host.scan_bundle setup case_groups in
+  let uses_ext =
+    match (caps.external_, urls) with
+    | false, [] -> false
+    | _ -> true
+  in
+  let host_imports = Host.suite_imports caps in
+  let ext_imports =
+    match uses_ext with
+    | false -> []
+    | true -> Foreign.imports urls
+  in
+  let host_helpers = Host.suite_helpers caps in
+  let ext_helpers =
+    match uses_ext with
+    | false -> []
+    | true -> Foreign.helpers urls
+  in
+  match bundle_stmts setup case_groups with
+  | body, events ->
+    let full =
+      L.concat [host_imports; ext_imports; Runtime.core; host_helpers; ext_helpers; body]
+    in
+    (Print.program full, events)
 
 let linked_with host urls verified =
   let caps = Host.scan verified in
@@ -545,3 +777,12 @@ let linked_with host urls verified =
 let linked urls verified = linked_with Host.Node urls verified
 
 let program verified = linked [] verified
+
+let suites_bundle urls setup case_groups =
+  emit_suite_module urls setup case_groups
+
+let suite urls verified =
+  suites_bundle
+    urls
+    (Executable.Program.setup verified)
+    [Executable.Program.cases verified]

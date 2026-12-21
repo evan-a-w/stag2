@@ -354,4 +354,140 @@ test "$count_before" -eq "$count_after"
 cmp "$cache_proj/orig.ll" "$cache_reloc/moved.ll"
 rm -rf "$cache_proj" "$cache_reloc"
 
+# JS test runner (--js, -js, -j N, promote, bytes, exceptions, compiled_only, js_externals)
+js_proj=$(mktemp -d)
+mkdir -p "$js_proj/tests" "$js_proj/extlib/node_modules/my-pkg" "$js_proj/pure"
+touch "$js_proj/stag-project"
+printf '{"name":"my-pkg","type":"module","main":"index.mjs"}\n' > "$js_proj/extlib/node_modules/my-pkg/package.json"
+printf 'export const pkgBonus = 5n\n' > "$js_proj/extlib/node_modules/my-pkg/index.mjs"
+printf '(library (name extlib) (js_externals ext.mjs my-pkg))\n' > "$js_proj/extlib/stag"
+cat > "$js_proj/extlib/ext.mjs" <<'JS'
+export const factor = 7n
+let count = 0n
+export function nextCount() { return ++count }
+export function throwNullObj() { throw Object.create(null) }
+export function throwUnicodeErr() { throw new Error('café') }
+JS
+cat > "$js_proj/extlib/use.stag" <<'STAG'
+external factor : int = "factor" [@@js]
+external pkg_bonus : int = "pkgBonus" [@@js]
+external next_count : unit -> int = "nextCount" [@@js]
+external throw_null_obj : unit -> unit = "throwNullObj" [@@js]
+external throw_unicode_err : unit -> unit = "throwUnicodeErr" [@@js]
+let scale x = Int.mul x factor
+STAG
+printf '(test (name suite) (libraries extlib))\n' > "$js_proj/tests/stag"
+cat > "$js_proj/tests/state.stag" <<'STAG'
+let mut n = 0
+let init = print_string "A\000B\255"
+let bump _ = n <- Int.add n 1; print_int n
+STAG
+cat > "$js_proj/tests/a.stag" <<'STAG'
+let%expect_test "first" =
+  State.bump (); [%expect {| 1 |}];
+  print_int (Int.add (Extlib.Use.scale 6) Extlib.Use.pkg_bonus); [%expect {| 47 |}];
+  print_int (Extlib.Use.next_count ()); [%expect {| 1 |}];
+  print_int (Extlib.Use.next_count ()); [%expect {| 2 |}]
+let%expect_test "second" =
+  State.bump (); [%expect {| 2 |}];
+  print_string "X\000Y\255"; [%expect "X\000Y\255"]
+STAG
+cat > "$js_proj/tests/b.stag" <<'STAG'
+let%expect_test "isolated" =
+  State.bump (); [%expect {| 1 |}];
+  print_int (Extlib.Use.next_count ()); [%expect {| 1 |}]
+STAG
+printf '(test (name pure))\n' > "$js_proj/pure/stag"
+cat > "$js_proj/pure/p.stag" <<'STAG'
+let%expect_test "prerr_endline parity" =
+  prerr_endline "on stderr";
+  [%expect {| on stderr |}]
+STAG
+
+(
+  cd "$js_proj"
+  printf 'A\000B\377' > expected_setup
+  # Invalid flag combinations exit 2
+  for bad in "--js --jit" "--js -fuel 10" "--js -j 0" "--js -j -1" "--js --js" "--js -js" "-j 2" "--jit -j 2" "--jobs=2"; do
+    st=0
+    # shellcheck disable=SC2086
+    run_build test $bad suite >/dev/null 2>bad.err || st=$?
+    test "$st" -eq 2
+  done
+  st=0
+  run_build test -j 2 suite >/dev/null 2>jobs.err || st=$?
+  test "$st" -eq 2
+  grep -Fq -- '-j/--jobs is only supported with --js' jobs.err
+
+  # prerr_endline parity between interpreter and --js
+  run_build test pure
+  run_build test --js pure
+  # Sandboxed read_file parity between interpreter and --js
+  cat > pure/p.stag <<'STAG'
+let%expect_test "fs sandbox" =
+  let _ = read_file "stag-project" in ()
+STAG
+  reject 'File I/O is not allowed during compile-time evaluation' test pure
+  reject 'File I/O is not allowed during compile-time evaluation' test --js pure
+
+  # Cold and warm runs with --js (-j 1 verifies stateful js_externals isolation!) and -js -j 2
+  run_build test --js suite > out_js1
+  cmp expected_setup out_js1
+  run_build test --js -j 1 suite > out_js1b
+  cmp expected_setup out_js1b
+  run_build test -js -j 2 suite > out_js2
+  cmp expected_setup out_js2
+  run_build test --jobs=2 --js suite > out_js3
+  cmp expected_setup out_js3
+
+  # Missing js_externals still fails even with warm cache
+  mv extlib/ext.mjs extlib/ext.mjs.bak
+  reject 'js-externals' test --js suite
+  mv extlib/ext.mjs.bak extlib/ext.mjs
+
+  # Expect mismatch + promote under --js
+  cat >> tests/b.stag <<'STAG'
+let%expect_test "correct" = print_int 123; [%expect {| 9 |}]
+STAG
+  reject 'expect-mismatch' test --js suite
+  grep -Fq '123' _stag/tests/b.stag.corrected
+  run_build promote
+  run_build test -js -j 2 suite > out_after_promote
+  cmp expected_setup out_after_promote
+
+  # Exceptions, local exceptions, unsafe shift bypass, exit, non-Error / Unicode JS throw, and compiled_only
+  cat >> tests/a.stag <<'STAG'
+exception E
+let%expect_test "raises" = raise E
+let%expect_test "raises local" =
+  let module Local = struct exception Boom of int end in
+  raise (Local.Boom 7)
+let%expect_test "invalid shift bypasses handlers" =
+  match Unsafe.Int.lsl 1 64 with
+  | _ -> ()
+  | exception _ -> ()
+let%expect_test "exits" = exit 7
+let%expect_test "null-proto throw" = Extlib.Use.throw_null_obj ()
+let%expect_test "unicode err" = Extlib.Use.throw_unicode_err ()
+let%expect_test "after" = State.bump (); [%expect {| 3 |}]
+STAG
+  reject 'Uncaught exception A.E' test --js -j 2 suite
+  grep -Fq 'Uncaught exception A.Local.Boom' err
+  grep -Fq 'Unsafe.Int.lsl: shift amount out of range 0..63' err
+  grep -Fq 'Program exited with code 7' err
+  grep -Fq 'Uncaught non-Error exception' err
+  grep -Fq 'café' err
+  grep -Fq '6 of 11 test(s) failed' err
+  test ! -e _stag/tests/a.stag.corrected
+
+  printf '(test (name suite) (libraries extlib) (compiled_only))\n' > tests/stag
+  run_build test suite | grep -Fq 'tests skipped (compiled_only)'
+  reject 'Uncaught exception A.E' test --js suite
+
+  # Initialisation failure
+  printf 'exception Init\nlet main : unit = raise Init\n' > tests/a.stag
+  reject 'Initialisation failed with Uncaught exception A.Init' test --js suite
+)
+rm -rf "$js_proj"
+
 echo 'Project discovery, checking, execution and JS compilation passed'

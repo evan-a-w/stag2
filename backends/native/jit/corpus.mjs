@@ -23,7 +23,7 @@ const run = (cwd, command, args, stdout = 'pipe') => {
 
 try {
   const pins = Object.fromEntries(readFileSync(new URL('../../../bootstrap/pins', import.meta.url), 'utf8')
-    .trim().split('\n').map(line => line.split('=')))
+    .trim().split('\n').filter(line => line && !line.startsWith('#')).map(line => line.split('=')))
   const git = (...args) => run(root, 'git', args).stdout.toString()
   assert.equal(git('rev-parse', 'HEAD').trim(), pins.stag, 'Expected pinned Stag 1')
   git('diff', '--quiet', 'HEAD', '--')

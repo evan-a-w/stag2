@@ -19,5 +19,5 @@ fi
 mkdir "$out/target"
 git -C "$root" archive "$revision" stdlib | tar -x -C "$out/target"
 compare_tree "$out/target/stdlib"
-printf 'stag=%s\nsink=%s\nstdlib=%s\n' "$stag" "$sink" "$revision" > bootstrap/pins
+printf '# Optional reference-only pin for harness/compatibility & harness/bench\nstag=%s\n# Vendored library pins\nsink=%s\nstdlib=%s\n' "$stag" "$sink" "$revision" > bootstrap/pins
 python3 -B bootstrap/update-stdlib.py

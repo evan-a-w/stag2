@@ -19,7 +19,8 @@ module Registers = struct
 
   type t = {
     storage : Storage.t;
-    sizes : list[int * int];
+    sizes : list[int * Storage.dictionary];
+    pattern_variables : ptr[Core.Map.t[int, list[int], gc]];
     staging : bool;
     loops : list[Names.Binder.t * int];
     frame : option[frame_context];
@@ -32,6 +33,7 @@ module Registers = struct
 
   let create staging storage globals = {
     storage = storage; sizes = [];
+    pattern_variables = Ptr.make Core.Map.empty;
     staging = staging;
     loops = [];
     frame = None;
@@ -100,6 +102,15 @@ module Builder = struct
       t.ops.*
 end
 
+let pattern_register (regs : Registers.t) (p : P.t) name =
+  let id = Registers.resolve regs name in
+  (match regs.sizes with
+   | [] -> ()
+   | _ ->
+     regs.pattern_variables.* <-
+       Core.Map.add Int.compare regs.pattern_variables.* id (Types.Ty.variables p.ty));
+  id
+
 let pattern regs (p : P.t) : list[B.test] =
   let field i child =
     match pattern regs child with
@@ -111,7 +122,7 @@ let pattern regs (p : P.t) : list[B.test] =
   in
   match p.desc.* with
   | P.Wildcard -> []
-  | P.Variable (name, _) -> [B.Bind (Registers.resolve regs name)]
+  | P.Variable (name, _) -> [B.Bind (pattern_register regs p name)]
   | P.Literal l -> [B.Check (B.Equals l)]
   | P.Member (_, sub) -> pattern regs sub
   | P.Deref sub -> [B.Deref (pattern regs sub)]
@@ -129,7 +140,7 @@ let pattern regs (p : P.t) : list[B.test] =
        let labels = L.map (fun pair -> match pair with k, _ -> k) items in
        match x.desc.* with
        | P.Variable (id, _) ->
-         L.append tests [B.Rest (labels, Registers.resolve regs id)]
+         L.append tests [B.Rest (labels, pattern_register regs x id)]
        | _ -> raise (Failure "Invalid record remainder"))
   | P.Poly_variant (label, child) ->
     Cons
@@ -457,17 +468,212 @@ let function_op regs self params body =
       let code = Builder.finish child r in
       B.Closure (self, arg, Capture.closure self arg code, Box.make code)
 
+(* A nonexpansive binding evaluates once, even when its result needs
+   several dictionaries. Pattern tests can observe the value's shape but
+   cannot call its polymorphic leaves. Materialise that shape on demand at
+   unit, and rebind the selected pattern against each real specialisation.
+   Global reads and the chosen arm's eager work stay outside the factory. *)
+let abstract_layout (outer : Builder.t) self keys args code =
+  let specialised id =
+    match Core.Map.find Int.compare outer.regs.pattern_variables.* id with
+    | None -> false
+    | Some vars -> L.exists (fun k -> L.mem Int.equal k vars) keys
+  in
+  (* An or-pattern can bind a name at different paths. Choose its
+     projection at binding time. A name occurs only once per alternative,
+     so separate names never multiply the number of paths. *)
+  let decisions tests =
+    let decision test =
+      match test with
+      | B.Check _ -> Some test
+      | B.Bind _ | B.Rest (_, _) -> None
+      | B.Field (step, xs) -> Some (B.Field (step, decisions xs))
+      | B.Deref xs -> Some (B.Deref (decisions xs))
+      | B.Either (a, b) -> Some (B.Either (decisions a, decisions b))
+    in
+    L.filter_map decision tests
+  in
+  let paths id output tests =
+    let lift make pair =
+      match pair with
+      | original, projected -> ([make original], [make projected])
+    in
+    let one test =
+      match test with
+      | B.Check (B.Tag _) | B.Check (B.Length (_, _)) ->
+        (* The tag or length also identifies the field representation. *)
+        [([test], [test])]
+      | _ ->
+        match L.mem Int.equal id (B.bound [test]) with
+        | false -> [([test], [])]
+        | true ->
+          match test with
+          | B.Field (step, children) ->
+            L.map (lift (fun xs -> B.Field (step, xs))) (paths id output children)
+          | B.Deref children -> L.map (lift (fun xs -> B.Deref xs)) (paths id output children)
+          | B.Either (left, right) -> L.append (paths id output left) (paths id output right)
+          | B.Bind _ -> [([test], [B.Bind output])]
+          | B.Rest (labels, _) -> [([test], [B.Rest (labels, output)])]
+          | B.Check _ -> [([test], [])]
+    in
+    match tests with
+    | [] -> [([], [])]
+    | Cons *(test, more) ->
+      let tails = paths id output more in
+      let extend head =
+        let combine tail =
+          match head, tail with
+          | (xs, ps), (ys, qs) -> (L.append xs ys, L.append ps qs)
+        in
+        L.map combine tails
+      in
+      L.concat_map extend (one test)
+  in
+  let project (here : Builder.t) subject tests id =
+    (* The arm binding is local to the select. Reusing the destination
+       register would shadow it when the arm assigns the result. *)
+    let output = Registers.fresh here.regs in
+    let extract projections =
+      let arm = {B.tests = projections; body = B.Return output} in
+      B.Select (subject, [arm])
+    in
+    match paths id output tests with
+    | [(_, projections)] -> extract projections
+    | alternatives ->
+      let choice pair =
+        match pair with
+        | original, projections ->
+          let local = Builder.create here.regs in
+          let out = Registers.fresh here.regs in
+          let code = B.Let (out, extract projections, Box.make (B.Return out)) in
+          let captures = Capture.closure None subject code in
+          let fn = Builder.emit local (B.Closure (None, subject, captures, Box.make code)) in
+          {B.tests = decisions original; body = Builder.finish local fn}
+      in
+      let fn = Builder.emit here (B.Select (subject, L.map choice alternatives)) in
+      B.Call (fn, subject)
+  in
+  let put (b : Builder.t) r op =
+    b.ops.* <- Cons (Box.make ((r, op), b.ops.*))
+  in
+  let delay env id action =
+    let done_ = Ptr.make false in
+    let force _ =
+      match done_.* with
+      | true -> ()
+      | false -> action (); done_.* <- true
+    in
+    Core.Map.add Int.compare env id force
+  in
+  let force env id =
+    match Core.Map.find Int.compare env id with
+    | None -> ()
+    | Some run -> run ()
+  in
+  let pending env id = Core.Map.mem Int.compare env id in
+  let split (eager : Builder.t) env block =
+    match block with
+    | B.Return _ -> block
+    | B.Let (r, op, rest) ->
+      let inputs = L.filter (pending env) (Core.Set.to_list (Capture.inputs op)) in
+      let later operation =
+        let sample _ =
+          L.iter (force env) inputs;
+          put eager r operation
+        in
+        let tail = split eager (delay env r sample) rest.* in
+        B.Let (r, operation, Box.make tail)
+      in
+      match inputs, op with
+      | [], _ ->
+        put eager r op;
+        split eager env rest.*
+      | _, B.Select (subject, arms) ->
+        force env subject;
+        let branch (arm : B.arm) =
+          L.iter (force env) (B.test_inputs arm.tests);
+          let here = Builder.create eager.regs in
+          let ids =
+            match pending env subject with
+            | false -> []
+            | true -> L.filter specialised (B.bound arm.tests)
+          in
+          let inner =
+            L.fold_left (fun m id -> delay m id (fun _ -> ())) env ids
+          in
+          let bind id = (id, project here subject arm.tests id) in
+          let bindings = L.map bind ids in
+          let body = split here inner arm.body in
+          let add tail pair =
+            match pair with
+            | id, operation -> B.Let (id, operation, Box.make tail)
+          in
+          let result = L.fold_left add body bindings in
+          let param = Registers.fresh eager.regs in
+          let unpack tail pair =
+            match pair with
+            | i, id -> B.Let (id, B.Project (param, Types.Step.Index i), Box.make tail)
+          in
+          let indexed = L.mapi (fun i id -> (i, id)) inputs in
+          let body_code = L.fold_left unpack result (L.rev indexed) in
+          let captures = Capture.closure None param body_code in
+          let fn = Builder.emit here (B.Closure (None, param, captures, Box.make body_code)) in
+          {arm with body = Builder.finish here fn}
+        in
+        let fn = Builder.emit eager (B.Select (subject, L.map branch arms)) in
+        let tuple = Registers.fresh eager.regs in
+        let pack = B.Tuple inputs in
+        let call = B.Call (fn, tuple) in
+        let sample _ =
+          L.iter (force env) inputs;
+          put eager tuple pack;
+          put eager r call
+        in
+        let tail = split eager (delay env r sample) rest.* in
+        B.Let (tuple, pack, Box.make (B.Let (r, call, Box.make tail)))
+      | _ -> later op
+  in
+  let dictionary env arg =
+    delay env arg (fun _ -> put outer arg (Storage.unit_dictionary (Builder.emit outer)))
+  in
+  let env = L.fold_left dictionary Core.Map.empty args in
+  let bound =
+    match self with
+    | None -> env
+    | Some id -> delay env id (fun _ -> raise (Failure "eager recursive layout use"))
+  in
+  split outer bound code
+
 let initialise (b : Builder.t) (binding : E.binding) =
-  let wrap (builder : Builder.t) self keys =
+  let wrap self keys =
     match keys with
-    | [] -> expr builder binding.value
-    | Cons *(key,rest) ->
-      let regs = builder.regs in
-      let arg = Registers.fresh regs in
-      let child = Builder.create {regs with sizes = Cons (Box.make ((key,arg),regs.sizes))} in
-      let out = wrap child None rest in
-      let code = Builder.finish child out in
-      Builder.emit builder (B.Closure (self,arg,Capture.closure self arg code,Box.make code))
+    | [] -> expr b binding.value
+    | _ ->
+      let args = L.map (fun _ -> Registers.fresh b.regs) keys in
+      let add sizes pair =
+        match pair with
+        | key, arg -> Cons (Box.make ((key, Storage.Parameter arg), sizes))
+      in
+      let sizes = L.fold_left add b.regs.sizes (L.zip_exn keys args) in
+      let child = Builder.create {b.regs with sizes = sizes} in
+      let out = expr child binding.value in
+      let code = abstract_layout b self keys args (Builder.finish child out) in
+      let curry (builder : Builder.t) recursive params =
+        match params with
+        | [] -> raise (Failure "missing layout parameter")
+        | Cons *(arg, rest) ->
+          let body =
+            match rest with
+            | [] -> code
+            | _ ->
+              let inner = Builder.create builder.regs in
+              let result = curry inner None rest in
+              Builder.finish inner result
+          in
+          let captures = Capture.closure recursive arg body in
+          Builder.emit builder (B.Closure (recursive, arg, captures, Box.make body))
+      in
+      curry b self args
   in
   let self =
     match binding.kind,binding.name with
@@ -477,7 +683,21 @@ let initialise (b : Builder.t) (binding : E.binding) =
        | Some _ -> None)
     | _ -> None
   in
-  let value = wrap b self (Storage.parameters b.regs.storage binding) in
+  let value =
+    match binding.name with
+    | Some _ -> wrap self (Storage.parameters b.regs.storage binding)
+    | None ->
+      (* A discarded value has no callers to supply layout arguments.
+         Generalised RHSs are nonexpansive, so layout queries can only
+         observe these parameters inside a callable that is never used.
+         Instantiate its own quantifiers at unit and evaluate the RHS now,
+         preserving global reads and any enclosing layout parameters. *)
+      let discard sizes (p : Types.Scheme.parameter) =
+        Cons (Box.make ((p.id, Storage.Discarded), sizes))
+      in
+      let sizes = L.fold_left discard b.regs.sizes binding.scheme.quantified in
+      expr {b with regs = {b.regs with sizes = sizes}} binding.value
+  in
   match binding.kind with
   | Syntax.Ast.Expr.Mutable -> Builder.emit b (B.Cell value)
   | Syntax.Ast.Expr.Recursive | Syntax.Ast.Expr.Nonrecursive -> value

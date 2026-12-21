@@ -1,0 +1,1820 @@
+module A = Syntax.Ast.Expr
+
+module T = Syntax.Ast.Type_expr
+
+module D = Syntax.Ast.Declaration
+
+module P = Syntax.Pattern
+
+module M = Syntax.Mode
+
+module L = Syntax.Literal
+
+module List = Core.List
+
+module String = Core.String
+
+(* Deterministic xorshift64* PRNG with non-negative outputs. *)
+type rng = {state : ptr[int]; budget : ptr[int]}
+
+let create_rng seed budget =
+  let init =
+    match Int.equal seed 0 with
+    | true -> 123456789
+    | false -> seed
+  in
+  {state = Ptr.make init; budget = Ptr.make budget}
+
+let next_raw (r : rng) =
+  let x0 = r.state.* in
+  let x1 = Int.bxor x0 (Unsafe.Int.lsl x0 13) in
+  let x2 = Int.bxor x1 (Unsafe.Int.lsr x1 7) in
+  let x3 = Int.bxor x2 (Unsafe.Int.lsl x2 17) in
+  let x4 = Int.add (Int.mul x3 6364136223846793005) 1442695040888963407 in
+  r.state.* <- x4;
+  Int.band (Unsafe.Int.lsr x4 1) 4611686018427387903
+
+let rand_int (r : rng) bound =
+  match Int.le bound 1 with
+  | true -> 0
+  | false ->
+    let raw = next_raw r in
+    Int.sub raw (Int.mul (Unsafe.Int.udiv raw bound) bound)
+
+let rand_bool r = Int.equal (rand_int r 2) 0
+
+let pick r xs =
+  let len = List.length xs in
+  let idx = rand_int r len in
+  let loop i rest =
+    match rest with
+    | [] -> raise (Failure "pick on empty list")
+    | Cons *(x, tail) ->
+      match Int.equal i 0 with
+      | true -> x
+      | false -> loop (Int.sub i 1) tail
+  in
+  loop idx xs
+
+let rand_list r lo hi f =
+  let n = Int.add lo (rand_int r (Int.add (Int.sub hi lo) 1)) in
+  List.init n (fun _ -> f r)
+
+let spend (r : rng) =
+  match Int.gt r.budget.* 0 with
+  | false -> false
+  | true ->
+    r.budget.* <- Int.sub r.budget.* 1;
+    true
+
+let dummy_snapshot =
+  Source.Snapshot.create (Source.File_id.create "root" "gen.stag") ""
+
+let dummy_span = Source.Span.create dummy_snapshot 0 0
+
+let mk_name s : Syntax.Name.t = {text = s; span = dummy_span}
+
+let mk_path root mods last : Syntax.Path.t = {
+  root = root;
+  modules = List.map mk_name mods;
+  name = mk_name last;
+  reference = None;
+  span = dummy_span;
+}
+
+let mk_mode desc : M.t = {desc = Box.make desc; span = dummy_span}
+let mk_ty desc : T.t = {desc = Box.make desc; span = dummy_span}
+let mk_pat desc : P.t = {desc = Box.make desc; span = dummy_span}
+let mk_expr desc : A.t = {desc = Box.make desc; span = dummy_span}
+let mk_mexpr desc : D.module_expr = {expr_desc = Box.make desc; expr_span = dummy_span}
+let mk_mty desc : D.module_type = {type_desc = Box.make desc; type_span = dummy_span}
+let mk_decl desc : D.t = {desc = desc; span = dummy_span}
+
+(* Structural equality modulo spans and resolved references. *)
+let eq_opt eq a b =
+  match (a, b) with
+  | None, None -> true
+  | Some x, Some y -> eq x y
+  | _ -> false
+
+let eq_pair eq_a eq_b a b =
+  match (a, b) with
+  | (a1, a2), (b1, b2) ->
+    match eq_a a1 b1 with
+    | true -> eq_b a2 b2
+    | false -> false
+
+let eq_name (a : Syntax.Name.t) (b : Syntax.Name.t) = String.equal a.text b.text
+
+let eq_path (a : Syntax.Path.t) (b : Syntax.Path.t) =
+  match (Core.Bool.equal a.root b.root, eq_name a.name b.name) with
+  | true, true -> List.equal eq_name a.modules b.modules
+  | _ -> false
+
+let eq_lit (a : L.t) (b : L.t) =
+  match (a, b) with
+  | L.Int x, L.Int y -> Int.equal x y
+  | L.Bool x, L.Bool y -> Core.Bool.equal x y
+  | L.Char x, L.Char y -> Core.Char.equal x y
+  | L.String x, L.String y -> String.equal x y
+  | L.Unit, L.Unit -> true
+  | _ -> false
+
+let eq_mode_atom (a : M.atom) (b : M.atom) =
+  match (a, b) with
+  | M.Const, M.Const
+  | M.Portable, M.Portable
+  | M.Nonportable, M.Nonportable
+  | M.Static, M.Static
+  | M.Gc, M.Gc
+  | M.External, M.External
+  | M.Global, M.Global
+  | M.Regional, M.Regional
+  | M.Local, M.Local
+  | M.Writable, M.Writable
+  | M.Read_only, M.Read_only ->
+    true
+  | _ -> false
+
+let eq_mode_var (a : M.variable) (b : M.variable) =
+  match (a, b) with
+  | M.Anonymous, M.Anonymous -> true
+  | M.Named x, M.Named y -> eq_name x y
+  | _ -> false
+
+let eq_mode_target (a : M.target) (b : M.target) =
+  match (a, b) with
+  | M.Constants xs, M.Constants ys -> List.equal eq_mode_atom xs ys
+  | M.Variable x, M.Variable y -> eq_name x y
+  | M.Projection (ax, xs), M.Projection (ay, ys) ->
+    (match M.equal_axis ax ay with
+     | true -> List.equal eq_name xs ys
+     | false -> false)
+  | _ -> false
+
+let eq_mode_bound (a : M.bound) (b : M.bound) =
+  match (a, b) with
+  | M.At_most x, M.At_most y | M.At_least x, M.At_least y -> eq_mode_target x y
+  | _ -> false
+
+let eq_mode (a : M.t) (b : M.t) =
+  match (a.desc.*, b.desc.*) with
+  | M.Atoms xs, M.Atoms ys -> List.equal eq_mode_atom xs ys
+  | M.Var (vx, bx), M.Var (vy, by) ->
+    (match eq_mode_var vx vy with
+     | true -> List.equal eq_mode_bound bx by
+     | false -> false)
+  | M.Var_at (ax, vx), M.Var_at (ay, vy) ->
+    (match eq_mode_atom ax ay with
+     | true -> eq_mode_var vx vy
+     | false -> false)
+  | M.Meet (x1, x2), M.Meet (y1, y2) ->
+    (match eq_mode_var x1 y1 with
+     | true -> eq_mode_var x2 y2
+     | false -> false)
+  | M.Exclave x, M.Exclave y -> eq_mode x y
+  | M.Bounded (ox, bx), M.Bounded (oy, by) ->
+    (match eq_opt eq_mode ox oy with
+     | true -> List.equal eq_mode_bound bx by
+     | false -> false)
+  | _ -> false
+
+let eq_kind (a : T.kind) (b : T.kind) =
+  match (a, b) with
+  | T.Unsized, T.Unsized | T.Pointer_free, T.Pointer_free -> true
+  | _ -> false
+
+let eq_relation (a : T.relation) (b : T.relation) =
+  match (a, b) with
+  | T.Whole (nx, bx), T.Whole (ny, by) ->
+    (match eq_name nx ny with
+     | true -> eq_mode_bound bx by
+     | false -> false)
+  | T.Component (ax, sx, dx), T.Component (ay, sy, dy) ->
+    (match (M.equal_axis ax ay, eq_name dx dy) with
+     | true, true -> List.equal eq_name sx sy
+     | _ -> false)
+  | T.Release (sx, dx), T.Release (sy, dy) ->
+    (match eq_name dx dy with
+     | true -> List.equal eq_name sx sy
+     | false -> false)
+  | T.Meet (ax, sx, px, dx), T.Meet (ay, sy, py, dy) ->
+    (match (M.equal_axis ax ay, eq_mode_atom px py, eq_name dx dy) with
+     | true, true, true -> List.equal eq_name sx sy
+     | _ -> false)
+  | T.Kind (nx, kx), T.Kind (ny, ky) ->
+    (match eq_name nx ny with
+     | true -> eq_kind kx ky
+     | false -> false)
+  | _ -> false
+
+let eq_ability (a : T.ability) (b : T.ability) =
+  match (a, b) with
+  | T.Opaque, T.Opaque
+  | T.Copyable, T.Copyable
+  | T.Freeable, T.Freeable ->
+    true
+  | _ -> false
+
+let eq_frame (a : T.frame) (b : T.frame) =
+  match (a.frame_desc, b.frame_desc) with
+  | T.Wildcard x, T.Wildcard y -> eq_ability x y
+  | T.Concrete x, T.Concrete y -> eq_ty x y
+  | _ -> false
+
+let eq_row (a : T.row) (b : T.row) =
+  match eq_opt eq_name a.tail b.tail with
+  | true -> List.equal (eq_pair eq_name eq_ty) a.fields b.fields
+  | false -> false
+
+let eq_ty (a : T.t) (b : T.t) =
+  match (a.desc.*, b.desc.*) with
+  | T.Infer, T.Infer -> true
+  | T.Variable x, T.Variable y -> eq_name x y
+  | T.Named (px, ax), T.Named (py, ay) ->
+    (match eq_path px py with
+     | true -> List.equal eq_ty ax ay
+     | false -> false)
+  | T.Applied (mx, nx, ax), T.Applied (my, ny, ay) ->
+    (match (eq_mexpr mx my, eq_name nx ny) with
+     | true, true -> List.equal eq_ty ax ay
+     | _ -> false)
+  | T.Package sx, T.Package sy -> eq_mty sx sy
+  | T.Splice ex, T.Splice ey -> eq_expr ex ey
+  | T.Mode_argument mx, T.Mode_argument my -> eq_mode mx my
+  | T.Maybe_present (nx, tx), T.Maybe_present (ny, ty_) ->
+    (match eq_name nx ny with
+     | true -> eq_ty tx ty_
+     | false -> false)
+  | T.Tuple xs, T.Tuple ys -> List.equal eq_ty xs ys
+  | T.Arrow (x1, x2), T.Arrow (y1, y2) ->
+    (match eq_ty x1 y1 with
+     | true -> eq_ty x2 y2
+     | false -> false)
+  | T.Implicit_arrow (px, rx), T.Implicit_arrow (py, ry) ->
+    (match eq_mod_param px py with
+     | true -> eq_ty rx ry
+     | false -> false)
+  | T.Unboxed_arrow (x1, x2, fx), T.Unboxed_arrow (y1, y2, fy) ->
+    (match (eq_ty x1 y1, eq_ty x2 y2) with
+     | true, true -> eq_opt eq_frame fx fy
+     | _ -> false)
+  | T.Coroutine (a1, y1, r1, f1), T.Coroutine (a2, y2, r2, f2) ->
+    (match (eq_ty a1 a2, eq_ty y1 y2, eq_ty r1 r2) with
+     | true, true, true -> eq_opt eq_frame f1 f2
+     | _ -> false)
+  | T.Curried_arrow (a1, m1, b1), T.Curried_arrow (a2, m2, b2) ->
+    (match (eq_ty a1 a2, eq_mode m1 m2) with
+     | true, true -> eq_ty b1 b2
+     | _ -> false)
+  | T.Moded (ox, mx), T.Moded (oy, my) ->
+    (match eq_opt eq_ty ox oy with
+     | true -> eq_mode mx my
+     | false -> false)
+  | T.Modality (tx, mx), T.Modality (ty_, my) ->
+    (match eq_ty tx ty_ with
+     | true -> eq_mode mx my
+     | false -> false)
+  | T.Poly_record rx, T.Poly_record ry -> eq_row rx ry
+  | T.Code (tx, rx), T.Code (ty_, ry) ->
+    (match eq_ty tx ty_ with
+     | true -> eq_row rx ry
+     | false -> false)
+  | T.Relations (tx, rx), T.Relations (ty_, ry) ->
+    (match eq_ty tx ty_ with
+     | true -> List.equal eq_relation rx ry
+     | false -> false)
+  | T.Poly_variant (fx, tx), T.Poly_variant (fy, ty_) ->
+    (match eq_opt eq_name tx ty_ with
+     | true -> List.equal (eq_pair eq_name (eq_opt eq_ty)) fx fy
+     | false -> false)
+  | _ -> false
+
+let eq_rest (a : P.rest) (b : P.rest) =
+  match (a, b) with
+  | P.Closed, P.Closed | P.Open, P.Open -> true
+  | P.Bind x, P.Bind y -> eq_name x y
+  | _ -> false
+
+let eq_pat (a : P.t) (b : P.t) =
+  match (a.desc.*, b.desc.*) with
+  | P.Wildcard, P.Wildcard -> true
+  | P.Variable x, P.Variable y -> eq_name x y
+  | P.Literal x, P.Literal y -> eq_lit x y
+  | P.Deref x, P.Deref y | P.Exception x, P.Exception y -> eq_pat x y
+  | P.Tuple xs, P.Tuple ys | P.List xs, P.List ys -> List.equal eq_pat xs ys
+  | P.Array (xs, ox), P.Array (ys, oy) ->
+    (match Core.Bool.equal ox oy with
+     | true -> List.equal eq_pat xs ys
+     | false -> false)
+  | P.Record xs, P.Record ys -> List.equal (eq_pair eq_path eq_pat) xs ys
+  | P.Poly_record (xs, rx), P.Poly_record (ys, ry) ->
+    (match eq_rest rx ry with
+     | true -> List.equal (eq_pair eq_name eq_pat) xs ys
+     | false -> false)
+  | P.Construct (px, ax), P.Construct (py, ay) ->
+    (match eq_path px py with
+     | true -> List.equal eq_pat ax ay
+     | false -> false)
+  | P.Poly_variant (nx, ox), P.Poly_variant (ny, oy) ->
+    (match eq_name nx ny with
+     | true -> eq_opt eq_pat ox oy
+     | false -> false)
+  | P.Or (x1, x2), P.Or (y1, y2) ->
+    (match eq_pat x1 y1 with
+     | true -> eq_pat x2 y2
+     | false -> false)
+  | _ -> false
+
+let eq_param (a : Syntax.Ast.Parameter.t) (b : Syntax.Ast.Parameter.t) =
+  match eq_opt eq_name a.name b.name with
+  | true -> eq_opt eq_ty a.annotation b.annotation
+  | false -> false
+
+let eq_binding_kind (a : A.binding_kind) (b : A.binding_kind) =
+  match (a, b) with
+  | A.Recursive, A.Recursive
+  | A.Nonrecursive, A.Nonrecursive
+  | A.Mutable, A.Mutable ->
+    true
+  | _ -> false
+
+let eq_binding (a : A.binding) (b : A.binding) =
+  match
+    (eq_opt eq_name a.name b.name,
+     eq_binding_kind a.kind b.kind,
+     eq_opt eq_ty a.annotation b.annotation,
+     eq_expr a.value b.value)
+  with
+  | true, true, true, true ->
+    (match List.equal eq_mod_param a.implicit_params b.implicit_params with
+     | true -> List.equal eq_param a.parameters b.parameters
+     | false -> false)
+  | _ -> false
+
+let eq_offset_step (a : Syntax.Ast.Offset_step.t) (b : Syntax.Ast.Offset_step.t) =
+  match (a, b) with
+  | Syntax.Ast.Offset_step.Field x, Syntax.Ast.Offset_step.Field y -> eq_path x y
+  | Syntax.Ast.Offset_step.Poly_field x, Syntax.Ast.Offset_step.Poly_field y ->
+    eq_name x y
+  | _ -> false
+
+let eq_macro (a : Syntax.Ast.Macro.t) (b : Syntax.Ast.Macro.t) =
+  match (a.target, b.target) with
+  | Syntax.Ast.Macro.Path x, Syntax.Ast.Macro.Path y -> eq_path x y
+  | Syntax.Ast.Macro.Expr x, Syntax.Ast.Macro.Expr y -> eq_expr x y
+  | _ -> false
+
+let eq_arm (a : A.arm) (b : A.arm) =
+  match eq_pat a.pattern b.pattern with
+  | true -> eq_expr a.body b.body
+  | false -> false
+
+let eq_expr (a : A.t) (b : A.t) =
+  match (a.desc.*, b.desc.*) with
+  | A.Literal x, A.Literal y -> eq_lit x y
+  | A.Var x, A.Var y -> eq_path x y
+  | A.Tuple xs, A.Tuple ys | A.List xs, A.List ys | A.Array xs, A.Array ys ->
+    List.equal eq_expr xs ys
+  | A.Construct (px, ax), A.Construct (py, ay) ->
+    (match eq_path px py with
+     | true -> List.equal eq_expr ax ay
+     | false -> false)
+  | A.Poly_variant (nx, ox), A.Poly_variant (ny, oy) ->
+    (match eq_name nx ny with
+     | true -> eq_opt eq_expr ox oy
+     | false -> false)
+  | A.Field (ex, px), A.Field (ey, py) ->
+    (match eq_expr ex ey with
+     | true -> eq_path px py
+     | false -> false)
+  | A.Poly_field (ex, nx), A.Poly_field (ey, ny)
+  | A.Poly_restrict (ex, nx), A.Poly_restrict (ey, ny) ->
+    (match eq_expr ex ey with
+     | true -> eq_name nx ny
+     | false -> false)
+  | A.Record (ox, fx), A.Record (oy, fy) ->
+    (match eq_opt eq_expr ox oy with
+     | true -> List.equal (eq_pair eq_path eq_expr) fx fy
+     | false -> false)
+  | A.Poly_record fx, A.Poly_record fy ->
+    List.equal (eq_pair eq_name eq_expr) fx fy
+  | A.Poly_update (ex, fx), A.Poly_update (ey, fy) ->
+    (match eq_expr ex ey with
+     | true -> List.equal (eq_pair eq_name eq_expr) fx fy
+     | false -> false)
+  | A.Poly_extend (fx, ex), A.Poly_extend (fy, ey) ->
+    (match eq_expr ex ey with
+     | true -> List.equal (eq_pair eq_name eq_expr) fx fy
+     | false -> false)
+  | A.Offset sx, A.Offset sy -> List.equal eq_offset_step sx sy
+  | A.Index (a1, i1), A.Index (a2, i2)
+  | A.Store (a1, i1), A.Store (a2, i2)
+  | A.At_offset (a1, i1), A.At_offset (a2, i2)
+  | A.Apply (a1, i1), A.Apply (a2, i2)
+  | A.Seq (a1, i1), A.Seq (a2, i2)
+  | A.Yield_from (a1, i1), A.Yield_from (a2, i2) ->
+    (match eq_expr a1 a2 with
+     | true -> eq_expr i1 i2
+     | false -> false)
+  | A.Assign (px, vx), A.Assign (py, vy) ->
+    (match eq_path px py with
+     | true -> eq_expr vx vy
+     | false -> false)
+  | A.Index_set (a1, i1, v1), A.Index_set (a2, i2, v2) ->
+    (match (eq_expr a1 a2, eq_expr i1 i2) with
+     | true, true -> eq_expr v1 v2
+     | _ -> false)
+  | A.Addr x, A.Addr y
+  | A.Deref x, A.Deref y
+  | A.Stack x, A.Stack y
+  | A.Exclave x, A.Exclave y
+  | A.Region x, A.Region y
+  | A.Nontail x, A.Nontail y
+  | A.Implicit_fallback x, A.Implicit_fallback y
+  | A.Quote x, A.Quote y
+  | A.Yield x, A.Yield y ->
+    eq_expr x y
+  | A.Quote_structure xs, A.Quote_structure ys -> List.equal eq_decl xs ys
+  | A.Splice (ex, sx), A.Splice (ey, sy) ->
+    (match eq_expr ex ey with
+     | true -> eq_opt (List.equal (eq_pair eq_name (eq_opt eq_expr))) sx sy
+     | false -> false)
+  | A.Forget (nx, ex), A.Forget (ny, ey) ->
+    (match List.equal eq_name nx ny with
+     | true -> eq_expr ex ey
+     | false -> false)
+  | A.Type_witness x, A.Type_witness y -> eq_ty x y
+  | A.Coroutine cx, A.Coroutine cy ->
+    (match
+       (eq_pat cx.arg cy.arg,
+        eq_opt eq_ty cx.arg_annotation cy.arg_annotation,
+        eq_opt eq_ty cx.return_annotation cy.return_annotation,
+        Core.Bool.equal cx.unboxed_closure cy.unboxed_closure)
+     with
+     | true, true, true, true -> eq_expr cx.coroutine_body cy.coroutine_body
+     | _ -> false)
+  | A.Pack (mx, sx), A.Pack (my, sy) ->
+    (match eq_mexpr mx my with
+     | true -> eq_opt eq_mty sx sy
+     | false -> false)
+  | A.Implicit_apply (fx, mx), A.Implicit_apply (fy, my) ->
+    (match eq_expr fx fy with
+     | true -> eq_mexpr mx my
+     | false -> false)
+  | A.Fun (ipx, px, bx), A.Fun (ipy, py, by) ->
+    (match
+       (List.equal eq_mod_param ipx ipy, List.equal eq_param px py)
+     with
+     | true, true -> eq_expr bx by
+     | _ -> false)
+  | A.Let (bx, ex), A.Let (by, ey) ->
+    (match eq_binding bx by with
+     | true -> eq_expr ex ey
+     | false -> false)
+  | A.Let_module (ix, nx, sx, mx, bx), A.Let_module (iy, ny, sy, my, by) ->
+    (match
+       (Core.Bool.equal ix iy,
+        eq_name nx ny,
+        eq_opt eq_mty sx sy,
+        eq_mexpr mx my)
+     with
+     | true, true, true, true -> eq_expr bx by
+     | _ -> false)
+  | A.Apply_macro (mx, ex), A.Apply_macro (my, ey) ->
+    (match eq_macro mx my with
+     | true -> eq_expr ex ey
+     | false -> false)
+  | A.Match (ex, ax), A.Match (ey, ay) ->
+    (match eq_expr ex ey with
+     | true -> List.equal eq_arm ax ay
+     | false -> false)
+  | A.Annotated (ex, tx), A.Annotated (ey, ty_) ->
+    (match eq_expr ex ey with
+     | true -> eq_ty tx ty_
+     | false -> false)
+  | _ -> false
+
+let eq_mod_param (a : D.parameter) (b : D.parameter) =
+  match eq_name a.parameter_name b.parameter_name with
+  | true -> eq_mty a.parameter_type b.parameter_type
+  | false -> false
+
+let eq_mexpr (a : D.module_expr) (b : D.module_expr) =
+  match (a.expr_desc.*, b.expr_desc.*) with
+  | D.Module_path x, D.Module_path y -> eq_path x y
+  | D.Structure xs, D.Structure ys -> List.equal eq_decl xs ys
+  | D.Unpack (ex, sx), D.Unpack (ey, sy) ->
+    (match eq_expr ex ey with
+     | true -> eq_opt eq_mty sx sy
+     | false -> false)
+  | D.Constrained (mx, sx), D.Constrained (my, sy) ->
+    (match eq_mexpr mx my with
+     | true -> eq_mty sx sy
+     | false -> false)
+  | D.Apply (fx, ax), D.Apply (fy, ay) ->
+    (match eq_mexpr fx fy with
+     | true -> List.equal eq_mexpr ax ay
+     | false -> false)
+  | D.Select (mx, nx), D.Select (my, ny) ->
+    (match eq_mexpr mx my with
+     | true -> eq_name nx ny
+     | false -> false)
+  | D.Functor (px, rx, ix), D.Functor (py, ry, iy) ->
+    (match (List.equal eq_mod_param px py, eq_opt eq_mty rx ry) with
+     | true, true -> List.equal eq_decl ix iy
+     | _ -> false)
+  | _ -> false
+
+let eq_mty (a : D.module_type) (b : D.module_type) =
+  match (a.type_desc.*, b.type_desc.*) with
+  | D.Named x, D.Named y -> eq_mexpr x y
+  | D.Signature xs, D.Signature ys -> List.equal eq_decl xs ys
+  | D.Functor_type (px, rx), D.Functor_type (py, ry) ->
+    (match List.equal eq_mod_param px py with
+     | true -> eq_mty rx ry
+     | false -> false)
+  | D.With_type (bx, px, psx, tx), D.With_type (by, py, psy, ty_) ->
+    (match (eq_mty bx by, eq_path px py, List.equal eq_name psx psy) with
+     | true, true, true -> eq_ty tx ty_
+     | _ -> false)
+  | D.With_module (bx, nx, mx), D.With_module (by, ny, my) ->
+    (match (eq_mty bx by, eq_name nx ny) with
+     | true, true -> eq_mexpr mx my
+     | _ -> false)
+  | _ -> false
+
+let eq_param_kind (a : D.parameter_kind) (b : D.parameter_kind) =
+  match (a, b) with
+  | D.Sized, D.Sized | D.Unsized, D.Unsized | D.Mode, D.Mode -> true
+  | _ -> false
+
+let eq_type_param (a : D.type_parameter) (b : D.type_parameter) =
+  match eq_name a.parameter b.parameter with
+  | true -> eq_param_kind a.kind b.kind
+  | false -> false
+
+let eq_implicit_header (a : D.implicit_header) (b : D.implicit_header) =
+  match
+    (eq_name a.module_name b.module_name,
+     List.equal eq_type_param a.type_params b.type_params)
+  with
+  | true, true -> List.equal eq_mod_param a.implicit_params b.implicit_params
+  | _ -> false
+
+let eq_constructor (a : D.constructor) (b : D.constructor) =
+  match eq_name a.name b.name with
+  | true -> List.equal eq_ty a.arguments b.arguments
+  | false -> false
+
+let eq_field (a : D.field) (b : D.field) =
+  match eq_name a.field_name b.field_name with
+  | true -> eq_ty a.field_type b.field_type
+  | false -> false
+
+let eq_def (a : D.definition) (b : D.definition) =
+  match (a, b) with
+  | D.Abstract, D.Abstract | D.Abstract_unsized, D.Abstract_unsized -> true
+  | D.Alias x, D.Alias y -> eq_ty x y
+  | D.Record xs, D.Record ys -> List.equal eq_field xs ys
+  | D.Variant xs, D.Variant ys -> List.equal eq_constructor xs ys
+  | _ -> false
+
+let eq_rec (a : D.recursion) (b : D.recursion) =
+  match (a, b) with
+  | D.Recursive, D.Recursive | D.Nonrecursive, D.Nonrecursive -> true
+  | _ -> false
+
+let eq_foreign (a : D.foreign) (b : D.foreign) =
+  match
+    (eq_name a.external_name b.external_name,
+     eq_ty a.external_type b.external_type,
+     eq_name a.symbol b.symbol)
+  with
+  | true, true, true ->
+    Int.equal (List.length a.attributes) (List.length b.attributes)
+  | _ -> false
+
+let eq_decl (a : D.t) (b : D.t) =
+  match (a.desc, b.desc) with
+  | D.Let x, D.Let y -> eq_binding x y
+  | D.Module (nx, sx, mx), D.Module (ny, sy, my) ->
+    (match (eq_name nx ny, eq_opt eq_mty sx sy) with
+     | true, true -> eq_mexpr mx my
+     | _ -> false)
+  | D.Module_spec (nx, sx), D.Module_spec (ny, sy)
+  | D.Module_type (nx, sx), D.Module_type (ny, sy) ->
+    (match eq_name nx ny with
+     | true -> eq_mty sx sy
+     | false -> false)
+  | D.Implicit_module (hx, sx, mx, fx), D.Implicit_module (hy, sy, my, fy) ->
+    (match
+       (eq_implicit_header hx hy,
+        eq_opt eq_mty sx sy,
+        Core.Bool.equal fx fy)
+     with
+     | true, true, true -> eq_mexpr mx my
+     | _ -> false)
+  | D.Implicit_spec (hx, sx, fx), D.Implicit_spec (hy, sy, fy) ->
+    (match (eq_implicit_header hx hy, Core.Bool.equal fx fy) with
+     | true, true -> eq_mty sx sy
+     | _ -> false)
+  | D.Include sx, D.Include sy -> eq_mty sx sy
+  | D.Include_splice ex, D.Include_splice ey -> eq_expr ex ey
+  | D.Exception cx, D.Exception cy -> eq_constructor cx cy
+  | D.External fx, D.External fy -> eq_foreign fx fy
+  | D.Type (rx, nx, px, dx), D.Type (ry, ny, py, dy) ->
+    (match (eq_rec rx ry, eq_name nx ny, List.equal eq_type_param px py) with
+     | true, true, true -> eq_def dx dy
+     | _ -> false)
+  | D.Val (nx, tx), D.Val (ny, ty_) | D.Val_mut (nx, tx), D.Val_mut (ny, ty_) ->
+    (match eq_name nx ny with
+     | true -> eq_ty tx ty_
+     | false -> false)
+  | _ -> false
+
+(* AST generators *)
+let lident r = pick r ["x"; "y"; "f"; "g"; "long_name"; "x'"; "_x"; "item_1"]
+let uident r = pick r ["A"; "B"; "Some_tag"; "M"; "N"; "F"]
+let tyvar_name r = pick r ["a"; "b"; "c"; "m0"; "m1"; "r"]
+let label_name r = pick r ["a"; "b"; "long_label"; "Tag"; "x'"]
+let mod_name r = pick r ["M"; "N"; "F"; "Sub"]
+let sig_name r = pick r ["S"; "T"; "Sig"]
+
+let gen_lpath r allow_root =
+  let root =
+    match allow_root with
+    | true -> Int.equal (rand_int r 4) 0
+    | false -> false
+  in
+  let mods =
+    match rand_int r 3 with
+    | 0 -> [mod_name r]
+    | _ -> []
+  in
+  mk_path root mods (lident r)
+
+let gen_upath r allow_root =
+  let root =
+    match allow_root with
+    | true -> Int.equal (rand_int r 4) 0
+    | false -> false
+  in
+  let mods =
+    match rand_int r 3 with
+    | 0 -> [mod_name r]
+    | _ -> []
+  in
+  mk_path root mods (uident r)
+
+let gen_mpath r =
+  let root = Int.equal (rand_int r 4) 0 in
+  let mods =
+    match rand_int r 3 with
+    | 0 -> [mod_name r]
+    | _ -> []
+  in
+  mk_path root mods (mod_name r)
+
+let gen_string r =
+  pick
+    r
+    [
+      "";
+      "hello";
+      "a\"b\\c\n\t";
+      "|}";
+      "{|";
+      "line1\nline2\r\n";
+      "a 'quote' and \\slash";
+      "\x00\x01\x7f";
+    ]
+
+let gen_char r =
+  pick r ['a'; 'Z'; '0'; '\''; '\\'; '\n'; '\t'; ' '; '\x00'; '\xff']
+
+let gen_lit r =
+  match rand_int r 8 with
+  | 0 -> L.Int 0
+  | 1 -> L.Int 42
+  | 2 -> L.Int (-1)
+  | 3 -> L.Int 9223372036854775807
+  | 4 -> L.Int (-9223372036854775808)
+  | 5 -> L.Bool (rand_bool r)
+  | 6 -> L.String (gen_string r)
+  | _ ->
+    match rand_bool r with
+    | true -> L.Char (gen_char r)
+    | false -> L.Unit
+
+let gen_mode_atoms r =
+  let stage =
+    match rand_bool r with
+    | true -> [pick r [M.Const; M.Portable; M.Nonportable]]
+    | false -> []
+  in
+  let prov =
+    match rand_bool r with
+    | true -> [pick r [M.Static; M.Gc; M.External]]
+    | false -> []
+  in
+  let loc =
+    match rand_bool r with
+    | true -> [pick r [M.Global; M.Regional; M.Local]]
+    | false -> []
+  in
+  let acc =
+    match rand_bool r with
+    | true -> [pick r [M.Writable; M.Read_only]]
+    | false -> []
+  in
+  let all = List.append stage (List.append prov (List.append loc acc)) in
+  match all with
+  | [] -> [M.Local]
+  | _ -> all
+
+let gen_mode_var r =
+  match rand_int r 3 with
+  | 0 -> M.Anonymous
+  | _ -> M.Named (mk_name (pick r ["m"; "n"; "p"]))
+
+let gen_axis r = pick r [M.Stage; M.Provenance; M.Locality; M.Access]
+
+let gen_inline_bound r =
+  let at_most = rand_bool r in
+  let target =
+    match rand_int r 3 with
+    | 0 -> M.Constants (gen_mode_atoms r)
+    | 1 -> M.Variable (mk_name (pick r ["m"; "n"; "p"]))
+    | _ ->
+      let ax = gen_axis r in
+      let vars =
+        match at_most with
+        | true -> [mk_name (pick r ["m"; "n"])]
+        | false -> rand_list r 1 2 (fun q -> mk_name (pick q ["m"; "n"; "p"]))
+      in
+      M.Projection (ax, vars)
+  in
+  match at_most with
+  | true -> M.At_most target
+  | false -> M.At_least target
+
+let gen_const_bound r =
+  let target = M.Constants (gen_mode_atoms r) in
+  match rand_bool r with
+  | true -> M.At_most target
+  | false -> M.At_least target
+
+let gen_mode r =
+  match rand_int r 6 with
+  | 0 -> mk_mode (M.Atoms (gen_mode_atoms r))
+  | 1 ->
+    let bs =
+      match spend r with
+      | true -> rand_list r 0 2 gen_inline_bound
+      | false -> []
+    in
+    mk_mode (M.Var (gen_mode_var r, bs))
+  | 2 ->
+    let loc = pick r [M.Global; M.Regional; M.Local] in
+    mk_mode (M.Var_at (loc, gen_mode_var r))
+  | 3 -> mk_mode (M.Meet (gen_mode_var r, gen_mode_var r))
+  | 4 ->
+    (match spend r with
+     | true -> mk_mode (M.Exclave (gen_mode r))
+     | false -> mk_mode (M.Atoms (gen_mode_atoms r)))
+  | _ ->
+    let base =
+      match (spend r, rand_bool r) with
+      | true, true -> Some (gen_mode r)
+      | _ -> None
+    in
+    mk_mode (M.Bounded (base, rand_list r 1 2 gen_const_bound))
+
+let gen_relation r =
+  let mv q = mk_name (pick q ["m0"; "m1"; "m2"]) in
+  match rand_int r 5 with
+  | 0 -> T.Whole (mv r, gen_inline_bound r)
+  | 1 ->
+    T.Component (gen_axis r, rand_list r 1 2 mv, mv r)
+  | 2 -> T.Release (rand_list r 1 2 mv, mv r)
+  | 3 ->
+    let ax = gen_axis r in
+    let atom =
+      match ax with
+      | M.Stage -> pick r [M.Const; M.Portable; M.Nonportable]
+      | M.Provenance -> pick r [M.Static; M.Gc; M.External]
+      | M.Locality -> pick r [M.Global; M.Regional; M.Local]
+      | M.Access -> pick r [M.Writable; M.Read_only]
+    in
+    T.Meet (ax, rand_list r 1 2 mv, atom, mv r)
+  | _ ->
+    let k =
+      match rand_bool r with
+      | true -> T.Unsized
+      | false -> T.Pointer_free
+    in
+    T.Kind (mk_name (pick r ["a"; "b"]), k)
+
+let gen_frame r =
+  let desc =
+    match rand_int r 4 with
+    | 0 -> T.Wildcard T.Opaque
+    | 1 -> T.Wildcard T.Copyable
+    | 2 -> T.Wildcard T.Freeable
+    | _ ->
+      let candidate = gen_ty r in
+      match candidate.desc.* with
+      | T.Infer -> T.Wildcard T.Opaque
+      | _ -> T.Concrete candidate
+  in
+  {T.frame_desc = desc; frame_span = dummy_span}
+
+let gen_row r context =
+  let field q =
+    let k =
+      match context with
+      | true -> mk_name (lident q)
+      | false -> mk_name (label_name q)
+    in
+    let base_t =
+      match context with
+      | true -> gen_moded_ty q
+      | false -> gen_ty q
+    in
+    let t =
+      match (context, rand_int q 4) with
+      | true, 0 -> mk_ty (T.Maybe_present (mk_name (pick q ["p"; "q"]), base_t))
+      | _ -> base_t
+    in
+    (k, t)
+  in
+  let tail =
+    match rand_bool r with
+    | true -> Some (mk_name (pick r ["r"; "s"]))
+    | false -> None
+  in
+  {T.fields = rand_list r 0 2 field; tail = tail}
+
+let gen_type_arg r =
+  match rand_int r 5 with
+  | 0 ->
+    (* Only unambiguously parsed Mode_argument forms *)
+    let m =
+      match rand_int r 3 with
+      | 0 -> mk_mode (M.Meet (gen_mode_var r, gen_mode_var r))
+      | 1 -> mk_mode (M.Var (gen_mode_var r, rand_list r 1 2 gen_inline_bound))
+      | _ ->
+        mk_mode
+          (M.Atoms
+             [
+               pick r [M.Global; M.Regional; M.Local];
+               pick r [M.Static; M.Gc; M.External];
+             ])
+    in
+    mk_ty (T.Mode_argument m)
+  | 1 -> mk_ty (T.Modality (gen_ty r, gen_mode r))
+  | _ -> gen_ty r
+
+let gen_arrow_operand r =
+  let base =
+    match (spend r, rand_int r 4) with
+    | true, 0 -> mk_ty (T.Tuple (rand_list r 2 3 gen_ty))
+    | _ -> gen_ty r
+  in
+  match rand_int r 3 with
+  | 0 -> mk_ty (T.Moded (Some base, gen_mode r))
+  | _ -> base
+
+let gen_moded_ty r =
+  match (spend r, rand_int r 6) with
+  | true, 0 -> mk_ty (T.Arrow (gen_arrow_operand r, gen_moded_ty r))
+  | true, 1 ->
+    mk_ty (T.Curried_arrow (gen_arrow_operand r, gen_mode r, gen_moded_ty r))
+  | true, 2 ->
+    mk_ty (T.Unboxed_arrow (gen_arrow_operand r, gen_moded_ty r, None))
+  | true, 3 ->
+    mk_ty
+      (T.Coroutine (gen_arrow_operand r, gen_moded_ty r, gen_moded_ty r, None))
+  | true, 4 -> mk_ty (T.Implicit_arrow (gen_mod_param r, gen_moded_ty r))
+  | _ -> gen_arrow_operand r
+
+let gen_ty r =
+  match spend r with
+  | false ->
+    (match rand_int r 3 with
+     | 0 -> mk_ty T.Infer
+     | 1 -> mk_ty (T.Variable (mk_name (tyvar_name r)))
+     | _ -> mk_ty (T.Named (gen_lpath r true, [])))
+  | true ->
+    match rand_int r 15 with
+    | 0 -> mk_ty T.Infer
+    | 1 -> mk_ty (T.Variable (mk_name (tyvar_name r)))
+    | 2 ->
+      mk_ty
+        (T.Named
+           (gen_lpath r true,
+            match rand_bool r with
+            | true -> []
+            | false -> rand_list r 1 2 gen_type_arg))
+    | 3 ->
+      let base =
+        mk_mexpr
+          (D.Apply
+             (mk_mexpr (D.Module_path (gen_mpath r)),
+              [mk_mexpr (D.Module_path (gen_mpath r))]))
+      in
+      mk_ty (T.Applied (base, mk_name (lident r), rand_list r 0 2 gen_type_arg))
+    | 4 -> mk_ty (T.Tuple (rand_list r 2 3 gen_ty))
+    | 5 -> mk_ty (T.Arrow (gen_arrow_operand r, gen_moded_ty r))
+    | 6 ->
+      mk_ty (T.Curried_arrow (gen_arrow_operand r, gen_mode r, gen_moded_ty r))
+    | 7 ->
+      let f =
+        match rand_bool r with
+        | true -> Some (gen_frame r)
+        | false -> None
+      in
+      mk_ty (T.Unboxed_arrow (gen_arrow_operand r, gen_moded_ty r, f))
+    | 8 ->
+      let f =
+        match rand_bool r with
+        | true -> Some (gen_frame r)
+        | false -> None
+      in
+      mk_ty
+        (T.Coroutine (gen_arrow_operand r, gen_moded_ty r, gen_moded_ty r, f))
+    | 9 -> mk_ty (T.Poly_record (gen_row r false))
+    | 10 ->
+      let tag_entry q =
+        let payload =
+          match rand_bool q with
+          | true -> Some (gen_ty q)
+          | false -> None
+        in
+        (mk_name (label_name q), payload)
+      in
+      let tail =
+        match rand_bool r with
+        | true -> Some (mk_name (pick r ["r"; "s"]))
+        | false -> None
+      in
+      mk_ty (T.Poly_variant (rand_list r 0 2 tag_entry, tail))
+    | 11 -> mk_ty (T.Code (gen_moded_ty r, gen_row r true))
+    | 12 -> mk_ty (T.Package (gen_simple_mty r))
+    | 13 -> mk_ty (T.Splice (gen_expr r))
+    | _ -> mk_ty (T.Implicit_arrow (gen_mod_param r, gen_moded_ty r))
+
+let gen_annot r =
+  match rand_int r 4 with
+  | 0 -> None
+  | 1 -> Some (mk_ty (T.Moded (None, gen_mode r)))
+  | 2 -> Some (gen_moded_ty r)
+  | _ ->
+    Some (mk_ty (T.Relations (gen_moded_ty r, rand_list r 1 2 gen_relation)))
+
+let gen_pat r =
+  match spend r with
+  | false ->
+    (match rand_int r 3 with
+     | 0 -> mk_pat P.Wildcard
+     | 1 -> mk_pat (P.Variable (mk_name (lident r)))
+     | _ -> mk_pat (P.Literal (gen_lit r)))
+  | true ->
+    match rand_int r 13 with
+    | 0 -> mk_pat P.Wildcard
+    | 1 -> mk_pat (P.Variable (mk_name (lident r)))
+    | 2 -> mk_pat (P.Literal (gen_lit r))
+    | 3 -> mk_pat (P.Deref (gen_pat r))
+    | 4 -> mk_pat (P.Tuple (rand_list r 2 3 gen_pat))
+    | 5 -> mk_pat (P.List (rand_list r 0 3 gen_pat))
+    | 6 -> mk_pat (P.Array (rand_list r 0 3 gen_pat, rand_bool r))
+    | 7 ->
+      mk_pat
+        (P.Record
+           (rand_list r 1 2 (fun q -> (gen_lpath q true, gen_pat q))))
+    | 8 ->
+      let rest =
+        match rand_int r 3 with
+        | 0 -> P.Closed
+        | 1 -> P.Open
+        | _ -> P.Bind (mk_name (lident r))
+      in
+      mk_pat
+        (P.Poly_record
+           (rand_list r 0 2 (fun q -> (mk_name (label_name q), gen_pat q)),
+            rest))
+    | 9 ->
+      let args =
+        match rand_int r 4 with
+        | 0 -> []
+        | 1 -> [mk_pat (P.Tuple (rand_list r 2 3 gen_pat))]
+        | 2 -> [gen_pat r]
+        | _ -> rand_list r 2 3 gen_pat
+      in
+      mk_pat (P.Construct (gen_upath r true, args))
+    | 10 ->
+      let payload =
+        match rand_bool r with
+        | true -> Some (gen_pat r)
+        | false -> None
+      in
+      mk_pat (P.Poly_variant (mk_name (label_name r), payload))
+    | 11 -> mk_pat (P.Exception (gen_pat r))
+    | _ -> mk_pat (P.Or (gen_pat r, gen_pat r))
+
+let gen_param r =
+  let n =
+    match rand_int r 4 with
+    | 0 -> None
+    | _ -> Some (mk_name (lident r))
+  in
+  {Syntax.Ast.Parameter.name = n; annotation = gen_annot r; span = dummy_span}
+
+let gen_mod_param r =
+  {
+    D.parameter_name = mk_name (mod_name r);
+    parameter_type = gen_simple_mty r;
+    parameter_span = dummy_span;
+  }
+
+let gen_simple_mty r =
+  match rand_int r 3 with
+  | 0 -> mk_mty (D.Named (mk_mexpr (D.Module_path (mk_path false [] (sig_name r)))))
+  | 1 ->
+    mk_mty
+      (D.With_type
+         (mk_mty (D.Named (mk_mexpr (D.Module_path (mk_path false [] (sig_name r))))),
+          mk_path false [] (lident r),
+          rand_list r 0 2 (fun q -> mk_name (tyvar_name q)),
+          gen_ty r))
+  | _ ->
+    mk_mty
+      (D.With_module
+         (mk_mty (D.Named (mk_mexpr (D.Module_path (mk_path false [] (sig_name r))))),
+          mk_name (mod_name r),
+          mk_mexpr (D.Module_path (gen_mpath r))))
+
+let gen_mty r =
+  match spend r with
+  | false -> gen_simple_mty r
+  | true ->
+    match rand_int r 4 with
+    | 0 -> gen_simple_mty r
+    | 1 -> mk_mty (D.Signature (rand_list r 0 2 gen_sig_decl))
+    | 2 -> mk_mty (D.Functor_type (rand_list r 1 2 gen_mod_param, gen_mty r))
+    | _ ->
+      mk_mty
+        (D.With_type
+           (gen_simple_mty r,
+            mk_path false [] (lident r),
+            [],
+            gen_ty r))
+
+let gen_binding r is_decl =
+  let kind =
+    match rand_int r 3 with
+    | 0 -> A.Recursive
+    | 1 -> A.Nonrecursive
+    | _ -> A.Mutable
+  in
+  let name =
+    match (is_decl, rand_int r 5) with
+    | true, 0 -> Some (mk_name "_")
+    | true, _ -> Some (mk_name (lident r))
+    | false, 0 -> None
+    | false, _ -> Some (mk_name (lident r))
+  in
+  let ips =
+    match (kind, rand_int r 3) with
+    | A.Mutable, _ -> []
+    | _, 0 -> [gen_mod_param r]
+    | _ -> []
+  in
+  let params =
+    match kind with
+    | A.Mutable -> []
+    | _ -> rand_list r 0 2 gen_param
+  in
+  {
+    A.name = name;
+    kind = kind;
+    implicit_params = ips;
+    parameters = params;
+    annotation = gen_annot r;
+    value = gen_expr r;
+    binding_span = dummy_span;
+  }
+
+let gen_place r =
+  let base = mk_expr (A.Deref (mk_expr (A.Var (gen_lpath r true)))) in
+  match rand_int r 3 with
+  | 0 -> base
+  | 1 -> mk_expr (A.Field (base, gen_lpath r true))
+  | _ -> mk_expr (A.Poly_field (base, mk_name (label_name r)))
+
+let gen_def_mexpr r =
+  match spend r with
+  | false -> mk_mexpr (D.Module_path (gen_mpath r))
+  | true ->
+    match rand_int r 4 with
+    | 0 -> mk_mexpr (D.Module_path (gen_mpath r))
+    | 1 -> mk_mexpr (D.Structure (rand_list r 0 2 gen_decl))
+    | 2 ->
+      mk_mexpr
+        (D.Apply
+           (mk_mexpr (D.Module_path (gen_mpath r)),
+            rand_list r 1 2 (fun q -> mk_mexpr (D.Module_path (gen_mpath q)))))
+    | _ ->
+      mk_mexpr
+        (D.Select
+           (mk_mexpr
+              (D.Apply
+                 (mk_mexpr (D.Module_path (gen_mpath r)),
+                  [mk_mexpr (D.Module_path (gen_mpath r))])),
+            mk_name (mod_name r)))
+
+let gen_mexpr r =
+  match spend r with
+  | false -> mk_mexpr (D.Module_path (gen_mpath r))
+  | true ->
+    match rand_int r 6 with
+    | 0 -> mk_mexpr (D.Module_path (gen_mpath r))
+    | 1 -> mk_mexpr (D.Structure (rand_list r 0 2 gen_decl))
+    | 2 ->
+      let seal =
+        match rand_bool r with
+        | true -> Some (gen_simple_mty r)
+        | false -> None
+      in
+      mk_mexpr (D.Unpack (gen_expr r, seal))
+    | 3 -> mk_mexpr (D.Constrained (gen_mexpr r, gen_simple_mty r))
+    | 4 ->
+      let m_arg q =
+        match rand_int q 3 with
+        | 0 -> mk_mexpr (D.Unpack (gen_expr q, Some (gen_simple_mty q)))
+        | 1 ->
+          mk_mexpr
+            (D.Constrained
+               (mk_mexpr (D.Module_path (gen_mpath q)), gen_simple_mty q))
+        | _ -> mk_mexpr (D.Module_path (gen_mpath q))
+      in
+      mk_mexpr (D.Apply (mk_mexpr (D.Module_path (gen_mpath r)), rand_list r 1 2 m_arg))
+    | _ ->
+      mk_mexpr
+        (D.Select
+           (mk_mexpr
+              (D.Apply
+                 (mk_mexpr (D.Module_path (gen_mpath r)),
+                  [mk_mexpr (D.Module_path (gen_mpath r))])),
+            mk_name (mod_name r)))
+
+let gen_expr r =
+  match spend r with
+  | false ->
+    (match rand_int r 3 with
+     | 0 -> mk_expr (A.Literal (gen_lit r))
+     | 1 -> mk_expr (A.Var (gen_lpath r true))
+     | _ -> mk_expr (A.Construct (gen_upath r true, [])))
+  | true ->
+    match rand_int r 32 with
+    | 0 -> mk_expr (A.Literal (gen_lit r))
+    | 1 -> mk_expr (A.Var (gen_lpath r true))
+    | 2 -> mk_expr (A.Tuple (rand_list r 2 3 gen_expr))
+    | 3 -> mk_expr (A.List (rand_list r 0 3 gen_expr))
+    | 4 -> mk_expr (A.Array (rand_list r 0 3 gen_expr))
+    | 5 ->
+      let args =
+        match rand_int r 4 with
+        | 0 -> []
+        | 1 -> [mk_expr (A.Tuple (rand_list r 2 3 gen_expr))]
+        | 2 -> [gen_expr r]
+        | _ -> rand_list r 2 3 gen_expr
+      in
+      mk_expr (A.Construct (gen_upath r true, args))
+    | 6 ->
+      let payload =
+        match rand_bool r with
+        | true -> Some (gen_expr r)
+        | false -> None
+      in
+      mk_expr (A.Poly_variant (mk_name (label_name r), payload))
+    | 7 -> mk_expr (A.Field (gen_expr r, gen_lpath r true))
+    | 8 -> mk_expr (A.Poly_field (gen_expr r, mk_name (label_name r)))
+    | 9 ->
+      let base =
+        match rand_bool r with
+        | true -> Some (gen_expr r)
+        | false -> None
+      in
+      mk_expr
+        (A.Record
+           (base, rand_list r 1 2 (fun q -> (gen_lpath q true, gen_expr q))))
+    | 10 ->
+      mk_expr
+        (A.Poly_record
+           (rand_list r 0 2 (fun q -> (mk_name (label_name q), gen_expr q))))
+    | 11 ->
+      mk_expr
+        (A.Poly_update
+           (gen_expr r,
+            rand_list r 1 2 (fun q -> (mk_name (label_name q), gen_expr q))))
+    | 12 ->
+      mk_expr
+        (A.Poly_extend
+           (rand_list r 1 2 (fun q -> (mk_name (label_name q), gen_expr q)),
+            gen_expr r))
+    | 13 -> mk_expr (A.Poly_restrict (gen_expr r, mk_name (label_name r)))
+    | 14 ->
+      let step q =
+        match rand_bool q with
+        | true -> Syntax.Ast.Offset_step.Field (gen_lpath q true)
+        | false -> Syntax.Ast.Offset_step.Poly_field (mk_name (label_name q))
+      in
+      mk_expr (A.Offset (rand_list r 1 3 step))
+    | 15 -> mk_expr (A.Index (gen_expr r, gen_expr r))
+    | 16 -> mk_expr (A.Assign (gen_lpath r true, gen_expr r))
+    | 17 -> mk_expr (A.Index_set (gen_expr r, gen_expr r, gen_expr r))
+    | 18 -> mk_expr (A.Store (gen_place r, gen_expr r))
+    | 19 -> mk_expr (A.At_offset (gen_expr r, gen_expr r))
+    | 20 ->
+      (match rand_int r 5 with
+       | 0 -> mk_expr (A.Addr (gen_expr r))
+       | 1 -> mk_expr (A.Deref (gen_expr r))
+       | 2 -> mk_expr (A.Stack (gen_expr r))
+       | 3 -> mk_expr (A.Exclave (gen_expr r))
+       | _ -> mk_expr (A.Region (gen_expr r)))
+    | 21 ->
+      (match rand_int r 3 with
+       | 0 -> mk_expr (A.Yield (gen_expr r))
+       | 1 -> mk_expr (A.Yield_from (gen_expr r, gen_expr r))
+       | _ ->
+         let arg = gen_pat r in
+         let arg_annot =
+           match rand_bool r with
+           | true -> gen_annot r
+           | false -> None
+         in
+         let ret_annot =
+           match rand_bool r with
+           | true -> Some (gen_arrow_operand r)
+           | false -> None
+         in
+         mk_expr
+           (A.Coroutine
+              {
+                A.arg = arg;
+                arg_annotation = arg_annot;
+                return_annotation = ret_annot;
+                unboxed_closure = rand_bool r;
+                coroutine_body = gen_expr r;
+              }))
+    | 22 ->
+      let seal =
+        match rand_bool r with
+        | true -> Some (gen_simple_mty r)
+        | false -> None
+      in
+      mk_expr (A.Pack (gen_mexpr r, seal))
+    | 23 ->
+      let call =
+        match rand_bool r with
+        | true -> mk_expr (A.Apply (gen_expr r, gen_expr r))
+        | false ->
+          mk_expr
+            (A.Implicit_apply
+               (gen_expr r, mk_mexpr (D.Module_path (gen_mpath r))))
+      in
+      (match rand_bool r with
+       | true -> mk_expr (A.Nontail call)
+       | false -> call)
+    | 24 ->
+      (match rand_int r 4 with
+       | 0 -> mk_expr (A.Quote (gen_expr r))
+       | 1 -> mk_expr (A.Quote_structure (rand_list r 0 2 gen_decl))
+       | 2 ->
+         let subs =
+           match rand_bool r with
+           | true -> None
+           | false ->
+             Some
+               (rand_list
+                  r
+                  0
+                  2
+                  (fun q ->
+                     (mk_name (lident q),
+                      match rand_bool q with
+                      | true -> Some (gen_expr q)
+                      | false -> None)))
+         in
+         mk_expr (A.Splice (gen_expr r, subs))
+       | _ ->
+         mk_expr
+           (A.Forget
+              (rand_list r 1 2 (fun q -> mk_name (lident q)), gen_expr r)))
+    | 25 -> mk_expr (A.Type_witness (gen_ty r))
+    | 26 ->
+      let ips =
+        match rand_int r 3 with
+        | 0 -> [gen_mod_param r]
+        | _ -> []
+      in
+      let ps =
+        match ips with
+        | [] -> rand_list r 1 2 gen_param
+        | _ -> rand_list r 0 2 gen_param
+      in
+      mk_expr (A.Fun (ips, ps, gen_expr r))
+    | 27 ->
+      let base = mk_expr (A.Let (gen_binding r false, gen_expr r)) in
+      (match rand_int r 3 with
+       | 0 ->
+         let target =
+           match rand_bool r with
+           | true -> Syntax.Ast.Macro.Path (gen_lpath r true)
+           | false -> Syntax.Ast.Macro.Expr (gen_expr r)
+         in
+         let m = {Syntax.Ast.Macro.target = target; span = dummy_span} in
+         mk_expr (A.Apply_macro (m, base))
+       | _ -> base)
+    | 28 ->
+      let seal =
+        match rand_bool r with
+        | true -> Some (gen_simple_mty r)
+        | false -> None
+      in
+      let implicit_ = rand_bool r in
+      let node =
+        mk_expr
+          (A.Let_module
+             (implicit_, mk_name (mod_name r), seal, gen_mexpr r, gen_expr r))
+      in
+      (match rand_int r 3 with
+       | 0 -> mk_expr (A.Implicit_fallback node)
+       | 1 -> mk_expr (A.Implicit_fallback (gen_expr r))
+       | _ -> node)
+    | 29 ->
+      let arm q = {A.pattern = gen_pat q; body = gen_expr q; arm_span = dummy_span} in
+      mk_expr (A.Match (gen_expr r, rand_list r 0 3 arm))
+    | 30 -> mk_expr (A.Seq (gen_expr r, gen_expr r))
+    | _ ->
+      let annot =
+        match gen_annot r with
+        | Some t -> t
+        | None -> gen_moded_ty r
+      in
+      mk_expr (A.Annotated (gen_expr r, annot))
+
+let gen_type_param r =
+  let kind =
+    match rand_int r 3 with
+    | 0 -> D.Sized
+    | 1 -> D.Unsized
+    | _ -> D.Mode
+  in
+  {D.parameter = mk_name (tyvar_name r); kind = kind}
+
+let gen_constructor r is_exn =
+  let arg q =
+    match (is_exn, rand_int q 3) with
+    | false, 0 -> mk_ty (T.Modality (gen_ty q, gen_mode q))
+    | _ -> gen_ty q
+  in
+  {
+    D.name = mk_name (uident r);
+    arguments = rand_list r 0 2 arg;
+    constructor_span = dummy_span;
+  }
+
+let gen_type_decl r =
+  let rec_ =
+    match rand_bool r with
+    | true -> D.Recursive
+    | false -> D.Nonrecursive
+  in
+  let ps = rand_list r 0 2 gen_type_param in
+  let def =
+    match rand_int r 5 with
+    | 0 -> D.Abstract
+    | 1 -> D.Abstract_unsized
+    | 2 -> D.Alias (gen_ty r)
+    | 3 ->
+      let field q =
+        let t =
+          match rand_int q 3 with
+          | 0 -> mk_ty (T.Modality (gen_ty q, gen_mode q))
+          | _ -> gen_ty q
+        in
+        {D.field_name = mk_name (lident q); field_type = t; field_span = dummy_span}
+      in
+      D.Record (rand_list r 1 3 field)
+    | _ ->
+      D.Variant (rand_list r 0 3 (fun q -> gen_constructor q false))
+  in
+  mk_decl (D.Type (rec_, mk_name (lident r), ps, def))
+
+let gen_implicit_header r = {
+  D.module_name = mk_name (mod_name r);
+  type_params = rand_list r 0 2 gen_type_param;
+  implicit_params = rand_list r 0 1 gen_mod_param;
+}
+
+let gen_decl r =
+  match spend r with
+  | false -> mk_decl (D.Let (gen_binding r true))
+  | true ->
+    match rand_int r 9 with
+    | 0 | 1 -> mk_decl (D.Let (gen_binding r true))
+    | 2 -> gen_type_decl r
+    | 3 ->
+      (match rand_int r 3 with
+       | 0 ->
+         let res =
+           match rand_bool r with
+           | true -> Some (gen_simple_mty r)
+           | false -> None
+         in
+         let m =
+           mk_mexpr
+             (D.Functor
+                (rand_list r 1 2 gen_mod_param, res, rand_list r 0 2 gen_decl))
+         in
+         mk_decl (D.Module (mk_name (mod_name r), None, m))
+       | _ ->
+         let seal =
+           match rand_bool r with
+           | true -> Some (gen_simple_mty r)
+           | false -> None
+         in
+         mk_decl (D.Module (mk_name (mod_name r), seal, gen_def_mexpr r)))
+    | 4 -> mk_decl (D.Module_type (mk_name (sig_name r), gen_mty r))
+    | 5 ->
+      let rhs = gen_def_mexpr r in
+      let seal =
+        match rhs.expr_desc.* with
+        | D.Structure _ -> Some (gen_simple_mty r)
+        | _ ->
+          match rand_bool r with
+          | true -> Some (gen_simple_mty r)
+          | false -> None
+      in
+      mk_decl
+        (D.Implicit_module (gen_implicit_header r, seal, rhs, rand_bool r))
+    | 6 -> mk_decl (D.Exception (gen_constructor r true))
+    | 7 -> mk_decl (D.Include_splice (gen_expr r))
+    | _ ->
+      let attrs =
+        match rand_bool r with
+        | true -> [D.Js dummy_span]
+        | false -> []
+      in
+      mk_decl
+        (D.External
+           {
+             D.external_name = mk_name (lident r);
+             external_type = gen_ty r;
+             symbol = mk_name (gen_string r);
+             attributes = attrs;
+           })
+
+let gen_sig_decl r =
+  let val_ty q =
+    let body =
+      match rand_int q 3 with
+      | 0 -> mk_ty (T.Modality (gen_ty q, gen_mode q))
+      | _ -> gen_ty q
+    in
+    match rand_int q 3 with
+    | 0 -> mk_ty (T.Relations (body, rand_list q 1 2 gen_relation))
+    | _ -> body
+  in
+  match rand_int r 7 with
+  | 0 -> mk_decl (D.Val (mk_name (lident r), val_ty r))
+  | 1 -> mk_decl (D.Val_mut (mk_name (lident r), val_ty r))
+  | 2 -> gen_type_decl r
+  | 3 -> mk_decl (D.Exception (gen_constructor r true))
+  | 4 -> mk_decl (D.Module_spec (mk_name (mod_name r), gen_simple_mty r))
+  | 5 -> mk_decl (D.Module_type (mk_name (sig_name r), gen_simple_mty r))
+  | _ ->
+    (match rand_bool r with
+     | true ->
+       mk_decl
+         (D.Implicit_spec
+            (gen_implicit_header r, gen_simple_mty r, rand_bool r))
+     | false -> mk_decl (D.Include (gen_simple_mty r)))
+
+let identity_ctx = {Syntax.Printer.path = fun _ _ p -> p}
+
+let round_trip interface width items =
+  let printed = Syntax.Printer.render identity_ctx width items in
+  let file = Source.File_id.create "root" "roundtrip.stag" in
+  let snap = Source.Snapshot.create file printed in
+  let parsed =
+    match interface with
+    | false -> Syntax.Parser.parse snap
+    | true -> Syntax.Parser.parse_interface snap
+  in
+  match parsed.diagnostics with
+  | Cons *(d, _) ->
+    Error
+      (String.concat
+         ""
+         [
+           "Parse error: ";
+           Source.Diagnostic.message d;
+           "\n--- printed ---\n";
+           printed;
+         ])
+  | [] ->
+    match List.equal eq_decl items parsed.declarations with
+    | false ->
+      let reprinted =
+        Syntax.Printer.render identity_ctx width parsed.declarations
+      in
+      Error
+        (String.concat
+           ""
+           [
+             "AST mismatch!\n--- first print ---\n";
+             printed;
+             "\n--- reprint ---\n";
+             reprinted;
+           ])
+    | true ->
+      let reprinted =
+        Syntax.Printer.render identity_ctx width parsed.declarations
+      in
+      match String.equal printed reprinted with
+      | true -> Ok ()
+      | false ->
+        Error
+          (String.concat
+             ""
+             [
+               "Printer not idempotent!\n--- first ---\n";
+               printed;
+               "\n--- second ---\n";
+               reprinted;
+             ])
+
+let run_suite interface count widths base_seed =
+  let failures = Ptr.make 0 in
+  let errs = Ptr.make [] in
+  let checked = Ptr.make 0 in
+  let loop i =
+    match Int.equal i count with
+    | true -> ()
+    | false ->
+      let budget = Int.add 14 (Int.band i 15) in
+      let r = create_rng (Int.add base_seed (Int.mul i 7919)) budget in
+      let items =
+        match interface with
+        | false -> rand_list r 1 3 gen_decl
+        | true -> rand_list r 1 3 gen_sig_decl
+      in
+      List.iter
+        (fun w ->
+           checked.* <- Int.add checked.* 1;
+           match round_trip interface w items with
+           | Ok () -> ()
+           | Error msg ->
+             failures.* <- Int.add failures.* 1;
+             match Int.lt (List.length errs.*) 8 with
+             | true ->
+               let entry =
+                 String.concat
+                   ""
+                   [
+                     "=== seed=";
+                     Int.to_string i;
+                     " width=";
+                     Int.to_string w;
+                     " ===\n";
+                     msg;
+                   ]
+               in
+               errs.* <- Cons (Box.make (entry, errs.*))
+             | false -> ())
+        widths;
+      loop (Int.add i 1)
+  in
+  loop 0;
+  List.iter print_endline (List.rev errs.*);
+  print_endline
+    (String.concat
+       ""
+       [
+         "checked=";
+         Int.to_string checked.*;
+         " failures=";
+         Int.to_string failures.*;
+       ])
+
+let%expect_test "300 random structure programs round-trip identically at widths 80 and 24" =
+  run_suite false 300 [80; 24] 1001;
+  [%expect {| checked=600 failures=0 |}]
+
+let%expect_test "100 random interface signatures round-trip identically at widths 80 and 24" =
+  run_suite true 100 [80; 24] 5003;
+  [%expect {| checked=200 failures=0 |}]
+
+let%expect_test "deterministic expression, pattern, and module precedence matrix round-trips exactly" =
+  let vx = mk_expr (A.Var (mk_path false [] "x")) in
+  let vy = mk_expr (A.Var (mk_path false [] "y")) in
+  let vf = mk_expr (A.Var (mk_path false [] "f")) in
+  let m_mod = mk_mexpr (D.Module_path (mk_path false [] "M")) in
+  let s_sig = mk_mty (D.Named (mk_mexpr (D.Module_path (mk_path false [] "S")))) in
+  let simple_let body =
+    mk_expr
+      (A.Let
+         ({
+            A.name = Some (mk_name "v");
+            kind = A.Recursive;
+            implicit_params = [];
+            parameters = [];
+            annotation = None;
+            value = vx;
+            binding_span = dummy_span;
+          },
+          body))
+  in
+  let samples = [
+    vx;
+    mk_expr (A.Literal (L.Int 1));
+    mk_expr (A.Construct (mk_path false [] "C", []));
+    mk_expr (A.Construct (mk_path false [] "C", [vx]));
+    mk_expr (A.Construct (mk_path false [] "C", [mk_expr (A.Tuple [vx; vy])]));
+    mk_expr (A.Poly_variant (mk_name "Tag", None));
+    mk_expr (A.Poly_variant (mk_name "Tag", Some vx));
+    mk_expr (A.Apply (vf, vx));
+    mk_expr (A.Implicit_apply (vf, m_mod));
+    mk_expr (A.Nontail (mk_expr (A.Apply (vf, vx))));
+    mk_expr (A.Implicit_fallback vf);
+    mk_expr (A.Stack vf);
+    mk_expr (A.Exclave vf);
+    mk_expr (A.Region vf);
+    mk_expr (A.Yield vf);
+    mk_expr (A.Yield_from (vf, vx));
+    mk_expr (A.Addr vx);
+    mk_expr (A.Deref vx);
+    mk_expr (A.Field (vx, mk_path false [] "a"));
+    mk_expr (A.Field (vx, mk_path true ["M"] "a"));
+    mk_expr (A.Poly_field (vx, mk_name "a"));
+    mk_expr (A.Poly_restrict (vx, mk_name "a"));
+    mk_expr (A.Index (vx, vy));
+    mk_expr (A.At_offset (vx, vy));
+    mk_expr (A.Splice (vx, None));
+    mk_expr (A.Splice (vx, Some [(mk_name "k", Some vy)]));
+    mk_expr (A.Tuple [vx; vy]);
+    mk_expr (A.Seq (vx, vy));
+    simple_let vy;
+    mk_expr (A.Assign (mk_path false [] "x", vy));
+    mk_expr (A.Match (vx, []));
+    mk_expr (A.Fun ([], [{Syntax.Ast.Parameter.name = Some (mk_name "z"); annotation = None; span = dummy_span}], vx));
+    mk_expr (A.Type_witness (mk_ty (T.Arrow (mk_ty T.Infer, mk_ty T.Infer))));
+  ] in
+  let wrap_decl e =
+    [
+      mk_decl
+        (D.Let
+           {
+             A.name = Some (mk_name "test_expr");
+             kind = A.Recursive;
+             implicit_params = [];
+             parameters = [];
+             annotation = None;
+             value = e;
+             binding_span = dummy_span;
+           });
+    ]
+  in
+  let expr_cases =
+    List.concat_map
+      (fun e ->
+         [
+           mk_expr (A.Apply (e, vx));
+           mk_expr (A.Apply (vf, e));
+           mk_expr (A.Implicit_apply (e, m_mod));
+           mk_expr (A.At_offset (e, vy));
+           mk_expr (A.At_offset (vx, e));
+           mk_expr (A.Field (e, mk_path false [] "a"));
+           mk_expr (A.Poly_field (e, mk_name "a"));
+           mk_expr (A.Deref e);
+           mk_expr (A.Record (Some e, [(mk_path false [] "a", vx)]));
+           mk_expr (A.Poly_update (e, [(mk_name "a", vx)]));
+           mk_expr (A.Construct (mk_path false [] "C", [e]));
+           mk_expr (A.Poly_variant (mk_name "Tag", Some e));
+           mk_expr (A.Splice (e, None));
+           mk_expr (A.Addr e);
+         ])
+      samples
+  in
+  let px = mk_pat (P.Variable (mk_name "x")) in
+  let py = mk_pat (P.Variable (mk_name "y")) in
+  let pat_samples = [
+    mk_pat P.Wildcard;
+    px;
+    mk_pat (P.Literal (L.Int (-1)));
+    mk_pat (P.Deref px);
+    mk_pat (P.Tuple [px; py]);
+    mk_pat (P.List [px]);
+    mk_pat (P.Array ([px], true));
+    mk_pat (P.Record [(mk_path false [] "a", px)]);
+    mk_pat (P.Poly_record ([(mk_name "a", px)], P.Open));
+    mk_pat (P.Construct (mk_path false [] "C", []));
+    mk_pat (P.Construct (mk_path false [] "C", [px]));
+    mk_pat (P.Construct (mk_path false [] "C", [mk_pat (P.Tuple [px; py])]));
+    mk_pat (P.Poly_variant (mk_name "Tag", None));
+    mk_pat (P.Poly_variant (mk_name "Tag", Some px));
+    mk_pat (P.Exception px);
+    mk_pat (P.Or (px, py));
+  ] in
+  let pat_cases =
+    List.concat_map
+      (fun p ->
+         let wrapped = [
+           mk_pat (P.Construct (mk_path false [] "C", [p]));
+           mk_pat (P.Poly_variant (mk_name "Tag", Some p));
+           mk_pat (P.Deref p);
+           mk_pat (P.Exception p);
+           mk_pat (P.Or (p, py));
+         ] in
+         List.map
+           (fun wp ->
+              mk_expr
+                (A.Match (vx, [{A.pattern = wp; body = vy; arm_span = dummy_span}])))
+           wrapped)
+      pat_samples
+  in
+  let module_decls = [
+    (* With_type and With_module on Functor_type *)
+    [
+      mk_decl
+        (D.Module_type
+           (mk_name "T",
+            mk_mty
+              (D.With_type
+                 (mk_mty
+                    (D.Functor_type
+                       ([{D.parameter_name = mk_name "X"; parameter_type = s_sig; parameter_span = dummy_span}],
+                        s_sig)),
+                  mk_path false [] "t",
+                  [],
+                  mk_ty (T.Named (mk_path false [] "int", []))))));
+    ];
+    (* Nested D.Apply (D.Apply (F, [A]), [B]) and Unpack/Constrained args inside let module *)
+    [
+      mk_decl
+        (D.Let
+           {
+             A.name = Some (mk_name "nested_mod");
+             kind = A.Recursive;
+             implicit_params = [];
+             parameters = [];
+             annotation = None;
+             value =
+               mk_expr
+                 (A.Let_module
+                    (false,
+                     mk_name "N",
+                     None,
+                     mk_mexpr
+                       (D.Apply
+                          (mk_mexpr
+                             (D.Apply
+                                (mk_mexpr (D.Module_path (mk_path false [] "F")),
+                                 [mk_mexpr (D.Unpack (vx, Some s_sig))])),
+                           [mk_mexpr (D.Constrained (m_mod, s_sig))])),
+                     vx));
+             binding_span = dummy_span;
+           });
+    ];
+  ] in
+  let all_programs =
+    List.append
+      (List.map wrap_decl (List.append expr_cases pat_cases))
+      module_decls
+  in
+  let total = Ptr.make 0 in
+  let fails = Ptr.make 0 in
+  let first_err = Ptr.make None in
+  List.iter
+    (fun prog ->
+       total.* <- Int.add total.* 1;
+       match round_trip false 80 prog with
+       | Ok () -> ()
+       | Error msg ->
+         fails.* <- Int.add fails.* 1;
+         match first_err.* with
+         | None -> first_err.* <- Some msg
+         | Some _ -> ())
+    all_programs;
+  (match first_err.* with
+   | None -> ()
+   | Some msg -> print_endline msg);
+  print_endline
+    (String.concat
+       ""
+       ["matrix_checked="; Int.to_string total.*; " failures="; Int.to_string fails.*]);
+  [%expect {| matrix_checked=544 failures=0 |}]

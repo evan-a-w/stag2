@@ -1,9 +1,10 @@
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
-import { chmodSync, closeSync, openSync, readFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
+import { chmodSync, closeSync, openSync, readFileSync, readSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
   realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, relative, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { createRequire, isBuiltin } from 'node:module'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isUtf8 } from 'node:buffer'
 import { createHash, randomBytes } from 'node:crypto'
 
@@ -33,6 +34,9 @@ export function digest(contents) {
   return createHash('sha256').update(bytes(contents)).digest('hex')
 }
 
+const coordScriptPath = fileURLToPath(new URL('./js_test_coord.mjs', import.meta.url))
+const workerScriptPath = fileURLToPath(new URL('./js_test_worker.mjs', import.meta.url))
+
 let cachedSelfDigest = null
 
 export function selfDigest() {
@@ -43,9 +47,15 @@ export function selfDigest() {
   }
   try {
     const h = createHash('sha256')
-    h.update(readFileSync(process.argv[1]))
-    h.update(Buffer.from([0]))
-    h.update(readFileSync(fileURLToPath(import.meta.url)))
+    for (const file of [
+      process.argv[1],
+      fileURLToPath(import.meta.url),
+      coordScriptPath,
+      workerScriptPath
+    ]) {
+      h.update(readFileSync(file))
+      h.update(Buffer.from([0]))
+    }
     cachedSelfDigest = h.digest('hex')
     return cachedSelfDigest
   } catch {
@@ -82,6 +92,42 @@ export function envVar(name) {
   const v = process.env[name]
   if (v === undefined) return { $tag: 'None' }
   return { $tag: 'Some', _0: Buffer.from(v, 'utf8').toString('latin1') }
+}
+
+const sleepBuf = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null
+
+export function readLine() {
+  return attempt(() => {
+    const one = Buffer.allocUnsafe(1)
+    const bytes = []
+    for (;;) {
+      let n
+      try {
+        n = readSync(0, one, 0, 1, null)
+      } catch (err) {
+        if (err && err.code === 'EINTR') continue
+        if (err && err.code === 'EAGAIN') {
+          if (sleepBuf) Atomics.wait(sleepBuf, 0, 0, 1)
+          continue
+        }
+        if (err && err.code === 'EOF') {
+          n = 0
+        } else {
+          throw err
+        }
+      }
+      if (n === 0) {
+        if (bytes.length === 0) return { $tag: 'None' }
+        return { $tag: 'Some', _0: Buffer.from(bytes).toString('latin1') }
+      }
+      const b = one[0]
+      if (b === 0x0a) {
+        if (bytes.length > 0 && bytes[bytes.length - 1] === 0x0d) bytes.pop()
+        return { $tag: 'Some', _0: Buffer.from(bytes).toString('latin1') }
+      }
+      bytes.push(b)
+    }
+  })
 }
 
 export function ensureDirectory(path) {
@@ -133,22 +179,50 @@ export function monotonicNs() {
   return process.hrtime.bigint()
 }
 
+function decodeUtf8Path(path) {
+  const raw = bytes(path)
+  if (!isUtf8(raw)) throw Error('ES modules require a UTF-8 path')
+  return raw.toString()
+}
+
+function resolveExternal(base, spec) {
+  if (/^(node|file|http|https|data):/.test(spec)) return { kind: 'url', spec }
+  if (spec.startsWith('pkg:')) return { kind: 'bare', name: spec.slice(4), baseDir: decodeUtf8Path(base) }
+  const baseDir = decodeUtf8Path(base)
+  const specText = decodeUtf8Path(spec)
+  const file = resolve(baseDir, specText)
+  const info = statSync(file, { throwIfNoEntry: false })
+  if (!info && !/^(\/|\.\.?\/)|\.(mjs|js|cjs)$/.test(specText)) {
+    return { kind: 'bare', name: specText, baseDir }
+  }
+  if (!info?.isFile()) throw Error('Expected an external module file')
+  return { kind: 'file', file: realpathSync.native(file) }
+}
+
 export function jsImport(base, output, spec) {
   return attempt(() => {
-    if (/^(node|file|http|https|data):/.test(spec)) return spec
-    if (spec.startsWith('pkg:')) return spec.slice(4)
-    function decode(path) {
-      const raw = bytes(path)
-      if (!isUtf8(raw)) throw Error('ES modules require a UTF-8 path')
-      return raw.toString()
-    }
-    const file = resolve(decode(base), decode(spec))
-    const info = statSync(file, { throwIfNoEntry: false })
-    if (!info && !/^(\/|\.\.?\/)|\.(mjs|js|cjs)$/.test(spec)) return spec
-    if (!info?.isFile()) throw Error('Expected an external module file')
-    const dir = realpathSync.native(dirname(resolve(decode(output))))
-    const rel = relative(dir, realpathSync.native(file)).split('/').map(encodeURIComponent).join('/')
+    const res = resolveExternal(base, spec)
+    if (res.kind === 'url') return res.spec
+    if (res.kind === 'bare') return res.name
+    const dir = realpathSync.native(dirname(resolve(decodeUtf8Path(output))))
+    const rel = relative(dir, res.file).split('/').map(encodeURIComponent).join('/')
     return rel.startsWith('../') ? rel : './' + rel
+  })
+}
+
+export function jsImportUrl(base, spec) {
+  return attempt(() => {
+    const res = resolveExternal(base, spec)
+    if (res.kind === 'url') return res.spec
+    if (res.kind === 'file') return pathToFileURL(res.file).href
+    if (isBuiltin(res.name)) return res.name
+    try {
+      const req = createRequire(resolve(res.baseDir, 'package.json'))
+      const resolved = req.resolve(res.name)
+      return isBuiltin(resolved) ? resolved : pathToFileURL(realpathSync.native(resolved)).href
+    } catch {
+      return res.name
+    }
   })
 }
 
@@ -161,7 +235,8 @@ function list(items) {
 export function runJit(modules) {
   return attempt(() => {
     const {STAG2_JIT: worker, STAG2_RUNTIME: runtime} = process.env
-    if (!worker || !runtime) throw Error('Set STAG2_JIT and STAG2_RUNTIME to the worker and runtime archive')
+    if (!worker) throw Error('Set STAG2_JIT to the worker executable')
+    const runtimeArg = runtime || '--no-runtime'
     const dir = mkdtempSync(resolve(tmpdir(), 'stag2-jit-'))
     try {
       const files = []
@@ -177,7 +252,7 @@ export function runJit(modules) {
       const fd = openSync(output, 'wx')
       let job
       try {
-        job = spawnSync(worker, ['--offsets', runtime, ...files], {
+        job = spawnSync(worker, ['--offsets', runtimeArg, ...files], {
           stdio: ['ignore', fd, 'pipe'], timeout: 120000, maxBuffer: 64 * 1024 * 1024
         })
       } finally {
@@ -211,6 +286,77 @@ export function runJit(modules) {
       return list(suites)
     } finally {
       rmSync(dir, {recursive: true, force: true})
+    }
+  })
+}
+
+function collectStackFlags() {
+  const stackFlags = []
+  for (let i = 0; i < process.execArgv.length; i++) {
+    const arg = process.execArgv[i]
+    if (arg.startsWith('--stack-size=')) {
+      stackFlags.push(arg)
+    } else if (arg === '--stack-size' && i + 1 < process.execArgv.length) {
+      stackFlags.push(arg, process.execArgv[++i])
+    }
+  }
+  return stackFlags
+}
+
+export function runJsBundle(source, suiteCount, jobs, isolate) {
+  return attempt(() => {
+    const total = Number(suiteCount)
+    if (!Number.isFinite(total) || total <= 0) return list([])
+    const dir = mkdtempSync(resolve(tmpdir(), 'stag2-js-bundle-'))
+    try {
+      const bundle = resolve(dir, 'bundle.mjs')
+      writeFileSync(bundle, bytes(source))
+      const tasks = Array.from({ length: total }, (_, i) => ({
+        idx: i,
+        out: resolve(dir, `out_${i}.json`)
+      }))
+      const stackFlags = collectStackFlags()
+      const requested = Number(jobs)
+      const workerCount = Math.max(1, Math.min(Number.isFinite(requested) ? requested : 1, total))
+      const suiteTimeoutMs = 300000
+      const spec = resolve(dir, 'coord.json')
+      writeFileSync(spec, JSON.stringify({
+        execPath: process.execPath,
+        stackFlags,
+        worker: workerScriptPath,
+        bundle,
+        tasks,
+        workerCount,
+        isolate: Boolean(isolate),
+        suiteTimeoutMs
+      }), 'utf8')
+      const overallTimeoutMs = Math.min(
+        2147483647,
+        Math.max(300000, Math.ceil(total / workerCount) * (suiteTimeoutMs + 10000) + 60000)
+      )
+      const job = spawnSync(process.execPath, [coordScriptPath, spec], {
+        stdio: ['ignore', 'ignore', 'pipe'], timeout: overallTimeoutMs, maxBuffer: 64 * 1024 * 1024
+      })
+      if (job.error) throw job.error
+      if (job.status !== 0) {
+        const stderrText = job.stderr.toString('utf8').trim()
+        const status = job.signal ? `signal ${job.signal}` : `exit ${job.status}`
+        throw Error(
+          stderrText
+            ? `JS test runner failed (${status}): ${stderrText.slice(-2000)}`
+            : `JS test runner failed (${status})`
+        )
+      }
+      if (job.stderr.length > 0) process.stderr.write(job.stderr)
+      const results = new Array(total)
+      for (const task of tasks) {
+        const evs = JSON.parse(readFileSync(task.out, 'utf8'))
+        if (!Array.isArray(evs)) throw Error('Missing JS test result for suite ' + task.idx)
+        results[task.idx] = list(evs.map(([id, chunk]) => [BigInt(id), chunk]))
+      }
+      return list(results)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 }

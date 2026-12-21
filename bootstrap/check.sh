@@ -2,14 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 host=$PWD/bootstrap/node
+seed=$PWD/bootstrap/seed/stag2_build.mjs
 source bootstrap/pins
-: "${STAG_ROOT:?Set STAG_ROOT to a built Stag checkout}"
-root=$(cd "$STAG_ROOT" && pwd)
-test "$(git -C "$root" rev-parse HEAD)" = "$stag"
-git -C "$root" diff --quiet HEAD --
-exe=$root/_build/default/bin/stag_build/main.exe
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+export STAG_CACHE_DIR="$out/cache"
 if [[ -n ${SINK_ROOT:-} ]]; then
   git -C "$SINK_ROOT" archive "$sink" sink | tar -x -C "$out"
   git -c core.fileMode=true diff --no-index --exit-code --no-ext-diff --no-textconv "$out/sink" vendor/sink
@@ -19,13 +16,25 @@ if [[ -n ${STDLIB_ROOT:-} ]]; then
   git -C "$STDLIB_ROOT" archive "$stdlib" stdlib | tar -x -C "$out/stdlib-pin"
   git -c core.fileMode=true diff --no-index --exit-code --no-ext-diff --no-textconv "$out/stdlib-pin/stdlib" vendor/stdlib
 fi
-"$exe" compile --target=js check_layers -o "$out/layers.mjs"
+
+STAG_CACHE=0 "$host" "$seed" compile --target=js -o "$out/gen1.mjs" stag2_build
+STAG_CACHE=0 "$host" "$out/gen1.mjs" compile --target=js -o "$out/gen2.mjs" stag2_build
+if cmp -s "$out/gen1.mjs" "$out/gen2.mjs"; then
+  build_js="$out/gen2.mjs"
+else
+  STAG_CACHE=0 "$host" "$out/gen2.mjs" compile --target=js -o "$out/gen3.mjs" stag2_build
+  cmp "$out/gen2.mjs" "$out/gen3.mjs"
+  build_js="$out/gen3.mjs"
+fi
+echo 'Self-hosted stag2_build fixed point passed'
+
+"$host" "$build_js" compile --target=js -o "$out/layers.mjs" check_layers
 node "$out/layers.mjs" frontend/*/stag backends/*/stag build_system/*/stag cli/*/stag vendor/sink/stag
-"$exe" compile --target=js syntax_corpus -o "$out/corpus.mjs"
+"$host" "$build_js" compile --target=js -o "$out/corpus.mjs" syntax_corpus
 node frontend/syntax_test/corpus/run.mjs "$out/corpus.mjs" > "$out/corpus.json"
 echo 'All Stag 2 sources and interfaces parsed cleanly'
-"$exe" compile --target=js probe -o "$out/a.mjs"
-"$exe" compile --target=js probe -o "$out/b.mjs"
+STAG_CACHE=0 "$host" "$build_js" compile --target=js -o "$out/a.mjs" probe
+STAG_CACHE=0 "$host" "$build_js" compile --target=js -o "$out/b.mjs" probe
 cmp "$out/a.mjs" "$out/b.mjs"
 printf 'console.log(42)\n' > "$out/input"
 test "$(node "$out/a.mjs" "$out/input" "$out/output.mjs")" = 3
@@ -33,41 +42,54 @@ cmp "$out/input" "$out/output.mjs"
 test "$(node "$out/output.mjs")" = 42
 echo 'JS node, layout, reproducible emission, arguments and file I/O passed'
 
-"$exe" compile --target=js stag2 -o "$out/stag2.mjs"
-"$exe" compile --target=js stag2_build -o "$out/stag2_build.mjs"
-bash build_system/build_app/test.sh "$out/stag2_build.mjs" "$out/build-project"
+"$host" "$build_js" compile --target=js -o "$out/stag2.mjs" stag2
+"$host" "$build_js" build
+"$host" "$build_js" test --js -j "${STAG2_JOBS:-4}"
+echo 'All Stag 2 library and test suites passed under --js'
+
+bash build_system/build_app/test.sh "$build_js" "$out/build-project"
 mkdir "$out/macros-project"
 cp -R stag-project frontend/macros frontend/macros_test "$out/macros-project/"
-(cd "$out/macros-project" && "$host" "$out/stag2_build.mjs" test macros_test)
+(cd "$out/macros-project" && "$host" "$build_js" test macros_test)
 echo 'Stag 2 expanded and tested its own binding macros'
 python3 -B bootstrap/update-stdlib.py --check
 bash bootstrap/test-stdlib.sh "$out/stag2.mjs" "$out/stdlib"
-bash backends/js_test/run.sh "$out/stag2.mjs" "$out/js_test"
+bash backends/js_test/run.sh "$out/stag2.mjs" "$out/js_test" "$build_js"
 if [[ -n ${STAG2_JIT:-} ]]; then
   export STAG2_JIT="$(cd "$(dirname "$STAG2_JIT")" && pwd)/$(basename "$STAG2_JIT")"
-  "$exe" compile --target=js native_ir_probe -o "$out/ir.mjs"
+  "$host" "$build_js" compile --target=js -o "$out/ir.mjs" native_ir_probe
   node "$out/ir.mjs" > "$out/cycle.ll"
-  for runtime in c_runtime/libstag_rt.a stag_runtime/libstag_rt_stag.a; do
-    export STAG2_RUNTIME="$root/_build/default/$runtime"
-    name=$(basename "$runtime")
-    bash backends/native_emit_test/run.sh "$out/stag2.mjs" "$STAG2_JIT" "$STAG2_RUNTIME" "$out/native-$name"
-    bash backends/native_emit_test/project.sh "$out/stag2_build.mjs" "$out/project-$name"
-    bash backends/native_emit_test/ir.sh "$out/cycle.ll" "$out/native-$name"
-  done
+  if [[ -n ${STAG2_RUNTIME:-} ]]; then
+    export STAG2_RUNTIME="$(cd "$(dirname "$STAG2_RUNTIME")" && pwd)/$(basename "$STAG2_RUNTIME")"
+    bash backends/native_emit_test/run.sh "$out/stag2.mjs" "$STAG2_JIT" "$STAG2_RUNTIME" "$out/native"
+  else
+    bash backends/native_emit_test/run.sh "$out/stag2.mjs" "$STAG2_JIT" "$out/native"
+  fi
+  bash backends/native_emit_test/project.sh "$build_js" "$out/project-native"
+  bash backends/native_emit_test/ir.sh "$out/cycle.ll" "$out/native"
+  "$host" "$build_js" test --jit language_tests core_tests core_derive_sexp_tests semantics_tests
+  echo 'All adopted language, Core, and semantic parity test suites passed under --jit'
 fi
-(
-  cd "$out/js_test"
-  mkdir reference
-  cd reference
-  touch stag-project
-  printf '(executable (name main))\n' > stag
-  for name in places exceptions modes integers scalars implicits offsets variants records arrays; do
-    cp "../$name.stag" main.stag
-    "$exe" compile --target=js main -o "$PWD/main.mjs"
-    node main.mjs > reference.out
-    cmp reference.out "../$name.actual"
-  done
-)
+if [[ -n ${STAG_ROOT:-} ]]; then
+  root=$(cd "$STAG_ROOT" && pwd)
+  test "$(git -C "$root" rev-parse HEAD)" = "$stag"
+  git -C "$root" diff --quiet HEAD --
+  exe=$root/_build/default/bin/stag_build/main.exe
+  (
+    cd "$out/js_test"
+    mkdir reference
+    cd reference
+    touch stag-project
+    printf '(executable (name main))\n' > stag
+    for name in places exceptions modes integers scalars implicits offsets variants records arrays; do
+      cp "../$name.stag" main.stag
+      "$exe" compile --target=js main -o "$PWD/main.mjs"
+      node main.mjs > reference.out
+      cmp reference.out "../$name.actual"
+    done
+  )
+  echo 'Optional Stag 1 JS reference comparison passed'
+fi
 cd "$out"
 printf 'let id x = x\n' > example.stag
 printf "val id : 'a -> 'a\n" > example.stagi
