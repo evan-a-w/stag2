@@ -7,6 +7,10 @@ host=$repo_root/bootstrap/node
 build_driver=${3:-$repo_root/bootstrap/seed/stag2_build.mjs}
 build_driver=$(cd "$(dirname "$build_driver")" && pwd)/$(basename "$build_driver")
 jobs=${STAG2_JOBS:-4}
+if [[ ! $jobs =~ ^[1-9][0-9]*$ ]]; then
+  echo 'STAG2_JOBS must be a positive integer' >&2
+  exit 2
+fi
 mkdir -p "$2"
 for name in places exceptions modes integers scalars implicits offsets variants records arrays; do
   cp "$(dirname "$0")/$name.stag.in" "$2/$name.stag"
@@ -17,33 +21,25 @@ done
 cd "$2"
 
 run_parallel() {
+  local worker=$1 task_name pid failed=0
+  shift
   local -a pids=()
-  local -a names=()
-  local failed=0
-  local task_name
   for task_name in "$@"; do
-    run_one "$task_name" &
+    (
+      trap 'echo "JS test fixture failed: $task_name" >&2' ERR
+      set -E
+      "$worker" "$task_name"
+    ) &
     pids+=("$!")
-    names+=("$task_name")
     if (( ${#pids[@]} >= jobs )); then
-      if ! wait "${pids[0]}"; then
-        echo "JS test fixture failed: ${names[0]}" >&2
-        failed=1
-      fi
+      wait "${pids[0]}" || failed=1
       pids=("${pids[@]:1}")
-      names=("${names[@]:1}")
     fi
   done
-  local idx
-  for idx in "${!pids[@]}"; do
-    if ! wait "${pids[$idx]}"; then
-      echo "JS test fixture failed: ${names[$idx]}" >&2
-      failed=1
-    fi
+  for pid in "${pids[@]}"; do
+    wait "$pid" || failed=1
   done
-  if (( failed != 0 )); then
-    return 1
-  fi
+  return "$failed"
 }
 
 cat > staging.expected <<'EXPECTED'
@@ -124,6 +120,7 @@ writeFileSync('bytes.stag', [
   '  | false -> print_char (Char.of_code (Char.code (String.get bytes i))); loop (Int.add i 1)',
   'let _ = loop 0',
 ].join('\n'));
+writeFileSync('latin1.expected', bytes);
 writeFileSync('bytes.expected', Buffer.concat([bytes, Buffer.from('\n')]));
 const tuple = f => '(' + Array.from({length: 25}, (_, i) => f(i)).join(', ') + ')';
 const pattern = tuple(() => '(0 | 1)');
@@ -290,7 +287,7 @@ let main =
 STAG
 printf '1\n1\n0\n2000001000000\n100000\n2\n200000\n10000100000\n' > tail_stress.expected
 
-run_one() {
+run_compiled() {
   local name=$1
   "$host" "$compiler" compile --target=js -o "$name.mjs" "$name.stag"
   if [ "$name" = deep_nontail ]; then
@@ -300,7 +297,7 @@ run_one() {
   fi
   cmp "$name.expected" "$name.actual"
 }
-run_parallel bytes recursion handle_bounce global_tail_fail tail_stress deep_nontail
+run_parallel run_compiled bytes recursion handle_bounce global_tail_fail tail_stress deep_nontail
 
 cat > ext_cb.stag <<'STAG'
 external invoke : (int -> int) -> int -> int = "invoke" [@@js]
@@ -434,15 +431,13 @@ String.sub: invalid substring (position 0, length -1) of a string of length 4
 String.sub: invalid substring (position 2, length 9223372036854775807) of a string of length 4
 EXPECTED
 printf 'explicit 122explicit 12\n42\nexplicit 5\n7\n8\n999\nexplicit 10\ncopied\n17\ncustom 19\n11\n22\n14\n' > implicits.expected
-run_one() {
+run_both() {
   local name=$1
   "$host" "$compiler" run "$name.stag" > "$name.interpreted"
   cmp "$name.expected" "$name.interpreted"
-  "$host" "$compiler" compile --target=js -o "$name.mjs" "$name.stag"
-  node "$name.mjs" > "$name.actual"
-  cmp "$name.expected" "$name.actual"
+  run_compiled "$name"
 }
-run_parallel exceptions places modes integers scalars implicits offsets variants records record_shadow arrays code structure contexts coroutines sealed_frames local_exceptions staging runtime_edge either wide collections shortlist longlist
+run_parallel run_both exceptions places modes integers scalars implicits offsets variants records record_shadow arrays code structure contexts coroutines sealed_frames local_exceptions staging runtime_edge either wide collections shortlist longlist
 if (( $(wc -c < longlist.mjs) >= 3 * $(wc -c < shortlist.mjs) )); then
   echo 'Doubling list pattern length tripled the generated JS size' >&2
   exit 1
@@ -550,13 +545,16 @@ let _ =
   fill 0;
   let data = Core.Buffer.contents buf in
   write_file "latin1_roundtrip.bin" data;
-  let back = read_file "latin1_roundtrip.bin" in
+  let back = read_file "latin1.expected" in
   print_endline (match String.equal data back with true -> "roundtrip_ok" | false -> "roundtrip_bad")
 STAG
 "$host" "$compiler" compile --target=js -o latin1_io.mjs latin1_io.stag
-node latin1_io.mjs > latin1_io.actual
+latin_dir=$(mktemp -d "$PWD/latin1.XXXXXXXX")
+cp latin1.expected "$latin_dir/"
+(cd "$latin_dir" && node ../latin1_io.mjs) > latin1_io.actual
 printf 'roundtrip_ok\n' > latin1_io.expected
 cmp latin1_io.expected latin1_io.actual
+cmp latin1.expected "$latin_dir/latin1_roundtrip.bin"
 
 # JS externals, nested relative import paths, percent-encoding of special/UTF-8 filenames,
 # duplicate/missing export diagnostics, and unsupported C external diagnostic
@@ -705,14 +703,17 @@ if "$host" "$compiler" check bad_c_ext.stag > bad_c_ext.out 2> bad_c_ext.err; th
   echo "Compiler accepted unsupported non-js external" >&2
   exit 1
 fi
-grep -Fq 'external' bad_c_ext.err
+grep -Fq 'unsupported-external' bad_c_ext.err
 
 # Symlinked project root canonicalization for js_externals
-ln -s "$PWD/ext_proj" "$PWD/ext_proj_link"
+if [[ ! -L ext_proj_link ]]; then
+  ln -s ext_proj ext_proj_link
+fi
+[[ ext_proj_link -ef ext_proj ]]
 (
   cd ext_proj_link
-  STAG_CACHE=0 "$host" "$build_driver" compile --target=js -o "$PWD/../ext_proj/dist/nested/sym_app.mjs" ext_app
-  node "$PWD/../ext_proj/dist/nested/sym_app.mjs" > "$PWD/../ext_proj/sym_app.actual"
+  STAG_CACHE=0 "$host" "$build_driver" compile --target=js -o "$PWD/dist/nested/sym_app.mjs" ext_app
+  node "$PWD/dist/nested/sym_app.mjs" > "$PWD/sym_app.actual"
 )
 cmp ext_proj/ext_app.expected ext_proj/sym_app.actual
 
