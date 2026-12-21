@@ -94,6 +94,8 @@ export function envVar(name) {
   return { $tag: 'Some', _0: Buffer.from(v, 'utf8').toString('latin1') }
 }
 
+const sleepBuf = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null
+
 export function readLine() {
   return attempt(() => {
     const one = Buffer.allocUnsafe(1)
@@ -103,7 +105,11 @@ export function readLine() {
       try {
         n = readSync(0, one, 0, 1, null)
       } catch (err) {
-        if (err && (err.code === 'EAGAIN' || err.code === 'EINTR')) continue
+        if (err && err.code === 'EINTR') continue
+        if (err && err.code === 'EAGAIN') {
+          if (sleepBuf) Atomics.wait(sleepBuf, 0, 0, 1)
+          continue
+        }
         if (err && err.code === 'EOF') {
           n = 0
         } else {
