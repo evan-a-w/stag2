@@ -59,3 +59,29 @@ status=0
 "$worker" "$archive" "$dir/uncaught.ll" 2> "$dir/uncaught.log" || status=$?
 test "$status" -eq 1
 grep -Eq '^case 0 compile_us [0-9]+ run_us [0-9]+ status 1$' "$dir/uncaught.log"
+
+cat > "$dir/tail_calls.stag" <<'STAG'
+let even n =
+  match Int.equal n 0 with
+  | true -> 1
+  | false -> odd (Int.sub n 1)
+let odd n =
+  match Int.equal n 0 with
+  | true -> 0
+  | false -> even (Int.sub n 1)
+let sum_loop n acc =
+  match Int.equal n 0 with
+  | true -> acc
+  | false -> sum_loop (Int.sub n 1) (Int.add acc n)
+let main =
+  print_endline (Int.to_string (even 1000000));
+  print_endline (Int.to_string (odd 1000001));
+  print_endline (Int.to_string (even 1000001));
+  print_endline (Int.to_string (sum_loop 1000000 0))
+STAG
+printf '1\n1\n0\n500000500000\n' > "$dir/tail_calls.expected"
+"$host" "$compiler" compile --target=llvm -o "$dir/tail_calls.ll" "$dir/tail_calls.stag"
+grep -Fq 'musttail call' "$dir/tail_calls.ll"
+"$worker" "$archive" "$dir/tail_calls.ll" > "$dir/tail_calls.actual" 2> "$dir/tail_calls.log"
+cmp "$dir/tail_calls.expected" "$dir/tail_calls.actual"
+grep -Eq '^case 0 compile_us [0-9]+ run_us [0-9]+ status 0$' "$dir/tail_calls.log"

@@ -1,0 +1,693 @@
+module A = Mode.Axis
+
+module C = Mode.Clause
+
+module G = Mode.Graph
+
+module List = Core.List
+
+module String = Core.String
+
+(* Deterministic xorshift64* PRNG *)
+type rng = {state : ptr[int]}
+
+let create_rng seed =
+  let init =
+    match Int.equal seed 0 with
+    | true -> 987654321
+    | false -> seed
+  in
+  {state = Ptr.make init}
+
+let next_raw (r : rng) =
+  let x0 = r.state.* in
+  let x1 = Int.bxor x0 (Unsafe.Int.lsl x0 13) in
+  let x2 = Int.bxor x1 (Unsafe.Int.lsr x1 7) in
+  let x3 = Int.bxor x2 (Unsafe.Int.lsl x2 17) in
+  let x4 = Int.add (Int.mul x3 6364136223846793005) 1442695040888963407 in
+  r.state.* <- x4;
+  Int.band (Unsafe.Int.lsr x4 1) 4611686018427387903
+
+let rand_int (r : rng) bound =
+  match Int.le bound 1 with
+  | true -> 0
+  | false ->
+    let raw = next_raw r in
+    Int.sub raw (Int.mul (Unsafe.Int.udiv raw bound) bound)
+
+let rand_bool r = Int.equal (rand_int r 2) 0
+
+let pick r xs =
+  let idx = rand_int r (List.length xs) in
+  let loop i rest =
+    match rest with
+    | [] -> raise (Failure "pick on empty list")
+    | Cons *(x, tail) ->
+      match Int.equal i 0 with
+      | true -> x
+      | false -> loop (Int.sub i 1) tail
+  in
+  loop idx xs
+
+let mk_constraint rule = {G.rule = rule; reason = {span = None; message = "fuzz"}}
+
+let all_axes = [A.Stage; A.Provenance; A.Locality; A.Access; A.Layout]
+
+let pick_point r ax = pick r (A.points ax)
+
+let pick_map r ax =
+  let pts = A.points ax in
+  match (ax, rand_int r 6) with
+  | A.Locality, 0 -> A.Borrow
+  | A.Locality, 1 -> A.Release
+  | _, 2 -> A.Meet_with (pick r pts)
+  | _, 3 -> A.Above (pick r pts)
+  | _ -> A.Identity
+
+let nodes_of_axis nodes ax =
+  List.filter (fun n -> A.equal (G.axis n) ax) nodes
+
+let gen_base_rule r nodes =
+  let u = pick r nodes in
+  let ax = G.axis u in
+  let same_ax = nodes_of_axis nodes ax in
+  let stage_nodes = nodes_of_axis nodes A.Stage in
+  let prov_nodes = nodes_of_axis nodes A.Provenance in
+  match rand_int r 10 with
+  | 0 -> G.Lower (u, pick_point r ax)
+  | 1 -> G.Upper (u, pick_point r ax)
+  | 2 | 3 ->
+    let v = pick r same_ax in
+    G.Le (u, pick_map r ax, v)
+  | 4 ->
+    let v = pick r same_ax in
+    G.Equal (u, v)
+  | 5 | 6 ->
+    let v = pick r same_ax in
+    let w = pick r same_ax in
+    G.Meet (u, v, w)
+  | 7 ->
+    (match (stage_nodes, prov_nodes) with
+     | Cons _, Cons _ -> G.Le (pick r stage_nodes, A.Runtime_is_gc, pick r prov_nodes)
+     | _ -> G.Le (u, pick_map r ax, pick r same_ax))
+  | 8 ->
+    (match (prov_nodes, stage_nodes) with
+     | Cons _, Cons _ ->
+       G.Le (pick r prov_nodes, A.Const_is_static, pick r stage_nodes)
+     | _ -> G.Le (u, pick_map r ax, pick r same_ax))
+  | _ ->
+    let v = pick r same_ax in
+    G.Le (u, A.Identity, v)
+
+let gen_rule r nodes =
+  let base = gen_base_rule r nodes in
+  let layouts = nodes_of_axis nodes A.Layout in
+  match (layouts, rand_int r 4) with
+  | Cons _, 0 -> G.Guarded (pick r layouts, Box.make base)
+  | _ -> base
+
+let eq_opt_point a b =
+  match (a, b) with
+  | None, None -> true
+  | Some x, Some y -> A.same x y
+  | _ -> false
+
+type node_snap = {
+  lo : A.point;
+  hi : A.point;
+  fixed : option[A.point];
+}
+
+let snapshot_graph g nodes =
+  List.map
+    (fun n -> {lo = G.lower g n; hi = G.upper g n; fixed = G.fixed_point g n})
+    nodes
+
+let eq_snap a b =
+  match (A.same a.lo b.lo, A.same a.hi b.hi) with
+  | true, true -> eq_opt_point a.fixed b.fixed
+  | _ -> false
+
+let check_invariants g nodes =
+  List.iter
+    (fun n ->
+       let lo = G.lower g n in
+       let hi = G.upper g n in
+       let fp = G.fixed_point g n in
+       (match A.le lo hi with
+        | true -> ()
+        | false -> raise (Failure "Invariant violated: lower > upper"));
+       (match (A.same lo (A.top (G.axis n)), fp) with
+        | true, None ->
+          raise (Failure "Invariant violated: lower == top but fixed_point = None")
+        | _ -> ());
+       match fp with
+       | None -> ()
+       | Some p ->
+         match (A.same p lo, A.same p hi) with
+         | true, true -> ()
+         | _ ->
+           raise (Failure "Invariant violated: fixed_point != lower == upper"))
+    nodes
+
+let%expect_test "300 random graphs: probe/add rollback equivalence and lower/upper/fixed_point invariants" =
+  let r = create_rng 101 in
+  let ok_adds = Ptr.make 0 in
+  let err_adds = Ptr.make 0 in
+  let ok_probes = Ptr.make 0 in
+  let err_probes = Ptr.make 0 in
+  let run_graph _ =
+    let g = G.create () in
+    let n_count = Int.add 3 (rand_int r 6) in
+    let nodes = List.init n_count (fun _ -> G.fresh g (pick r all_axes)) in
+    check_invariants g nodes;
+    let steps = Int.add 8 (rand_int r 10) in
+    let loop k =
+      match Int.equal k 0 with
+      | true -> ()
+      | false ->
+        let batch_len = Int.add 1 (rand_int r 3) in
+        let batch =
+          List.init batch_len (fun _ -> mk_constraint (gen_rule r nodes))
+        in
+        let before = snapshot_graph g nodes in
+        let probe_res = G.probe g batch in
+        let after_probe = snapshot_graph g nodes in
+        (match List.equal eq_snap before after_probe with
+         | true -> ()
+         | false -> raise (Failure "probe mutated graph state"));
+        check_invariants g nodes;
+        let probe_ok =
+          match probe_res with
+          | Ok () ->
+            ok_probes.* <- Int.add ok_probes.* 1;
+            true
+          | Error _ ->
+            err_probes.* <- Int.add err_probes.* 1;
+            false
+        in
+        let add_res = G.add g batch in
+        let add_ok =
+          match add_res with
+          | Ok () ->
+            ok_adds.* <- Int.add ok_adds.* 1;
+            true
+          | Error _ ->
+            err_adds.* <- Int.add err_adds.* 1;
+            let after_fail = snapshot_graph g nodes in
+            (match List.equal eq_snap before after_fail with
+             | true -> ()
+             | false -> raise (Failure "failed add did not roll back cleanly"));
+            false
+        in
+        (match Core.Bool.equal probe_ok add_ok with
+         | true -> ()
+         | false -> raise (Failure "probe disagreed with add"));
+        check_invariants g nodes;
+        loop (Int.sub k 1)
+    in
+    loop steps
+  in
+  let repeat i =
+    match Int.equal i 300 with
+    | true -> ()
+    | false ->
+      run_graph i;
+      repeat (Int.add i 1)
+  in
+  repeat 0;
+  print_endline
+    (String.concat
+       ""
+       [
+         "graphs=300 ok_adds=";
+         Int.to_string ok_adds.*;
+         " err_adds=";
+         Int.to_string err_adds.*;
+         " ok_probes=";
+         Int.to_string ok_probes.*;
+         " err_probes=";
+         Int.to_string err_probes.*;
+       ]);
+  [%expect {| graphs=300 ok_adds=3652 err_adds=125 ok_probes=3652 err_probes=125 |}]
+
+let rand_polarity r =
+  match rand_int r 3 with
+  | 0 -> G.Covariant
+  | 1 -> G.Contravariant
+  | _ -> G.Invariant
+
+let%expect_test "250 random graphs: freeze and publish are semantically equivalent" =
+  let r = create_rng 202 in
+  let checked = Ptr.make 0 in
+  let repeat i =
+    match Int.equal i 250 with
+    | true -> ()
+    | false ->
+      let g = G.create () in
+      let n_count = Int.add 4 (rand_int r 5) in
+      let nodes = List.init n_count (fun _ -> G.fresh g (pick r all_axes)) in
+      let add_rules k =
+        match Int.equal k 0 with
+        | true -> ()
+        | false ->
+          let _ = G.add g [mk_constraint (gen_rule r nodes)] in
+          add_rules (Int.sub k 1)
+      in
+      add_rules (Int.add 4 (rand_int r 8));
+      let root_count = Int.add 1 (rand_int r 4) in
+      let roots = List.init root_count (fun _ -> pick r nodes) in
+      let outer_count = rand_int r 3 in
+      let outer = List.init outer_count (fun _ -> pick r nodes) in
+      let frozen = G.freeze g roots outer in
+      let published = G.publish g roots outer in
+      let pols = List.init root_count (fun _ -> rand_polarity r) in
+      let inv_pols = List.init root_count (fun _ -> G.Invariant) in
+      let assert_subsumes msg p a b =
+        match G.subsumes g p a b with
+        | Ok () -> ()
+        | Error (G.Counterexample _) -> raise (Failure msg)
+        | Error G.Budget_exceeded -> raise (Failure "Budget exceeded on small scheme")
+      in
+      assert_subsumes "publish weaker than freeze (inv)" inv_pols published frozen;
+      assert_subsumes "publish stronger than freeze (inv)" inv_pols frozen published;
+      assert_subsumes "publish weaker than freeze (pol)" pols published frozen;
+      assert_subsumes "publish stronger than freeze (pol)" pols frozen published;
+      checked.* <- Int.add checked.* 1;
+      repeat (Int.add i 1)
+  in
+  repeat 0;
+  print_endline (String.append "checked=" (Int.to_string checked.*));
+  [%expect {| checked=250 |}]
+
+(* Brute-force finite-assignment oracle for small graphs (3-5 nodes). *)
+let eval_rule lookup rule =
+  match rule with
+  | G.Lower (u, p) -> A.le p (lookup u)
+  | G.Upper (u, p) -> A.le (lookup u) p
+  | G.Le (u, map, v) -> A.le (A.apply map (lookup u)) (lookup v)
+  | G.Equal (u, v) -> A.same (lookup u) (lookup v)
+  | G.Meet (u, v, w) ->
+    (match A.le (lookup u) (lookup w) with
+     | true -> true
+     | false -> A.le (lookup v) (lookup w))
+  | G.Guarded (guard, inner) ->
+    match A.same (lookup guard) A.Has_pointers with
+    | false -> true
+    | true -> eval_rule lookup inner.*
+
+let eval_rules lookup rules = List.for_all (eval_rule lookup) rules
+
+let all_assignments nodes =
+  let go rest =
+    match rest with
+    | [] -> [[]]
+    | Cons *(n, tail) ->
+      let sub = go tail in
+      List.concat_map
+        (fun pt -> List.map (fun env -> Cons (Box.make ((n, pt), env))) sub)
+        (A.points (G.axis n))
+  in
+  go nodes
+
+let lookup_env env n =
+  match List.assoc G.same n env with
+  | Some pt -> pt
+  | None -> raise (Failure "Node missing in assignment")
+
+let rel_pol pol actual req =
+  match pol with
+  | G.Invariant -> A.same actual req
+  | G.Covariant -> A.le actual req
+  | G.Contravariant -> A.le req actual
+
+let check_root_rel pols act_pts req_pts =
+  let loop ps a b =
+    match (ps, a, b) with
+    | [], [], [] -> true
+    | Cons *(p, pt), Cons *(x, xt), Cons *(y, yt) ->
+      (match rel_pol p x y with
+       | true -> loop pt xt yt
+       | false -> false)
+    | _ -> false
+  in
+  loop pols act_pts req_pts
+
+let check_outer_match outer_nodes env1 env2 =
+  List.for_all
+    (fun n -> A.same (lookup_env env1 n) (lookup_env env2 n))
+    outer_nodes
+
+let%expect_test "200 random small graphs: subsumes matches brute-force enumeration exactly" =
+  let r = create_rng 303 in
+  let proved = Ptr.make 0 in
+  let refuted = Ptr.make 0 in
+  let repeat i =
+    match Int.equal i 200 with
+    | true -> ()
+    | false ->
+      let ambient = G.create () in
+      let n_outer = Int.add 1 (rand_int r 2) in
+      let outer_axes = List.init n_outer (fun _ -> pick r all_axes) in
+      let outer = List.map (fun ax -> G.fresh ambient ax) outer_axes in
+      let amb_rules = Ptr.make [] in
+      let add_amb rule =
+        match G.add ambient [mk_constraint rule] with
+        | Ok () -> amb_rules.* <- Cons (Box.make (rule, amb_rules.*))
+        | Error _ -> ()
+      in
+      add_amb (gen_rule r outer);
+      match Int.equal (Int.band i 1) 0 with
+      | true ->
+        (* Closed schemes (outer = []) with 3-5 nodes total across all 5 axes *)
+        let n_nodes = Int.add 3 (rand_int r 3) in
+        let axes = List.init n_nodes (fun _ -> pick r all_axes) in
+        let n_roots = Int.add 1 (rand_int r 3) in
+        let root_idxs = List.init n_roots (fun _ -> rand_int r n_nodes) in
+        let pols = List.init n_roots (fun _ -> rand_polarity r) in
+        let make_closed _ =
+          let g = G.create () in
+          let nodes = List.map (fun ax -> G.fresh g ax) axes in
+          let rules = Ptr.make [] in
+          let add_k k =
+            match Int.equal k 0 with
+            | true -> ()
+            | false ->
+              let rule = gen_rule r nodes in
+              (match G.add g [mk_constraint rule] with
+               | Ok () -> rules.* <- Cons (Box.make (rule, rules.*))
+               | Error _ -> ());
+              add_k (Int.sub k 1)
+          in
+          add_k (Int.add 2 (rand_int r 5));
+          let nth idx =
+            let go j xs =
+              match xs with
+              | [] -> raise (Failure "bad idx")
+              | Cons *(x, t) ->
+                match Int.equal j 0 with
+                | true -> x
+                | false -> go (Int.sub j 1) t
+            in
+            go idx nodes
+          in
+          let roots = List.map nth root_idxs in
+          let scheme =
+            match rand_bool r with
+            | true -> G.freeze g roots []
+            | false -> G.publish g roots []
+          in
+          let valid_envs =
+            List.filter
+              (fun env -> eval_rules (lookup_env env) rules.*)
+              (all_assignments nodes)
+          in
+          let root_tuples =
+            List.map (fun env -> List.map (lookup_env env) roots) valid_envs
+          in
+          (scheme, root_tuples)
+        in
+        (match (make_closed (), make_closed ()) with
+         | (act_scheme, act_tuples), (req_scheme, req_tuples) ->
+           let is_cex req_pts =
+             Core.Bool.not
+               (List.exists
+                  (fun act_pts -> check_root_rel pols act_pts req_pts)
+                  act_tuples)
+           in
+           let empty_amb = G.create () in
+           match G.subsumes empty_amb pols act_scheme req_scheme with
+           | Ok () ->
+             (match List.exists is_cex req_tuples with
+              | true ->
+                raise (Failure "Unsound Ok(): brute-force found counterexample")
+              | false -> proved.* <- Int.add proved.* 1)
+           | Error (G.Counterexample w) ->
+             let w_in_req =
+               List.exists
+                 (fun pts -> List.equal A.same pts w.points)
+                 req_tuples
+             in
+             (match (w_in_req, is_cex w.points) with
+              | true, true -> refuted.* <- Int.add refuted.* 1
+              | _ ->
+                raise (Failure "Invalid counterexample witness from subsumes"))
+           | Error G.Budget_exceeded ->
+             raise (Failure "Budget exceeded on 3-5 node graph"));
+        repeat (Int.add i 1)
+      | false ->
+        (* Open schemes sharing ambient outer nodes!
+           Only add local-only + outer->local / local->outer rules via a fresh
+           ambient copy? No: in Stag 2, actual and required share the SAME
+           ambient graph. If actual only adds rules involving actual's locals
+           and required only adds rules involving required's locals, then
+           ambient's own constraints on outer stay clean and separate! *)
+        let n_roots = Int.add 1 (rand_int r 2) in
+        let root_axes = List.init n_roots (fun _ -> pick r all_axes) in
+        let pols = List.init n_roots (fun _ -> rand_polarity r) in
+        let make_open _ =
+          let roots = List.map (fun ax -> G.fresh ambient ax) root_axes in
+          let hidden = G.fresh ambient (pick r all_axes) in
+          let locals = Cons (Box.make (hidden, roots)) in
+          let all = List.append outer locals in
+          let rules = Ptr.make [] in
+          let touches_local rule =
+            let is_loc n = List.exists (G.same n) locals in
+            let check r_ =
+              match r_ with
+              | G.Lower (u, _) | G.Upper (u, _) -> is_loc u
+              | G.Le (u, _, v) | G.Equal (u, v) ->
+                (match is_loc u with
+                 | true -> true
+                 | false -> is_loc v)
+              | G.Meet (u, v, w) ->
+                (match is_loc u with
+                 | true -> true
+                 | false ->
+                   match is_loc v with
+                   | true -> true
+                   | false -> is_loc w)
+              | G.Guarded (g_, inner) ->
+                (match is_loc g_ with
+                 | true -> true
+                 | false -> check inner.*)
+            in
+            check rule
+          in
+          let add_k k =
+            match Int.equal k 0 with
+            | true -> ()
+            | false ->
+              let rule = gen_rule r all in
+              (match touches_local rule with
+               | false -> ()
+               | true ->
+                 match G.add ambient [mk_constraint rule] with
+                 | Ok () -> rules.* <- Cons (Box.make (rule, rules.*))
+                 | Error _ -> ());
+              add_k (Int.sub k 1)
+          in
+          add_k (Int.add 2 (rand_int r 4));
+          let scheme =
+            match rand_bool r with
+            | true -> G.freeze ambient roots outer
+            | false -> G.publish ambient roots outer
+          in
+          (roots, locals, rules.*, scheme)
+        in
+        (match (make_open (), make_open ()) with
+         | (act_roots, act_locals, act_rules, act_scheme),
+           (req_roots, req_locals, req_rules, req_scheme) ->
+           (* Note: ambient holds BOTH act_rules and req_rules on disjoint locals,
+              which can restrict outer if a local-touching rule implies an outer
+              constraint! So the true ambient constraints on outer are those
+              admitting extensions to BOTH act_locals and req_locals. *)
+           let all_nodes =
+             List.append outer (List.append act_locals req_locals)
+           in
+           let full_rules =
+             List.append amb_rules.* (List.append act_rules req_rules)
+           in
+           let valid_outer_envs =
+             let all_full =
+               List.filter
+                 (fun env -> eval_rules (lookup_env env) full_rules)
+                 (all_assignments all_nodes)
+             in
+             all_full
+           in
+           let outer_ok o_env =
+             List.exists (check_outer_match outer o_env) valid_outer_envs
+           in
+           let req_valid =
+             List.filter
+               (fun env ->
+                  match eval_rules (lookup_env env) (List.append amb_rules.* req_rules) with
+                  | false -> false
+                  | true -> outer_ok env)
+               (all_assignments (List.append outer req_locals))
+           in
+           let act_valid =
+             List.filter
+               (fun env ->
+                  match eval_rules (lookup_env env) (List.append amb_rules.* act_rules) with
+                  | false -> false
+                  | true -> outer_ok env)
+               (all_assignments (List.append outer act_locals))
+           in
+           let is_cex req_env =
+             let req_pts = List.map (lookup_env req_env) req_roots in
+             Core.Bool.not
+               (List.exists
+                  (fun act_env ->
+                     match check_outer_match outer req_env act_env with
+                     | false -> false
+                     | true ->
+                       let act_pts = List.map (lookup_env act_env) act_roots in
+                       check_root_rel pols act_pts req_pts)
+                  act_valid)
+           in
+           match G.subsumes ambient pols act_scheme req_scheme with
+           | Ok () ->
+             (match List.exists is_cex req_valid with
+              | true ->
+                raise (Failure "Unsound Ok() on open scheme: brute-force found counterexample")
+              | false -> proved.* <- Int.add proved.* 1)
+           | Error (G.Counterexample w) ->
+             let matches_witness req_env =
+               let req_pts = List.map (lookup_env req_env) req_roots in
+               match List.equal A.same req_pts w.points with
+               | false -> false
+               | true ->
+                 List.for_all
+                   (fun (f : G.fact) ->
+                      A.same (lookup_env req_env f.node) f.point)
+                   w.outer
+             in
+             (match List.exists (fun e ->
+                match matches_witness e with
+                | true -> is_cex e
+                | false -> false) req_valid
+              with
+              | true -> refuted.* <- Int.add refuted.* 1
+              | false ->
+                raise (Failure "Invalid open-scheme counterexample witness"))
+           | Error G.Budget_exceeded ->
+             raise (Failure "Budget exceeded on open scheme"));
+        repeat (Int.add i 1)
+  in
+  repeat 0;
+  print_endline
+    (String.concat
+       ""
+       [
+         "checked=200 proved=";
+         Int.to_string proved.*;
+         " refuted=";
+         Int.to_string refuted.*;
+       ]);
+  [%expect {| checked=200 proved=158 refuted=42 |}]
+
+(* Codec round-trip helpers *)
+let codec_node (n : G.node) : G.node =
+  let src =
+    match G.Codec.node_source n with
+    | None -> None
+    | Some s -> Some (codec_node s)
+  in
+  G.Codec.restore_node
+    (G.Codec.node_owner n)
+    (G.Codec.node_slot n)
+    (G.Codec.node_axis n)
+    src
+
+let codec_fact (f : G.fact) : G.fact = {
+  C.node = codec_node f.node;
+  point = f.point;
+}
+
+let codec_clause (c : G.clause) : G.clause = {
+  C.needs = List.map codec_fact c.needs;
+  gives =
+    (match c.gives with
+     | None -> None
+     | Some f -> Some (codec_fact f));
+  why = c.why;
+}
+
+let codec_scheme (s : G.scheme) : G.scheme =
+  let ctx =
+    match G.Codec.scheme_context s with
+    | None -> None
+    | Some inner -> Some (codec_scheme inner)
+  in
+  G.Codec.restore_scheme
+    (List.map codec_node (G.Codec.scheme_roots s))
+    (List.map codec_node (G.Codec.scheme_shared s))
+    (List.map codec_node (G.Codec.scheme_locals s))
+    (List.map codec_clause (G.Codec.scheme_body s))
+    ctx
+
+let codec_snapshot (snap : G.unit_snapshot) : G.unit_snapshot =
+  G.Codec.restore_snapshot (codec_scheme (G.Codec.snapshot_scheme snap))
+
+let%expect_test "150 random graphs: export_unit/import_unit and Codec round-trip equivalence" =
+  let r = create_rng 404 in
+  let checked = Ptr.make 0 in
+  let repeat i =
+    match Int.equal i 150 with
+    | true -> ()
+    | false ->
+      let g = G.create () in
+      let n_count = Int.add 3 (rand_int r 5) in
+      let nodes = List.init n_count (fun _ -> G.fresh g (pick r all_axes)) in
+      let add_rules k =
+        match Int.equal k 0 with
+        | true -> ()
+        | false ->
+          let _ = G.add g [mk_constraint (gen_rule r nodes)] in
+          add_rules (Int.sub k 1)
+      in
+      add_rules (Int.add 4 (rand_int r 8));
+      let root_count = Int.add 1 (rand_int r 4) in
+      let roots = List.init root_count (fun _ -> pick r nodes) in
+      let snap = G.export_unit g roots in
+      let restored_snap = codec_snapshot snap in
+      let g2 = G.create () in
+      let reloc =
+        match G.import_unit g2 restored_snap with
+        | Ok rel -> rel
+        | Error _ -> raise (Failure "import_unit failed on consistent snapshot")
+      in
+      let roots2 = List.map (G.relocate reloc) roots in
+      (* Bounds on exported roots must match exactly after import *)
+      let check_pair orig imp =
+        match
+          (A.same (G.lower g orig) (G.lower g2 imp),
+           A.same (G.upper g orig) (G.upper g2 imp),
+           eq_opt_point (G.fixed_point g orig) (G.fixed_point g2 imp))
+        with
+        | true, true, true -> ()
+        | _ -> raise (Failure "Bounds changed after export/codec/import round-trip")
+      in
+      List.iter2 check_pair roots roots2;
+      (* Also verify frozen scheme round-trip via Codec + subsumes *)
+      let s1 = G.freeze g roots [] in
+      let s1_rt = codec_scheme s1 in
+      let s2 = G.freeze g2 roots2 [] in
+      let inv_pols = List.init root_count (fun _ -> G.Invariant) in
+      let amb = G.create () in
+      (match
+         (G.subsumes amb inv_pols s1 s1_rt,
+          G.subsumes amb inv_pols s1_rt s1,
+          G.subsumes amb inv_pols s1 s2,
+          G.subsumes amb inv_pols s2 s1)
+       with
+       | Ok (), Ok (), Ok (), Ok () -> ()
+       | _ -> raise (Failure "Scheme semantics changed across Codec/unit round-trip"));
+      checked.* <- Int.add checked.* 1;
+      repeat (Int.add i 1)
+  in
+  repeat 0;
+  print_endline (String.append "checked=" (Int.to_string checked.*));
+  [%expect {| checked=150 |}]

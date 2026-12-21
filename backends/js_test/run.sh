@@ -172,7 +172,65 @@ let bad = step 20000
 STAG
 printf '42\n42\n' > global_tail_fail.expected
 
-for name in bytes recursion handle_bounce global_tail_fail; do
+cat > tail_stress.stag <<'STAG'
+let even n =
+  match Int.equal n 0 with
+  | true -> 1
+  | false -> odd (Int.sub n 1)
+let odd n =
+  match Int.equal n 0 with
+  | true -> 0
+  | false -> even (Int.sub n 1)
+
+let sum_loop n acc =
+  match Int.equal n 0 with
+  | true -> acc
+  | false -> sum_loop (Int.sub n 1) (Int.add acc n)
+
+let init_list n =
+  let loop i acc =
+    match Int.equal i 0 with
+    | true -> acc
+    | false -> loop (Int.sub i 1) (Cons (Box.make (i, acc)))
+  in
+  loop n []
+
+let map_tr f xs =
+  let loop rest acc =
+    match rest with
+    | [] -> Core.List.rev acc
+    | Cons *(x, tail) -> loop tail (Cons (Box.make (f x, acc)))
+  in
+  loop xs []
+
+let fold_tr f acc xs =
+  match xs with
+  | [] -> acc
+  | Cons *(x, tail) -> fold_tr f (f acc x) tail
+
+let head_or d xs =
+  match xs with
+  | [] -> d
+  | Cons *(x, _) -> x
+
+let xs = init_list 100000
+let doubled = map_tr (fun x -> Int.mul x 2) xs
+let rev_doubled = Core.List.rev doubled
+let total = fold_tr Int.add 0 rev_doubled
+
+let main =
+  print_endline (Int.to_string (even 500000));
+  print_endline (Int.to_string (odd 500001));
+  print_endline (Int.to_string (even 500001));
+  print_endline (Int.to_string (sum_loop 2000000 0));
+  print_endline (Int.to_string (Core.List.length rev_doubled));
+  print_endline (Int.to_string (head_or 0 doubled));
+  print_endline (Int.to_string (head_or 0 rev_doubled));
+  print_endline (Int.to_string total)
+STAG
+printf '1\n1\n0\n2000001000000\n100000\n2\n200000\n10000100000\n' > tail_stress.expected
+
+for name in bytes recursion handle_bounce global_tail_fail tail_stress; do
   "$host" "$compiler" compile --target=js -o "$name.mjs" "$name.stag"
   node "$name.mjs" > "$name.actual"
   cmp "$name.expected" "$name.actual"
