@@ -28,7 +28,10 @@ module Cursor = struct
     rest : ptr[list[Token.t]];
     previous : ptr[option[Token.t]];
     errors : ptr[list[D.t]];
+    limit : ptr[int];
   }
+
+  let no_limit snapshot = Int.add (Source.Snapshot.length snapshot) 1
 
   let create snapshot tokens =
     let keep (tok : Token.t) =
@@ -41,25 +44,38 @@ module Cursor = struct
       rest = Ptr.make (List.filter keep tokens);
       previous = Ptr.make None;
       errors = Ptr.make [];
+      limit = Ptr.make (no_limit snapshot);
     }
 
   let fork (p : t) = {p with
     rest = Ptr.make p.rest.*;
     previous = Ptr.make p.previous.*;
     errors = Ptr.make [];
+    limit = Ptr.make p.limit.*;
   }
 
-  let token (p : t) = List.hd_exn p.rest.*
+  let raw_token (p : t) = List.hd_exn p.rest.*
+
+  let at_limit (p : t) = Int.ge (Span.start (raw_token p).span) p.limit.*
+
+  let token (p : t) = raw_token p
 
   let advance p =
-    let tok = token p in
-    match tok.kind with
-    | K.Eof -> ()
-    | _ ->
-      p.previous.* <- Some tok;
-      p.rest.* <- List.tl_exn p.rest.*
+    match at_limit p with
+    | true -> ()
+    | false ->
+      let tok = raw_token p in
+      match tok.kind with
+      | K.Eof -> ()
+      | _ ->
+        p.previous.* <- Some tok;
+        p.rest.* <- List.tl_exn p.rest.*
 
-  let peek p = (token p).kind
+  let peek p =
+    match at_limit p with
+    | true -> K.Eof
+    | false -> (raw_token p).kind
+
   let start p = Span.start (token p).span
 
   let since (p : t) first =
@@ -71,9 +87,15 @@ module Cursor = struct
     Span.create p.snapshot first stop
 
   let next (p : t) =
-    match List.tl_exn p.rest.* with
-    | [] -> K.Eof
-    | Cons *(tok, _) -> tok.kind
+    match at_limit p with
+    | true -> K.Eof
+    | false ->
+      match List.tl_exn p.rest.* with
+      | [] -> K.Eof
+      | Cons *(tok, _) ->
+        match Int.ge (Span.start tok.span) p.limit.* with
+        | true -> K.Eof
+        | false -> tok.kind
 end
 
 exception Failed of D.t
@@ -369,9 +391,9 @@ let frame_type p =
   match peek p with
   | K.Uident _ | K.Root ->
     (let q = Cursor.fork p in
-     match type_path q with
-     | _, false -> type_expr p
-     | ref, true ->
+     match (type_path q, peek q) with
+     | (_, false), _ | _, K.Lparen -> type_expr p
+     | (ref, true), _ ->
        p.rest.* <- q.rest.*;
        p.previous.* <- q.previous.*;
        let args = bracket_args p (fun q -> modality q type_expr) in
@@ -707,7 +729,9 @@ let coroutine_bracket p =
      | K.Lparen
      | K.Lbrace
      | K.Lbracket
-     | K.Lbracket_bar ->
+     | K.Lbracket_bar
+     | K.Less
+     | K.Splice ->
        scan 1
      | _ -> false)
   | _ -> false
@@ -2503,6 +2527,18 @@ let skip_scope p =
   in
   loop ()
 
+let token_line (p : Cursor.t) offset =
+  (Source.Snapshot.position p.snapshot offset).line
+
+let token_col (p : Cursor.t) offset =
+  (Source.Snapshot.position p.snapshot offset).column
+
+let is_first_on_line (p : Cursor.t) (tok : Token.t) =
+  match p.previous.* with
+  | None -> true
+  | Some prev ->
+    Int.gt (token_line p (Span.start tok.span)) (token_line p (Span.stop prev.span))
+
 let recover p first nested =
   match (peek p, nested) with
   | K.Eof, _ | K.End, true -> ()
@@ -2530,11 +2566,11 @@ let recover p first nested =
      | K.Implicit
      | K.Include),
     _ ->
-    (* A pack or unpack opener cannot start a new declaration. *)
+    (* A pack or unpack opener on the same line cannot start a new declaration. *)
     (match (Int.equal (start p) first, p.previous.*, peek p) with
      | false, Some prev, (K.Module | K.Val) ->
-       (match prev.kind with
-        | K.Lparen ->
+       (match (prev.kind, is_first_on_line p (Cursor.raw_token p)) with
+        | K.Lparen, false ->
           advance p;
           recover p first nested
         | _ -> ())
@@ -2548,11 +2584,81 @@ let recover p first nested =
 
 let report (p : Cursor.t) d = p.errors.* <- Cons (Box.make (d, p.errors.*))
 
-let declarations p interface nested : list[Declaration.t] =
+let starts_toplevel_token (tok : Token.t) (rest : list[Token.t]) =
+  match tok.kind with
+  | K.Let
+  | K.Type
+  | K.Exception
+  | K.External
+  | K.Module
+  | K.Val
+  | K.Implicit
+  | K.Include
+  | K.Include_inline
+  | K.Let_expect_test
+  | K.Let_bench
+  | K.Percent_percent_apply ->
+    true
+  | K.Lident "default" ->
+    (match rest with
+     | Cons *(next, _) ->
+       (match next.kind with
+        | K.Percent_apply -> true
+        | _ -> false)
+     | [] -> false)
+  | _ -> false
+
+let next_toplevel_limit (p : Cursor.t) (outer_limit : int) (nested : bool) =
+  let first_tok = Cursor.raw_token p in
+  match is_first_on_line p first_tok with
+  | false -> outer_limit
+  | true ->
+    let decl_col = token_col p (Span.start first_tok.span) in
+    let first_line = token_line p (Span.stop first_tok.span) in
+    let scan prev_line (tokens : list[Token.t]) =
+      match tokens with
+      | [] -> outer_limit
+      | Cons *(tok, rest) ->
+        let off = Span.start tok.span in
+        match (Int.ge off outer_limit, tok.kind) with
+        | true, _ | _, K.Eof -> outer_limit
+        | false, _ ->
+          let line = token_line p off in
+          let first_here = Int.gt line prev_line in
+          let stop_here =
+            match first_here with
+            | false -> false
+            | true ->
+              let col = token_col p off in
+              match (nested, tok.kind) with
+              | true, K.End -> Int.lt col decl_col
+              | _ ->
+                match Int.le col decl_col with
+                | false -> false
+                | true -> starts_toplevel_token tok rest
+          in
+          match stop_here with
+          | true -> off
+          | false -> scan (token_line p (Span.stop tok.span)) rest
+    in
+    match p.rest.* with
+    | [] -> outer_limit
+    | Cons *(_, tail) -> scan first_line tail
+
+let declarations (p : Cursor.t) interface nested : list[Declaration.t] =
+  let outer_limit = p.limit.* in
+  let block_limit =
+    match (nested, Cursor.at_limit p) with
+    | true, true -> Cursor.no_limit p.snapshot
+    | _ -> outer_limit
+  in
+  p.limit.* <- block_limit;
   let loop rev =
+    p.limit.* <- block_limit;
     match (peek p, nested) with
     | K.End, true ->
       advance p;
+      p.limit.* <- outer_limit;
       List.rev rev
     | K.Eof, _ ->
       (match nested with
@@ -2564,29 +2670,37 @@ let declarations p interface nested : list[Declaration.t] =
               "syntax"
               (Source.Origin.direct (Cursor.token p).span)
               "Expected 'end'"));
+      p.limit.* <- outer_limit;
       List.rev rev
     | _ ->
       let first = start p in
+      let decl_limit = next_toplevel_limit p block_limit nested in
       let add desc =
         let decl = {Declaration.desc = desc; span = since p first} in
         loop (Cons (Box.make (decl, rev)))
       in
       let parse _ =
-        match (peek p, interface, nested) with
-        | K.Generated_open, true, false ->
-          advance p;
-          let label =
-            match peek p with
-            | K.Uident _ -> Some (upper p)
-            | K.Lident _ | K.Yield -> Some (type_name p)
-            | _ -> None
-          in
-          Declaration.Generated (label, expansion p true)
-        | _ -> declaration p interface
+        p.limit.* <- decl_limit;
+        let desc =
+          match (peek p, interface, nested) with
+          | K.Generated_open, true, false ->
+            advance p;
+            let label =
+              match peek p with
+              | K.Uident _ -> Some (upper p)
+              | K.Lident _ | K.Yield -> Some (type_name p)
+              | _ -> None
+            in
+            Declaration.Generated (label, expansion p true)
+          | _ -> declaration p interface
+        in
+        p.limit.* <- block_limit;
+        desc
       in
       match parse () with
       | desc -> add desc
       | exception Failed d ->
+        p.limit.* <- block_limit;
         report p d;
         recover p first nested;
         add Declaration.Error
