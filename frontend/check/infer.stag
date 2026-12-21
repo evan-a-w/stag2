@@ -412,6 +412,12 @@ let place (env : Scope.t) (a : A.t) =
   | A.Var ref ->
     (match Value_lookup.value env ref with
      | E.Var id, item, access, held ->
+       (* Applied members are computations, with no addressable storage
+          for the value returned by the dictionary application. *)
+       (match Scope.supplied env id with
+        | Some _ ->
+          Solver.fail a.span "provider-address" "An applied provider member has no address"
+        | None -> ());
        (match Package.address env a.span id item access held with
         | Some pointer -> (pointer, item)
         | None ->
@@ -530,7 +536,7 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
   let make = Flow.expr s a.span in
   let local_module priority name annotation source body =
     let local =
-      Local_module.enter infer bind env priority name annotation source
+      Local_module.enter infer bind_member env priority name annotation source
     in
     let result =
       infer
@@ -815,51 +821,11 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
     in
     let name = {Syntax.Name.text = id.name; span = a.span} in
     let required = Package.signature env name ty in
-    let local = Local_module.enter infer bind env S.Ordinary name None source in
+    let local = Local_module.enter infer bind_member env S.Ordinary name None source in
     let implementation =
       List.assoc_exn String.equal name.text local.scope.modules.globals.modules
     in
-    let extra_bindings = Ptr.make [] in
-    let extra_helpers = Ptr.make [] in
-    let extra_values = Ptr.make [] in
-    let record target (b : E.binding) =
-      extra_bindings.* <- Cons (Box.make (b, extra_bindings.*));
-      match b.name with
-      | None -> ()
-      | Some id ->
-        let entry = {
-          S.access = S.Immutable;
-          binder = id;
-          scheme = b.scheme;
-          sealed_frames = [];
-        } in
-        target.* <- Cons (Box.make (entry, target.*))
-    in
-    let emit_helper = record extra_helpers in
-    let emit_value = record extra_values in
-    let defer _ check = check (fun s -> s) (Argument.resolve local.scope a.span) in
-    let public =
-      Seal.prepare_package
-        local.scope
-        emit_helper
-        emit_value
-        a.span
-        defer
-        (S.view implementation)
-        required
-    in
-    let helper_ids = List.map (fun (v : S.value) -> v.binder) extra_helpers.* in
-    List.iter (Layout.mark_local_helper local.scope.modules.layouts) helper_ids;
-    let extra_locals = List.append extra_values.* extra_helpers.* in
-    let pack_scope =
-      Scope.with_lexical local.scope (fun l -> {l with
-        module_locals = List.append extra_locals l.module_locals;
-        frame_locals = {l.frame_locals with
-          instances = List.append helper_ids l.frame_locals.instances;
-        };
-      })
-    in
-    let result = Package.pack pack_scope a.span ty public in
+    let packed = Local_module.pack local a.span ty (S.view implementation) required in
     let check_boundary (_ : unit) =
       List.iter (fun api -> Boundary.local env a.span api ty) local.owned
     in
@@ -867,10 +833,12 @@ let infer_node (env : Scope.t) expected (a : A.t) : E.t =
     (match Pending_implicits.nearest_with_obligations env.lexical.implicits with
      | Some q -> Pending_implicits.add_check q check_boundary
      | None -> ());
-    List.fold_left
-      (fun (inner : E.t) binding -> make (E.Let (binding, inner)) ty)
-      result
-      (List.append extra_bindings.* local.bindings)
+    (match packed with
+     | result, bindings ->
+       List.fold_left
+         (fun (inner : E.t) binding -> make (E.Let (binding, inner)) ty)
+         result
+         bindings)
   | A.Addr x -> (match place env x with ptr, _ -> ptr)
   | A.Deref x ->
     (let value = expr env x in
@@ -1468,17 +1436,27 @@ let nonexpansive in_coroutine suspending (e : E.t) =
   | E.Fresh_tag _ ->
     false
 
-let scheme_in s weak in_coroutine suspending kind (value : E.t) =
-  match (kind, nonexpansive in_coroutine suspending value) with
-  | (A.Recursive | A.Nonrecursive), true ->
-    Solver.generalise_at s weak value.mode value.ty
-  | _ -> Solver.mono_at value.mode (Solver.apply s value.ty)
+let generalisable top in_coroutine suspending kind (value : E.t) =
+  match (kind, top, (E.unwrap_ref value).desc.*) with
+  | A.Mutable, _, _ -> false
+  | _, true, E.Coroutine (_, _, _) -> true
+  | _ -> nonexpansive in_coroutine suspending value
 
-let scheme s weak kind (value : E.t) =
-  match (kind, (E.unwrap_ref value).desc.*) with
-  | (A.Recursive | A.Nonrecursive), E.Coroutine (_, _, _) ->
-    Solver.generalise_at s weak value.mode value.ty
-  | _ -> scheme_in s weak false [] kind value
+let validate_member (env : Scope.t) span eligible =
+  match (S.parameterised env.modules.globals, eligible) with
+  | true, false ->
+    Solver.fail span "effectful-provider" "Type providers require immutable, non-expansive bindings"
+  | _ -> ()
+
+let scheme_for s weak eligible (value : E.t) =
+  match eligible with
+  | true -> Solver.generalise_at s weak value.mode value.ty
+  | false -> Solver.mono_at value.mode (Solver.apply s value.ty)
+
+let member_scheme (env : Scope.t) span weak kind (value : E.t) =
+  let eligible = generalisable true false [] kind value in
+  validate_member env span eligible;
+  scheme_for env.services.solver weak eligible value
 
 let is_outer_non_static (env : Scope.t) ref_id =
   match
@@ -1490,7 +1468,7 @@ let is_outer_non_static (env : Scope.t) ref_id =
       (fun (v : S.value) -> Names.Binder.equal v.binder ref_id)
       (List.append env.lexical.module_locals env.lexical.locals)
 
-let binding (env : Scope.t) (b : A.binding) : E.binding =
+let binding_in member (env : Scope.t) (b : A.binding) : E.binding * Scope.t =
   let s = env.services.solver in
   let id =
     match b.name with
@@ -1500,24 +1478,32 @@ let binding (env : Scope.t) (b : A.binding) : E.binding =
   let ty = Solver.fresh s in
   let provisional = Solver.mono s ty in
   let reference = Ptr.make (fun _ -> ty) in
-  let recursive (scope : Scope.t) n =
-    let closure = Closure.defining scope.lexical.closure n in
-    Scope.add (Scope.with_closure scope closure) S.Immutable n provisional
+  let local =
+    match (member, id) with
+    | Some [], _ -> env
+    | Some evidence, Some key ->
+      Scope.with_lexical env (fun l -> {l with
+        supplied = List.append (Evidence.members evidence [key]) l.supplied;
+      })
+    | _ -> env
   in
   let scope =
-    match (id, b.kind, b.implicit_params) with
-    | Some n, A.Recursive, Cons _ ->
+    match (id, b.kind) with
+    | Some n, A.Recursive ->
       let demand (v : S.value) =
         match Names.Binder.equal v.binder n with
         | false -> env.resolution.demand v
         | true ->
           Some {v with scheme = {provisional with body = reference.* ()}}
       in
-      recursive
-        (Scope.with_resolution env (fun r -> {r with demand = demand}))
-        n
-    | Some n, A.Recursive, [] -> recursive env n
-    | _ -> env
+      let inner =
+        match b.implicit_params with
+        | [] -> local
+        | Cons _ -> Scope.with_resolution local (fun r -> {r with demand = demand})
+      in
+      let closure = Closure.defining inner.lexical.closure n in
+      Scope.add (Scope.with_closure inner closure) S.Immutable n provisional
+    | _ -> local
   in
   let child_implicits = Pending_implicits.child env.lexical.implicits in
   let value =
@@ -1547,11 +1533,11 @@ let binding (env : Scope.t) (b : A.binding) : E.binding =
     | None -> false
   in
   let poly =
-    match b.kind with
-    | A.Mutable -> false
-    | A.Recursive | A.Nonrecursive ->
-      nonexpansive in_coroutine env.lexical.frame_locals.suspending value
+    generalisable false in_coroutine env.lexical.frame_locals.suspending b.kind value
   in
+  (match member with
+   | Some _ -> validate_member env b.binding_span poly
+   | None -> ());
   let extra =
     match poly with
     | true -> []
@@ -1582,24 +1568,27 @@ let binding (env : Scope.t) (b : A.binding) : E.binding =
     match (bubbled, T.variables body, T.mode_nodes body) with
     | Cons _, _, _ | [], [], [] -> Solver.mono_at value.mode body
     | [], _, _ ->
-      scheme_in
-        s
-        weak
-        in_coroutine
-        env.lexical.frame_locals.suspending
-        b.kind
-        value
+      scheme_for s weak poly value
   in
-  {
+  ({
     E.name = id;
     kind = b.kind;
     scheme = scheme;
     value = value;
     binding_span = b.binding_span;
-  }
+  }, local)
 
-let bind env b =
-  let item = binding env b in
+let binding env b = match binding_in None env b with item, _ -> item
+
+let bind env b = bind_in None env b
+
+let bind_member evidence env b = bind_in (Some evidence) env b
+
+let bind_in member env b =
+  match binding_in member env b with
+  | item, local -> finish_binding local b item
+
+let finish_binding (env : Scope.t) b (item : E.binding) =
   let stage_locals =
     match env.stage.quote with
     | None -> env.stage.stage_locals

@@ -4,6 +4,22 @@ module B = Names.Binder
 module L = Core.List
 module T = Types.Ty
 
+type saturation = Partial | Saturated | Over_applied
+
+let saturation arity args =
+  match Int.compare (L.length args) arity with
+  | 0 -> Saturated
+  | n -> match Int.lt n 0 with true -> Partial | false -> Over_applied
+
+let application expr =
+  let peel acc (e : E.t) =
+    match e.desc.* with
+    | E.Apply (fn, x) -> peel (Cons (Box.make ((e, x), acc))) fn
+    | E.Reference (_, fn) -> peel acc fn
+    | _ -> (e, acc)
+  in
+  peel [] expr
+
 let node (e : E.t) desc = {e with desc = Box.make desc}
 
 (* Capture-avoiding binder refresh for inlining a local suspending
@@ -417,12 +433,6 @@ let prepare (env : Scope.t) initial_active expr =
     in
     node e desc
   in
-  let peel_call acc (e : E.t) =
-    match e.desc.* with
-    | E.Apply (fn, x) -> peel_call (Cons (Box.make ((e, x), acc))) fn
-    | E.Reference (_, fn) -> peel_call acc fn
-    | _ -> (e, acc)
-  in
   let visit fns in_rec arities (item : E.t) =
     let suspends = Ptr.make false in
     let child x =
@@ -632,12 +642,15 @@ let prepare (env : Scope.t) initial_active expr =
                 let rewritten = L.map hold visited in
                 L.fold_left let_ (rebuild_pure head rewritten) bindings.*
         in
-        (match peel_call [] item with
+        (match application item with
          | head, args ->
            match head.desc.* with
            | E.Var id ->
-             (match (L.mem B.equal id in_rec, L.assoc B.equal id fns) with
-              | true, _ ->
+             (match (L.assoc B.equal id in_rec, L.assoc B.equal id fns) with
+              | Some arity, _ ->
+                (match saturation arity args with
+                 | Saturated -> ()
+                 | _ -> raise (Failure "Invalid recursive suspension jump"));
                 suspends.* <- true;
                 (match sequence_args args with
                  | bindings, norm_args ->
@@ -645,64 +658,71 @@ let prepare (env : Scope.t) initial_active expr =
                      L.map (fun pair -> match pair with _, arg -> arg) norm_args
                    in
                    L.fold_left let_ (node item (E.Suspend_jump (id, jump_args))) bindings)
-              | false, Some (fn_binding, params, fn_body) ->
-                suspends.* <- true;
-                (match sequence_args args with
-                 | bindings, norm_args ->
-                   let is_rec = references_binder id fn_body in
-                   let subst = Ptr.make [] in
-                   let renamed_params =
-                     L.map
-                       (fun p ->
-                          match p with
-                          | None -> None
-                          | Some pid ->
-                            let new_pid = fresh_like item.span pid in
-                            subst.* <- Cons (Box.make ((pid, new_pid), subst.*));
-                            Some new_pid)
-                       params
-                   in
-                   let inlined =
-                     match is_rec with
-                     | false ->
-                       let renamed_body = rename_expr subst.* fn_body in
-                       let norm_body =
-                         match visit fns in_rec arities renamed_body with v, _ -> v
-                       in
-                       let bind_param acc pair =
-                         match pair with
-                         | param, (_, arg) ->
-                           let b = {
-                             E.name = param;
-                             kind = Syntax.Ast.Expr.Nonrecursive;
-                             value = arg;
-                             scheme = Solver.mono_at arg.mode arg.ty;
-                             binding_span = arg.span;
-                           } in
-                           let_ acc b
-                       in
-                       L.fold_left
-                         bind_param
-                         norm_body
-                         (L.rev (L.zip_exn renamed_params norm_args))
-                     | true ->
-                       let new_id = fresh_like fn_binding.binding_span id in
-                       let next_subst = Cons (Box.make ((id, new_id), subst.*)) in
-                       let renamed_body = rename_expr next_subst fn_body in
-                       let norm_body =
-                         match visit fns (Cons (Box.make (new_id, in_rec))) arities renamed_body with
-                         | v, _ -> v
-                       in
-                       let lp =
-                         loop_params env.services.solver fn_binding.value.ty renamed_params
-                       in
-                       let init_args =
-                         L.map (fun pair -> match pair with _, arg -> arg) norm_args
-                       in
-                       node item (E.Suspend_loop (new_id, lp, norm_body, init_args))
-                   in
-                   L.fold_left let_ inlined bindings)
-              | false, None -> ordinary_apply ())
+              | None, Some (fn_binding, params, fn_body) ->
+                (* Visit applications of the result in evaluation order.
+                   Recursing into their callee reaches the saturated prefix. *)
+                (match saturation (L.length params) args with
+                 | Over_applied -> ordinary_apply ()
+                 | Partial -> raise (Failure "Partial suspension call")
+                 | Saturated ->
+                   suspends.* <- true;
+                   (match sequence_args args with
+                    | bindings, norm_args ->
+                      let is_rec = references_binder id fn_body in
+                      let subst = Ptr.make [] in
+                      let renamed_params =
+                        L.map
+                          (fun p ->
+                             match p with
+                             | None -> None
+                             | Some pid ->
+                               let new_pid = fresh_like item.span pid in
+                               subst.* <- Cons (Box.make ((pid, new_pid), subst.*));
+                               Some new_pid)
+                          params
+                      in
+                      let inlined =
+                        match is_rec with
+                        | false ->
+                          let renamed_body = rename_expr subst.* fn_body in
+                          let norm_body =
+                            match visit fns in_rec arities renamed_body with v, _ -> v
+                          in
+                          let bind_param acc pair =
+                            match pair with
+                            | param, (_, arg) ->
+                              let b = {
+                                E.name = param;
+                                kind = Syntax.Ast.Expr.Nonrecursive;
+                                value = arg;
+                                scheme = Solver.mono_at arg.mode arg.ty;
+                                binding_span = arg.span;
+                              } in
+                              let_ acc b
+                          in
+                          L.fold_left
+                            bind_param
+                            norm_body
+                            (L.rev (L.zip_exn renamed_params norm_args))
+                        | true ->
+                          let new_id = fresh_like fn_binding.binding_span id in
+                          let next_subst = Cons (Box.make ((id, new_id), subst.*)) in
+                          let renamed_body = rename_expr next_subst fn_body in
+                          let norm_body =
+                            let loops = Cons (Box.make ((new_id, L.length params), in_rec)) in
+                            match visit fns loops arities renamed_body with
+                            | v, _ -> v
+                          in
+                          let lp =
+                            loop_params env.services.solver fn_binding.value.ty renamed_params
+                          in
+                          let init_args =
+                            L.map (fun pair -> match pair with _, arg -> arg) norm_args
+                          in
+                          node item (E.Suspend_loop (new_id, lp, norm_body, init_args))
+                      in
+                      L.fold_left let_ inlined bindings))
+              | None, None -> ordinary_apply ())
            | _ -> ordinary_apply ())
       | _ -> sequence operands
     in
