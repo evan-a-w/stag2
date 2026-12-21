@@ -383,10 +383,31 @@ let header (env : Scope.t) interface =
   in
   prepare
 
+type header_views = {peers : list[Imports.t]; refresh : S.t -> S.t}
+type completion = header_views -> Scope.t -> list[Source.Span.t * S.declaration]
+
+(* Keep the lexical frame boundaries from the definition, replacing the
+   preliminary contents of each frame with their linked public types. *)
+let refresh_scope (views : header_views) (scope : Scope.t) =
+  let current = Scope.with_peer_headers scope views.peers in
+  Scope.with_modules current (fun m -> {m with
+    parents = List.map views.refresh m.parents;
+    file_view = fun api -> views.refresh (m.file_view api);
+  })
+
+type lookup = Scope.t -> Syntax.Path.t -> option[S.t]
+type header_state =
+  | Alias of Scope.t * Syntax.Path.t
+  | Named of Source.Span.t * (lookup -> option[S.identity * S.t * completion])
+  | Resolving of Source.Span.t
+  | Linked of option[S.t]
+  | Structural of S.t
+  | Reserved of Source.Span.t * S.identity * S.t * completion
+
 (* A recursive data family can span several nested structures. Collect
    all nominal headers before resolving any payload, then check the whole
    group for illegal by-value cycles, including through type aliases. *)
-let structure_types (env : Scope.t) (items : list[D.t]) =
+let collect_headers instantiate_import templates tasks (env : Scope.t) interface (items : list[D.t]) =
   let owner =
     match (Scope.file env).identity with
     | S.File path -> path
@@ -442,95 +463,360 @@ let structure_types (env : Scope.t) (items : list[D.t]) =
          })
     | _ -> local.modules.globals
   in
+  (* Reserve nominal slots at each use, but resolve free names in the
+     defining lexical environment. Reuse scope lookup for shadowing. *)
+  let named (lookup : lookup) seen scope (expr : D.module_expr) =
+    match expr.expr_desc.* with
+    | D.Module_path path ->
+      (let%apply.Macros.Bind.some api = lookup scope path in
+      let%apply.Macros.Bind.some spec = List.assoc String.equal path.name.text api.module_types in
+      match Core.Map.find S.compare templates.* spec.identity with
+      | None ->
+        (* Imported signatures are already checked. Only their freshly
+           instantiated declarations belong to the current group. *)
+        (let%apply.Macros.Bind.some instantiate = instantiate_import in
+         let reserve local =
+           let fresh = instantiate local path.span spec in
+           (Scope.with_globals local fresh, fun _ _ -> Layout.owned_headers path.span fresh)
+         in
+         Some (spec.identity, reserve))
+      | Some (_, _, _, Some reserve) -> Some (spec.identity, reserve)
+      | Some (defining, _, source, None) ->
+        let body : D.module_type = source in
+        match body.type_desc.* with
+        | D.Named rhs ->
+          (match List.mem S.same spec.identity seen with
+           | true -> Solver.fail path.span "module-cycle" "Cyclic module type alias"
+           | false -> named lookup (Cons (Box.make (spec.identity, seen))) defining rhs)
+        | _ -> None)
+    | _ -> None
+  in
   let collect (initial : Scope.t) declarations :
-      Scope.t * (Scope.t -> list[Source.Span.t * S.declaration]) =
-    let prepare = header initial false in
+      Scope.t * completion =
+    let prepare = header initial interface in
     let register acc (d : D.t) =
       match acc with
       | scope, rev ->
+        let nested n (instantiate : Scope.t -> Scope.t * completion) =
+          let local = Scope.structure_scope scope n [] in
+          match instantiate local with
+          | child, complete ->
+            let entry = {
+              S.sharing = S.View;
+              priority = S.Ordinary;
+              api = child.modules.globals;
+            } in
+            let resolve views (all : Scope.t) =
+              let entry = List.assoc_exn String.equal n.text all.modules.globals.modules in
+              let inner =
+                Scope.with_modules (Scope.with_globals child (S.view entry)) (fun m -> {m with
+                  parents = Cons (Box.make (all.modules.globals, all.modules.parents));
+                  layouts = all.modules.layouts;
+                  imports = all.modules.imports;
+                  prepare_peer = all.modules.prepare_peer;
+                  file_view = fun _ -> Scope.file all;
+                })
+              in
+              complete views inner
+            in
+            (Scope.define scope n entry, Cons (Box.make (resolve, rev)))
+        in
         match d.desc with
+        | D.Module_spec (n, spec) ->
+          (match spec.type_desc.* with
+           | D.Signature body -> nested n (fun local -> collect local body)
+           | D.Named expr ->
+             (let defer (local : Scope.t) =
+                let slot = local.modules.globals.identity in
+                let reserve lookup =
+                  let%apply.Macros.Bind.some definition =
+                    named lookup [] scope expr
+                  in
+                  match definition with
+                  | id, instantiate ->
+                    match instantiate local with
+                    | child, complete ->
+                      let resolve headers (env : Scope.t) =
+                        let defining = refresh_scope headers child in
+                        complete headers (Scope.with_globals defining env.modules.globals)
+                      in
+                      Some (id, child.modules.globals, resolve)
+                in
+                tasks.* <- Core.Map.add S.compare tasks.* slot (Named (spec.type_span, reserve));
+                let run views env =
+                  match Core.Map.find S.compare tasks.* slot with
+                  | Some (Reserved (_, _, _, resolve)) -> resolve views env
+                  | Some (Linked _) -> []
+                  | _ -> raise (Failure "Unresolved signature header")
+                in
+                (local, run)
+              in
+              nested n defer)
+           | _ -> acc)
         | D.Type (r, n, params, definition) ->
           (match prepare scope r n params definition with
            | next, resolve ->
-             (next, Cons (Box.make ((fun all -> [resolve all]), rev))))
+             (next, Cons (Box.make ((fun _ all -> [resolve all]), rev))))
         | D.Module_type (n, spec) ->
-          (Scope.define_type scope n (signature_header scope n spec), rev)
+          let api = signature_header scope n spec in
+          let template =
+            match spec.type_desc.* with
+            | D.Signature body ->
+              let reserve (local : Scope.t) =
+                let lexical = Scope.with_modules {scope with file_owner = local.file_owner}
+                  (fun m -> {m with
+                    globals = local.modules.globals;
+                    nested = local.modules.nested;
+                    next = local.modules.next;
+                    reservation = local.modules.reservation;
+                    parents = Cons (Box.make (scope.modules.globals, scope.modules.parents));
+                    file_view = fun _ -> Scope.file scope;
+                  }) in
+                let items = Forward_types.select owner scope.modules.nested (Macro_block.expand body) in
+                collect lexical items
+              in
+              Some reserve
+            | _ -> None
+          in
+          templates.* <- Core.Map.add S.compare templates.* api.identity (scope, n, spec, template);
+          (Scope.define_type scope n api, rev)
         | D.Module (n, None, expr) ->
           (match expr.expr_desc.* with
            | D.Structure body ->
-             (let local = Scope.structure_scope scope n [] in
-              match collect local body with
-              | child, complete ->
-                let entry = {
-                  S.sharing = S.View;
-                  priority = S.Ordinary;
-                  api = child.modules.globals;
-                } in
-                let resolve (all : Scope.t) =
-                  let inner =
-                    Scope.with_modules child (fun m -> {m with
-                      parents =
-                        Cons (Box.make (all.modules.globals, all.modules.parents));
-                      layouts = all.modules.layouts;
-                      file_view = fun _ -> Scope.file all;
-                    })
-                  in
-                  complete inner
-                in
-                (Scope.define scope n entry, Cons (Box.make (resolve, rev))))
+             nested n (fun local -> collect local body)
            | D.Module_path path ->
-             let entry = {
-               S.sharing = S.Alias_of;
-               priority = S.Ordinary;
-               api = Scope.resolve scope path;
-             } in
-             (Scope.define scope n entry, rev)
+             (let bind env api =
+               Scope.define env n {S.sharing = S.Alias_of; priority = S.Ordinary; api = api}
+             in
+             match instantiate_import with
+             | None -> (bind scope (Scope.alias_target scope path), rev)
+             | Some _ ->
+               let slot = (Scope.child scope n).modules.globals in
+               tasks.* <- Core.Map.add S.compare tasks.* slot.identity (Alias (scope, path));
+               (bind scope slot, rev))
            | _ -> acc)
         | _ -> acc
     in
     match List.fold_left register (initial, []) declarations with
     | scope, rev ->
-      let complete all =
-        List.concat_map (fun resolve -> resolve all) (List.rev rev)
+      let complete views all =
+        List.concat_map (fun resolve -> resolve views all) (List.rev rev)
       in
       (scope, complete)
   in
-  match List.exists subtree items with
-  | true ->
-    (match collect env items with
-     | scope, complete ->
-       let layouts = Layout.expose env.modules.layouts scope.modules.globals in
-       let group = complete (Scope.with_layouts scope layouts) in
-       let declarations =
-         Recursive_types.complete env.services.solver layouts group
-       in
-       let add acc (d : S.declaration) =
-         Core.Map.add Names.Binder.compare acc d.id d
-       in
-       let types = List.fold_left add Core.Map.empty declarations in
-       let replace (d : S.declaration) =
-         match Core.Map.find Names.Binder.compare types d.id with
-         | None -> raise (Failure "Missing type definition")
-         | Some typed -> typed
-       in
-       let finish (api : S.t) =
-         let child pair =
-           match pair with
-           | name, entry ->
-             let item : S.child = entry in
-             match item.sharing with
-             (* Aliases resolve against the completed structures during
-                elaboration. Their header views must not enter the layout. *)
-             | S.Alias_of -> None
-             | S.View -> Some (name, {item with api = finish item.api})
-         in
-         {api with
-           declarations = List.map replace api.declarations;
-           modules = List.filter_map child api.modules;
-         }
-       in
-       Some (finish scope.modules.globals))
-  | _ -> None
+  match (instantiate_import, List.exists subtree items) with
+  | None, false -> None
+  | _ -> Some (collect env items)
+
+let finish_headers aliases declarations =
+  let add acc (d : S.declaration) =
+    Core.Map.add Names.Binder.compare acc d.id d
+  in
+  let types = List.fold_left add Core.Map.empty declarations in
+  let replace (d : S.declaration) =
+    match Core.Map.find Names.Binder.compare types d.id with
+    | None -> raise (Failure "Missing type definition")
+    | Some typed -> typed
+  in
+  let finish (api : S.t) =
+    let child pair =
+      match pair with
+      | name, entry ->
+        let item : S.child = entry in
+        match item.sharing with
+        | S.Alias_of ->
+          (match aliases with
+           | None -> None
+           | Some local ->
+             match local item.api.identity with
+             | Some _ -> Some (name, {item with api = finish item.api})
+             | None -> Some (name, item))
+        | S.View -> Some (name, {item with api = finish item.api})
+    in
+    {api with
+      declarations = List.map replace api.declarations;
+      modules = List.filter_map child api.modules;
+    }
+  in
+  finish
+
+let structure_types (env : Scope.t) items =
+  match collect_headers None (Ptr.make Core.Map.empty) (Ptr.make Core.Map.empty) env false items with
+  | None -> None
+  | Some (scope, complete) ->
+    let layouts = Layout.expose env.modules.layouts scope.modules.globals in
+    let group = complete {peers = []; refresh = fun api -> api} (Scope.with_layouts scope layouts) in
+    let declarations = Recursive_types.complete env.services.solver layouts group in
+    Some (finish_headers None declarations scope.modules.globals)
+
+(* Collect every public header before resolving any payload. Implementations
+   with an interface contribute only that interface to this group. *)
+let group_types elaborate instantiate files =
+  let initial file =
+    match file with
+    | scope, _, _ -> Scope.peer_view scope scope.Scope.modules.globals
+  in
+  let empty = List.map initial files in
+  let templates = Ptr.make Core.Map.empty in
+  let tasks = Ptr.make Core.Map.empty in
+  let collect file =
+    match file with
+    | scope, signature, items ->
+      let env = Scope.with_peer_headers scope empty in
+      match collect_headers (Some instantiate) templates tasks env signature (Macro_block.expand items) with
+      | Some result -> result
+      | None -> (env, fun _ _ -> [])
+  in
+  let collected = List.map collect files in
+  let view pair =
+    match pair with
+    | scope, _ -> Scope.peer_view scope scope.Scope.modules.globals
+  in
+  (* All files have registered their template identities. A named use
+     now allocates fresh declarations in the requesting file, independently
+     of which file appeared first. *)
+  let preliminary = List.map view collected in
+  (* Follow both module aliases and named specifications on demand.
+     Revisiting a concrete scope is fine. Only a pending lookup that
+     depends on itself is cyclic. *)
+  let target (slot : S.t) =
+    let save state =
+      tasks.* <- Core.Map.add S.compare tasks.* slot.identity state
+    in
+    let lookup scope path =
+      let env = Scope.with_peer_headers scope preliminary in
+      Scope.find_path_with (fun (child : S.child) -> target child.api) env path
+    in
+    let link api = save (Linked api); api in
+    match Core.Map.find S.compare tasks.* slot.identity with
+    | None -> Some slot
+    | Some (Resolving span) -> Solver.fail span "module-cycle" "Cyclic module alias"
+    | Some (Linked api) -> api
+    | Some (Structural api) | Some (Reserved (_, _, api, _)) -> Some api
+    | Some (Alias (scope, path)) ->
+      save (Resolving path.span);
+      link (lookup scope (Syntax.Path.as_module path))
+    | Some (Named (span, instantiate)) ->
+      save (Resolving span);
+      match instantiate lookup with
+      | None -> link None
+      | Some (id, api, complete) ->
+        save (Reserved (span, id, api, complete));
+        Some api
+  in
+  let local id =
+    match Core.Map.find S.compare tasks.* id with
+    | Some (Structural api) | Some (Reserved (_, _, api, _)) -> Some api
+    | _ -> None
+  in
+  let reserve active (api : S.t) =
+    let child pair =
+      match pair with
+      | label, entry ->
+        let item : S.child = entry in
+        let bind next inner = (label, {item with api = reserve next inner}) in
+        match item.sharing with
+        | S.Alias_of -> pair
+        | S.View ->
+          let result = target item.api in
+          match (result, Core.Map.find S.compare tasks.* item.api.identity) with
+          | None, _ -> pair
+          | Some inner, Some (Reserved (span, id, _, _)) ->
+            (match List.mem S.same id active with
+             | true -> Solver.fail span "module-cycle" "Recursive module type"
+             | false -> bind (Cons (Box.make (id, active))) inner)
+          | Some inner, _ -> bind active inner
+    in
+    let reserved = {api with modules = List.map child api.modules} in
+    let state =
+      match Core.Map.find S.compare tasks.* api.identity with
+      | Some (Reserved (span, id, _, complete)) -> Reserved (span, id, reserved, complete)
+      | None -> Structural reserved
+      | _ -> raise (Failure "Invalid structural header state")
+    in
+    tasks.* <- Core.Map.add S.compare tasks.* api.identity state;
+    reserved
+  in
+  let expand pair =
+    match pair with
+    | scope, complete ->
+      (Scope.with_globals scope (reserve [] scope.Scope.modules.globals), complete)
+  in
+  let nonrec collected = List.map expand collected in
+  (* Each structural scope occurs once. Keep local aliases as identity
+     references, including back edges. Path lookup follows the public
+     owner for each segment rather than expanding a tree of aliases. *)
+  let link (api : S.t) =
+    let child pair =
+      match pair with
+      | name, entry ->
+        let item : S.child = entry in
+        match item.sharing with
+        | S.View ->
+          (* Refresh only children already visible in this lexical frame.
+             Replacing the whole frame could introduce later declarations. *)
+          let current =
+            match local item.api.identity with
+            | Some reserved -> reserved
+            | None -> item.api
+          in
+          Some (name, {item with api = link current})
+        | S.Alias_of ->
+          match target item.api with
+          | None -> None
+          | Some resolved ->
+            let linked =
+              match local resolved.identity with
+              | Some reserved -> {reserved with modules = []}
+              | None -> resolved
+            in
+            Some (name, {item with api = linked})
+    in
+    {api with modules = List.filter_map child api.modules}
+  in
+  let linked pair =
+    match pair with
+    | scope, complete ->
+      (Scope.with_globals scope (link scope.Scope.modules.globals), complete)
+  in
+  let nonrec collected = List.map linked collected in
+  let headers = List.map view collected in
+  (* Captured scopes also contain the prelude and imported library views.
+     Only frames reserved by this group own unfinished type declarations. *)
+  let refresh finish (api : S.t) =
+    match local api.identity with
+    | None -> api
+    | Some _ -> finish (link api)
+  in
+  let views = {peers = headers; refresh = refresh (fun api -> api)} in
+  let resolve pair =
+    match pair with
+    | scope, complete -> complete views (Scope.with_peer_headers scope headers)
+  in
+  let group = List.concat_map resolve collected in
+  match collected with
+  | [] -> []
+  | Cons *((first, _), _) ->
+    let add layouts (entry : Imports.t) = Layout.headers layouts entry.api in
+    let layouts = List.fold_left add first.modules.layouts headers in
+    let finish = finish_headers (Some local) (Recursive_types.complete first.services.solver layouts group) in
+    let ready = List.map (fun (entry : Imports.t) -> {entry with api = finish entry.api}) headers in
+    (* A peer may use a module type before the owning file reaches its
+       declaration. Elaborate once in its defining scope on first demand. *)
+    let supply id payload _ =
+      match payload with
+      | scope, name, spec, _ ->
+        let build _ =
+          let views = {peers = ready; refresh = refresh finish} in
+          let current = refresh_scope views scope in
+          let lexical = Scope.with_globals current (views.refresh current.modules.globals) in
+          let owner = Scope.child lexical name in
+          elaborate (Scope.with_globals owner {owner.modules.globals with identity = id}) spec
+        in
+        Package_checks.supply first.services.package_checks id build
+    in
+    Core.Map.fold supply templates.* ();
+    ready
 
 let prepared (env : Scope.t) (api : S.t) (n : Syntax.Name.t) =
   let same (d : S.declaration) = String.equal d.id.name n.text in

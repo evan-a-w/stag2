@@ -24,7 +24,11 @@ type options = {
   in_expect_test : bool;
 }
 
+type peer = Preparing of Types.Signature.t | Ready of Types.Signature.t
+
 type module_env = {
+  scc_peers : list[list[string]];
+  prepare_peer : list[string] -> option[peer];
   imports : list[Imports.t];
   globals : Types.Signature.t;
   parents : list[Types.Signature.t];
@@ -92,6 +96,7 @@ type hooks['scope] = {
 }
 
 type t = {
+  file_owner : list[string];
   services : services;
   options : options;
   modules : module_env;
@@ -292,7 +297,10 @@ let define (env : t) (name : Syntax.Name.t) (api : S.child) =
        "unnamed-implicit"
        "An implicit module needs a named signature");
   with_modules env (fun m -> {m with
-    layouts = Layout.expose m.layouts (S.view api);
+    layouts =
+      (match (api.sharing, api.api.identity, m.scc_peers) with
+       | S.Alias_of, S.File _, Cons _ -> Layout.headers m.layouts api.api
+       | _ -> Layout.expose m.layouts api.api);
     globals = {m.globals with modules = insert name api m.globals.modules};
   })
 
@@ -326,6 +334,7 @@ let create owner imports =
       imports
   in
   {
+    file_owner = owner;
     services = {
       solver = solver;
       publication = Publication.create ();
@@ -339,6 +348,8 @@ let create owner imports =
       in_expect_test = false;
     };
     modules = {
+      scc_peers = [];
+      prepare_peer = fun _ -> None;
       imports = imports;
       globals = empty (S.File owner);
       parents = [];
@@ -384,11 +395,77 @@ let create owner imports =
     };
   }
 
+(* Peers share solver, closure and publication state, but each file
+   allocates its own binders and has its own root namespace. *)
+let for_file (env : t) owner paths =
+  let peers = List.filter (fun p -> Core.Bool.not (List.equal String.equal p owner)) paths in
+  {env with
+    file_owner = owner;
+    modules = {env.modules with
+      scc_peers = peers;
+      globals = empty (S.File owner);
+      next = Ptr.make 0;
+    };
+    lexical = {env.lexical with
+      annotations = Annotation.create ();
+      implicits = Pending_implicits.create (Solver.queue_ids env.services.solver);
+    };
+  }
+
+let peer_view (env : t) api = {
+  Imports.path = env.file_owner;
+  api = api;
+  functors = {Typed.Body.definitions = []; instances = []};
+}
+
+let install_peers expose (env : t) imports =
+  match env.modules.scc_peers with
+  | [] -> env
+  | _ ->
+    let peer (item : Imports.t) =
+      List.mem (List.equal String.equal) item.path env.modules.scc_peers
+    in
+    let add layouts (item : Imports.t) = expose layouts item.api in
+    let views = List.filter peer imports in
+    with_modules env (fun m -> {m with
+      imports = List.append views (List.filter (fun b -> Core.Bool.not (peer b)) m.imports);
+      layouts = List.fold_left add m.layouts views;
+    })
+
+let with_peers (env : t) imports =
+  match env.modules.scc_peers with
+  | [] -> env
+  | _ ->
+    (* Preserve a functor's definition-time import set when refreshing
+       the provisional views captured in its plans. *)
+    let find path =
+      let same (entry : Imports.t) = List.equal String.equal entry.path path in
+      List.find same imports
+    in
+    let prepare path = Core.Option.map (fun (v : Imports.t) -> Ready v.api) (find path) in
+    let refresh (entry : Imports.t) =
+      match find entry.path with None -> entry | Some view -> view
+    in
+    let views = List.map refresh env.modules.imports in
+    let expose layouts (entry : Imports.t) = Layout.expose layouts entry.api in
+    with_modules env (fun m -> {m with
+      imports = views;
+      layouts = List.fold_left expose m.layouts views;
+      prepare_peer = prepare;
+    })
+let with_peer_headers env imports =
+  let scope = install_peers Layout.headers env imports in
+  let public path =
+    let same (entry : Imports.t) = List.equal String.equal entry.path path in
+    Core.Option.map (fun (entry : Imports.t) -> Ready entry.api) (List.find same imports)
+  in
+  with_modules scope (fun m -> {m with prepare_peer = public})
+
 let symbol (env : t) text =
   let id = env.modules.next.* in
   env.modules.next.* <- Core.Int.succ id;
   {
-    Names.Binder.owner = T.owner (Solver.identity env.services.solver);
+    Names.Binder.owner = env.file_owner;
     scope = env.modules.origin;
     nested = env.modules.nested;
     slot = id;
@@ -443,14 +520,17 @@ let lexical (env : t) =
   } in
   List.fold_left merge env.modules.globals env.modules.parents
 
-let descend (api : S.t) names =
+let descend_with view (api : S.t) names =
   match names with
   | [] -> Some api
   | Cons *(name, rest) ->
     let%apply.Macros.Bind.some nested =
       List.assoc String.equal name api.modules
     in
-    descend (S.view nested) rest
+    let%apply.Macros.Bind.some step = view rest nested in
+    descend_with view step rest
+
+let descend api names = descend_with (fun _ item -> Some (S.view item)) api names
 
 let foundation (env : t) =
   let base (api : S.t) =
@@ -492,7 +572,35 @@ let visible (env : t) (path : Syntax.Path.t) contains =
     ()
   | _ -> ()
 
-let find_path (env : t) (path : Syntax.Path.t) =
+let imported_view (env : t) owner =
+  let matches (entry : Imports.t) =
+    match List.equal String.equal entry.path owner with
+    | true -> Some entry.api
+    | false -> None
+  in
+  List.find_map matches env.modules.imports
+
+let prepared (env : t) owner =
+  match env.modules.prepare_peer owner with
+  | Some (Preparing api) | Some (Ready api) -> Some api
+  | None -> None
+
+let public_view env owner =
+  match prepared env owner with
+  | Some api -> Some api
+  | None -> imported_view env owner
+
+type demand = Identity | Members
+
+let find_path_using demand resolve (env : t) (path : Syntax.Path.t) =
+  (* Intermediate segments need a namespace. Only the last segment of
+     an alias binding can be used without looking inside it. *)
+  let view rest entry =
+    match (demand, rest) with
+    | Identity, [] -> Some (S.view entry)
+    | _ -> resolve entry
+  in
+  let descend = descend_with view in
   let imported missing =
     let nonrec file = file env in
     let owner =
@@ -500,16 +608,18 @@ let find_path (env : t) (path : Syntax.Path.t) =
       | S.File path -> path
       | S.Module _ -> raise (Failure "Expected a file scope")
     in
-    let lookup segments =
-      List.find_map
-        (fun (b : Imports.t) ->
-           match List.equal String.equal segments b.path with
-           | true -> Some b.api
-           | false -> None)
-        env.modules.imports
-    in
-    match Module_lookup.find_prefix owner file path lookup with
-    | Some (api, suffix) -> descend api suffix
+    match Module_lookup.find_prefix owner file path (imported_view env) with
+    | Some (api, suffix) ->
+      (match (demand, suffix, api.identity) with
+       | Identity, [], _ -> Some api
+       | _, _, S.File id ->
+         (match List.equal String.equal owner id with
+          | true -> descend api suffix
+          | false ->
+            match prepared env id with
+            | None -> descend api suffix
+            | Some ready -> descend ready suffix)
+       | _ -> descend api suffix)
     | None -> missing ()
   in
   match (path.root, prefix path) with
@@ -529,7 +639,7 @@ let find_path (env : t) (path : Syntax.Path.t) =
        lexical depth, using the file view to recognise its own binding. *)
     let frame (api : S.t) =
       match List.assoc String.equal name api.modules with
-      | Some entry -> Some (S.view entry)
+      | Some entry -> Some (view rest entry)
       | None ->
         match api.identity with
         | S.File _ -> None
@@ -540,7 +650,7 @@ let find_path (env : t) (path : Syntax.Path.t) =
             let path = List.append id.nested [id.name] in
             let%apply.Macros.Bind.some active = descend (file env) path in
             match S.same active.identity api.identity with
-            | true -> Some active
+            | true -> Some (Some active)
             | false -> None
     in
     let visit api =
@@ -553,14 +663,66 @@ let find_path (env : t) (path : Syntax.Path.t) =
         visit
         (Cons (Box.make (env.modules.globals, env.modules.parents)))
     with
-    | Some api -> descend api rest
+    | Some (Some api) -> descend api rest
+    | Some None -> None
     | None ->
       match List.assoc String.equal name (file env).modules with
-      | Some current -> descend (S.view current) rest
+      | Some current ->
+        (let%apply.Macros.Bind.some api = view rest current in
+         descend api rest)
       | None -> imported (fun _ -> None)
 
-let lookup_path (env : t) (path : Syntax.Path.t) =
-  let%apply.Macros.Bind.some api = find_path env path in
+(* Follow a nested alias to the defining public view. Search only
+   structural children so a path can revisit an alias without expanding
+   the cycle or passing through a more permissive alias. *)
+let member_view identity (parent : S.t) =
+  let child pair =
+    match pair with
+    | _, entry ->
+      let item : S.child = entry in
+      match item.sharing with
+      | S.Alias_of -> None
+      | S.View ->
+        match S.same item.api.identity identity with
+        | true -> Some item.api
+        | false -> member_view identity item.api
+  in
+  List.find_map child parent.modules
+
+let resolve_child (env : t) (entry : S.child) =
+  let api = entry.api in
+  match (entry.sharing, api.identity) with
+  | S.View, _ -> api
+  | S.Alias_of, S.File owner ->
+    (match public_view env owner with Some ready -> ready | None -> api)
+  | S.Alias_of, S.Module id ->
+    match public_view env id.owner with
+    | None -> api
+    | Some parent ->
+      match member_view api.identity parent with None -> api | Some current -> current
+
+(* Only an application needs an executable functor. An alias can already
+   refer to its public identity while the defining file is being checked. *)
+let callee (env : t) span (api : S.t) =
+  match (api.identity, api.arrow, env.modules.scc_peers) with
+  | S.Module id, Some {S.implementation = None}, Cons _ ->
+    (match env.modules.prepare_peer id.owner with
+     | None -> api
+     | Some peer ->
+       let root = match peer with Preparing v | Ready v -> v in
+       match (peer, member_view api.identity root) with
+       | Preparing _, Some {S.arrow = Some {S.implementation = None}} ->
+         Solver.fail span "recursive-application" "A recursive functor application requires an unfinished definition"
+       | _, Some current -> current
+       | _, None -> api)
+  | _ -> api
+
+let find_path_with view env path = find_path_using Members view env path
+
+let find_path env path =
+  find_path_with (fun child -> Some (resolve_child env child)) env path
+
+let checked_path (path : Syntax.Path.t) (api : S.t) =
   (match api.application with
    | S.Deferred _ ->
      Solver.fail
@@ -568,7 +730,9 @@ let lookup_path (env : t) (path : Syntax.Path.t) =
        "recursive-application"
        "Demanding this member requires another recursive functor instance"
    | _ -> ());
-  Some api
+  api
+
+let lookup_path (env : t) path = Core.Option.map (checked_path path) (find_path env path)
 
 let signature (env : t) (path : Syntax.Path.t) =
   let%apply.Macros.Bind.some api = lookup_path env path in
@@ -583,6 +747,15 @@ let signature (env : t) (path : Syntax.Path.t) =
 let resolve (env : t) (path : Syntax.Path.t) =
   match lookup_path env (Syntax.Path.as_module path) with
   | Some api -> api
+  | None -> Solver.fail path.span "unbound-module" "Unknown module"
+
+(* A plain alias to a file records the identity of the file. Demanding
+   its members goes through public_view, so binding the alias need not
+   start checking a peer in the middle of the current declaration list. *)
+let alias_target (env : t) path =
+  let view child = Some (resolve_child env child) in
+  match find_path_using Identity view env (Syntax.Path.as_module path) with
+  | Some api -> checked_path path api
   | None -> Solver.fail path.span "unbound-module" "Unknown module"
 
 let projection (env : t) (expr : D.module_expr) =
@@ -601,7 +774,7 @@ let projection (env : t) (expr : D.module_expr) =
        instance)
   | D.Select (base, n) ->
     (match List.assoc String.equal n.text (projection env base).modules with
-     | Some child -> S.view child
+     | Some child -> resolve_child env child
      | None -> Solver.fail n.span "unbound-module" "Unknown module")
   | _ ->
     Solver.fail expr.expr_span "unsupported-module" "Expected a module path"

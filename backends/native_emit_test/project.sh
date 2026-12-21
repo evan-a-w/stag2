@@ -11,6 +11,14 @@ printf '%s\n' 'let main = print_string "A\000B\255"' > bin/main.stag
 "$host" "$tool" exec hello > reference
 "$host" "$tool" exec --jit hello > native
 cmp reference native
+# Follow a back edge through a sealed peer in the native executable.
+echo 'let f n = match Int.equal n 0 with true -> 7 | false -> B.g (Int.sub n 1)' > bin/a.stag
+echo 'val f : int -> int' > bin/a.stagi
+echo 'let g n = match Int.equal n 0 with true -> 8 | false -> A.f (Int.sub n 1)' > bin/b.stag
+echo 'let main = print_int (A.f 5)' > bin/main.stag
+printf '8' > reference
+"$host" "$tool" exec --jit hello > native
+cmp reference native
 echo '(test (name demo))' > stag
 cat > state.stag <<'EOF'
 let mut n = 0

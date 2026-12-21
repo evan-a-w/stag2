@@ -4,36 +4,22 @@ module M = Core.Map
 
 module Traversal = Syntax.Traversal
 
-module Status = struct
-  type t = Active | Done
-end
-
-let cycle (reference : Syntax.Name.t) stack =
-  let collect remaining path =
-    match remaining with
-    | Nil -> path
-    | Cons *(name, tail) ->
-      let next = Cons (Box.make (name, path)) in
-      match String.equal name reference.text with
-      | true -> next
-      | false -> collect tail next
-  in
-  let chain = String.concat " -> " (collect stack [reference.text]) in
-  Source.Diagnostic.error
-    "module-cycle"
-    (Source.Origin.direct reference.span)
-    (String.append "Module dependency cycle: " chain)
+module Graph = Core.Graph
 
 module S = Types.Signature
 
 type target = Current | Sibling of int * Input.source | Imported of Typed.Body.t
 
 let sources namespace imports (inputs : list[Input.source]) =
+  let table = Traversal.namespaces () in
   let exposed = Ptr.make M.empty in
   let bindings (api : S.t) =
     match M.find S.compare exposed.* api.identity with
     | Some names -> names
     | None ->
+      match Traversal.reserve_import table (M.cardinal exposed.*) with
+      | view, fill ->
+      exposed.* <- M.add S.compare exposed.* api.identity view;
       let child pair =
         match pair with name, entry -> (name, bindings (S.view entry))
       in
@@ -44,8 +30,8 @@ let sources namespace imports (inputs : list[Input.source]) =
           (L.map spec api.module_types)
           (L.map (fun (v : S.value) -> v.binder.name) api.values)
       in
-      exposed.* <- M.add S.compare exposed.* api.identity names;
-      names
+      fill names;
+      view
   in
   let compare = L.compare String.compare in
   let dependencies =
@@ -74,10 +60,6 @@ let sources namespace imports (inputs : list[Input.source]) =
                 (Source.Origin.direct token.span)
                 (String.append "Duplicate module " (Input.name input))))
     inputs;
-  let state = Ptr.make M.empty in
-  let status key = M.find String.compare state.* key in
-  let mark key value = state.* <- M.add String.compare state.* key value in
-  let order = [||] in
   let sibling names =
     match L.rev names with
     | Cons *(name, rest) ->
@@ -94,80 +76,100 @@ let sources namespace imports (inputs : list[Input.source]) =
       | None -> None
       | Some body -> Some (Imported body)
   in
-  let cache = Ptr.make M.empty in
-  let collect (input : Input.source) =
-    match M.find String.compare cache.* (Input.name input) with
-    | Some result -> result
-    | None ->
-      let save result =
-        cache.* <- M.add String.compare cache.* (Input.name input) result
-      in
-      (* An include cycle still records every edge. The ordered DFS below
-         reports it in the same order as ordinary dependency cycles. *)
-      save (Traversal.empty, M.empty);
-      let owner = L.append namespace [(Input.name input)] in
-      let deps = Ptr.make M.empty in
-      let reference triple =
-        match triple with
-        | root, demand, p ->
-          match Check.Module_lookup.find_prefix owner Current p lookup with
-          | None -> Traversal.empty
-          | Some (Current, suffix) -> Traversal.descend root suffix
-          | Some (Imported body, suffix) ->
-            (match demand with
-             | Traversal.Dependency -> Traversal.empty
-             | Traversal.Namespace ->
-               Traversal.descend (bindings (Typed.Body.exports body)) suffix)
-          | Some (Sibling (index, dep), suffix) ->
-            (match M.mem Int.compare deps.* index with
-             | true -> ()
-             | false ->
-               let name = {Syntax.Name.text = (Input.name dep); span = p.span} in
-               deps.* <- M.add Int.compare deps.* index (name, dep));
-            match demand with
-            | Traversal.Dependency -> Traversal.empty
-            | Traversal.Namespace ->
-              match collect dep with names, _ -> Traversal.descend names suffix
-      in
-      let scan (file : Syntax.Parser.t) =
-        Traversal.collect_with_root reference file.declarations
-      in
-      let visible =
-        match Input.trees input with
-        | tree, None -> scan tree
-        | tree, Some implementation ->
-          let api = scan tree in
-          let _ = scan implementation in
-          api
-      in
-      let result = (visible, deps.*) in
-      save result;
-      result
+  (* A recursive include can shadow a sibling. Recompute edges from
+     scratch, reusing the previous public view only on back edges. *)
+  let discover previous last seen =
+    let cycle = Ptr.make None in
+    let cache = Ptr.make M.empty in
+    let collect span (input : Input.source) =
+      match M.find String.compare cache.* (Input.name input) with
+      | Some (Some result) -> result
+      | Some None ->
+        cycle.* <- span;
+        (match M.find String.compare previous (Input.name input) with
+         | Some (Some result) -> result
+         | _ -> (Traversal.empty, M.empty))
+      | None ->
+        let save result =
+          cache.* <- M.add String.compare cache.* (Input.name input) result
+        in
+        save None;
+        let owner = L.append namespace [(Input.name input)] in
+        let deps = Ptr.make M.empty in
+        let reference triple =
+          match triple with
+          | root, demand, p ->
+            match Check.Module_lookup.find_prefix owner Current p lookup with
+            | None -> Traversal.empty
+            | Some (Current, suffix) -> Traversal.descend root suffix
+            | Some (Imported body, suffix) ->
+              (match demand with
+               | Traversal.Dependency -> Traversal.empty
+               | Traversal.Namespace ->
+                 Traversal.descend (bindings (Typed.Body.exports body)) suffix)
+            | Some (Sibling (index, dep), suffix) ->
+              deps.* <- M.add Int.compare deps.* index ();
+              match demand with
+              | Traversal.Dependency -> Traversal.empty
+              | Traversal.Namespace ->
+                match collect (Some p.span) dep with
+                | names, _ -> Traversal.descend names suffix
+        in
+        let visible =
+          match Input.trees input with
+          | tree, implementation ->
+            let api =
+              match last with
+              | None -> Traversal.collect_with_root reference tree.declarations
+              | Some _ ->
+                Traversal.collect_namespaces table (Input.name input) reference tree.declarations
+            in
+            (match implementation with
+             | None -> ()
+             | Some body ->
+               let _ = Traversal.collect_with_root reference body.declarations in
+               ());
+            api
+        in
+        let result = (visible, deps.*) in
+        save (Some result);
+        result
+    in
+    let edges input =
+      match collect None input with
+      | _, deps -> L.map (fun pair -> match pair with i, _ -> i) (M.to_list deps)
+    in
+    let rows = L.map edges inputs in
+    match cycle.* with
+    | None -> rows
+    | Some span ->
+      let state = Traversal.snapshot table in
+      let compare = Traversal.compare_snapshots in
+      match last with
+      | Some prior ->
+        (match (compare prior state, M.mem compare seen state) with
+         | 0, _ -> rows
+         | _, false -> discover cache.* (Some state) (M.add compare seen state ())
+         | _, true ->
+           Array.push errors
+             (Source.Diagnostic.error "namespace-cycle" (Source.Origin.direct span)
+                "Recursive includes do not determine a stable namespace");
+           [])
+      | None -> discover cache.* (Some state) (M.add compare seen state ())
   in
-  let visit stack (input : Input.source) =
-    mark (Input.name input) Status.Active;
-    let path = Cons (Box.make ((Input.name input), stack)) in
-    let deps = match collect input with _, deps -> deps in
-    M.iter
-      (fun _ (pair : Syntax.Name.t * Input.source) ->
-         match pair with
-         | reference, dep ->
-           match status reference.text with
-           | Some Status.Done -> ()
-           | Some Status.Active -> Array.push errors (cycle reference path)
-           | None -> visit path dep)
-      deps;
-    mark (Input.name input) Status.Done;
-    Array.push order input
-  in
-  L.iter
-    (fun (input : Input.source) ->
-       match status (Input.name input) with
-       | None -> visit [] input
-       | Some _ -> ())
-    inputs;
+  let rows = match Array.length errors with 0 -> discover M.empty None M.empty | _ -> [] in
   match Array.length errors with
-  | 0 -> Ok (Array.to_list order)
+  | 0 ->
+    let graph : Graph.t[int] = Graph.create () in
+    let units = Array.of_list inputs in
+    L.iteri (fun i _ -> Graph.add_vertex graph i) inputs;
+    L.iteri
+      (fun i deps -> L.iter (Graph.add_edge graph i) deps)
+      rows;
+    (* Edges point towards dependencies. Reverse component order, keeping
+       input order within each mutually recursive group. *)
+    let group indices = L.map (fun i -> units.[i]) (L.sort Int.compare indices) in
+    Ok (L.map group (L.rev (Graph.strongly_connected_components graph)))
   | _ -> Error (Array.to_list errors)
 
 let sort_with_imports namespace imports inputs =
@@ -178,7 +180,7 @@ let sort_with_imports namespace imports inputs =
   in
   match sources namespace imports (L.map (fun u -> Input.Body u) inputs) with
   | Error ds -> Error ds
-  | Ok ordered -> Ok (L.map body ordered)
+  | Ok ordered -> Ok (L.map (L.map body) ordered)
 
 let sort_in namespace inputs = sort_with_imports namespace [] inputs
 let sort inputs = sort_in [] inputs

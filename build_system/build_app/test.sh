@@ -67,6 +67,42 @@ reject 'Unknown test or library' test missing
 reject 'is an executable' test demo
 run_build promote
 
+# A library is cached as one unit even when its files recurse. Check the
+# interpreter and generated program against the same expected result.
+(
+  mkdir _recursive
+  cd _recursive
+  touch stag-project
+  mkdir pair app
+  echo '(library (name pair))' > pair/stag
+  echo '(executable (name parity) (libraries pair))' > app/stag
+  cat > pair/a.stag <<'STAG'
+let f n = match Int.equal n 0 with true -> 7 | false -> B.g (Int.sub n 1)
+STAG
+  cat > pair/b.stag <<'STAG'
+let g n = match Int.equal n 0 with true -> 8 | false -> A.f (Int.sub n 1)
+STAG
+  echo 'let _ = print_int (Pair.A.f 5); print_int (Pair.B.g 5)' > app/main.stag
+  printf '87' > expected
+  for interfaces in none a both b; do
+    case "$interfaces" in
+      a) echo 'val f : int -> int' > pair/a.stagi ;;
+      both) echo 'val g : int -> int' > pair/b.stagi ;;
+      b) rm pair/a.stagi ;;
+    esac
+    run_build exec parity > actual
+    cmp expected actual
+    run_build compile --target=js -o parity.mjs parity
+    node parity.mjs > actual
+    cmp expected actual
+  done
+  echo '(library (name pair) (libraries other))' > pair/stag
+  mkdir other
+  echo '(library (name other) (libraries pair))' > other/stag
+  echo 'let x = 1' > other/x.stag
+  reject 'dependency-cycle' exec parity
+)
+
 # Two clients share a stale dependency. Checking the library last must
 # preserve its correction, and an independent target must also be promoted.
 (

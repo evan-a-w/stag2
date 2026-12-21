@@ -33,13 +33,17 @@ end
 (* A signature include introduces the modules and module types of its
    operand into the enclosing lexical scope. Keep both namespaces so a
    later include can itself refer through an included signature. *)
-type bindings = {
+type scope_id = Local of string * list[int] | Imported of int
+type bindings = Direct of contents | Link of scope_id * ptr[contents]
+type contents = {
   modules : Core.Map.t[string, bindings, gc];
   signatures : Core.Map.t[string, bindings, gc];
   values : list[string];
 }
 
-let empty = {modules = Core.Map.empty; signatures = Core.Map.empty; values = []}
+let blank = {modules = Core.Map.empty; signatures = Core.Map.empty; values = []}
+let empty = Direct blank
+let deref names = match names with Direct body -> body | Link (_, cell) -> cell.*
 
 let bindings modules signatures values =
   let index items =
@@ -48,10 +52,83 @@ let bindings modules signatures values =
     in
     L.fold_left add Core.Map.empty items
   in
-  {modules = index modules; signatures = index signatures; values = values}
+  Direct {modules = index modules; signatures = index signatures; values = values}
+
+(* A module alias references a scope, not a copy of its contents. Keep
+   references stable as recursive includes are elaborated. Number child
+   scopes within their parent, independent of generated source locations. *)
+module M = Core.Map
+
+type namespaces = ptr[M.t[scope_id, ptr[contents], gc]]
+type snapshot = list[scope_id * contents]
+
+let namespaces _ : namespaces = Ptr.make M.empty
+
+let compare_scope a b =
+  match (a, b) with
+  | Imported x, Imported y -> Int.compare x y
+  | Imported _, Local (_, _) -> -1
+  | Local (_, _), Imported _ -> 1
+  | Local (x, xs), Local (y, ys) ->
+    match String.compare x y with
+    | 0 -> L.compare Int.compare xs ys
+    | n -> n
+
+let reserve (table : namespaces) key =
+  let cell =
+    match M.find compare_scope table.* key with
+    | Some cell -> cell
+    | None ->
+      let cell = Ptr.make blank in
+      table.* <- M.add compare_scope table.* key cell;
+      cell
+  in
+  (Link (key, cell), fun body -> cell.* <- deref body)
+
+let reserve_import table index = reserve table (Imported index)
+
+let publish table name path names =
+  match reserve table (Local (name, path)) with
+  | view, fill -> fill names; view
+
+(* Capture the edges of the namespace graph. Comparison stops at a
+   reference, so it terminates even for mutually recursive aliases. *)
+let snapshot (table : namespaces) : snapshot =
+  M.fold (fun k cell acc -> Cons (Box.make ((k, cell.*), acc))) table.* []
+
+let compare_bindings left right =
+  let member x y =
+    match (x, y) with
+    | (a, first), (b, second) ->
+      match String.compare a b with
+      | 0 -> compare_bindings first second
+      | n -> n
+  in
+  let compare x y = L.compare member (M.to_list x) (M.to_list y) in
+  match (left, right) with
+  | Link (a, _), Link (b, _) -> compare_scope a b
+  | Link (_, _), Direct _ -> 1
+  | Direct _, Link (_, _) -> -1
+  | Direct left, Direct right ->
+    match compare left.modules right.modules with
+    | 0 ->
+      (match compare left.signatures right.signatures with
+       | 0 -> L.compare String.compare left.values right.values
+       | n -> n)
+    | n -> n
+
+let compare_snapshots (left : snapshot) (right : snapshot) =
+  let compare x y =
+    match (x, y) with
+    | (a, first), (b, second) ->
+      match compare_scope a b with
+      | 0 -> compare_bindings (Direct first) (Direct second)
+      | n -> n
+  in
+  L.compare compare left right
 
 let module_ (n : Name.t) body =
-  {empty with modules = Core.Map.singleton n.text body}
+  Direct {blank with modules = Core.Map.singleton n.text body}
 
 let merge front rest =
   let union left right =
@@ -60,7 +137,9 @@ let merge front rest =
       left
       right
   in
-  {rest with
+  let nonrec front = deref front in
+  let nonrec rest = deref rest in
+  Direct {rest with
     modules = union front.modules rest.modules;
     signatures = union front.signatures rest.signatures;
   }
@@ -81,8 +160,8 @@ let lookup namespace locals (n : Name.t) =
     (fun names -> Core.Map.find String.compare (namespace names) n.text)
     locals
 
-let modules x = x.modules
-let signatures x = x.signatures
+let modules x = (deref x).modules
+let signatures x = (deref x).signatures
 
 let member namespace locals n =
   match lookup namespace locals n with
@@ -91,7 +170,7 @@ let member namespace locals n =
 
 let descend names suffix =
   let step current label =
-    match Core.Map.find String.compare current.modules label with
+    match Core.Map.find String.compare (modules current) label with
     | None -> empty
     | Some body -> body
   in
@@ -431,7 +510,7 @@ let declaration v locals (d : D.t) =
   | D.Include t -> signature v locals t
   | D.Module_spec (name, t) -> module_ name (signature v locals t)
   | D.Module_type (name, t) ->
-    {empty with
+    Direct {blank with
       signatures = Core.Map.singleton name.text (signature v locals t);
     }
   | D.Error -> empty
@@ -474,20 +553,26 @@ let interface_items declarations =
   in
   L.concat_map expand declarations
 
-let collect_with_root reference declarations =
-  let scope view inherited items =
+let collect_scopes record reference declarations =
+  let scope path view inherited items =
+    let ordinal = Ptr.make 0 in
+    let child project outer body =
+      let number = ordinal.* in
+      ordinal.* <- Int.add number 1;
+      scope (Cons (Box.make (number, path))) project outer body
+    in
     let visitor own =
       let resolve pair =
         match pair with demand, p -> reference (view own, demand, p)
       in
       let nested n outer body =
         let project child = view (merge (module_ n child) own) in
-        scope project outer body
+        child project outer body
       in
       {
         type_node = fun _ -> ();
         reference = resolve;
-        scope = fun outer body -> scope (fun _ -> view own) outer body;
+        scope = fun outer body -> child (fun _ -> view own) outer body;
         structure_scope = nested;
       }
     in
@@ -509,7 +594,7 @@ let collect_with_root reference declarations =
         own
       | _ ->
         let introduced = declaration v (enter own inherited) d in
-        L.iter (fun label -> Values.add pending label None) introduced.values;
+        L.iter (fun label -> Values.add pending label None) (deref introduced).values;
         merge introduced own
     in
     let own = L.fold_left step empty items in
@@ -527,9 +612,15 @@ let collect_with_root reference declarations =
         visit d;
         label
     in
-    {own with values = L.map value (Values.visible pending)}
+    record path (Direct {(deref own) with values = L.map value (Values.visible pending)})
   in
-  scope (fun names -> names) [] (interface_items declarations)
+  scope [] (fun names -> names) [] (interface_items declarations)
+
+let collect_with_root reference declarations =
+  collect_scopes (fun _ names -> names) reference declarations
+
+let collect_namespaces table name reference declarations =
+  collect_scopes (publish table name) reference declarations
 
 let collect reference declarations =
   collect_with_root

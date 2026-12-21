@@ -145,7 +145,7 @@ These take priority over new parity features but come after open bug fixes. Path
 
 ### After mutually recursive files
 
-Stag 1 is gaining support for mutually recursive files within a library on its `recursive-files` branch. Library-level cycles remain errors. Once it lands, update [bootstrap/pins](bootstrap/pins), implement the same semantics in Stag 2 (file-level strongly connected components checked as one group in Plan and Workspace) and then remove the cycle-breaking workarounds below.
+Stag 2 groups mutually recursive files within a library in `frontend/session/order.stag` and checks each group with a shared solver. Library-level cycles remain errors. Refresh the self-hosted Stag 2 seed and verify the offline bootstrap before introducing dependencies in both directions in the compiler itself.
 
 1. **Remove the `infer`/`bind`/`pattern` callback plumbing in frontend/check/.** Call `Infer.infer`, `Infer.bind` and the pattern checker directly from:
    - `frontend/check/staging.stag`: `type_expression`, `substitute`, `splice`, `declarations`, `macro` and `signature_items` thread `Code_context.infer` and `bind` callbacks;
@@ -156,6 +156,8 @@ Stag 1 is gaining support for mutually recursive files within a library on its `
 2. **Remove static hooks from `Scope.t`, Annotation and Applications.**
    - Delete the `signature_items`, `type_expression` and `project` function fields of `Scope.t`, which are populated in `frontend/check/checker.stag` and `frontend/check/groups.stag` only so that Scope and Annotation can call upwards into Infer and Applications. Complete the `Scope.t` split afterwards.
    - `frontend/check/annotation.stag`: `binding`, `signature`, `declaration` and `constraint_` thread `named` and `splice` callbacks, and `signature` is polymorphic in `'a` to avoid importing `Scope.t`. Depend on Scope and `Infer.type_expression` directly.
+   - In `frontend/check/type_elaboration.stag`, call `Template.elaborate` and `Template.instantiate` directly when resolving peer signatures. Remove the corresponding function arguments from `group_types`.
+   - In `frontend/check/correspondence.stag`, use `Scope.resolve_child` directly for structural signature checks and preserve identity-only lookup for alias requirements.
    - `frontend/check/applications.stag`: `build` takes callbacks from Groups to check functor and module bodies without a Groups–Applications cycle. Call Groups directly.
 3. **Direct recursion between reflection decoders.** `backends/interpreter/syntax_declaration.stag`'s `module_expr` and `decode` take callbacks pointing back to `Reflect.expression`. Call Reflect directly.
 4. **Split the monoliths held together by recursion.**
