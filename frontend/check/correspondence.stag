@@ -9,7 +9,9 @@ type purpose = Seal | Check | Constraint | Instance_head
 type t = {
   actual : Names.Binder.t -> option[Types.Signature.declaration];
   reveal : Types.Ty.t -> Types.Ty.t;
+  project : Types.Ty.t -> Types.Ty.t;
   source : Types.Signature.identity -> Types.Signature.identity;
+  package_key : Types.Signature.identity -> Types.Signature.identity;
   declaration :
     bool -> Types.Signature.declaration -> Types.Signature.declaration;
   declaration_at :
@@ -21,18 +23,44 @@ type t = {
   module_type : Types.Signature.t -> string -> Types.Signature.t;
 }
 
+(* Project a functor parameter's declarations along with the references
+   to them, both when specialising its result and when publishing it. *)
+let project_declaration solver (link : t) (d : S.declaration) =
+  match link.actual d.id, d.definition with
+  | Some _, (S.Abstract | S.Unsized) ->
+    let ty = Solver.make solver (T.Named (d.id, Solver.formal_args solver d)) in
+    {d with definition = S.Alias (link.project ty)}
+  | Some actual, (S.Record _ | S.Variant _) -> {d with id = actual.id}
+  | _ -> d
+
 let member purpose (entry : S.child) =
   match (entry.sharing, purpose, entry.priority) with
   | S.View, (Seal | Check), _ | S.View, Constraint, S.Ordinary -> Some entry.api
   | _ -> None
 
-let rewrite solver named source ty =
-  let contract id =
-    match source (S.Module id) with
+let rewrite_keys solver named source package_key ty =
+  let contract kind id =
+    let key =
+      match kind with
+      | T.Evidence_key -> source
+      | T.Package_key -> package_key
+    in
+    match key (S.Module id) with
     | S.Module actual -> actual
     | S.File _ -> raise (Failure "Expected a module type binder")
   in
-  Solver.rename_evidence solver contract (Solver.reveal solver named ty)
+  Solver.rename_keys solver contract (Solver.reveal solver named ty)
+
+let rewrite solver named source ty = rewrite_keys solver named source source ty
+
+(* A module type binds fresh names. They correspond while comparing two
+   signatures, but remain bound when projecting the enclosing structure. *)
+type use = Compare | Publish
+
+let visible use entry =
+  match use, entry with
+  | Publish, Some (true, _) | _, None -> None
+  | _, Some (_, item) -> Some item
 
 let align_under prior solver span purpose actual required =
   let mapping = Ptr.make [] in
@@ -55,14 +83,16 @@ let align_under prior solver span purpose actual required =
       Solver.fail span "missing-module-type" "Missing signature module type"
     | Some t -> t
   in
-  let align (impl : S.t) (spec : S.t) =
+  let align in_spec (impl : S.t) (spec : S.t) =
     (match (impl.arrow, spec.arrow) with
      | None, None | Some _, Some _ -> ()
      | _ -> Solver.fail span "functor-kind" "Expected an ordinary module");
-    sources.* <- Cons (Box.make ((spec.identity, impl.identity), sources.*));
+    (* The contract itself is a member of the enclosing module. Evidence
+       and packages exported by the functor must use its actual identity. *)
+    sources.* <- Cons (Box.make ((spec.identity, (S.contract_key impl, S.package_key impl)), sources.*));
     let pair formal actual =
       parameters.* <-
-        Core.Map.add Names.Binder.compare parameters.* formal actual
+        Core.Map.add Names.Binder.compare parameters.* formal (in_spec, actual)
     in
     (* Only head matching can inspect a provider before its parameters
        have been supplied. A public view must bind all its parameters. *)
@@ -86,7 +116,7 @@ let align_under prior solver span purpose actual required =
       | Some a ->
         match List.equal Core.Bool.equal (S.kinds a) (S.kinds d) with
         | false -> wrong ()
-        | true -> mapping.* <- Cons (Box.make ((d.id, a), mapping.*))
+        | true -> mapping.* <- Cons (Box.make ((d.id, (in_spec, a)), mapping.*))
     in
     List.iter declare spec.declarations;
     List.iter
@@ -94,7 +124,7 @@ let align_under prior solver span purpose actual required =
          match pair with
          | label, entry ->
            match member purpose entry with
-           | Some t -> align (S.view (child impl label)) t
+           | Some t -> align in_spec (S.view (child impl label)) t
            | None -> ())
       spec.modules;
     match purpose with
@@ -102,15 +132,15 @@ let align_under prior solver span purpose actual required =
     | Seal | Check ->
       List.iter
         (fun pair ->
-           match pair with label, t -> align (module_type impl label) t)
+           match pair with label, t -> align true (module_type impl label) t)
         spec.module_types
   in
-  align actual required;
-  let find id = List.assoc Names.Binder.equal id mapping.* in
-  let named id args =
-    match find id with
+  align false actual required;
+  let find use id = visible use (List.assoc Names.Binder.equal id mapping.*) in
+  let named use id args =
+    match find use id with
     | None ->
-      (match Core.Map.find Names.Binder.compare parameters.* id with
+      (match visible use (Core.Map.find Names.Binder.compare parameters.* id) with
        | None -> None
        | Some actual -> Some (Solver.make solver (T.Named (actual, args))))
     | Some a ->
@@ -118,19 +148,24 @@ let align_under prior solver span purpose actual required =
       | S.Alias rhs -> Some (Solver.specialise_type solver a args rhs)
       | _ -> Some (Solver.make solver (T.Named (a.id, args)))
   in
-  let source id =
+  let identity select id =
     match List.assoc S.same id sources.* with
     | None -> id
-    | Some actual -> actual
+    | Some keys -> select keys
   in
+  let source id = identity (fun pair -> match pair with actual, _ -> actual) id in
+  let package_key id = identity (fun pair -> match pair with _, key -> key) id in
   (* Dependent parameter constraints see earlier actual arguments. Their
      declared types retain the abstract identities in the functor body. *)
-  let reveal ty =
-    List.fold_left
-      (fun value (link : t) -> link.reveal value)
-      (rewrite solver named source ty)
-      prior
+  let substitute use ty =
+    let previous value (link : t) =
+      match use with
+      | Compare -> link.reveal value
+      | Publish -> link.project value
+    in
+    List.fold_left previous (rewrite_keys solver (named use) source package_key ty) prior
   in
+  let reveal = substitute Compare in
   let declaration_at item_span exact (spec : S.declaration) =
     let wrong (_ : unit) =
       Solver.fail
@@ -139,7 +174,7 @@ let align_under prior solver span purpose actual required =
         "Type declaration does not match signature"
     in
     let impl =
-      match find spec.id with
+      match find Compare spec.id with
       | Some d -> d
       | None -> raise (Failure "Missing type correspondence")
     in
@@ -254,9 +289,11 @@ let align_under prior solver span purpose actual required =
   in
   let declaration exact spec = declaration_at span exact spec in
   {
-    actual = find;
+    actual = find Publish;
     reveal = reveal;
+    project = substitute Publish;
     source = source;
+    package_key = package_key;
     declaration = declaration;
     declaration_at = declaration_at;
     child = child;
