@@ -732,6 +732,7 @@ let hex_bytes s =
 
 let loop (_ : unit) =
   match read_line () with
+  | exception Sys_error message -> print_endline message
   | None ->
     print_endline "EOF";
     flush ()
@@ -744,7 +745,6 @@ let loop (_ : unit) =
 let _ = loop ()
 STAG
 "$host" "$compiler" compile --target=js -o stdin_io.mjs stdin_io.stag
-printf 'a\nb\r\n\n\x00\x80\xff\nlast\r' | node stdin_io.mjs > stdin_io.actual
 cat > stdin_io.expected <<'EXPECTED'
 LINE:61
 LINE:62
@@ -753,8 +753,41 @@ LINE:0080ff
 LINE:6c6173740d
 EOF
 EXPECTED
-cmp stdin_io.expected stdin_io.actual
-printf '' | node stdin_io.mjs > stdin_empty.actual
 printf 'EOF\n' > stdin_empty.expected
-cmp stdin_empty.expected stdin_empty.actual
+check_stdin() {
+  printf 'a\nb\r\n\n\x00\x80\xff\nlast\r' | "$@" > stdin_io.actual
+  cmp stdin_io.expected stdin_io.actual
+  "$@" </dev/null > stdin_empty.actual
+  cmp stdin_empty.expected stdin_empty.actual
+  if [[ $(uname -s) == Linux ]]; then
+    printf 'stdin: EISDIR\n' > stdin_error.expected
+    "$@" < . > stdin_error.actual
+    cmp stdin_error.expected stdin_error.actual
+  fi
+}
+check_stdin node stdin_io.mjs
+# Exercise the shared message fallback when the host supplies no error code.
+node --input-type=module > stdin_uncoded.actual <<'JS'
+import fs from 'node:fs'
+import {syncBuiltinESMExports} from 'node:module'
+const read = fs.readSync
+fs.readSync = (fd, ...args) => {
+  if (fd === 0) throw new Error('input unavailable')
+  return read(fd, ...args)
+}
+syncBuiltinESMExports()
+await import('./stdin_io.mjs')
+JS
+printf 'stdin: input unavailable\n' > stdin_uncoded.expected
+cmp stdin_uncoded.expected stdin_uncoded.actual
+check_stdin "$host" "$compiler" run stdin_io.stag
+(
+  project=$(mktemp -d "$PWD/stdin-project.XXXXXXXX")
+  cp stdin_io.stag "$project/main.stag"
+  cp stdin_io.expected stdin_empty.expected "$project/"
+  cd "$project"
+  touch stag-project
+  printf '(executable (name stdin_io))\n' > stag
+  check_stdin "$host" "$build_driver" exec stdin_io
+)
 echo 'JS byte strings, overflow, deep calls, alternative bindings and collections passed'

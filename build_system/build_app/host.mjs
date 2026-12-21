@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
-import { chmodSync, closeSync, openSync, readFileSync, readSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
+import { chmodSync, closeSync, openSync, readFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
   realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, relative, resolve } from 'node:path'
 import { createRequire, isBuiltin } from 'node:module'
@@ -92,42 +92,6 @@ export function envVar(name) {
   const v = process.env[name]
   if (v === undefined) return { $tag: 'None' }
   return { $tag: 'Some', _0: Buffer.from(v, 'utf8').toString('latin1') }
-}
-
-const sleepBuf = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null
-
-export function readLine() {
-  return attempt(() => {
-    const one = Buffer.allocUnsafe(1)
-    const bytes = []
-    for (;;) {
-      let n
-      try {
-        n = readSync(0, one, 0, 1, null)
-      } catch (err) {
-        if (err && err.code === 'EINTR') continue
-        if (err && err.code === 'EAGAIN') {
-          if (sleepBuf) Atomics.wait(sleepBuf, 0, 0, 1)
-          continue
-        }
-        if (err && err.code === 'EOF') {
-          n = 0
-        } else {
-          throw err
-        }
-      }
-      if (n === 0) {
-        if (bytes.length === 0) return { $tag: 'None' }
-        return { $tag: 'Some', _0: Buffer.from(bytes).toString('latin1') }
-      }
-      const b = one[0]
-      if (b === 0x0a) {
-        if (bytes.length > 0 && bytes[bytes.length - 1] === 0x0d) bytes.pop()
-        return { $tag: 'Some', _0: Buffer.from(bytes).toString('latin1') }
-      }
-      bytes.push(b)
-    }
-  })
 }
 
 export function ensureDirectory(path) {
