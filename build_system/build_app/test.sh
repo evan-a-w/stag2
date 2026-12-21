@@ -361,7 +361,10 @@ cmp wanted actual
 printf '(executable (name demo) (libraries absent))\n' > stag
 reject 'unknown-library' exec demo
 
-# Persistent 4-tier disk cache verification
+# Persistent 4-tier disk cache verification. The cold, warm and corruption
+# cases must use the fixture's own default cache, even under bootstrap/check.sh.
+(
+unset STAG_CACHE_DIR STAG_CACHE
 cache_proj=$(mktemp -d)
 cache_reloc=$(mktemp -d)
 cache_dir="$cache_proj/shared-cache"
@@ -434,9 +437,12 @@ printf 'let%%expect_test "ok" = print_int Greet.V.value; [%%expect "42"]\n' > "$
   run_build promote
 
   # 6. Corrupting cache entries on disk recovers cleanly
-  for f in $(find _stag/cache/v1 -name '*.s2bc'); do
-    printf 'corrupt' > "$f"
-  done
+  entries="$cache_proj/entries"
+  find _stag/cache/v1 -type f -name '*.s2bc' -print0 > "$entries"
+  test -s "$entries"
+  while IFS= read -r -d '' entry; do
+    printf 'corrupt' > "$entry"
+  done < "$entries"
   run_build compile --target=js -o "$cache_proj/recovered.mjs" app
   cmp "$cache_proj/nocache-a.mjs" "$cache_proj/recovered.mjs"
 )
@@ -457,6 +463,7 @@ count_after=$(find "$cache_dir/v1" -name '*.s2bc' | wc -l)
 test "$count_before" -eq "$count_after"
 cmp "$cache_proj/orig.ll" "$cache_reloc/moved.ll"
 rm -rf "$cache_proj" "$cache_reloc"
+)
 
 # JS test runner (--js, -js, -j N, promote, bytes, exceptions, compiled_only, js_externals)
 js_proj=$(mktemp -d)
