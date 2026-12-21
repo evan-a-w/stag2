@@ -64,8 +64,6 @@ type region = {
   label : string;
 }
 
-let heap_region = {rid = 0; depth = 0; live = Ptr.make true; label = "heap"}
-
 type value =
   | V_int of int
   | V_bool of bool
@@ -103,6 +101,7 @@ type cell = {
 }
 
 type vm = {
+  heap : region;
   next_id : ptr[int];
   fuel : ptr[int];
   tail_ends_region : bool;
@@ -222,10 +221,150 @@ let nontail_ctx (c : eval_ctx) = {
   stack_alloc = false;
 }
 
-let alloc_region (c : eval_ctx) =
+let alloc_region (m : vm) (c : eval_ctx) =
   match c.stack_alloc with
   | true -> c.current
-  | false -> heap_region
+  | false -> m.heap
+
+(* Find the deepest live region reachable from a list of values (at least base).
+   Used to model inferred local placement of boxes/closures that capture local values
+   without explicit stack_. *)
+let deepest_in_values (base : region) (vals : list[value]) =
+  let best = Ptr.make base in
+  let seen = Ptr.make [] in
+  let walk (x : value) =
+    match x with
+    | V_int _ | V_bool _ | V_unit | V_nil | V_builtin (_, _) -> ()
+    | V_tuple xs -> List.iter walk xs
+    | V_poly (_, None) -> ()
+    | V_poly (_, Some inner) -> walk inner.*
+    | V_obj ob ->
+      let o = ob.* in
+      (match Int.gt o.reg.depth best.*.depth with
+       | true -> best.* <- o.reg
+       | false -> ());
+      match List.exists (Int.equal o.oid) seen.* with
+      | true -> ()
+      | false ->
+        seen.* <- Cons (Box.make (o.oid, seen.*));
+        match o.payload with
+        | P_box inner -> walk inner
+        | P_ptr cell -> walk cell.*
+        | P_array elems -> List.iter walk elems.*
+        | P_cons (h, t) ->
+          walk h;
+          walk t
+        | P_closure cl ->
+          List.iter (fun pair -> match pair with _, c -> walk c.cval.*) cl.env.*
+  in
+  List.iter walk vals;
+  best.*
+
+let pat_bound_names (p : P.t) : list[string] =
+  match p.desc.* with
+  | P.Wildcard | P.Literal _ | P.Poly_variant (_, None) -> []
+  | P.Variable n -> [n.text]
+  | P.Deref inner | P.Exception inner | P.Poly_variant (_, Some inner) ->
+    pat_bound_names inner
+  | P.Or (a, _) -> pat_bound_names a
+  | P.Tuple xs | P.List xs | P.Array (xs, _) | P.Construct (_, xs) ->
+    List.concat_map pat_bound_names xs
+  | P.Record xs ->
+    List.concat_map (fun pair -> match pair with _, sub -> pat_bound_names sub) xs
+  | P.Poly_record (xs, rest) ->
+    let fns =
+      List.concat_map (fun pair -> match pair with _, sub -> pat_bound_names sub) xs
+    in
+    match rest with
+    | P.Bind n -> Cons (Box.make (n.text, fns))
+    | _ -> fns
+
+let free_vars (bound : list[string]) (e : A.t) : list[string] =
+  let mem s xs = List.exists (String.equal s) xs in
+  let go bnd (node : A.t) =
+    match node.desc.* with
+    | A.Literal _ | A.Offset _ | A.Type_witness _ -> []
+    | A.Var p ->
+      (match p.modules with
+       | [] ->
+         (match mem p.name.text bnd with
+          | true -> []
+          | false -> [p.name.text])
+       | _ -> [])
+    | A.Assign (p, rhs) ->
+      let lhs =
+        match p.modules with
+        | [] ->
+          (match mem p.name.text bnd with
+           | true -> []
+           | false -> [p.name.text])
+        | _ -> []
+      in
+      List.append lhs (go bnd rhs)
+    | A.Stack x
+    | A.Exclave x
+    | A.Region x
+    | A.Nontail x
+    | A.Annotated (x, _)
+    | A.Deref x
+    | A.Addr x
+    | A.Field (x, _)
+    | A.Poly_field (x, _)
+    | A.Poly_restrict (x, _) ->
+      go bnd x
+    | A.Poly_variant (_, None) -> []
+    | A.Poly_variant (_, Some x) -> go bnd x
+    | A.Tuple xs | A.List xs | A.Array xs | A.Construct (_, xs) ->
+      List.concat_map (go bnd) xs
+    | A.Index (a, b)
+    | A.Store (a, b)
+    | A.At_offset (a, b)
+    | A.Apply (a, b)
+    | A.Seq (a, b) ->
+      List.append (go bnd a) (go bnd b)
+    | A.Index_set (a, b, c) ->
+      List.append (go bnd a) (List.append (go bnd b) (go bnd c))
+    | A.Fun (_, params, body) ->
+      let pns =
+        List.filter_map
+          (fun (p : Syntax.Ast.Parameter.t) ->
+             match p.name with
+             | None -> None
+             | Some n -> Some n.text)
+          params
+      in
+      go (List.append pns bnd) body
+    | A.Let (b, body) ->
+      let bname =
+        match b.name with
+        | None -> []
+        | Some n -> [n.text]
+      in
+      let pns =
+        List.filter_map
+          (fun (p : Syntax.Ast.Parameter.t) ->
+             match p.name with
+             | None -> None
+             | Some n -> Some n.text)
+          b.parameters
+      in
+      let rhs_bnd = List.append bname (List.append pns bnd) in
+      List.append (go rhs_bnd b.value) (go (List.append bname bnd) body)
+    | A.Match (scrut, arms) ->
+      let arm_fvs (a : A.arm) =
+        go (List.append (pat_bound_names a.pattern) bnd) a.body
+      in
+      List.append (go bnd scrut) (List.concat_map arm_fvs arms)
+    | _ -> []
+  in
+  go bound e
+
+let filter_env (env : list[string * cell]) (names : list[string]) =
+  List.filter
+    (fun pair ->
+       match pair with
+       | k, _ -> List.exists (String.equal k) names)
+    env
 
 let path_str (p : Syntax.Path.t) =
   match p.modules with
@@ -355,11 +494,12 @@ let apply_val (m : vm) (c : eval_ctx) (fn : value) (arg : value) (allow_tail : b
     (match (name, rev_args) with
      | "Box.make", [] ->
        do_tail_cleanup ();
-       let reg = alloc_region c in
+       let reg = deepest_in_values (alloc_region m c) [arg] in
+       check_no_escape arg reg "Box.make";
        alloc_obj m reg "Box" (P_box arg)
      | "Ptr.make", [] ->
        do_tail_cleanup ();
-       let reg = alloc_region c in
+       let reg = alloc_region m c in
        check_no_escape arg reg "Ptr.make";
        alloc_obj m reg "Ptr" (P_ptr (Ptr.make arg))
      | "Array.length", [] ->
@@ -420,8 +560,16 @@ let apply_val (m : vm) (c : eval_ctx) (fn : value) (arg : value) (allow_tail : b
               } in
               eval_expr m body_ctx next_env cl.body
             | _ ->
-              (* Partial application allocates a closure in parent_for_callee if stack_ or heap *)
-              let partial_reg = alloc_region c in
+              let partial_reg =
+                deepest_in_values
+                  (alloc_region m c)
+                  (List.map (fun pair -> match pair with _, cell -> cell.cval.*) next_env)
+              in
+              List.iter
+                (fun pair ->
+                   match pair with
+                   | _, cell -> check_no_escape cell.cval.* partial_reg "partial closure capture")
+                next_env;
               let p_cl = {
                 params = rest_params;
                 body = cl.body;
@@ -477,12 +625,15 @@ let eval_expr (m : vm) (c : eval_ctx) env (e : A.t) : value =
     check_value_live res "exit region_";
     res
   | A.Exclave inner ->
+    (match (c.can_exclave, Int.gt c.current.rid 0) with
+     | true, true -> ()
+     | _ -> raise (Oracle_error "exclave_ outside valid tail/region"));
     c.current.live.* <- false;
     let exc_ctx = {
       current = c.caller;
       caller = c.caller;
       can_exclave = false;
-      can_tail_call = c.can_tail_call;
+      can_tail_call = false;
       stack_alloc = false;
     } in
     eval_expr m exc_ctx env inner
@@ -490,7 +641,7 @@ let eval_expr (m : vm) (c : eval_ctx) env (e : A.t) : value =
   | A.Annotated (inner, _) -> eval_expr m c env inner
   | A.Tuple xs -> V_tuple (List.map (eval_expr m nt env) xs)
   | A.List xs ->
-    let reg = alloc_region c in
+    let reg = alloc_region m c in
     let rec_build items =
       match items with
       | [] -> V_nil
@@ -502,7 +653,7 @@ let eval_expr (m : vm) (c : eval_ctx) env (e : A.t) : value =
     in
     rec_build xs
   | A.Array xs ->
-    let reg = alloc_region c in
+    let reg = alloc_region m c in
     let vs = List.map (eval_expr m nt env) xs in
     List.iter (fun v -> check_no_escape v reg "array element") vs;
     alloc_obj m reg "Array" (P_array (Ptr.make vs))
@@ -598,7 +749,6 @@ let eval_expr (m : vm) (c : eval_ctx) env (e : A.t) : value =
         | _ -> raise (Oracle_error "Store into non-obj"))
      | _ -> raise (Oracle_error "Unsupported store target"))
   | A.Fun (_, params, body) ->
-    let reg = alloc_region c in
     let pnames =
       List.map
         (fun (p : Syntax.Ast.Parameter.t) ->
@@ -607,7 +757,20 @@ let eval_expr (m : vm) (c : eval_ctx) env (e : A.t) : value =
            | Some n -> Some n.text)
         params
     in
-    let cl = {params = pnames; body = body; env = Ptr.make env; cname = "fun"} in
+    let bound = List.filter_map (fun x -> x) pnames in
+    let captured = filter_env env (free_vars bound body) in
+    let reg =
+      deepest_in_values
+        (alloc_region m c)
+        (List.map (fun pair -> match pair with _, cell -> cell.cval.*) captured)
+    in
+    List.iter
+      (fun pair ->
+         match pair with
+         | k, cell ->
+           check_no_escape cell.cval.* reg (String.append "closure capture " k))
+      captured;
+    let cl = {params = pnames; body = body; env = Ptr.make captured; cname = "fun"} in
     alloc_obj m reg "Closure" (P_closure cl)
   | A.Apply (f, x) ->
     let fv = eval_expr m nt env f in
@@ -634,22 +797,39 @@ let eval_expr (m : vm) (c : eval_ctx) env (e : A.t) : value =
               | Some n -> Some n.text)
            ps
        in
-       let env_ptr = Ptr.make env in
        let fname =
          match b.name with
          | None -> "anon"
          | Some n -> n.text
        in
+       let bound =
+         let p_bound = List.filter_map (fun x -> x) pnames in
+         match b.name with
+         | None -> p_bound
+         | Some n -> Cons (Box.make (n.text, p_bound))
+       in
+       let captured = filter_env env (free_vars bound b.value) in
+       let reg =
+         deepest_in_values
+           (alloc_region m c)
+           (List.map (fun pair -> match pair with _, cell -> cell.cval.*) captured)
+       in
+       List.iter
+         (fun pair ->
+            match pair with
+            | k, cell ->
+              check_no_escape cell.cval.* reg (String.append "local fn capture " k))
+         captured;
+       let env_ptr = Ptr.make captured in
        let cl = {params = pnames; body = b.value; env = env_ptr; cname = fname} in
-       let fn_val = alloc_obj m heap_region "Local_closure" (P_closure cl) in
+       let fn_val = alloc_obj m reg "Local_closure" (P_closure cl) in
        let next_env =
          match b.name with
          | None -> env
          | Some n ->
            let cell = {cval = Ptr.make fn_val; creg = c.current} in
-           let e2 = Cons (Box.make ((n.text, cell), env)) in
-           env_ptr.* <- e2;
-           e2
+           env_ptr.* <- Cons (Box.make ((n.text, cell), captured));
+           Cons (Box.make ((n.text, cell), env))
        in
        eval_expr m c next_env body)
   | A.Match (scrut, arms) ->
@@ -677,7 +857,9 @@ type outcome =
 
 let run_oracle_decls tail_ends_region header_decls prog_decls entry =
   let all_decls = List.append header_decls prog_decls in
+  let heap = {rid = 0; depth = 0; live = Ptr.make true; label = "heap"} in
   let m = {
+    heap = heap;
     next_id = Ptr.make 1;
     fuel = Ptr.make 200000;
     tail_ends_region = tail_ends_region;
@@ -686,8 +868,8 @@ let run_oracle_decls tail_ends_region header_decls prog_decls entry =
     globals = Ptr.make [];
   } in
   let top_ctx = {
-    current = heap_region;
-    caller = heap_region;
+    current = heap;
+    caller = heap;
     can_exclave = false;
     can_tail_call = false;
     stack_alloc = false;
@@ -709,8 +891,8 @@ let run_oracle_decls tail_ends_region header_decls prog_decls entry =
          in
          let env_ptr = Ptr.make [] in
          let cl = {params = pnames; body = b.value; env = env_ptr; cname = n.text} in
-         let fn_val = alloc_obj m heap_region "Top_fn" (P_closure cl) in
-         let cell = {cval = Ptr.make fn_val; creg = heap_region} in
+         let fn_val = alloc_obj m heap "Top_fn" (P_closure cl) in
+         let cell = {cval = Ptr.make fn_val; creg = heap} in
          m.globals.* <- Cons (Box.make ((n.text, cell), m.globals.*));
          closure_refs.* <- Cons (Box.make (env_ptr, closure_refs.*))
        | _ -> ())
@@ -722,8 +904,8 @@ let run_oracle_decls tail_ends_region header_decls prog_decls entry =
       (match (b.name, b.parameters) with
        | Some n, [] ->
          let v = eval_expr m top_ctx m.globals.* b.value in
-         check_no_escape v heap_region (String.append "global " n.text);
-         let cell = {cval = Ptr.make v; creg = heap_region} in
+         check_no_escape v heap (String.append "global " n.text);
+         let cell = {cval = Ptr.make v; creg = heap} in
          m.globals.* <- Cons (Box.make ((n.text, cell), m.globals.*));
          List.iter (fun ep -> ep.* <- m.globals.*) closure_refs.*
        | _ -> ())
@@ -737,12 +919,12 @@ let run_oracle_decls tail_ends_region header_decls prog_decls entry =
     | None -> raise (Oracle_error (String.append "Missing entry: " entry))
     | Some entry_cell ->
       let res = apply_val m top_ctx entry_cell.cval.* V_unit false in
-      check_no_escape res heap_region "program result";
+      check_no_escape res heap "program result";
       List.iter
         (fun pair ->
            match pair with
            | k, cell ->
-             check_no_escape cell.cval.* heap_region (String.append "final global " k))
+             check_no_escape cell.cval.* heap (String.append "final global " k))
         m.globals.*;
       Ran (m.in_regions.*, m.on_heap.*)
   with
