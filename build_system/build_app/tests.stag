@@ -12,8 +12,6 @@ module P = Project.Plan
 
 module R = Expect_runner.Run
 
-module I = Interpreter.Run
-
 module Cli = Driver.Cli
 
 type backend = Interpret of option[int] | Jit | Js
@@ -76,7 +74,7 @@ let parse args =
   in
   loop args [] None None
 
-let targets manifest names =
+let targets manifest names report =
   let has_tests target =
     match (T.stanza target).kind with
     | Project.Stanza.Kind.Executable -> false
@@ -95,34 +93,110 @@ let targets manifest names =
   in
   match names with
   | [] -> L.filter has_tests (M.targets manifest)
-  | _ -> L.map find names
+  | _ ->
+    L.filter_map
+      (fun name ->
+         match find name with
+         | target -> Some target
+         | exception Sys_error message ->
+           report message;
+           None)
+      names
 
 let run (project : Discovery.t) cache files options =
   let failed = Ptr.make false in
-  let selected = targets project.manifest options.names in
-  let plan target =
-    match P.create project.manifest (T.stanza target).name with
-    | Error ds -> Cli.reject ds
-    | Ok p -> (target, p)
+  let fail message =
+    failed.* <- true;
+    prerr_endline message
   in
-  let plans = L.map plan selected in
-  let loaded = Ptr.make false in
-  let ensure_loaded (_ : unit) =
-    match loaded.* with
-    | true -> ()
-    | false ->
-      loaded.* <- true;
-      let ids =
-        L.concat_map (fun pair -> match pair with _, p -> P.files p) plans
-      in
-      Cache.load_files cache files ids
+  let attempt f arg =
+    match f arg with
+    | () -> ()
+    | exception Sys_error message -> fail message
+  in
+  let selected = targets project.manifest options.names fail in
+  let clear_tests target = L.iter (attempt (Correction.clear project.root)) (T.files target) in
+  let checked plan issues =
+    let blocked name =
+      L.exists
+        (fun pair ->
+           match pair with
+           | owner, F.Blocked -> S.equal name owner
+           | _ -> false)
+        issues
+    in
+    L.iter
+      (fun target ->
+         match blocked (T.name target) with
+         | true -> ()
+         | false -> L.iter (attempt (Correction.clear_compiler project.root)) (T.files target))
+      (P.targets plan)
+  in
+  let loaded : ptr[Core.Set.t[Source.File_id.t]] = Ptr.make (Core.Set.empty ()) in
+  let ensure_loaded p =
+    let ids = L.filter (fun id -> Core.Bool.not (Core.Set.mem loaded.* id)) (P.files p) in
+    match ids with
+    | [] -> ()
+    | _ ->
+      Cache.load_files cache files ids;
+      L.iter (fun id -> loaded.* <- Core.Set.add loaded.* id) ids
+  in
+  (* Corrections replace entire files. Never allow a later proposal to
+     silently overwrite a different replacement for the same source. *)
+  let corrections = Ptr.make Core.Map.empty in
+  let propose owner snapshot text =
+    let file = Source.Snapshot.file snapshot in
+    let store proposal =
+      corrections.* <- Core.Map.add Source.File_id.compare corrections.* file proposal
+    in
+    match Core.Map.find Source.File_id.compare corrections.* file with
+    | None -> store (Some (owner, snapshot, text))
+    | Some None -> ()
+    | Some (Some (_, previous, replacement)) ->
+      match S.equal text replacement,
+            S.equal (Source.Snapshot.contents snapshot) (Source.Snapshot.contents previous) with
+      | true, true -> ()
+      | _ -> store None
+  in
+  let save file proposal =
+    match proposal with
+    | Some (owner, snapshot, text) -> Correction.write_kind owner project.root snapshot text
+    | None ->
+      failed.* <- true;
+      Correction.clear project.root file;
+      prerr_endline (S.append "Conflicting corrections for " (Source.File_id.path file))
   in
   let errors ds =
-    Correction.save project.root ds;
+    Cli.save_corrections (propose Correction.Compiler) ds;
     failed.* <- true;
     L.iter Cli.report ds
   in
+  (* Shared dependencies may appear in many plans. Report the full failure
+     once per target, even when several targets have the same source file. *)
+  let reported : ptr[Core.Set.t[string]] = Ptr.make (Core.Set.empty ()) in
+  let report_failure pair =
+    match pair with
+    | _, F.Blocked -> ()
+    | name, F.Origin problem ->
+      match Core.Set.mem reported.* name with
+      | true -> ()
+      | false ->
+        reported.* <- Core.Set.add reported.* name;
+        match problem with
+        | F.Missing_file file ->
+          failed.* <- true;
+          prerr_endline (Source.File_id.path file)
+        | F.Diagnostics ds -> errors ds
+  in
   let report_result target (report : R.report) =
+    (* Files with no remaining tests also supersede their old corrections. *)
+    let skipped = Core.Set.of_list report.unexecuted in
+    let clear file =
+      match Core.Set.mem skipped file with
+      | true -> ()
+      | false -> attempt (Correction.clear project.root) file
+    in
+    L.iter clear (T.files target);
     (match report.diagnostics with
      | [] -> ()
      | ds -> errors ds);
@@ -143,7 +217,7 @@ let run (project : Discovery.t) cache files options =
             ]));
     L.iter
       (fun (fix : R.correction) ->
-         Correction.write project.root fix.original fix.corrected)
+         propose Correction.Expectation fix.original fix.corrected)
       report.corrections
   in
   let is_compiled =
@@ -153,7 +227,7 @@ let run (project : Discovery.t) cache files options =
   in
   let execute_suites target p suite_key_opt res =
     match res with
-    | None -> ()
+    | None -> clear_tests target
     | Some (first, suites) ->
       match options.backend with
       | Js ->
@@ -168,23 +242,13 @@ let run (project : Discovery.t) cache files options =
         let prepare = Jit.prepare_cached cache suite_key_opt in
         report_result target (R.run_suites prepare print_string first suites)
       | Interpret fuel ->
-        let prepare ss =
-          let runner suite =
-            {
-              R.execute =
-                fun output start -> I.tests fuel output suite start;
-            }
-          in
-          Ok (L.map runner ss)
-        in
-        report_result target (R.run_suites prepare print_string first suites)
+        report_result target (R.run_suites (R.interpret fuel) print_string first suites)
   in
   let run_target pair =
     match pair with
     | target, p ->
       let units = T.units target in
       let files_sel = L.map (fun (u : T.Unit.t) -> u.implementation) units in
-      L.iter (Correction.clear project.root) (T.files target);
       let pkey_opt = Cache.plan_key cache p in
       let suite_key_opt =
         Core.Option.map (fun pkey -> Cache.suites_key cache pkey files_sel) pkey_opt
@@ -196,19 +260,19 @@ let run (project : Discovery.t) cache files options =
         | _, _, None -> None
       in
       match cached with
-      | Some suites_opt -> execute_suites target p suite_key_opt suites_opt
+      | Some suites_opt ->
+        checked p [];
+        execute_suites target p suite_key_opt suites_opt
       | None ->
-        ensure_loaded ();
-        let sub = F.project files p in
+        ensure_loaded p;
+        let sub = F.project_report files p in
         Cli.settle files;
-        let checked = Cli.current sub in
-        F.close sub;
-        match checked with
-        | F.Missing file ->
-          failed.* <- true;
-          prerr_endline (Source.File_id.path file)
-        | F.Rejected ds -> errors ds
-        | F.Checked program ->
+        match Cli.current sub with
+        | Error failures ->
+          checked p failures;
+          L.iter report_failure failures
+        | Ok program ->
+          checked p [];
           match ((T.stanza target).compiled_only, is_compiled) with
           | true, false ->
             print_endline
@@ -222,5 +286,11 @@ let run (project : Discovery.t) cache files options =
                | Some pkey -> Cache.write_suites cache pkey files_sel res);
               execute_suites target p suite_key_opt res
   in
-  L.iter run_target plans;
+  let plan target =
+    match P.create project.manifest (T.stanza target).name with
+    | Error ds -> errors ds
+    | Ok p -> run_target (target, p)
+  in
+  L.iter (attempt plan) selected;
+  Core.Map.iter (fun file proposal -> attempt (save file) proposal) corrections.*;
   Core.Bool.not failed.*

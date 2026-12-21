@@ -23,9 +23,10 @@ type report = {
   failed : int;
   diagnostics : list[D.t];
   corrections : list[correction];
+  unexecuted : list[Source.File_id.t];
 }
 
-let empty = {count = 0; failed = 0; diagnostics = []; corrections = []}
+let empty = {count = 0; failed = 0; diagnostics = []; corrections = []; unexecuted = []}
 
 let error span code message = D.error code (Source.Origin.direct span) message
 
@@ -57,14 +58,13 @@ type event =
 
 (* Each suite contains one file, so its marker and test indices are byte
    offsets in exactly one snapshot. Never merge sites between suites. *)
-type runner = {
-  execute :
-    (string -> unit) ->
-    (Executable.Program.case -> Interpreter.Run.sink) ->
-    option[Interpreter.Run.issue];
-}
+type runner =
+  | Live of option[int]
+  | Recorded of ((string -> unit) -> (P.case -> I.sink) -> option[I.issue])
 
-let replay invalid_msg cases table stream =
+let interpret fuel suites = Ok (L.map (fun _ -> Live fuel) suites)
+
+let replay_events invalid_msg table stream output tests =
   let invalid = Some (I.Failed invalid_msg) in
   let next events f =
     match events with
@@ -82,37 +82,7 @@ let replay invalid_msg cases table stream =
          | P.Diagnostic -> resume (I.Failed message) rest
          | _ -> invalid)
   in
-  let execute output begin_test =
-    let loop cases events =
-      match cases with
-      | [] ->
-        (match events with
-         | [] -> None
-         | _ -> invalid)
-      | Cons *(test, tail) ->
-        let sink : I.sink = begin_test test in
-        let read pending =
-          next
-            pending
-            (fun event bytes rest ->
-               sink.write bytes;
-               match event with
-               | P.Initialised | P.Diagnostic -> invalid
-               | P.Hit marker ->
-                 sink.expect marker;
-                 read rest
-               | P.Completed ->
-                 sink.finish None;
-                 loop tail rest
-               | P.Failed ->
-                 diagnostic
-                   rest
-                   (fun issue remaining ->
-                      sink.finish (Some issue);
-                      loop tail remaining))
-        in
-        read events
-    in
+  let setup resume =
     next
       stream
       (fun event bytes rest ->
@@ -126,12 +96,65 @@ let replay invalid_msg cases table stream =
                   output bytes;
                   Some issue
                 | _ -> invalid)
-         | P.Initialised ->
-           output bytes;
-           loop cases rest
+         | P.Initialised -> resume bytes rest
          | _ -> invalid)
   in
-  {execute = execute}
+  match tests with
+  | None ->
+    setup
+      (fun bytes remaining ->
+         match remaining with
+         | [] -> output bytes; None
+         | _ -> invalid)
+  | Some (cases, begin_test) ->
+    let loop cases events =
+      match cases with
+      | [] ->
+        (match events with
+         | [] -> None
+         | _ -> invalid)
+      | Cons *(test, tail) ->
+        let sink : I.sink = begin_test test in
+        let read pending =
+          next
+            pending
+            (fun event bytes rest ->
+               match event with
+               | P.Initialised | P.Diagnostic -> invalid
+               | P.Hit marker ->
+                 sink.write bytes;
+                 sink.expect marker;
+                 read rest
+               | P.Completed ->
+                 sink.write bytes;
+                 sink.finish None;
+                 loop tail rest
+               | P.Failed ->
+                 diagnostic
+                   rest
+                   (fun issue remaining ->
+                      sink.write bytes;
+                      sink.finish (Some issue);
+                      loop tail remaining))
+        in
+        read events
+    in
+    setup (fun bytes rest -> output bytes; loop cases rest)
+
+let replay invalid_msg cases table stream =
+  Recorded (fun output begin_test ->
+    replay_events invalid_msg table stream output (Some (cases, begin_test)))
+
+let replay_program invalid_msg table stream output =
+  replay_events invalid_msg table stream output None
+
+let suite_span suite =
+  match P.cases suite with
+  | [] -> None
+  | Cons *(first, _) -> Some first.name.span
+
+let suite_file suite =
+  Core.Option.map (fun span -> Source.Snapshot.file (Span.snapshot span)) (suite_span suite)
 
 let run_suite runner print suite =
   let events = [||] in
@@ -231,17 +254,22 @@ let run_suite runner print suite =
         (failure item.name.span (S.append "Test " item.name.text) issue output)
   in
   let count = L.length (P.cases suite) in
-  match runner.execute print begin_test with
+  let outcome =
+    match runner with
+    | Live fuel -> I.tests fuel print suite begin_test
+    | Recorded execute -> execute print begin_test
+  in
+  match outcome with
   | Some issue -> Error issue
   | None ->
     L.iter inspect (Array.to_list events);
     let corrections =
-      match (edits.*, P.cases suite) with
+      match (edits.*, suite_span suite) with
       | [], _ -> []
-      | changes, Cons *(first, _) ->
-        let original = Span.snapshot first.name.span in
+      | changes, Some span ->
+        let original = Span.snapshot span in
         [{original = original; corrected = C.apply original changes}]
-      | _, [] -> raise (Failure "Correction without a test")
+      | _, None -> raise (Failure "Correction without a test")
     in
     Ok
       {
@@ -249,6 +277,7 @@ let run_suite runner print suite =
         failed = Set.cardinal failed.*;
         diagnostics = Array.to_list diagnostics;
         corrections = corrections;
+        unexecuted = [];
       }
 
 let run_suites prepare print first suites =
@@ -259,44 +288,62 @@ let run_suites prepare print first suites =
      deterministic primitives and output, re-evaluation with a silent
      sink gives the same state. Before adding input or external effects
      this must become a snapshot of the initialised heap. *)
+  let combine acc =
+    let reports = L.rev acc in
+    {
+      count = total reports (fun r -> r.count);
+      failed = total reports (fun r -> r.failed);
+      diagnostics = L.concat_map (fun r -> r.diagnostics) reports;
+      corrections = L.concat_map (fun r -> r.corrections) reports;
+      unexecuted = L.concat_map (fun r -> r.unexecuted) reports;
+    }
+  in
   let loop output pending acc =
     match pending with
-    | [] ->
-      let reports = L.rev acc in
-      {
-        count = total reports (fun r -> r.count);
-        failed = total reports (fun r -> r.failed);
-        diagnostics = L.concat_map (fun r -> r.diagnostics) reports;
-        corrections = L.concat_map (fun r -> r.corrections) reports;
-      }
+    | [] -> combine acc
     | Cons *((suite, runner), rest) ->
+      let next report remaining =
+        loop (fun _ -> ()) remaining (Cons (Box.make (report, acc)))
+      in
       match run_suite runner output suite with
+      | Ok report -> next report rest
       | Error issue ->
-        let count = total suites (fun s -> L.length (P.cases s)) in
-        {
-          count = count;
-          failed = count;
-          diagnostics = [failure first "Initialisation" issue ""];
-          corrections = [];
-        }
-      | Ok report -> loop (fun _ -> ()) rest (Cons (Box.make (report, acc)))
+        (* Live suites share deterministic setup. Recorded suites have
+           already run independently and each stream must be consumed. *)
+        let setup = failure first "Initialisation" issue "" in
+        let diagnostic =
+          match runner, suite_span suite with
+          | Recorded _, Some span ->
+            D.with_related setup [{D.Related.span = span; message = "While running this file"}]
+          | _ -> setup
+        in
+        let failed affected remaining =
+          let count = total affected (fun s -> L.length (P.cases s)) in
+          next
+            {
+              count = count;
+              failed = count;
+              diagnostics = [diagnostic];
+              corrections = [];
+              unexecuted = L.filter_map suite_file affected;
+            }
+            remaining
+        in
+        match runner with
+        | Recorded _ -> failed [suite] rest
+        | Live _ -> failed (L.map (fun pair -> match pair with s, _ -> s) pending) []
   in
   match prepare suites with
   | Error message ->
-    {empty with diagnostics = [error first "test-backend" message]}
+    {empty with diagnostics = [error first "test-backend" message];
+                unexecuted = L.filter_map suite_file suites}
   | Ok runners -> loop print (L.zip_exn suites runners) []
 
 let run_with prepare print program files =
   match Session.Compiler.tests program files with
-  | Error d -> {empty with diagnostics = [d]}
+  | Error d -> {empty with diagnostics = [d]; unexecuted = files}
   | Ok None -> empty
   | Ok (Some (first, suites)) -> run_suites prepare print first suites
 
 let run fuel print program files =
-  let prepare suites =
-    let runner suite =
-      {execute = fun output start -> I.tests fuel output suite start}
-    in
-    Ok (L.map runner suites)
-  in
-  run_with prepare print program files
+  run_with (interpret fuel) print program files

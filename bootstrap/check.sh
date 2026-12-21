@@ -47,6 +47,7 @@ echo 'JS node, layout, reproducible emission, arguments and file I/O passed'
 "$host" "$build_js" test --js -j "${STAG2_JOBS:-4}"
 echo 'All Stag 2 library and test suites passed under --js'
 
+bash cli/app/test.sh "$out/stag2.mjs" "$out/cli-project"
 bash build_system/build_app/test.sh "$build_js" "$out/build-project"
 mkdir "$out/macros-project"
 cp -R stag-project frontend/macros frontend/macros_test "$out/macros-project/"

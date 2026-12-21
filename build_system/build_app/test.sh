@@ -52,11 +52,115 @@ cmp expected actual
 run_build compile demo --target=js
 node demo.mjs > actual
 cmp expected actual
+# Only the tail following -- belongs to the program, even on a cache hit.
+cp main.stag original-main
+printf 'let _ = Core.List.iter print_endline (argv ())\n' > main.stag
+run_build exec demo > actual
+test ! -s actual
+printf '%s\n' 'two words' '' '--jit' '--' > expected_args
+run_build exec demo -- 'two words' '' '--jit' '--' > actual
+cmp expected_args actual
+mv original-main main.stag
 reject 'Expected an executable' exec math
 reject 'Unknown executable' exec missing
 reject 'Unknown test or library' test missing
 reject 'is an executable' test demo
 run_build promote
+
+# Two clients share a stale dependency. Checking the library last must
+# preserve its correction, and an independent target must also be promoted.
+(
+  mkdir _inline
+  cd _inline
+  touch stag-project
+  mkdir shared first second separate both
+  echo '(library (name shared))' > shared/stag
+  for client in first second; do
+    echo "(test (name $client) (libraries shared))" > "$client/stag"
+    echo 'let n = .Shared.Values.x' > "$client/check.stag"
+  done
+  cat > shared/values.stag <<'STAG'
+include%inline .~[Stag.Toplevel.let_ "x" [] (Stag.Expr.int 42)]
+end%inline
+STAG
+  cat > separate/check.stag <<'STAG'
+module%inline M = .~[Stag.Toplevel.let_ "y" [] (Stag.Expr.int 7)]
+end%inline
+let n = M.y
+STAG
+  echo '(library (name separate))' > separate/stag
+  echo '(test (name both) (libraries shared separate))' > both/stag
+  echo 'let n = Separate.Check.n' > both/check.stag
+  reject 'stale-inline' test both
+  test "$(grep -c 'stale-inline' err)" = 2
+  test -f _stag/shared/values.stag.corrected
+  test -f _stag/separate/check.stag.corrected
+  cp shared/values.stag stale
+  cp _stag/shared/values.stag.corrected shared/values.stag
+  reject 'stale-inline' test both
+  test ! -e _stag/shared/values.stag.corrected
+  mv stale shared/values.stag
+  mkdir broken
+  echo '(test (name broken) (libraries nonexistent))' > broken/stag
+  echo 'let n = 1' > broken/check.stag
+  reject 'stale-inline' test missing broken both
+  grep -Fq 'Unknown test or library missing' err
+  grep -Fq 'nonexistent' err
+  # Block one output path. The other library must still get a correction.
+  mv _stag/separate _stag/saved
+  touch _stag/separate
+  rm _stag/shared/values.stag.corrected
+  reject 'stale-inline' test both
+  test -f _stag/shared/values.stag.corrected
+  rm _stag/separate
+  mv _stag/saved _stag/separate
+  reject 'stale-inline' test first second both shared separate
+  test "$(grep -c 'stale-inline' err)" = 2
+  grep -Fxq '  let x = 42' _stag/shared/values.stag.corrected
+  grep -Fxq '  let y = 7' _stag/separate/check.stag.corrected
+  run_build promote
+  grep -Fxq '  let x = 42' shared/values.stag
+  grep -Fxq '  let y = 7' separate/check.stag
+  run_build test first second both shared separate
+  # A blocked client has not rechecked its own stale expansion.
+  cp both/check.stag client-original
+  cat >> both/check.stag <<'STAG'
+include%inline .~[Stag.Toplevel.let_ "z" [] (Stag.Expr.int 3)]
+end%inline
+STAG
+  reject 'stale-inline' test both
+  cp _stag/both/check.stag.corrected client-fix
+  cp shared/values.stag shared-original
+  echo 'let bad = missing' >> shared/values.stag
+  reject 'unbound-value' test both
+  cmp client-fix _stag/both/check.stag.corrected
+  mv shared-original shared/values.stag
+  mv client-original both/check.stag
+  run_build test both
+  test ! -e _stag/both/check.stag.corrected
+  echo 'let%expect_test "library" = print_int 1; [%expect {| 2 |}]' >> shared/values.stag
+  reject 'expect-mismatch' test shared
+  cp _stag/shared/values.stag.corrected expected-library
+  run_build test both
+  cmp expected-library _stag/shared/values.stag.corrected
+  # The expectation source stays unchanged. Only its dependency changes.
+  echo 'let n = 0' > separate/input.stag
+  echo 'let%expect_test "depends" = print_int Separate.Input.n; [%expect {| 1 |}]' > both/a.stag
+  echo 'let%expect_test "still fails" = print_int 3; [%expect {| 4 |}]' > both/b.stag
+  reject 'expect-mismatch' test both
+  test -f _stag/both/a.stag.corrected
+  test -f _stag/both/b.stag.corrected
+  echo 'let n = 1' > separate/input.stag
+  reject 'expect-mismatch' test both
+  test ! -e _stag/both/a.stag.corrected
+  test -f _stag/both/b.stag.corrected
+  echo 'let n = 0' > both/b.stag
+  run_build test both
+  test ! -e _stag/both/b.stag.corrected
+  echo '(library (name shared) (compiled_only))' > shared/stag
+  run_build test shared | grep -Fq 'tests skipped'
+  cmp expected-library _stag/shared/values.stag.corrected
+)
 
 # A stale generated interface follows the same guarded promotion as tests.
 cat > ../test/check.stag <<'STAG'
@@ -439,6 +543,8 @@ STAG
   cmp expected_setup out_js2
   run_build test --jobs=2 --js suite > out_js3
   cmp expected_setup out_js3
+  run_build test --js -j 16 suite > out_js4
+  cmp expected_setup out_js4
 
   # Missing js_externals still fails even with warm cache
   mv extlib/ext.mjs extlib/ext.mjs.bak
@@ -449,8 +555,13 @@ STAG
   cat >> tests/b.stag <<'STAG'
 let%expect_test "correct" = print_int 123; [%expect {| 9 |}]
 STAG
-  reject 'expect-mismatch' test --js suite
+  reject 'expect-mismatch' test --js -j 2 suite
   grep -Fq '123' _stag/tests/b.stag.corrected
+  cp err parallel.err
+  cp _stag/tests/b.stag.corrected parallel.corrected
+  reject 'expect-mismatch' test --js -j 1 suite
+  cmp parallel.err err
+  cmp parallel.corrected _stag/tests/b.stag.corrected
   run_build promote
   run_build test -js -j 2 suite > out_after_promote
   cmp expected_setup out_after_promote
@@ -486,7 +597,11 @@ STAG
 
   # Initialisation failure
   printf 'exception Init\nlet main : unit = raise Init\n' > tests/a.stag
-  reject 'Initialisation failed with Uncaught exception A.Init' test --js suite
+  echo 'let%expect_test "setup a" = ()' >> tests/a.stag
+  reject 'Initialisation failed with Uncaught exception A.Init' test --js -j 2 suite
+  for source in a b; do
+    grep -Eq "^tests/$source.stag:[0-9]+:[0-9]+: note: While running this file$" err
+  done
 )
 rm -rf "$js_proj"
 
