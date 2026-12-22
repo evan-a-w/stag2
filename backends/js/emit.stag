@@ -1,7 +1,7 @@
 module A = Js_ast
 module D = Executable.Direct
 module B = Executable.Block
-module P = Types.Primitive
+module C = Primitive_calls
 module L = Core.List
 module M = Core.Map
 
@@ -94,8 +94,6 @@ type dest = Tail | Assign of A.ident * A.ident
 
 type loop_ctx = {slots : list[A.ident]; label : A.ident; used : ptr[bool]}
 
-type known_prim = {prim : P.t; rev_args : list[int]}
-
 let emit_return add dest expr =
   match dest with
   | Tail -> add (A.Return (Some expr))
@@ -104,31 +102,33 @@ let emit_return add dest expr =
     add (A.Break (Some label))
 
 let make_emitter verified on_expect =
-  let base = D.create (Executable.Program.globals verified) in
+  let globals = Executable.Program.globals verified in
+  let base = D.create globals in
+  let returns = Returns.create base globals in
   let next_id = Ptr.make 0 in
   let fresh prefix =
     let n = next_id.* in
     next_id.* <- Int.add n 1;
     String.append prefix (Int.to_string n)
   in
-  let emit_fn_body scope (root_body : B.t) (loop_ctx : option[loop_ctx]) =
+  let emit_fn_body scope plain_self (root_body : B.t) (loop_ctx : option[loop_ctx]) =
     let emit_block scope dest lctx known (body : B.t) =
       let plan = D.analyse scope body in
+      let plain_locals = Ptr.make M.empty in
       let out = [||] in
       let add s = Array.push out s in
-      let emit_arms_into scope_for emit_into d lc kn root arms fallback =
-        L.iteri
-          (fun i (arm : B.arm) ->
+      let emit_arms_into child kind emit_into d lc kn root fallback =
+        D.iter_arms child kind
+          (fun scope (arm : B.arm) ->
              let arm_stmts = [||] in
              let add_arm s = Array.push arm_stmts s in
              L.iter (fun r -> add_arm (A.Let_decl (reg r, None))) (B.bound arm.tests);
              let test = predicate add_arm root arm.tests in
-             add_arm (A.If (test, emit_block (scope_for i) d lc kn arm.body, None));
-             emit_into (A.Block (Array.to_list arm_stmts)))
-          arms;
+             add_arm (A.If (test, emit_block scope d lc kn arm.body, None));
+             emit_into (A.Block (Array.to_list arm_stmts)));
         emit_into fallback
       in
-      let emit_handle_into child emit_into d lc kn subject values raised =
+      let emit_handle_into child emit_into d lc kn subject =
         let n = next_id.* in
         next_id.* <- Int.add n 1;
         let suffix = Int.to_string n in
@@ -155,22 +155,20 @@ let make_emitter verified on_expect =
         ] in
         emit_into (A.Try (try_body, "$err", catch_body));
         let val_out = [||] in
-        emit_arms_into (D.value_arm child)
+        emit_arms_into child D.Values
           (fun s -> Array.push val_out s)
           d
           lc
           kn
           (A.var subj_var)
-          values
           (A.Throw (A.new_ (A.var "Error") [A.string "Match failure"]));
         let err_out = [||] in
-        emit_arms_into (D.exception_arm child)
+        emit_arms_into child D.Raised
           (fun s -> Array.push err_out s)
           d
           lc
           kn
           (A.member (A.var err_var) "value")
-          raised
           (A.Throw (A.var err_var));
         emit_into
           (A.If (A.var ok_var, Array.to_list val_out, Some (Array.to_list err_out)))
@@ -216,8 +214,18 @@ let make_emitter verified on_expect =
                  | Cons *(_, []) -> A.call f actual
                  | _ -> A.call (A.member f "$direct") (Cons (Box.make (f, actual)))
                in
-               match (is_tail_return, dest) with
-               | true, Tail ->
+               let plain =
+                 match target with
+                 | D.Global i -> Returns.global returns i
+                 | D.Self -> plain_self
+                 | D.Local r ->
+                   (match (is_tail_return, dest) with
+                    | true, Tail -> false
+                    | _ -> M.mem Int.compare plain_locals.* r)
+               in
+               match (plain, is_tail_return, dest) with
+               | true, _, _ -> finish_expr call
+               | false, true, Tail ->
                  let bounce =
                    match actual with
                    | Cons *(x, []) -> [f; x]
@@ -232,7 +240,15 @@ let make_emitter verified on_expect =
             let label = match (self, global) with None, None -> "$loop" | _ -> fresh "$loop" in
             let lc = {slots = slots; label = label; used = Ptr.make false} in
             let inner = D.nested plan id in
-            let statements = emit_fn_body inner worker.body (Some lc) in
+            let plain =
+              match global with
+              | Some i -> Returns.global returns i
+              | None -> Returns.local returns inner worker
+            in
+            (match plain with
+             | true -> plain_locals.* <- M.add Int.compare plain_locals.* id ()
+             | false -> ());
+            let statements = emit_fn_body inner plain worker.body (Some lc) in
             let make prefix name =
               match lc.used.* with
               | false ->
@@ -300,7 +316,7 @@ let make_emitter verified on_expect =
           | B.Foreign item -> finish_expr (Foreign.expression item)
           | B.Primitive p ->
             let prim_expr = Atom.primitive p in
-            let next_kn = M.add Int.compare kn id {prim = p; rev_args = []} in
+            let next_kn = C.define kn id p in
             (match (is_tail_return, D.callee_only plan id) with
              | false, true -> rec_block next_kn next.*
              | true, _ -> emit_return add dest prim_expr
@@ -360,41 +376,31 @@ let make_emitter verified on_expect =
             in
             finish_expr (A.obj props)
           | B.Call (fn, arg) ->
-            (match M.find Int.compare kn fn with
-             | Some info ->
-               let new_rev = Cons (Box.make (arg, info.rev_args)) in
-               let count = L.length new_rev in
-               let arity = P.arity info.prim in
-               (match Int.equal count arity with
-                | true ->
-                  let arg_exprs = L.map reg_var (L.rev new_rev) in
-                  finish_expr (Atom.saturated info.prim arg_exprs)
-                | false ->
-                  let next_kn =
-                    M.add Int.compare kn id {prim = info.prim; rev_args = new_rev}
-                  in
-                  let partial_expr _ =
-                    L.fold_left
-                      (fun f a -> A.call f [reg_var a])
-                      (Atom.primitive info.prim)
-                      (L.rev new_rev)
-                  in
-                  match (is_tail_return, D.callee_only plan id) with
-                  | false, true -> rec_block next_kn next.*
-                  | true, _ -> emit_return add dest (partial_expr ())
-                  | false, false ->
-                    add (A.Const (reg id, partial_expr ()));
-                    rec_block next_kn next.*)
-             | None ->
+            (match C.apply kn id fn arg with
+             | C.Saturated (p, args) -> finish_expr (Atom.saturated p (L.map reg_var args))
+             | C.Partial (p, args, next_kn) ->
+               let partial_expr _ =
+                 L.fold_left
+                   (fun f a -> A.call f [reg_var a])
+                   (Atom.primitive p)
+                   args
+               in
+               (match (is_tail_return, D.callee_only plan id) with
+                | false, true -> rec_block next_kn next.*
+                | true, _ -> emit_return add dest (partial_expr ())
+                | false, false ->
+                  add (A.Const (reg id, partial_expr ()));
+                  rec_block next_kn next.*)
+             | C.Indirect ->
                match (is_tail_return, dest) with
                | true, Tail ->
                  add (A.Return (Some (A.new_ (A.var "$Bounce") [reg_var fn; reg_var arg])))
                | _ -> finish_expr (A.call_id "$run" [A.call (reg_var fn) [reg_var arg]]))
           | B.Closure (_, _, _, _) -> raise (Failure "Missing closure plan")
-          | B.Handle (subject, values, raised) ->
+          | B.Handle (subject, _, _) ->
             (match is_tail_return with
              | true ->
-               emit_handle_into (D.nested plan id) add dest lctx kn subject.* values raised
+               emit_handle_into (D.nested plan id) add dest lctx kn subject.*
              | false ->
                let lbl = fresh "$L" in
                add (A.Let_decl (reg id, None));
@@ -404,29 +410,26 @@ let make_emitter verified on_expect =
                  (Assign (reg id, lbl))
                  None
                  kn
-                 subject.*
-                 values
-                 raised;
+                 subject.*;
                add (A.Labeled (lbl, Array.to_list h_out));
                rec_block kn next.*)
-          | B.Select (root, arms) ->
+          | B.Select (root, _) ->
             let fallback =
               A.Throw (A.new_ (A.var "Error") [A.string "Match failure"])
             in
             match is_tail_return with
             | true ->
-              emit_arms_into (D.value_arm (D.nested plan id)) add dest lctx kn (reg_var root) arms fallback
+              emit_arms_into (D.nested plan id) D.Values add dest lctx kn (reg_var root) fallback
             | false ->
               let lbl = fresh "$L" in
               add (A.Let_decl (reg id, None));
               let s_out = [||] in
-              emit_arms_into (D.value_arm (D.nested plan id))
+              emit_arms_into (D.nested plan id) D.Values
                 (fun s -> Array.push s_out s)
                 (Assign (reg id, lbl))
                 None
                 kn
                 (reg_var root)
-                arms
                 fallback;
               add (A.Labeled (lbl, Array.to_list s_out));
               rec_block kn next.*
@@ -434,11 +437,11 @@ let make_emitter verified on_expect =
       rec_block known body;
       Array.to_list out
     in
-    emit_block scope Tail loop_ctx M.empty root_body
+    emit_block scope Tail loop_ctx C.empty root_body
   in
   let emit body index =
     let scope = match index with None -> base | Some i -> D.initialiser base i in
-    emit_fn_body scope body None
+    emit_fn_body scope false body None
   in
   emit
 
