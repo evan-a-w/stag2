@@ -2,6 +2,8 @@
 set -euo pipefail
 compiler=$1
 host=$(cd "$(dirname "$0")/../.." && pwd)/bootstrap/node
+# Exercise the Node adapter directly so a broken limit cannot hang a Stag test.
+node "$(dirname "$0")/test_timeout.mjs"
 mkdir "$2"
 cd "$2"
 
@@ -66,6 +68,62 @@ reject 'Unknown executable' exec missing
 reject 'Unknown test or library' test missing
 reject 'is an executable' test demo
 run_build promote
+
+# Root-relative exclusions prune only the selected directory. Nested
+# projects otherwise participate in the parent build and keep their own root.
+(
+  mkdir _discovery
+  cd _discovery
+  mkdir -p dep/native/broken dep/native_extra other/native "name with spaces"
+  touch dep/stag-project
+  printf '(library (name included))\n' > dep/native_extra/stag
+  printf 'let n = 40\n' > dep/native_extra/value.stag
+  printf '(library (name other))\n' > other/native/stag
+  printf 'let n = 2\n' > other/native/value.stag
+  printf 'invalid\n' > dep/native/broken/stag
+  printf 'invalid\n' > "name with spaces/stag"
+  printf '(executable (name root) (libraries included other))\n' > stag
+  printf 'let _ = print_int (Int.add Included.Value.n Other.Value.n)\n' > main.stag
+  printf '(ignored_dirs dep/native "name with spaces")\n' > stag-project
+  run_build build
+  result=$(run_build exec root)
+  test "$result" = 42
+  printf '(ignored_dirs ../dep)\n' > stag-project
+  reject invalid-project build
+  printf '(ignored_dirs dep/native)\n(ignored_dirs "name with spaces")\n' > stag-project
+  run_build build
+  printf '(executable (name nested))\n' > dep/native/broken/stag
+  printf 'let _ = print_int 7\n' > dep/native/broken/main.stag
+  result=$(cd dep && run_build exec nested)
+  test "$result" = 7
+)
+
+# Keep expensive tests discoverable, buildable and explicitly runnable.
+(
+  mkdir -p _manual/slow _manual/regular
+  cd _manual
+  printf '(test (name slow))\n' > slow/stag
+  printf '(test (name regular))\n' > regular/stag
+  printf 'let%%expect_test "slow" = print_int 42; [%%expect {| 0 |}]\n' > slow/example.stag
+  printf 'let%%expect_test "regular" = ()\n' > regular/example.stag
+  printf '(manual_tests slow)\n(test_timeout slow js 60m)\n' > stag-project
+  run_build build
+  run_build test
+  run_build test --js
+  reject expect-mismatch test --js slow
+  cp _stag/slow/example.stag.corrected saved
+  run_build test
+  cmp saved _stag/slow/example.stag.corrected
+  cp saved slow/example.stag
+  run_build test --js slow
+  test ! -e _stag/slow/example.stag.corrected
+  printf '(manual_tests missing)\n' > stag-project
+  reject invalid-project test
+  printf '(test_timeout slow interpreter 1ms)\n' > stag-project
+  printf 'let loop n = match Int.equal n 0 with true -> () | false -> loop (Int.sub n 1)\nlet%%expect_test "bounded" = loop 100000\n' > slow/example.stag
+  reject test-timeout test slow
+  run_build test --js slow
+)
 
 # A library is cached as one unit even when its files recurse. Check the
 # interpreter and generated program against the same expected result.

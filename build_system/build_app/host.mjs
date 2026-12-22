@@ -196,7 +196,7 @@ function list(items) {
   }), { $tag: 'Nil' })
 }
 
-export function runJit(modules) {
+export function runJit(modules, timeoutMs) {
   return attempt(() => {
     const {STAG2_JIT: worker, STAG2_RUNTIME: runtime} = process.env
     if (!worker) throw Error('Set STAG2_JIT to the worker executable')
@@ -217,7 +217,7 @@ export function runJit(modules) {
       let job
       try {
         job = spawnSync(worker, ['--offsets', runtimeArg, ...files], {
-          stdio: ['ignore', fd, 'pipe'], timeout: 120000, maxBuffer: 64 * 1024 * 1024
+          stdio: ['ignore', fd, 'pipe'], timeout: Number(timeoutMs), maxBuffer: 64 * 1024 * 1024
         })
       } finally {
         closeSync(fd)
@@ -267,10 +267,11 @@ function collectStackFlags() {
   return stackFlags
 }
 
-export function runJsBundle(source, suiteCount, jobs, isolate) {
+export function runJsBundle(source, suiteCount, jobs, isolate, timeoutMs) {
   return attempt(() => {
     const total = Number(suiteCount)
     if (!Number.isFinite(total) || total <= 0) return list([])
+    const suiteTimeoutMs = Number(timeoutMs)
     const dir = mkdtempSync(resolve(tmpdir(), 'stag2-js-bundle-'))
     try {
       const bundle = resolve(dir, 'bundle.mjs')
@@ -282,7 +283,6 @@ export function runJsBundle(source, suiteCount, jobs, isolate) {
       const stackFlags = collectStackFlags()
       const requested = Number(jobs)
       const workerCount = Math.max(1, Math.min(Number.isFinite(requested) ? requested : 1, total))
-      const suiteTimeoutMs = 300000
       const spec = resolve(dir, 'coord.json')
       writeFileSync(spec, JSON.stringify({
         execPath: process.execPath,
@@ -294,10 +294,9 @@ export function runJsBundle(source, suiteCount, jobs, isolate) {
         isolate: Boolean(isolate),
         suiteTimeoutMs
       }), 'utf8')
-      const overallTimeoutMs = Math.min(
-        2147483647,
-        Math.max(300000, Math.ceil(total / workerCount) * (suiteTimeoutMs + 10000) + 60000)
-      )
+      // The coordinator enforces each deadline. Its watchdog must allow
+      // uneven task lengths, including the last worker's shutdown.
+      const overallTimeoutMs = total * (suiteTimeoutMs + 10000) + 60000
       const job = spawnSync(process.execPath, [coordScriptPath, spec], {
         stdio: ['ignore', 'ignore', 'pipe'], timeout: overallTimeoutMs, maxBuffer: 64 * 1024 * 1024
       })
