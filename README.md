@@ -39,7 +39,7 @@ A recursive group cannot force an uninitialised value. The `initialisation` diag
 
 Build a fresh project driver with `bootstrap/node bootstrap/seed/stag2_build.mjs compile --target=js -o _build/stag2_build.mjs stag2_build` (or invoke the checked-in seed directly). Run it with `bootstrap/node` from a directory in a Stag project. It accepts `build`, `bench [FILTER ...]`, `test [--js [-j N]|--jit|-fuel N] [NAME ...]`, `promote`, `exec NAME [-- ARG...]`, `exec --jit NAME` and `compile --target=js|--target=llvm -o OUT NAME`. It currently uses a Node adapter for filesystem discovery. Executable builds support per-file interfaces. Whole-library interfaces are available for separate checking only. JS compilation links `[@@js]` declarations using `js_externals` from the target and its dependencies. See the [standard library notes](bootstrap/stdlib.md) for Core coverage.
 
-Run `test` without names for all libraries and test targets, or give specific target names. Each file starts with fresh globals. Tests in that file share state in source order. Use `-fuel N` to limit interpreter steps separately for initialisation and each test. A mismatch writes a proposed source file under `_stag/` with the suffix `.corrected`. Review the changes before running `promote`, which verifies both the original source and the proposed correction against their saved digests before replacing each file. Rerunning tests replaces old proposals for completed files. Skipped tests retain their proposals while their source is unchanged.
+Run `test` without names for all libraries and test targets except those listed in `manual_tests`, or give specific target names. Each file starts with fresh globals. Tests in that file share state in source order. Use `-fuel N` to limit interpreter steps separately for initialisation and each test. A mismatch writes a proposed source file under `_stag/` with the suffix `.corrected`. Review the changes before running `promote`, which verifies both the original source and the proposed correction against their saved digests before replacing each file. Rerunning tests replaces old proposals for completed files. Skipped tests retain their proposals while their source is unchanged.
 
 The in-memory project planner and incremental workspace are also available as libraries. Use `Workspace.Files.against_interfaces` to check a target against the public interfaces of its dependencies. This skips implementations hidden by a file or library interface. A splice that needs a hidden implementation reports `interface-only`. The result cannot be executed. The CLI currently constructs a fresh workspace per invocation. Staging, the full mode and module systems, native emission and editor tooling remain future milestones.
 
@@ -72,7 +72,7 @@ bootstrap/node _build/stag2_build.mjs test --jit
 bootstrap/node _build/stag2_build.mjs exec --jit my_executable
 ```
 
-Use these commands in a project containing supported Stag 2 sources. The project driver emits LLVM IR and batches test files within a target. Each file gets its own globals and the same expectation checks and promotion workflow as interpreted tests. The worker has a two-minute batch timeout. This experimental backend uses a private 64-bit representation and a [conservative, nonmoving collector](backends/native_emit_test/README.md). Use it only for trusted code.
+Use these commands in a project containing supported Stag 2 sources. The project driver emits LLVM IR and batches test files within a target. Each file gets its own globals and the same expectation checks and promotion workflow as interpreted tests. JIT tests use the project's test timeout for each target batch. The worker limit for `exec --jit` is two minutes. This experimental backend uses a private 64-bit representation and a [conservative, nonmoving collector](backends/native_emit_test/README.md). Use it only for trusted code.
 
 The [reference JIT fixture suite](backends/native/jit/README.md) uses Stag 1 to emit IR. It checks both runtime archives and repeats programs in reverse order. Add `--aot` with Clang on PATH to compare against linked executables and time both paths.
 
@@ -84,7 +84,7 @@ bootstrap/node bootstrap/seed/stag2_build.mjs test --js
 bootstrap/check.sh
 ```
 
-`bootstrap/check.sh` runs offline with the initialised submodules, Node, Bash and Python 3. It checks the self-hosted `stag2_build` fixed point (`Seed -> Gen1 -> Gen2 [-> Gen3]` with `STAG_CACHE=0`), verifies compiler layering, parses the syntax corpus, checks reproducible JS emission, builds all targets, runs all library and test suites under `--js`, and exercises the project driver, binding macros, stdlib, JS backend and CLI smoke tests.
+`bootstrap/check.sh` runs offline with the initialised submodules, Node, Bash and Python 3. It checks the self-hosted `stag2_build` fixed point (`Seed -> Gen1 -> Gen2 [-> Gen3]` with `STAG_CACHE=0`), verifies compiler layering, parses the syntax corpus, checks reproducible JS emission, builds all targets, runs the default library and test suites under `--js`, and exercises the project driver, binding macros, stdlib, JS backend and CLI smoke tests.
 
 With `STAG2_JIT` set, `bootstrap/check.sh` also exercises native LLVM emission and project JIT tests (using `--no-runtime` unless `STAG2_RUNTIME` is set). With `STAG_ROOT` optionally set to the pinned Stag 1 checkout in [bootstrap/pins](bootstrap/pins), it additionally compares emitted JS against Stag 1 on the shared fixtures; you can also compare the syntax corpus against Stag 1:
 
@@ -105,6 +105,26 @@ The build driver starts at the nearest `stag-project` and recursively discovers 
 ```
 
 Each entry names a directory relative to the project root. Use `/` between components and quotes around paths containing spaces. Multiple paths and repeated clauses are allowed. A skipped directory's children are never scanned. The entry above excludes the native library and its executable, which require C externals.
+
+### Opt-in tests
+
+Use `(manual_tests incr_sweeps)` in `stag-project` to keep a target buildable while excluding it from untargeted test runs. The regular Sink tests still run by default. Run the randomised sweeps explicitly after changes to Sink, incremental scheduling, coroutine frames or runtime behaviour.
+
+```sh
+bootstrap/node bootstrap/seed/stag2_build.mjs test --js -j 2 incr_sweeps
+```
+
+### Test timeouts
+
+Tests default to five minutes. Set limits in the root `stag-project` with `(test_timeout directory backend duration)`. For example, this project gives Sink's long JS sweeps an hour.
+
+```lisp
+(test_timeout sink/sweeps js 60m)
+```
+
+The closest ancestor of the target's `stag` directory wins, including that directory itself. Use `.` for the root. At the same directory, `js`, `jit` or `interpreter` overrides `all`. Duplicate rules for the same directory and backend are errors. Use a positive whole number followed by `ms`, `s` or `m`, up to 2147483647 milliseconds.
+
+JS and interpreter limits apply per test file including setup. The interpreter checks elapsed time cooperatively between instructions, independently of `-fuel`. The JIT worker runs a target's files as one batch, so its limit covers compilation and execution of that batch.
 
 ## Updating dependencies
 
