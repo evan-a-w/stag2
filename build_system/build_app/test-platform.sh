@@ -2,6 +2,11 @@
 set -euo pipefail
 unset CDPATH
 compiler=$1
+case $compiler in /*) ;; *) compiler="$(pwd -P)/$compiler" ;; esac
+case ${STAG2_JIT:-} in
+  /*|'') ;;
+  */*) export STAG2_JIT="$(pwd -P)/$STAG2_JIT" ;;
+esac
 host=$(cd -P "$(dirname "$0")/../.." && pwd)/bootstrap/node
 tmp=$(mktemp -d)
 tmp=$(cd -P "$tmp" && pwd)
@@ -35,6 +40,14 @@ echo '(executable (name demo) (libraries example))' > app/stag
 echo 'let _ = print_int Example.Platform.answer' > app/main.stag
 echo '(library (name unrelated) (compiled_only) (select host ((native) (implementation posix/host.stag))))' > unused/stag
 build test unrelated
+# A skipped test root still has to supply a valid library to consumers.
+mkdir consumer
+echo '(test (name checks) (libraries unrelated))' > consumer/stag
+echo 'let _ = ()' > consumer/main.stag
+if build test checks 2>err; then exit 1; fi
+grep -Fq 'unsupported-platform' err
+grep -Fq 'unused/stag' err
+mkdir cached
 for pass in cold warm; do
   test "$(build exec demo)" = 12
   build compile --target=js -o node.mjs demo
@@ -42,6 +55,17 @@ for pass in cold warm; do
   build compile --target=browser -o browser.mjs demo
   test "$(node --input-type=module -e 'globalThis.__stag_host = {stdout: s => process.stdout.write(s)}; await import("./browser.mjs")')" = 24
   build compile --target=llvm -o "$pass.ll" demo
+  # A miss publishes a replacement inode. Keep a hard link to the cold
+  # artefacts so a rewritten entry cannot reuse the original inode.
+  entries=(cache/v1/t3/*/*.s2bc)
+  test "${#entries[@]}" -eq 3
+  for entry in "${entries[@]}"; do
+    if [[ $pass == cold ]]; then
+      ln "$entry" cached/
+    else
+      test "$entry" -ef "cached/${entry##*/}"
+    fi
+  done
 done
 cmp cold.ll warm.ll
 if [[ -n ${STAG2_JIT:-} ]]; then
@@ -57,6 +81,7 @@ echo '(executable (name demo) (libraries example))' > app/stag
 echo 'let _ = print_int Example.Platform.answer' > app/main.stag
 echo 'let answer = true' > lib/browser/platform.stag
 if build compile --target=browser -o wrong.mjs demo 2>err; then exit 1; fi
-grep -q 'platform.stag' err
+grep -Fq 'lib/browser/platform.stag' err
+grep -Fq 'type-mismatch' err
 test "$(build exec demo)" = 12
 echo "Platform selection and warm-cache checks passed"

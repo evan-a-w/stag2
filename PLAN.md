@@ -164,6 +164,12 @@ Rag and Vision supply use cases and acceptance criteria. Keep implementation in 
 7. **Infix and prefix operators.** Implement parsing, elaboration and execution before the LSP and formatter. Test precedence, associativity, overload resolution and short-circuit evaluation on all three backends.
 8. **LSP and formatter.** Use the shared compiler graph for editor diagnostics and references. Verify formatting preserves operator grouping and round-trips through the parser.
 
+### Platform-selected libraries and foreign calls
+
+Resolve platform-specific library modules from build declarations. Require one shared interface and exactly one matching implementation per selected module. Select dependencies before checking the graph. Keep macro execution on the build host separate from the output platform when cross-compiling. Check both dependency graphs and include their inputs in cache keys.
+
+Implement filesystem, process, environment, clock and digest services in ordinary libraries. Provide JS and native bindings through generic external calls. Keep host capabilities explicit for interpreted programs, tests and compile-time evaluation. Decide the C calling convention, memory ownership and error propagation before implementing native bindings. Share the binding contract between JIT and linked programs.
+
 ### Native compiler and build driver
 
 Work towards native executables for both daily commands in parallel with the focused optimisations and numeric work. Keep the JS seed for bootstrapping. Define one host interface with Node and native implementations. Supply native arguments, byte and file I/O, filesystem discovery, atomic writes, clocks, digests and process control. Share the LLVM worker and linker protocols. Require Node only for the JS bootstrap and operations that execute JS.
