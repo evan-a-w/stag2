@@ -13,6 +13,20 @@ cd stag2
 
 For an existing checkout, run `git submodule update --init --recursive` after pulling or switching branches. This fetches [Sink](https://github.com/evan-a-w/sink) into `sink/` and the [Stag standard library](https://github.com/evan-a-w/stag-stdlib) into `stag-stdlib/`. Once both are present, the bootstrap works offline. GitHub's source archives omit submodule contents.
 
+## Building with Nix
+
+On macOS or Linux, use a recent Nix with flakes enabled and support for `inputs.self.submodules` (Nix 2.27 or newer). From the recursive checkout, build both tools and run a small program.
+
+```sh
+nix build
+mkdir -p _build
+printf 'let _ = print_int 42\n' > _build/hello.stag
+./result/bin/stag2 run _build/hello.stag
+./result/bin/stag2_build test --js project_test
+```
+
+For development, `nix develop` puts Git, Make and Node.js 24 on PATH. Run `make` in that shell to build into `_build/`.
+
 ## Running the compiler
 
 From the repository root, run `make` with Node.js on PATH to build the compiler and project driver. On macOS, `xcode-select --install` supplies Git and Make. If you use Homebrew, install Node with `brew install node@24` and run `export PATH="$(brew --prefix node@24)/bin:$PATH"`. No Stag 1 checkout is required.
