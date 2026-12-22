@@ -151,6 +151,17 @@ Stag 2 groups mutually recursive files within a library in `frontend/session/ord
 - **Reflection.** `Reflect` and `Syntax_declaration` decode mutually recursive expressions and declarations. Nested modules share the enclosing expression's splice accumulator.
 - **Parsing.** `Syntax.Parser` provides the file and path entry points. `Parse_expression`, `Parse_pattern`, `Parse_type` and `Parse_declaration` share `Parse_items` and an abstract `Parse_cursor`. `Parse_recovery` locates declaration boundaries after errors. Lookahead commits its token position and recovery state together.
 
+## Queued macro work for Rag and GPU kernels
+
+Schedule this work after the shared typed IR stage and before the GPU translator. The first two items also support Rag's existing syntax macros independently of typed quotes.
+
+1. **Hygienic generated bindings.** Give syntax macros opaque fresh tokens for binder introductions and their uses. Keep human-readable hints separate from identity. Freshen each expansion consistently, including nested quotes and cache replay. Keep deliberate public names and resolved external references intact. In Rag's `core/rag/formula.stag`, replace the generated state, reader and argument names. Test user bindings named `__rag_state`, `__rag_reader` and `__rag_arg0`, nested calls and repeated expansions. Preserve read order before partial application, local shadowing and the DSL rules for `input` and `view`.
+2. **Located syntax and compile-time diagnostics.** Expose opaque snapshot-relative spans on reflected syntax and inspected code. Support synthetic nodes with an expansion-site fallback. Reuse source origins, related locations, severity and diagnostic codes. Test an unsupported Rag expression at its actual span and a duplicate formula binding with a note on the first declaration. Check that warnings replay once and locations remain correct after edits.
+3. **Read-only typed quote inspection.** Add a sibling to `Stag.Code.erase` that retains inferred expression types, binding schemes, pattern types, resolved calls and implicit evidence after checking. Preserve generic cases explicitly. Build the view from elaborated expressions before lowering, including quotes without executable thunks. Keep solver cells private. Enforce the same viewpoint and sealing rules as erasure, including when an inspection result crosses a module boundary. Expose only authorised public types and locations on opaque leaves.
+4. **Validate the library boundary.** Translate a small typed kernel to a backend-neutral GPU representation and emit WGSL. Exercise scalar and vector operations, record projection and an explicitly exported quoted helper. Reject an unsupported construct at its own source location. Keep helper bodies opt-in. Consider richer helper inspection, MSL and SPIR-V after this proof. Rag can opt into typed inspection for checked formula fragments while retaining syntax expansion for its declarations.
+
+Compare clean, incremental and disk-cache results for each stage. Remap frozen identities, preserve sharing, and invalidate consumers of inspected bodies, evidence, declarations and source snapshots when those inputs change. Cover a body-only helper edit behind an unchanged interface, an unrelated edit, reordered recursive files and negative tests for sealed data. Version any changed persistence format. Update the standard library API and compiler together, then verify the self-hosted seed and Rag's interpreter and JS suites.
+
 ## Delivery order and gates
 
 | Step | Deliverable | Evidence required before advancing |
