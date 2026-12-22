@@ -522,6 +522,40 @@ printf 'let%%expect_test "ok" = print_int Greet.V.value; [%%expect "42"]\n' > "$
   cmp "$cache_proj/want-52" "$cache_proj/out-a"
   cmp "$cache_proj/want-52" "$cache_proj/out-b"
 
+  # A parent traversal after a symlink changes the JS import base.
+  mkdir -p "nested dir/child"
+  ln -s "nested dir/child" link
+  run_build compile --target=js -o 'link/../app.mjs' app
+  node 'nested dir/app.mjs' > "$cache_proj/linked.out"
+  cmp "$cache_proj/want-52" "$cache_proj/linked.out"
+
+  printf 'invalid module\n' > 'nested dir/existing.mjs'
+  ln -s 'nested dir/existing.mjs' linked.mjs
+  run_build compile --target=js -o linked.mjs app
+  test -L linked.mjs
+  node 'nested dir/existing.mjs' > "$cache_proj/linked.out"
+  cmp "$cache_proj/want-52" "$cache_proj/linked.out"
+  ln -s 'nested dir/missing.mjs' intermediate.mjs
+  ln -s intermediate.mjs dangling.mjs
+  run_build compile --target=js -o dangling.mjs app
+  test -L dangling.mjs
+  node 'nested dir/missing.mjs' > "$cache_proj/linked.out"
+  cmp "$cache_proj/want-52" "$cache_proj/linked.out"
+
+  ln -s cycle-b.mjs cycle-a.mjs
+  ln -s cycle-a.mjs cycle-b.mjs
+  reject js-externals compile --target=js -o cycle-a.mjs app
+
+  # The same physical traversal applies to external file specifiers.
+  printf 'export const delta = 20n\n' > 'nested dir/ext.mjs'
+  mv bin/stag "$cache_proj/original-stag"
+  printf '(executable (name app) (libraries greet) (js_externals ../link/../ext.mjs))\n' > bin/stag
+  run_build compile --target=js -o from-link.mjs app
+  node from-link.mjs > "$cache_proj/from-link.out"
+  printf 62 > "$cache_proj/want-62"
+  cmp "$cache_proj/want-62" "$cache_proj/from-link.out"
+  mv "$cache_proj/original-stag" bin/stag
+
   # Missing external still fails even with warm cache
   mv bin/ext.mjs bin/ext.mjs.bak
   reject 'js-externals' compile --target=js -o "$cache_proj/warm-a.mjs" app
