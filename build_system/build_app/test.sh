@@ -283,6 +283,70 @@ cmp expected_api ../test/check.stagi
 run_build test checks
 rm ../test/check.stagi
 
+# Select roots before lowering. The unused helper must not impose a JS
+# requirement on native programs or an unrelated benchmark argument.
+(
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  cd "$scratch"
+  export STAG_CACHE=1 STAG_CACHE_DIR="$PWD/cache"
+  touch stag-project
+  echo '(executable (name demo) (js_externals host.mjs))' > stag
+  echo 'export const identity = x => x' > host.mjs
+  mkdir retained
+  check_entries() {
+    local entries=("$STAG_CACHE_DIR"/v1/t2/*/*.s2bc)
+    test "${#entries[@]}" -eq "$1"
+    for entry in "${entries[@]}"; do
+      if [[ $mode == cold ]]; then
+        ln "$entry" "retained/${entry##*/}"
+      else
+        test "$entry" -ef "retained/${entry##*/}"
+      fi
+    done
+  }
+  cat > main.stag <<'STAG'
+external foreign : int -> int = "identity" [@@js]
+let js_only x = foreign x
+let before = print_int 1
+let _ = print_int 2
+let after = print_int 3
+let arg x = Int.add x 1
+let%bench "cases" n in [arg 2; js_only 3] = Int.mul n 2
+let%bench "other" = 1
+STAG
+  run_build exec demo > actual
+  test "$(cat actual)" = 123
+  run_build compile --target=llvm -o demo.ll demo
+  test -s demo.ll
+  for mode in cold warm; do
+    run_build bench 'cases/arg 2' >out
+    grep -Fq 'demo/cases/arg 2 ' out
+    test "$(wc -l < out)" -eq 1
+    run_build bench other >out
+    grep -Fq 'demo/other ' out
+    test "$(wc -l < out)" -eq 1
+    run_build bench absent >out
+    test ! -s out
+    reject 'main.stag:2:17: unsupported-external:' bench 'cases/js_only 3'
+    check_entries 5
+  done
+  echo 'let final = print_int (js_only 42)' >>main.stag
+  run_build compile --target=js -o demo.mjs demo
+  reject 'main.stag:2:17: unsupported-external:' exec demo
+  test ! -s out
+  reject 'main.stag:2:17: unsupported-external:' compile --target=llvm -o bad.ll demo
+  echo '(test (name checks) (js_externals host.mjs))' > stag
+  echo 'let%expect_test "ordinary" = print_int 1; [%expect {| 1 |}]' > first.stag
+  cat > main.stag <<'STAG'
+external foreign : int -> int = "identity" [@@js]
+let%expect_test "use js" = print_int (foreign 42); [%expect {| 42 |}]
+STAG
+  reject 'main.stag:2:39: unsupported-external:' test checks
+  reject 'main.stag:2:39: unsupported-external:' test --jit checks
+  run_build test --js checks
+)
+
 source_file=../test/check.stag
 cat > "$source_file" <<'STAG'
 let mut count = 0
