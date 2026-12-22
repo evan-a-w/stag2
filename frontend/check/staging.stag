@@ -44,6 +44,7 @@ let substitute (env : Scope.t) substitutions expand =
   let empty =
     Scope.with_lexical env (fun l -> {l with
       locals = [];
+      generated = [];
       components = Components.empty ();
     })
   in
@@ -160,6 +161,7 @@ let generator_scope (env : Scope.t) = {env with
   options = {env.options with in_expect_test = false};
   lexical = {env.lexical with
     locals = [];
+    generated = [];
     module_locals = [];
     frame_locals = Scope.empty_frame_locals;
     supplied = [];
@@ -210,10 +212,12 @@ let generate
         (L.append generator.lexical.module_locals generator.lexical.locals)
     in
     let globals = Ptr.make [] in
-    let observe id =
-      globals.* <- Cons (Box.make (id, globals.*));
+    let observe site id =
+      (match id with
+       | Names.Reference.Value binder -> globals.* <- Cons (Box.make (binder, globals.*))
+       | _ -> ());
       match context.stage.observe_global with
-      | Some outer -> outer id
+      | Some outer -> outer site id
       | None -> ()
     in
     let child_implicits = Pending_implicits.child generator.lexical.implicits in
@@ -374,6 +378,7 @@ let generate
   in
   let expected_result =
     match (target, Solver.view s expression.ty) with
+    | Typed.Splice.Scoped_macro _, _
     | Typed.Splice.Signature, _ | Typed.Splice.Type, _ | Typed.Splice.Structure, _ -> None
     | Typed.Splice.Code, T.Code fn ->
       (Code_context.close s span fn supplied;
@@ -452,6 +457,76 @@ let sealed_expression span (origin : Typed.Template.published) =
     let run = reference (Names.Reference.Primitive (["Stag"; "Code"], "run")) in
     make (Syntax.Ast.Expr.Apply (run, reference (Names.Reference.Value id)))
 
+(* Generated paths may share a span. Keep their root and components
+   separate, and preserve multiplicity at each identical lookup site. *)
+let compare_lookup a b =
+  let compare_span x y =
+    let file sp = Source.Snapshot.file (Source.Span.snapshot sp) in
+    match Source.File_id.compare (file x) (file y) with
+    | 0 ->
+      (match Int.compare (Source.Span.start x) (Source.Span.start y) with
+       | 0 -> Int.compare (Source.Span.stop x) (Source.Span.stop y)
+       | n -> n)
+    | n -> n
+  in
+  match a, b with
+  | Typed.Template.Implicit x, Typed.Template.Implicit y -> compare_span x y
+  | Typed.Template.Implicit _, _ -> -1
+  | _, Typed.Template.Implicit _ -> 1
+  | Typed.Template.Supplied (i, x), Typed.Template.Supplied (j, y) ->
+    (match Int.compare i j with 0 -> String.compare x y | n -> n)
+  | Typed.Template.Supplied (_, _), _ -> -1
+  | _, Typed.Template.Supplied (_, _) -> 1
+  | Typed.Template.Written x, Typed.Template.Written y ->
+    match compare_span x.span y.span with
+    | 0 ->
+      (match Core.Bool.compare x.root y.root with
+       | 0 ->
+         let by_name (m : Syntax.Name.t) (n : Syntax.Name.t) = String.compare m.text n.text in
+         (match L.compare by_name x.modules y.modules with
+          | 0 ->
+            (match x.reference, y.reference with
+             | None, None -> by_name x.name y.name
+             | None, Some _ -> -1
+             | Some _, None -> 1
+             | Some p, Some q -> Names.Reference.compare p q)
+          | n -> n)
+       | n -> n)
+    | n -> n
+
+(* Check only lookups that were resolved in the original quote. Free
+   names may acquire a binding at the splice site. Macro calls can
+   disappear from the checked expression, so observe during inference. *)
+let verify_lookups (scope : Scope.t) span symbols check =
+  match symbols with
+  | [] -> check scope
+  | _ ->
+    let add table site id =
+      let rest = match M.find compare_lookup table site with None -> [] | Some ids -> ids in
+      M.add compare_lookup table site (Cons (Box.make (id, rest)))
+    in
+    let expected = L.fold_left
+      (fun table pair -> match pair with site, id -> add table site id)
+      M.empty symbols in
+    let actual = Ptr.make M.empty in
+    let observe site id =
+      actual.* <- add actual.* site id;
+      match site, scope.stage.observe_global with
+      | Typed.Template.Supplied (_, _), _ -> ()
+      | _, Some outer -> outer site id
+      | _, None -> ()
+    in
+    let result = check (Scope.with_stage scope (fun st -> {st with observe_global = Some observe})) in
+    let validate site ids =
+      let found = match M.find compare_lookup actual.* site with None -> [] | Some xs -> xs in
+      let same left right = Int.equal (Names.Reference.compare left right) 0 in
+      match L.equal same ids found with
+      | true -> ()
+      | false -> Solver.fail span "stage-persistence" "A quoted symbol changed identity at the splice site"
+    in
+    M.iter validate expected;
+    result
+
 let expand_tree lexical (env : Scope.t) span templates tree expected typed =
   let s = env.services.solver in
   let count = Array.length templates in
@@ -474,6 +549,18 @@ let expand_tree lexical (env : Scope.t) span templates tree expected typed =
      | true -> budget.* <- Int.sub budget.* 1
      | false ->
        Solver.fail span "splice-limit" "Quote expansion limit exceeded");
+    let fields =
+      let collect table pair =
+        match pair with
+        | Typed.Template.Supplied (i, label), _ ->
+          let labels = match M.find Int.compare table i with None -> [] | Some xs -> xs in
+          M.add Int.compare table i (Cons (Box.make (label, labels)))
+        | _ -> table
+      in
+      match node.slot with
+      | Typed.Template.Published origin -> L.fold_left collect M.empty origin.symbols
+      | Typed.Template.Local _ -> M.empty
+    in
     let children = Ptr.make node.children in
     let position = Ptr.make 0 in
     let hole (here : Scope.t) location _ explicit =
@@ -481,16 +568,20 @@ let expand_tree lexical (env : Scope.t) span templates tree expected typed =
       | [] -> Solver.fail location "splice-evaluation" "Missing quote argument"
       | Cons *(child, rest) ->
         children.* <- rest;
+        let index = position.* in
+        position.* <- Int.add index 1;
+        (match M.find Int.compare fields index with
+         | None -> ()
+         | Some labels -> L.iter (Code_context.check_field here location index) labels);
         let nested =
           match (node.slot, typed) with
           | Typed.Template.Local i, Some (_, bindings, _) ->
             let items = match template i with _, _, _, items -> items in
             let value : E.t =
-              match Int.lt position.* (Array.length items) with
-              | true -> items.[position.*]
+              match Int.lt index (Array.length items) with
+              | true -> items.[index]
               | false -> Solver.fail location "splice-evaluation" "Unexpected quote argument"
             in
-            position.* <- Int.add position.* 1;
             let supplied =
               match explicit with None -> None | Some _ -> Some here.lexical.locals
             in
@@ -503,7 +594,10 @@ let expand_tree lexical (env : Scope.t) span templates tree expected typed =
              | _ -> None)
           | _ -> None
         in
-        expand here child None nested
+        (* A splice hole is a separate quotation. Its lookups were not
+           part of the parent when the parent was first checked. *)
+        let child_scope = Scope.with_stage here (fun st -> {st with observe_global = target.stage.observe_global}) in
+        expand child_scope child None nested
     in
     let replay (context : Scope.t) source =
       let checked =
@@ -579,6 +673,7 @@ let expand_tree lexical (env : Scope.t) span templates tree expected typed =
              restore_value scope value
          in
          let context = L.fold_left restore target (L.rev origin.lexical) in
+         let captured = [||] in
          let materialise acc pair =
            match (acc, pair) with
            | (scope, bindings), (id, literal) ->
@@ -600,9 +695,14 @@ let expand_tree lexical (env : Scope.t) span templates tree expected typed =
                scheme = scheme;
                binding_span = span;
              } in
-             let next =
-               Scope.add scope Types.Signature.Immutable fresh scheme
-             in
+             let entry = {
+               Types.Signature.access = Types.Signature.Immutable;
+               binder = fresh; scheme = scheme; sealed_frames = [];
+             } in
+             Array.push captured entry;
+             let next = Scope.with_lexical scope (fun l -> {l with
+               locals = Cons (Box.make (entry, l.locals));
+             }) in
              (next, Cons (Box.make (binding, bindings)))
          in
          match
@@ -612,24 +712,25 @@ let expand_tree lexical (env : Scope.t) span templates tree expected typed =
              (L.zip_exn origin.captured node.captures)
          with
          | scope, bindings ->
+           (* Raw syntax is scoped at expansion. A published quotation
+              always carries its own lexical slots, even when empty. *)
+           let generated =
+             match origin.generated with
+             | Typed.Template.Ambient -> target.lexical.generated
+             | Typed.Template.Captured slots ->
+               L.map (fun entry ->
+                 match entry with
+                 | hint, index -> (hint, Core.Option.map (fun i -> captured.[i]) index))
+                 slots
+           in
+           let nonrec scope = Scope.with_lexical scope (fun l -> {l with generated = generated}) in
            let replay_implicits = Pending_implicits.child scope.lexical.implicits in
            let checked =
-             replay (Scope.with_implicits scope replay_implicits) origin.source
+             verify_lookups scope span origin.symbols (fun context ->
+               let result = replay (Scope.with_implicits context replay_implicits) origin.source in
+               Argument.settle_all replay_implicits;
+               result)
            in
-           Argument.settle_all replay_implicits;
-           let references = Ptr.make M.empty in
-           let record id = references.* <- M.add B.compare references.* id () in
-           E.iter_references record checked;
-           let validate id =
-             match M.mem B.compare references.* id with
-             | true -> ()
-             | false ->
-               Solver.fail
-                 span
-                 "stage-persistence"
-                 "A quoted symbol changed identity at the splice site"
-           in
-           L.iter validate origin.symbols;
            let install (inner : E.t) item =
              Flow.expr s span (E.Let (item, inner)) inner.ty
            in
@@ -664,6 +765,7 @@ let expand_tree lexical (env : Scope.t) span templates tree expected typed =
   expand env tree expected typed
 
 let expand_expression
+    target
     evaluate
     (env : Scope.t)
     span
@@ -671,7 +773,7 @@ let expand_expression
     compile =
   let s = env.services.solver in
   match
-    generate Typed.Splice.Code supplied evaluate env span compile
+    generate target supplied evaluate env span compile
   with
   | (Typed.Splice.Signature_items _ | Typed.Splice.Type_expression _ | Typed.Splice.Declarations _), _, _ ->
     Solver.fail span "splice-type" "Expected an expression"
@@ -686,16 +788,18 @@ let expand_expression
       result
 
 let splice evaluate env span body supplied =
-  expand_expression evaluate env span supplied (fun earlier -> Infer.infer earlier None body)
+  expand_expression Typed.Splice.Code evaluate env span supplied (fun earlier -> Infer.infer earlier None body)
 
 let macro evaluate (env : Scope.t) span m child =
-  let compile earlier =
-    let s = env.services.solver in
-    let syntax = Syntax_value.named env ["Expr"] in
-    let fn = Infer.infer earlier (Some (Solver.arrow s syntax syntax)) (Quote_structure.target m) in
-    Flow.application s span fn (Reify.expr earlier child) syntax None
-  in
-  expand_expression evaluate env span None compile
+  match Reify.macro env child with
+  | target, argument ->
+    let compile earlier =
+      let s = env.services.solver in
+      let syntax = Syntax_value.named env ["Expr"] in
+      let fn = Infer.infer earlier (Some (Solver.arrow s syntax syntax)) (Quote_structure.target m) in
+      argument earlier (fun arg -> Flow.application s span fn arg syntax None)
+    in
+    expand_expression target evaluate env span None compile
 
 type generated = {
   source : Syntax.Ast.Declaration.t;

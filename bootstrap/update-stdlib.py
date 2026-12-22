@@ -122,7 +122,7 @@ def generate():
 
     # Extend only the pinned literal variant. Keep the rest of the reflected
     # syntax, including inter-module comments, exactly as supplied upstream.
-    literals = section("  module Lit = struct", "  module Code = struct")
+    literals = section("  module Lit = struct", "  module Expr = struct")
     header, variant, close, rest = literals.split("\n", 3)
     if not variant.startswith("    type t = ") or close != "  end":
         raise ValueError("review the Stag.Lit extension for this standard library revision")
@@ -135,7 +135,22 @@ def generate():
     extra = "      " + " ".join(f"| {case} of {case.lower()}" for case in scalar_cases)
     literals = "\n".join((header, variant, extra, close, rest))
 
+    # Binder tokens are ordinary opaque allocations. Only the expander
+    # observes their identity, and only within one returned syntax tree.
+    expr = section("  module Expr = struct", "  module Code = struct")
+    variant = "      | Yield_from of ptr[t * t]"
+    if expr.count(variant) != 1:
+        raise ValueError("review the reflected expression extension")
+    expr = expr.replace(variant, variant + """
+      | Bound of binder
+      | Let_fresh of ptr[binder * t * t]
+
+    let bound token = Bound token
+    let let_fresh token rhs body = Let_fresh (Ptr.make (token, rhs, body))""")
+
     # The checker supplies box, offset, list, never and built-in exceptions.
+    # Seal the token before checking the recursive syntax family. Its
+    # representation must already be hidden when Expr's fields are resolved.
     foundation = (
         section("type option[", "type never =")
         + section("type step[", "let absurd ")
@@ -151,8 +166,24 @@ def generate():
         + section("  let empty (_ : unit) = [| |]", "\nimplicit module Unit_ord :")
         + section("module Shared = struct", "module Offset = struct")
         + section("implicit module Unit_ord :", "module Stag = struct\n")
+        + """module Syntax_binder : sig
+  type t
+  val fresh : string -> t
+  val hint : t -> string
+end = struct
+  type t = ptr[string]
+  let fresh hint = Ptr.make hint
+  let hint (token : t) = token.*
+end
+
+"""
         + section("module Stag = struct\n", "  module Internal = struct")
+        + """  type binder = Syntax_binder.t
+  module Binder = Syntax_binder
+
+"""
         + literals
+        + expr
         + section("  module Type = struct", "  module Layout = struct")
         + section("  module Internal = struct", "  module Lit = struct")
         + "end\n"

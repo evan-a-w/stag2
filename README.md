@@ -68,6 +68,23 @@ Run `test` without names for all libraries and test targets except those listed 
 
 The in-memory project planner and incremental workspace are also available as libraries. Use `Workspace.Files.against_interfaces` to check a target against the public interfaces of its dependencies. This skips implementations hidden by a file or library interface. A splice that needs a hidden implementation reports `interface-only`. The result cannot be executed. The CLI currently constructs a fresh workspace per invocation. Staging, the full mode and module systems, native emission and editor tooling remain future milestones.
 
+## Generated local bindings
+
+Use `Stag.Binder.fresh` when a macro needs a private local. The string is a hint. Two calls with the same hint produce different identities. Pass the same token to `Stag.Expr.let_fresh` and `Stag.Expr.bound`.
+
+```stag
+module E = Stag.Expr
+
+let twice input =
+  let tmp = Stag.Binder.fresh "tmp" in
+  E.let_fresh tmp input
+    (E.apply (E.var "Int.add") [E.bound tmp; E.bound tmp])
+
+let double tmp = .~(twice (E.var "tmp"))
+```
+
+Here `E.var "tmp"` refers to the caller's parameter. The generated binding evaluates that input once. It is immutable and nonrecursive, so the token is in scope only in the body. An unbound token raises a splice diagnostic. Use `Stag.Binder.hint` for display and the existing string-based constructors for names that should resolve by spelling.
+
 ## Numeric types
 
 An unsuffixed integer has type `int` (signed 64-bit). A decimal with a fractional part or an exponent defaults to `f64`. Use a suffix to choose the width explicitly.
@@ -122,8 +139,9 @@ The [reference JIT fixture suite](backends/native/jit/README.md) uses Stag 1 to 
 ## Verification
 
 ```sh
-bootstrap/node bootstrap/seed/stag2_build.mjs build
-bootstrap/node bootstrap/seed/stag2_build.mjs test --js
+make stag2_build
+bootstrap/node _build/stag2_build.mjs build
+bootstrap/node _build/stag2_build.mjs test --js
 bootstrap/check.sh
 ```
 
