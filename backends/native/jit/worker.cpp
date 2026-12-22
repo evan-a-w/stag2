@@ -9,14 +9,15 @@
 #include <chrono>
 #include <cstdio>
 #include <unistd.h>
+#include "host.h"
 
 using namespace llvm;
 using namespace llvm::orc;
 using Clock = std::chrono::steady_clock;
 
 static void checkpoint(int64_t marker) {
-  // Position includes buffered writes. Only metadata goes to stderr.
-  const auto offset = ftello(stdout);
+  // Older modules use stdio. Current guests write directly to the descriptor.
+  const auto offset = std::fflush(stdout) == 0 ? lseek(STDOUT_FILENO, 0, SEEK_CUR) : -1;
   errs() << "checkpoint " << marker << " " << offset << "\n";
 }
 
@@ -24,7 +25,8 @@ static auto micros(Clock::time_point start) {
   return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
 }
 
-static int run(LLJIT &jit, const char *archive, char *path, unsigned index, bool offsets, bool quiet) {
+static int run(LLJIT &jit, const char *archive, char *path, unsigned index, bool offsets, bool quiet,
+               int guestArgc = 0, char **guestArgv = nullptr) {
   auto start = Clock::now();
   ExitOnError check(std::string(path) + ": ");
   auto context = std::make_unique<LLVMContext>();
@@ -44,6 +46,12 @@ static int run(LLJIT &jit, const char *archive, char *path, unsigned index, bool
       return 1;
     }
   }
+  if (!guestArgv) {
+    if (auto *fn = module->getFunction("exit"); fn && !fn->use_empty()) {
+      errs() << path << ": exit requires --exec\n";
+      return 1;
+    }
+  }
   auto *entry = module->getFunction("main");
   auto *i32 = Type::getInt32Ty(*context);
   auto *signature = FunctionType::get(i32, {i32, PointerType::getUnqual(*context)}, false);
@@ -53,16 +61,22 @@ static int run(LLJIT &jit, const char *archive, char *path, unsigned index, bool
     return 1;
   }
   auto &scope = check(jit.createJITDylib("case-" + std::to_string(index)));
+  SymbolMap host;
+  auto expose = [&](const char *name, auto fn) {
+    host[jit.mangleAndIntern(name)] =
+        ExecutorSymbolDef(ExecutorAddr::fromPtr(fn), JITSymbolFlags::Exported);
+  };
+  expose("stag_input", &stag_input);
+  expose("stag_output", &stag_output);
+  expose("stag_write_file", &stag_write_file);
   if (module->getFunction("stag2_checkpoint")) {
     if (!offsets) {
       errs() << "expect tests require --offsets\n";
       return 1;
     }
-    SymbolMap host;
-    host[jit.mangleAndIntern("stag2_checkpoint")] =
-        ExecutorSymbolDef(ExecutorAddr::fromPtr(&checkpoint), JITSymbolFlags::Exported);
-    check(scope.define(absoluteSymbols(std::move(host))));
+    expose("stag2_checkpoint", &checkpoint);
   }
+  check(scope.define(absoluteSymbols(std::move(host))));
   if (archive)
     scope.addGenerator(check(StaticLibraryDefinitionGenerator::Load(jit.getObjLinkingLayer(), archive)));
   check(jit.addIRModule(scope, ThreadSafeModule(std::move(module), std::move(context))));
@@ -71,10 +85,10 @@ static int run(LLJIT &jit, const char *archive, char *path, unsigned index, bool
   auto compile = micros(start);
   char *args[] = {path, nullptr};
   start = Clock::now();
-  int result = mainFn(1, args);
+  int result = guestArgv ? mainFn(guestArgc, guestArgv) : mainFn(1, args);
   if (std::fflush(stdout) != 0 || std::ferror(stdout)) {
     errs() << path << ": guest stdout write failed\n";
-    return 1;
+    result = 1;
   }
   auto execute = micros(start);
   check(jit.deinitialize(scope));
@@ -96,14 +110,16 @@ static int run(LLJIT &jit, const char *archive, char *path, unsigned index, bool
 
 int main(int argc, char **argv) {
   auto usage = []() {
-    errs() << "usage: stag-jit [--offsets | --quiet] (--no-runtime | RUNTIME.a) PROGRAM.ll... (offsets require seekable stdout)\n";
+    errs() << "usage: stag-jit --exec PROGRAM.ll [ARG...]\n       stag-jit [--offsets | --quiet] (--no-runtime | RUNTIME.a) PROGRAM.ll... (offsets require seekable stdout)\n";
     return 1;
   };
+  // Single executable mode owns this process, including stdin and exit().
+  const bool exec = argc >= 3 && StringRef(argv[1]) == "--exec";
   bool quiet = false;
   bool offsets = false;
   bool no_runtime = false;
-  int argi = 1;
-  while (argi < argc) {
+  int argi = exec ? 2 : 1;
+  while (!exec && argi < argc) {
     StringRef arg(argv[argi]);
     if (arg == "--offsets") {
       if (offsets || quiet) return usage();
@@ -122,7 +138,7 @@ int main(int argc, char **argv) {
     ++argi;
   }
   const char *archive = nullptr;
-  if (!no_runtime) {
+  if (!exec && !no_runtime) {
     if (argi >= argc) return usage();
     archive = argv[argi++];
   }
@@ -134,6 +150,8 @@ int main(int argc, char **argv) {
   auto target = check(JITTargetMachineBuilder::detectHost());
   target.setCodeGenOptLevel(CodeGenOptLevel::None);
   auto jit = check(LLJITBuilder().setJITTargetMachineBuilder(std::move(target)).create());
+  if (exec)
+    return run(*jit, nullptr, argv[argi], 0, false, true, argc - argi, argv + argi);
   for (int i = argi; i < argc; ++i)
     if (int status = run(*jit, archive, argv[i], i - argi, offsets, quiet))
       return status;
