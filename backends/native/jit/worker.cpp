@@ -111,16 +111,15 @@ int main(int argc, char **argv) {
     } else if (arg == "--quiet") {
       if (offsets || quiet) return usage();
       quiet = true;
-      ++argi;
     } else if (arg == "--no-runtime") {
       if (no_runtime) return usage();
       no_runtime = true;
-      ++argi;
     } else if (arg.starts_with("--")) {
       return usage();
     } else {
       break;
     }
+    ++argi;
   }
   const char *archive = nullptr;
   if (!no_runtime) {
