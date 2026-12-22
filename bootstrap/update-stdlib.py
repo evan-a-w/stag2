@@ -52,6 +52,36 @@ def library_source(name):
     return (STDLIB / f"{name}.stag").read_text()
 
 
+def fixed_integer(module, width, signed):
+    # Operations use the existing wrapping int primitives. The input and
+    # output conversions give them the intended sign and width.
+    lines = [
+        f"module {module} = struct",
+        f"  let of_int = Prim.{module}.of_int",
+        f"  let to_int = Prim.{module}.to_int",
+        "  let to_string x = Prim.Int.to_string (to_int x)",
+    ]
+    for op in ("neg", "bnot"):
+        lines.append(f"  let {op} x = of_int (Prim.Int.{op} (to_int x))")
+    for op in ("add", "sub", "mul", "div", "rem", "band", "bor", "bxor"):
+        lines.append(f"  let {op} x y = of_int (Prim.Int.{op} (to_int x) (to_int y))")
+    for op in ("compare", "equal", "lt", "le", "gt", "ge"):
+        lines.append(f"  let {op} x y = Prim.Int.{op} (to_int x) (to_int y)")
+    raw = "(to_int x)"
+    logical = f"(Prim.Int.band {raw} {(1 << width) - 1})" if signed else raw
+    shifts = [("lsl", raw), ("lsr", logical)]
+    if signed:
+        shifts.append(("asr", raw))
+    for op, operand in shifts:
+        lines += [
+            f"  let {op} x n =",
+            f"    match (Prim.Int.ge n 0, Prim.Int.lt n {width}) with",
+            f"    | true, true -> of_int (Unsafe.Int.{op} {operand} n)",
+            f'    | _ -> raise (Invalid_argument "{module}: shift count out of range")',
+        ]
+    return "\n".join([*lines, "end", ""])
+
+
 def generate():
     prelude = library_source("prelude/prelude")
 
@@ -84,6 +114,8 @@ def generate():
         + section("  module Int = struct\n    let lsl =", "  module Raw_ptr =")
         + "end\n"
         + (ROOT / "bootstrap/int_of_string.stag.in").read_text()
+        + fixed_integer("I32", 32, True)
+        + fixed_integer("U32", 32, False)
         + (ROOT / "bootstrap/array.stag.in").read_text()
         + section("  let empty (_ : unit) = [| |]", "\nimplicit module Unit_ord :")
         + section("module Shared = struct", "module Offset = struct")
