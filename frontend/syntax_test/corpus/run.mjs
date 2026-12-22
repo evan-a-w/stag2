@@ -2,32 +2,21 @@
 import { existsSync, readdirSync } from 'node:fs'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { join, resolve } from 'node:path'
-import { sharedFixtures } from '../../../harness/compatibility/fixtures.mjs'
 
-// In an archive there is no index. Use the project's source directories
-// and stop at nested projects, including temporary build fixtures.
+// Archives have no Git index. Include dependency projects and sources
+// outside stanza directories, skipping hidden and build directories.
 function archiveSources(directory) {
-  if (directory !== '.' && existsSync(join(directory, 'stag-project'))) return []
-  const sourceDir = existsSync(join(directory, 'stag'))
   return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
     const path = join(directory, entry.name)
     if (entry.isDirectory() && !/^[._]/.test(entry.name)) return archiveSources(path)
-    return sourceDir && entry.isFile() && /\.stagi?$/.test(entry.name) ? [path] : []
+    return entry.isFile() && /\.stagi?$/.test(entry.name) ? [path] : []
   })
 }
 
-const [compiler, option] = process.argv.slice(2)
-if (option && option !== '--shared') throw Error('Expected --shared')
-if (option && !process.env.STAG_ROOT) throw Error('Set STAG_ROOT to the pinned checkout')
-const cwd = option ? resolve(process.env.STAG_ROOT) : process.cwd()
-function sharedSources() {
-  const { tracked, stag } = sharedFixtures(cwd)
-  execFileSync('git', ['diff', '--quiet', stag, '--', 'tests'], { cwd, timeout: 10000 })
-  return tracked
-}
-if (!compiler) throw new Error('Expected path to syntax_corpus.mjs')
-const paths = option ? sharedSources() : (existsSync('.git')
-  ? execFileSync('git', ['ls-files', '-z', '--', '*.stag', '*.stagi'], { encoding: 'utf8' })
+const [compiler, ...extra] = process.argv.slice(2)
+if (!compiler || extra.length) throw new Error('Expected path to syntax_corpus.mjs')
+const paths = (existsSync('.git')
+  ? execFileSync('git', ['ls-files', '--recurse-submodules', '-z', '--', '*.stag', '*.stagi'], { encoding: 'utf8' })
       .split('\0').filter(Boolean)
   : archiveSources('.')).sort()
 const files = []
@@ -35,7 +24,7 @@ const items = {}
 const diagnostics = {}
 for (let i = 0; i < paths.length; i += 32) {
   const batch = paths.slice(i, i + 32)
-  const run = spawnSync(process.execPath, [resolve(compiler), ...batch], { cwd, encoding: 'utf8', timeout: 60000 })
+  const run = spawnSync(process.execPath, [resolve(compiler), ...batch], { encoding: 'utf8', timeout: 60000 })
   if (run.error) throw run.error
   if (run.status !== 0) throw new Error(run.stderr)
   let current

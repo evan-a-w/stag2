@@ -2,13 +2,37 @@
 
 A compiler written in Stag, under development. See [the plan](PLAN.md) and [the code design](DESIGN.md). Stag 2 is self-hosted on Node from a checked-in JS seed ([bootstrap/seed/stag2_build.mjs](bootstrap/seed/stag2_build.mjs)); Stag 1 is optional and used only as a reference for compatibility and benchmarks.
 
-## Running the compiler
+## Getting the sources
 
-The commands below assume the compiler repository is the current directory and Node is on PATH. No Stag 1 checkout is required.
+Clone with the two pinned Git submodules.
 
 ```sh
+git clone --recurse-submodules https://github.com/evan-a-w/stag2.git
+cd stag2
+```
+
+For an existing checkout, run `git submodule update --init --recursive` after pulling or switching branches. This fetches [Sink](https://github.com/evan-a-w/sink) into `sink/` and the [Stag standard library](https://github.com/evan-a-w/stag-stdlib) into `stag-stdlib/`. Once both are present, the bootstrap works offline. GitHub's source archives omit submodule contents.
+
+## Building with Nix
+
+On macOS or Linux, use a recent Nix with flakes enabled and support for `inputs.self.submodules` (Nix 2.27 or newer). From the recursive checkout, build both tools and run a small program.
+
+```sh
+nix build
 mkdir -p _build
-bootstrap/node bootstrap/seed/stag2_build.mjs compile --target=js -o _build/stag2.mjs stag2
+printf 'let _ = print_int 42\n' > _build/hello.stag
+./result/bin/stag2 run _build/hello.stag
+./result/bin/stag2_build test --js project_test
+```
+
+For development, `nix develop` puts Git, Make and Node.js 24 on PATH. Run `make` in that shell to build into `_build/`.
+
+## Running the compiler
+
+From the repository root, run `make` with Node.js on PATH to build the compiler and project driver. On macOS, `xcode-select --install` supplies Git and Make. If you use Homebrew, install Node with `brew install node@24` and run `export PATH="$(brew --prefix node@24)/bin:$PATH"`. No Stag 1 checkout is required.
+
+```sh
+make
 printf 'let twice f x = f (f x)\nlet _ = print_int (twice (Int.add 1) 40)\n' > _build/example.stag
 bootstrap/node _build/stag2.mjs check _build/example.stag
 bootstrap/node _build/stag2.mjs run _build/example.stag
@@ -26,9 +50,11 @@ Files in the same library can refer to each other. For example, `a.stag` can def
 
 A recursive group cannot force an uninitialised value. The `initialisation` diagnostic shows the dependency path across files. A quotation can refer to a function in a peer file, but a splice that needs to execute it during checking reports `splice-cycle`.
 
-Build a fresh project driver with `bootstrap/node bootstrap/seed/stag2_build.mjs compile --target=js -o _build/stag2_build.mjs stag2_build` (or invoke the checked-in seed directly). Run it with `bootstrap/node` from a directory in a Stag project. It accepts `build`, `bench [FILTER ...]`, `test [--js [-j N]|--jit|-fuel N] [NAME ...]`, `promote`, `exec NAME [-- ARG...]`, `exec --jit NAME` and `compile --target=js|--target=llvm -o OUT NAME`. It currently uses a Node adapter for filesystem discovery. Executable builds support per-file interfaces. Whole-library interfaces are available for separate checking only. JS compilation links `[@@js]` declarations using `js_externals` from the target and its dependencies. See the [standard library notes](bootstrap/stdlib.md) for Core coverage.
+Use `make stag2` or `make stag2_build` to build just one tool. `make clean` removes only `_build/stag2.mjs` and `_build/stag2_build.mjs`, preserving the project cache and other build outputs.
 
-Run `test` without names for all libraries and test targets, or give specific target names. Each file starts with fresh globals. Tests in that file share state in source order. Use `-fuel N` to limit interpreter steps separately for initialisation and each test. A mismatch writes a proposed source file under `_stag/` with the suffix `.corrected`. Review the changes before running `promote`, which verifies both the original source and the proposed correction against their saved digests before replacing each file. Rerunning tests replaces old proposals for completed files. Skipped tests retain their proposals while their source is unchanged.
+Run the project driver `_build/stag2_build.mjs` (or the checked-in seed) with `bootstrap/node` from a directory in a Stag project. It accepts `build`, `bench [FILTER ...]`, `test [--js [-j N]|--jit|-fuel N] [NAME ...]`, `promote`, `exec NAME [-- ARG...]`, `exec --jit NAME` and `compile --target=js|--target=llvm -o OUT NAME`. It currently uses a Node adapter for filesystem discovery. Executable builds support per-file interfaces. Whole-library interfaces are available for separate checking only. JS compilation links `[@@js]` declarations using `js_externals` from the target and its dependencies. See the [standard library notes](bootstrap/stdlib.md) for Core coverage.
+
+Run `test` without names for all libraries and test targets except those listed in `manual_tests`, or give specific target names. Each file starts with fresh globals. Tests in that file share state in source order. Use `-fuel N` to limit interpreter steps separately for initialisation and each test. A mismatch writes a proposed source file under `_stag/` with the suffix `.corrected`. Review the changes before running `promote`, which verifies both the original source and the proposed correction against their saved digests before replacing each file. Rerunning tests replaces old proposals for completed files. Skipped tests retain their proposals while their source is unchanged.
 
 The in-memory project planner and incremental workspace are also available as libraries. Use `Workspace.Files.against_interfaces` to check a target against the public interfaces of its dependencies. This skips implementations hidden by a file or library interface. A splice that needs a hidden implementation reports `interface-only`. The result cannot be executed. The CLI currently constructs a fresh workspace per invocation. Staging, the full mode and module systems, native emission and editor tooling remain future milestones.
 
@@ -61,7 +87,7 @@ bootstrap/node _build/stag2_build.mjs test --jit
 bootstrap/node _build/stag2_build.mjs exec --jit my_executable
 ```
 
-Use these commands in a project containing supported Stag 2 sources. The project driver emits LLVM IR and batches test files within a target. Each file gets its own globals and the same expectation checks and promotion workflow as interpreted tests. The worker has a two-minute batch timeout. This experimental backend uses a private 64-bit representation and a [conservative, nonmoving collector](backends/native_emit_test/README.md). Use it only for trusted code.
+Use these commands in a project containing supported Stag 2 sources. The project driver emits LLVM IR and batches test files within a target. Each file gets its own globals and the same expectation checks and promotion workflow as interpreted tests. JIT tests use the project's test timeout for each target batch. The worker limit for `exec --jit` is two minutes. This experimental backend uses a private 64-bit representation and a [conservative, nonmoving collector](backends/native_emit_test/README.md). Use it only for trusted code.
 
 The [reference JIT fixture suite](backends/native/jit/README.md) uses Stag 1 to emit IR. It checks both runtime archives and repeats programs in reverse order. Add `--aot` with Clang on PATH to compare against linked executables and time both paths.
 
@@ -73,7 +99,7 @@ bootstrap/node bootstrap/seed/stag2_build.mjs test --js
 bootstrap/check.sh
 ```
 
-`bootstrap/check.sh` runs offline with Node alone (no `STAG_ROOT` required). It checks the self-hosted `stag2_build` fixed point (`Seed -> Gen1 -> Gen2 [-> Gen3]` with `STAG_CACHE=0`), verifies compiler layering, parses the syntax corpus, checks reproducible JS emission, builds all targets, runs all library and test suites under `--js`, and exercises the project driver, binding macros, stdlib, JS backend and CLI smoke tests.
+`bootstrap/check.sh` runs offline with the initialised submodules, Node, Bash and Python 3. It checks the self-hosted `stag2_build` fixed point (`Seed -> Gen1 -> Gen2 [-> Gen3]` with `STAG_CACHE=0`), verifies compiler layering, parses the syntax corpus, checks reproducible JS emission, builds all targets, runs the default library and test suites under `--js`, and exercises the project driver, binding macros, stdlib, JS backend and CLI smoke tests.
 
 With `STAG2_JIT` set, `bootstrap/check.sh` also exercises native LLVM emission and project JIT tests (using `--no-runtime` unless `STAG2_RUNTIME` is set). With `STAG_ROOT` optionally set to the pinned Stag 1 checkout in [bootstrap/pins](bootstrap/pins), it additionally compares emitted JS against Stag 1 on the shared fixtures; you can also compare the syntax corpus against Stag 1:
 
@@ -85,6 +111,36 @@ node frontend/syntax_test/corpus/run.mjs _build/corpus.mjs > _build/corpus.json
 
 To refresh the checked-in seed after compiler changes, run `bootstrap/update-seed.sh`. It performs a clean fixed-point rebuild (`STAG_CACHE=0`) and verifies byte-for-byte self-reproduction before replacing `bootstrap/seed/stag2_build.mjs`.
 
-[Sink](https://github.com/evan-a-w/sink) is vendored unchanged under vendor/sink. Set SINK_ROOT to a local clone when running bootstrap/check.sh to compare it with the pinned Git tree. Only the library sources are needed to build. To refresh, run `SINK_ROOT=/path/to/sink bootstrap/update-sink.sh COMMIT` from the repository root. The script checks the old and new trees against Git archives. Review the diff including removals and commit `bootstrap/pins` and `vendor/sink` together. The current pin includes `Sink.Let_syntax` from the `stag2-macros` branch.
+## Project discovery
 
-The [Stag standard library](https://github.com/evan-a-w/stag-stdlib) (`stdlib/prelude` and `stdlib/core`) is vendored unchanged under `vendor/stdlib`. Set `STDLIB_ROOT` to a local clone when running `bootstrap/check.sh` to compare it with the pinned Git archive. To refresh, run `STDLIB_ROOT=/path/to/stag-stdlib bootstrap/update-stdlib.sh COMMIT` from the repository root, which updates `vendor/stdlib`, `bootstrap/pins` and `frontend/check/prelude_source.stag`. Regenerating `frontend/check/prelude_source.stag` with `python3 -B bootstrap/update-stdlib.py` works offline directly from `vendor/stdlib`.
+The build driver starts at the nearest `stag-project` and recursively discovers targets, including those in nested projects. Directories starting with `.` or `_` are skipped. To exclude a subtree, add an `ignored_dirs` clause to the root `stag-project`.
+
+```lisp
+(ignored_dirs stag-stdlib/native)
+```
+
+Each entry names a directory relative to the project root. Use `/` between components and quotes around paths containing spaces. Multiple paths and repeated clauses are allowed. A skipped directory's children are never scanned. The entry above excludes the native library and its executable, which require C externals.
+
+### Opt-in tests
+
+Use `(manual_tests incr_sweeps)` in `stag-project` to keep a target buildable while excluding it from untargeted test runs. The regular Sink tests still run by default. Run the randomised sweeps explicitly after changes to Sink, incremental scheduling, coroutine frames or runtime behaviour.
+
+```sh
+bootstrap/node bootstrap/seed/stag2_build.mjs test --js -j 2 incr_sweeps
+```
+
+### Test timeouts
+
+Tests default to five minutes. Set limits in the root `stag-project` with `(test_timeout directory backend duration)`. For example, this project gives Sink's long JS sweeps an hour.
+
+```lisp
+(test_timeout sink/sweeps js 60m)
+```
+
+The closest ancestor of the target's `stag` directory wins, including that directory itself. Use `.` for the root. At the same directory, `js`, `jit` or `interpreter` overrides `all`. Duplicate rules for the same directory and backend are errors. Use a positive whole number followed by `ms`, `s` or `m`, up to 2147483647 milliseconds.
+
+JS and interpreter limits apply per test file including setup. The interpreter checks elapsed time cooperatively between instructions, independently of `-fuel`. The JIT worker runs a target's files as one batch, so its limit covers compilation and execution of that batch.
+
+## Updating dependencies
+
+Git records the exact dependency revisions. Check out the desired commit in the corresponding submodule. For a standard library change, regenerate the embedded sources with `python3 -B bootstrap/update-stdlib.py`. Refresh the seed, run the bootstrap checks and review `git diff --submodule=log` before committing the submodule pointer and any generated changes. See [the standard library notes](bootstrap/stdlib.md).

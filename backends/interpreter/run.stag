@@ -540,17 +540,20 @@ let exported_code id value =
      | Typed.Template.Local _ -> value)
   | _ -> raise (Runtime_error "Expected a code global")
 
-let evaluate_in host reflect fuel output expect next_tag globals initial body =
-  let spend =
-    match fuel with
-    | None -> fun _ -> ()
-    | Some n ->
-      let left = Ptr.make n in
-      fun _ ->
-        match Int.lt 0 left.* with
-        | true -> left.* <- Int.sub left.* 1
-        | false -> raise Limit
-  in
+let budget fuel check =
+  match fuel with
+  | None -> check
+  | Some n ->
+    let left = Ptr.make n in
+    fun (_ : unit) ->
+      check ();
+      match Int.lt 0 left.* with
+      | true -> left.* <- Int.sub left.* 1
+      | false -> raise Limit
+
+let unlimited (_ : unit) = ()
+
+let evaluate_in host reflect spend output expect next_tag globals initial body =
   let step env block stack = Continue (env, block, stack) in
   let advance (env : Registers.t) (block : B.t) (stack : list[Frame.t]) =
     spend ();
@@ -742,7 +745,7 @@ let evaluate_in host reflect fuel output expect next_tag globals initial body =
   drive advance (step initial body [])
 
 let evaluate host fuel output expect next_tag globals body =
-  let _ = evaluate_in host None fuel output expect next_tag globals M.empty body in
+  let _ = evaluate_in host None (budget fuel unlimited) output expect next_tag globals M.empty body in
   ()
 
 type report = {output : string; error : option[string]}
@@ -772,7 +775,7 @@ let splice fuel target span constructor describe p =
   Core.List.iter configure (Program.access p);
   match
     stage_output target span constructor (evaluate_in sandboxed (Some describe)
-      (Some fuel)
+      (budget (Some fuel) unlimited)
       output
       unexpected
       (Ptr.make 0)
@@ -809,7 +812,10 @@ let run_cli_with read_line flush args output p =
 
 let run_cli args output p = run_cli_with (Some read_line) flush args output p
 
-type issue = Failed of string | Exhausted
+exception Deadline
+
+type issue = Failed of string | Exhausted | Timed_out
+type completion = Finished | Interrupted of int | Setup_failed of issue
 
 type sink = {
   write : string -> unit;
@@ -817,31 +823,66 @@ type sink = {
   finish : option[issue] -> unit;
 }
 
-let tests fuel print suite begin_test =
+let tests_with_check fuel expired print ready suite begin_test =
   let setup = Program.setup suite in
   let globals = initialise setup in
   let next_tag = Ptr.make 0 in
   let run output expect body =
-    match evaluate sandboxed fuel output expect next_tag globals body with
-    | () -> None
-    | exception Runtime_error message -> Some (Failed message)
-    | exception Limit -> Some Exhausted
-  in
-  match run print unexpected (Program.body setup) with
-  | Some issue -> Some issue
-  | None ->
-    let test (item : Program.case) =
-      let receiver : sink = begin_test item in
-      receiver.finish (run receiver.write receiver.expect item.code)
+    let remaining = Ptr.make 0 in
+    let check (_ : unit) =
+      match remaining.* with
+      | 0 ->
+        (match expired () with
+         | true -> raise Deadline
+         | false -> remaining.* <- 1023)
+      | n -> remaining.* <- Int.sub n 1
     in
-    Core.List.iter test (Program.cases suite);
-    None
+    let result =
+      match evaluate_in sandboxed None (budget fuel check) output expect next_tag globals M.empty body with
+      | _ -> None
+      | exception Runtime_error message -> Some (Failed message)
+      | exception Limit -> Some Exhausted
+      | exception Deadline -> Some Timed_out
+    in
+    (* A crossed suite deadline takes precedence over any case outcome. *)
+    match expired () with true -> Some Timed_out | false -> result
+  in
+  let initial = run print unexpected (Program.body setup) in
+  (match initial with Some Timed_out -> () | _ -> ready ());
+  match initial with
+  | Some issue -> Setup_failed issue
+  | None ->
+    let loop (items : list[Program.case]) =
+      match items with
+      | [] -> Finished
+      | Cons *(item, rest) ->
+        let receiver : sink = begin_test item in
+        let outcome = run receiver.write receiver.expect item.code in
+        receiver.finish outcome;
+        match outcome with
+        | Some Timed_out -> Interrupted (Core.List.length rest)
+        | _ -> loop rest
+    in
+    loop (Program.cases suite)
+
+let tests fuel print = tests_with_check fuel (fun _ -> false) print unlimited
+
+let tests_timed fuel expired output suite begin_test =
+  match output with
+  | None -> tests_with_check fuel expired (fun _ -> ()) unlimited suite begin_test
+  | Some print ->
+    let chunks = [||] in
+    let ready (_ : unit) =
+      Array.iter print chunks;
+      Array.clear chunks
+    in
+    tests_with_check fuel expired (Array.push chunks) ready suite begin_test
 
 let benchmarks output series selected measure fail =
   let setup = Program.initialisers series in
   let globals = initialise setup in
   let next_tag = Ptr.make 0 in
-  let run = evaluate_in sandboxed None None output unexpected next_tag globals in
+  let run = evaluate_in sandboxed None unlimited output unexpected next_tag globals in
   let one label argument body =
     let env =
       match argument with
