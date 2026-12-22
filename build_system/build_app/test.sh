@@ -455,6 +455,38 @@ cmp wanted actual
 printf '(executable (name demo) (libraries absent))\n' > stag
 reject 'unknown-library' exec demo
 
+# Reflected patterns obey the same literal contract before and after cache reuse.
+(
+  mkdir scalar_splice
+  cd scalar_splice
+  touch stag-project
+  export STAG_CACHE=1 STAG_CACHE_DIR="$PWD/cache"
+  echo '(executable (name scalar))' > stag
+  cat > main.stag <<'STAG'
+let x = .~(Stag.Expr.Lit (Stag.Lit.F32 (-0f32)))
+let _ = print_int (U32.to_int (F32.to_bits x))
+STAG
+  cold=$(run_build exec scalar)
+  test "$cold" = 2147483648
+  entries=(cache/v1/t2/*/*.s2bc)
+  test "${#entries[@]}" -eq 1
+  ln "${entries[0]}" cold-program
+  warm=$(run_build exec scalar)
+  test "$warm" = "$cold"
+  test "${entries[0]}" -ef cold-program
+  cat > main.stag <<'STAG'
+let x = .~(
+  let bad = Stag.Pattern.Lit (Stag.Lit.F64 (F64.div 0f64 0f64)) in
+  Stag.Expr.match_ (Stag.Expr.Lit (Stag.Lit.F64 0f64))
+    [(bad, Stag.Expr.int 1); (Stag.Pattern.Any, Stag.Expr.int 0)])
+STAG
+  reject 'Invalid generated scalar literal' exec scalar
+  reject 'Invalid generated scalar literal' exec scalar
+  entries=(cache/v1/t2/*/*.s2bc)
+  test "${#entries[@]}" -eq 1
+  test "${entries[0]}" -ef cold-program
+)
+
 # Persistent 4-tier disk cache verification. The cold, warm and corruption
 # cases must use the fixture's own default cache, even under bootstrap/check.sh.
 (
