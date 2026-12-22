@@ -1,0 +1,156 @@
+module K = Token.Kind
+module Span = Source.Span
+module C = Parse_cursor
+
+let skip_scope p =
+  C.advance p;
+  let loop _ =
+    match C.peek p with
+    | K.Eof -> ()
+    | K.End -> C.advance p
+    | K.Struct | K.Sig ->
+      skip_scope p;
+      loop ()
+    | _ ->
+      C.advance p;
+      loop ()
+  in
+  loop ()
+
+let token_line (p : C.t) offset =
+  (Source.Snapshot.position (C.snapshot p) offset).line
+
+let token_col (p : C.t) offset =
+  (Source.Snapshot.position (C.snapshot p) offset).column
+
+let is_first_on_line (p : C.t) (tok : Token.t) =
+  match C.previous p with
+  | None -> true
+  | Some prev ->
+    Int.gt (token_line p (Span.start tok.span)) (token_line p (Span.stop prev.span))
+
+let recover p first nested =
+  match (C.peek p, nested) with
+  | K.Eof, _ | K.End, true -> ()
+  | (K.Struct | K.Sig), _ ->
+    skip_scope p;
+    recover p first nested
+  | K.Exception, _ ->
+    (match Parse_expression.take_exception_pattern p with
+     | Some _ -> recover p first nested
+     | None -> ())
+  | K.Lident "default", _ ->
+    (match C.default_apply p with
+     | true -> ()
+     | false ->
+       C.advance p;
+       recover p first nested)
+  | (K.Let
+     | K.Percent_percent_apply
+     | K.Let_expect_test
+     | K.Let_bench
+     | K.External
+     | K.Type
+     | K.Val
+     | K.Module
+     | K.Implicit
+     | K.Include),
+    _ ->
+    (* A pack or unpack opener on the same line cannot start a new declaration. *)
+    (match (Int.equal (C.start p) first, C.previous p, C.peek p) with
+     | false, Some prev, (K.Module | K.Val) ->
+       (match (prev.kind, is_first_on_line p (C.token p)) with
+        | K.Lparen, false ->
+          C.advance p;
+          recover p first nested
+        | _ -> ())
+     | false, _, _ -> ()
+     | true, _, _ ->
+       C.advance p;
+       recover p first nested)
+  | _ ->
+    C.advance p;
+    recover p first nested
+
+let starts_toplevel_token (tok : Token.t) (rest : list[Token.t]) =
+  match tok.kind with
+  | K.Let
+  | K.Type
+  | K.Exception
+  | K.External
+  | K.Module
+  | K.Val
+  | K.Implicit
+  | K.Include
+  | K.Include_inline
+  | K.Module_inline
+  | K.Let_expect_test
+  | K.Let_bench
+  | K.Percent_percent_apply ->
+    true
+  | K.Lident "default" ->
+    (match rest with
+     | Cons *(next, _) ->
+       (match next.kind with
+        | K.Percent_apply -> true
+        | _ -> false)
+     | [] -> false)
+  | _ -> false
+
+(* Invoked ONLY after a real parse failure: if the failed declaration skipped
+   past a line-initial declaration starter (at or left of its starting column,
+   outside balanced struct/sig blocks), rewind to that starter so trailing
+   valid declarations are preserved instead of swallowed. *)
+let find_crossed_boundary
+  (p : C.t)
+  (saved_rest : list[Token.t])
+  (fail_offset : int)
+  (nested : bool)
+  =
+  match saved_rest with
+  | [] -> None
+  | Cons *(first_tok, tail) ->
+    let decl_col = token_col p (Span.start first_tok.span) in
+    let first_line = token_line p (Span.stop first_tok.span) in
+    let scan depth prev_line prev_tok (tokens : list[Token.t]) =
+      match tokens with
+      | [] -> None
+      | Cons *(tok, rest) ->
+        let off = Span.start tok.span in
+        match (Int.ge off fail_offset, tok.kind) with
+        | true, _ | _, K.Eof -> None
+        | false, _ ->
+          let line = token_line p off in
+          let first_here = Int.gt line prev_line in
+          let next_depth =
+            match tok.kind with
+            | K.Struct | K.Sig -> Int.add depth 1
+            | K.End ->
+              (match Int.gt depth 0 with
+               | true -> Int.sub depth 1
+               | false -> 0)
+            | _ -> depth
+          in
+          let stop_here =
+            match (Int.equal depth 0, first_here) with
+            | true, true ->
+              let col = token_col p off in
+              (match (nested, tok.kind) with
+               | true, K.End -> Int.lt col decl_col
+               | _ ->
+                 match Int.le col decl_col with
+                 | false -> false
+                 | true -> starts_toplevel_token tok rest)
+            | _ -> false
+          in
+          match stop_here with
+          | true -> Some (prev_tok, tokens)
+          | false ->
+            scan next_depth (token_line p (Span.stop tok.span)) tok rest
+    in
+    scan 0 first_line first_tok tail
+
+let after_failure p saved_rest first nested =
+  match find_crossed_boundary p saved_rest (C.start p) nested with
+  | Some (prev, rest) -> C.resume p prev rest
+  | None -> recover p first nested

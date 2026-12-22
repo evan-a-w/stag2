@@ -1,0 +1,733 @@
+module K = Token.Kind
+module Declaration = Ast.Declaration
+module Type_expr = Ast.Type_expr
+module List = Core.List
+module D = Source.Diagnostic
+module C = Parse_cursor
+
+let constructor_args p exception_ =
+  let argument q =
+    let t = Parse_type.modality q Parse_type.type_atom in
+    (match (exception_, t.desc.*) with
+     | true, Type_expr.Modality (_, _) ->
+       C.fail_at
+         t.span
+         "Exception arguments are always global and have no modality"
+     | _ -> ());
+    match C.peek q with
+    | K.At -> C.fail q "Constructor arguments cannot have a mode"
+    | K.Arrow ->
+      C.fail q "A function type in a constructor argument must be parenthesised"
+    | _ -> t
+  in
+  match C.peek p with
+  | K.Of ->
+    C.advance p;
+    C.separated p C.star argument
+  | _ -> []
+
+let constructor exception_ p =
+  let first = C.start p in
+  let n =
+    match C.peek p with
+    | K.Uident s -> C.name p s
+    | _ -> C.fail p "Expected a constructor name"
+  in
+  let args = constructor_args p exception_ in
+  {Declaration.name = n; arguments = args; constructor_span = C.since p first}
+
+let definition p =
+  match (C.peek p, C.next p) with
+  | K.Lbrace, K.Lident _ ->
+    C.advance p;
+    let field q =
+      let first = C.start q in
+      let n = C.lower q in
+      (match C.peek q with
+       | K.Colon -> C.advance q
+       | _ -> C.fail q "Expected ':'");
+      let t = Parse_type.modality q Parse_type.type_expr in
+      {Declaration.field_name = n; field_type = t; field_span = C.since q first}
+    in
+    Declaration.Record (Parse_items.record_fields p field)
+  | K.Bar, _ ->
+    (C.advance p;
+     match C.peek p with
+     | K.Uident _ -> Declaration.Variant (C.separated p C.bar (constructor false))
+     | _ -> Declaration.Variant [])
+  | K.Uident _, (K.Dot | K.Lparen) -> Declaration.Alias (Parse_type.type_expr p)
+  | K.Uident _, _ -> Declaration.Variant (C.separated p C.bar (constructor false))
+  | _ -> Declaration.Alias (Parse_type.type_expr p)
+
+let module_expr p first desc =
+  {Declaration.expr_desc = Box.make desc; expr_span = C.since p first}
+
+let module_ty p first desc =
+  {Declaration.type_desc = Box.make desc; type_span = C.since p first}
+
+let structure p =
+  match C.peek p with
+  | K.Struct ->
+    C.advance p;
+    declarations p false true
+  | _ -> C.fail p "Expected 'struct'"
+
+(* Top-level definitions have their own grammar. Only local module
+   bindings and packs accept first-class module expressions. *)
+type module_context = Path_only | Definition | Module_expression
+
+(* The opening parenthesis of F(val x : S) belongs to both the
+   application and the unpack. Only path arguments permit a subsequent
+   dotted selection. *)
+let module_group p argument =
+  let first = C.start p in
+  C.advance p;
+  match C.peek p with
+  | K.Val ->
+    C.advance p;
+    let value = Parse_expression.expression p in
+    let spec = module_seal p in
+    C.close p;
+    (module_expr p first (Declaration.Unpack (value, spec)), false)
+  | _ ->
+    match module_term p Module_expression with
+    | body, path_only ->
+      let spec = module_seal p in
+      C.close p;
+      match spec with
+      | Some t ->
+        (module_expr p first (Declaration.Constrained (body, t)), false)
+      | None ->
+        match argument with
+        | true -> (body, path_only)
+        | false -> (module_expr p first body.expr_desc.*, false)
+
+let module_term p context : Declaration.module_expr * bool =
+  let first = C.start p in
+  let base =
+    match (C.peek p, context) with
+    | K.Lparen, Module_expression -> module_group p false
+    | K.Struct, (Definition | Module_expression) ->
+      let items = structure p in
+      (module_expr p first (Declaration.Structure items), false)
+    | (K.Uident _ | K.Root), _ ->
+      (match C.path p with
+       | ref, true -> (module_expr p first (Declaration.Module_path ref), true)
+       | ref, false -> C.fail_at ref.name.span "Expected a module path")
+    | _, Path_only -> C.fail p "Expected a module path"
+    | _, Definition -> C.fail p "Expected a module or 'struct'"
+    | _, Module_expression -> C.fail p "Expected a module expression"
+  in
+  module_suffix p context first base
+
+let module_suffix p context first base =
+  let args rev path_only =
+    match C.peek p with
+    | K.Lparen ->
+      (let actual =
+         match context with
+         | Module_expression -> module_group p true
+         | Definition | Path_only ->
+           C.advance p;
+           let arg =
+             match (C.peek p, context) with
+             | K.Struct, Definition ->
+               let at = C.start p in
+               let items = structure p in
+               (module_expr p at (Declaration.Structure items), false)
+             | _ -> (module_path p, true)
+           in
+           C.close p;
+           arg
+       in
+       match actual with
+       | arg, is_path ->
+         args
+           (Cons (Box.make (arg, rev)))
+           (match path_only with
+            | true -> is_path
+            | false -> false))
+    | _ -> (List.rev rev, path_only)
+  in
+  let suffix pair =
+    match pair with
+    | fn, selectable ->
+      match args [] selectable with
+      | actuals, path_only ->
+        let applied =
+          match actuals with
+          | [] -> fn
+          | _ -> module_expr p first (Declaration.Apply (fn, actuals))
+        in
+        match (C.peek p, C.next p, path_only) with
+        | K.Dot, K.Uident _, true ->
+          C.advance p;
+          let n = C.upper p in
+          suffix (module_expr p first (Declaration.Select (applied, n)), true)
+        | _ -> (applied, path_only)
+  in
+  match (base, context) with
+  | (body, false), Definition -> (body, false)
+  | _ -> suffix base
+
+let path_suffix p first ref =
+  let base = module_expr p first (Declaration.Module_path ref) in
+  module_suffix p Path_only first (base, true)
+
+let module_path p = match module_term p Path_only with body, _ -> body
+let local_module p = match module_term p Module_expression with body, _ -> body
+
+let module_rhs p = match module_term p Definition with body, _ -> body
+
+let functor_params p : list[Declaration.parameter] =
+  let loop rev =
+    match (C.peek p, rev) with
+    | K.Lparen, _ ->
+      let param = Parse_type.module_parameter p false in
+      loop (Cons (Box.make (param, rev)))
+    | _, [] -> C.fail p "Expected a functor parameter"
+    | _ -> List.rev rev
+  in
+  loop []
+
+let module_type p : Declaration.module_type =
+  let first = C.start p in
+  let make desc = module_ty p first desc in
+  let constraints base =
+    match C.peek p with
+    | K.With ->
+      (C.advance p;
+       match C.peek p with
+       | K.Type ->
+         (C.advance p;
+          match C.type_path p with
+          | target, uppercase ->
+            (match (target.root, uppercase) with
+             | false, false -> ()
+             | _ -> C.fail p "Expected a type name");
+            let vars = C.bracket_args p C.tyvar in
+            C.equal p;
+            let rhs = Parse_type.type_expr p in
+            constraints
+              (make (Declaration.With_type (base, target, vars, rhs))))
+       | K.Module ->
+         C.advance p;
+         let n = C.upper p in
+         C.equal p;
+         let rhs = module_path p in
+         constraints (make (Declaration.With_module (base, n, rhs)))
+       | _ -> C.fail p "Expected 'type' or 'module' after 'with'")
+    | _ -> base
+  in
+  match C.peek p with
+  | K.Functor ->
+    C.advance p;
+    let params = functor_params p in
+    C.arrow p;
+    let result = module_type p in
+    make (Declaration.Functor_type (params, result))
+  | K.Sig ->
+    C.advance p;
+    let items = declarations p true true in
+    constraints (make (Declaration.Signature items))
+  | K.Lparen ->
+    C.advance p;
+    let body = module_type p in
+    C.close p;
+    constraints (make body.type_desc.*)
+  | _ ->
+    let ref = module_path p in
+    constraints (make (Declaration.Named ref))
+
+let module_seal p =
+  match C.peek p with
+  | K.Colon ->
+    C.advance p;
+    Some (module_type p)
+  | _ -> None
+
+let module_signature p n =
+  let first = C.start p in
+  match C.peek p with
+  | K.Equal ->
+    C.advance p;
+    Declaration.Module (n, None, module_path p)
+  | K.Lparen ->
+    let params = functor_params p in
+    C.colon p;
+    let result = module_type p in
+    Declaration.Module_spec
+      (n, module_ty p first (Declaration.Functor_type (params, result)))
+  | _ ->
+    C.colon p;
+    Declaration.Module_spec (n, module_type p)
+
+let module_binding p n =
+  let functor_body first params result =
+    let items = structure p in
+    let rhs =
+      module_expr p first (Declaration.Functor (params, result, items))
+    in
+    Declaration.Module (n, None, rhs)
+  in
+  match C.peek p with
+  | K.Lparen ->
+    let first = C.start p in
+    let params = functor_params p in
+    let result = module_seal p in
+    C.equal p;
+    functor_body first params result
+  | _ ->
+    let seal = module_seal p in
+    C.equal p;
+    let first = C.start p in
+    match (C.peek p, seal) with
+    | K.Functor, None ->
+      let groups rev =
+        C.advance p;
+        let params = functor_params p in
+        C.arrow p;
+        let more = List.rev_append params rev in
+        match C.peek p with
+        | K.Functor -> groups more
+        | _ -> List.rev more
+      in
+      let params = groups [] in
+      functor_body first params None
+    | _ -> Declaration.Module (n, seal, module_rhs p)
+
+let module_declaration p interface =
+  let n = C.upper p in
+  match interface with
+  | true -> module_signature p n
+  | false -> module_binding p n
+
+let module_keyword p =
+  match C.peek p with
+  | K.Module -> C.advance p
+  | _ -> C.fail p "Expected 'module'"
+
+let implicit_fallback p expected =
+  (match C.peek p with
+   | K.Implicit -> C.advance p
+   | _ -> expected ());
+  (match C.peek p with
+   | K.Dot | K.Root -> C.advance p
+   | _ -> expected ());
+  match C.peek p with
+  | K.Lident "fallback" -> C.advance p
+  | _ -> expected ()
+
+let fallback p =
+  match (C.peek p, C.next p) with
+  | K.Lbracket, K.At_at ->
+    let expected _ = C.fail p "Expected '[@@implicit.fallback]'" in
+    C.advance p;
+    C.advance p;
+    implicit_fallback p expected;
+    (match C.peek p with
+     | K.Rbracket -> C.advance p
+     | _ -> expected ());
+    true
+  | _ -> false
+
+let type_parameter p =
+  let parameter = C.tyvar p in
+  let kind =
+    match C.peek p with
+    | K.Colon ->
+      C.advance p;
+      (match C.peek p with
+       | K.Lident "mode" ->
+         C.advance p;
+         Declaration.Mode
+       | K.Lident "unsized" ->
+         C.advance p;
+         Declaration.Unsized
+       | _ -> C.fail p "Expected 'mode' or 'unsized'")
+    | _ -> Declaration.Sized
+  in
+  {Declaration.parameter = parameter; kind = kind}
+
+let implicit_declaration p interface =
+  let n = C.upper p in
+  let vars = C.bracket_args p type_parameter in
+  let ips = Parse_type.implicit_params p in
+  let header =
+    {Declaration.module_name = n; type_params = vars; implicit_params = ips}
+  in
+  match interface with
+  | true ->
+    C.colon p;
+    let t = module_type p in
+    Declaration.Implicit_spec (header, t, fallback p)
+  | false ->
+    let seal = module_seal p in
+    C.equal p;
+    (match (C.peek p, seal) with
+     | K.Struct, None ->
+       C.fail
+         p
+         "An implicit module with a struct body requires a signature annotation"
+     | _ -> ());
+    let rhs = module_rhs p in
+    Declaration.Implicit_module (header, seal, rhs, fallback p)
+
+let external_declaration p =
+  let n = C.lower p in
+  C.colon p;
+  let t = Parse_type.type_expr p in
+  C.equal p;
+  let symbol =
+    match C.peek p with
+    | K.String text -> C.name p text
+    | _ -> C.fail p "Expected a string naming the external symbol"
+  in
+  let attributes rev =
+    match (C.peek p, C.next p) with
+    | K.Lbracket, K.At_at ->
+      let first = C.start p in
+      C.advance p;
+      C.advance p;
+      (match C.peek p with
+       | K.Lident "js" -> C.advance p
+       | _ -> C.fail p "Expected '[@@js]' on an external declaration");
+      (match C.peek p with
+       | K.Rbracket -> C.advance p
+       | K.String _ -> C.fail p "'[@@js]' takes no payload"
+       | _ -> C.fail p "Expected ']' after 'js'");
+      attributes (Cons (Box.make (Declaration.Js (C.since p first), rev)))
+    | _ -> List.rev rev
+  in
+  Declaration.External
+    {
+      Declaration.external_name = n;
+      external_type = t;
+      symbol = symbol;
+      attributes = attributes [];
+    }
+
+let type_declaration p =
+  let recursion =
+    match C.peek p with
+    | K.Nonrec ->
+      C.advance p;
+      Declaration.Nonrecursive
+    | _ -> Declaration.Recursive
+  in
+  let n = C.type_name p in
+  let vars = C.bracket_args p type_parameter in
+  let def =
+    match C.peek p with
+    | K.Equal ->
+      C.advance p;
+      definition p
+    | K.Colon ->
+      (C.advance p;
+       match C.peek p with
+       | K.Lident "unsized" ->
+         C.advance p;
+         Declaration.Abstract_unsized
+       | _ -> C.fail p "Expected 'unsized'")
+    | _ -> Declaration.Abstract
+  in
+  Declaration.Type (recursion, n, vars, def)
+
+let bench_declaration p =
+  let label =
+    match C.peek p with
+    | K.String text -> C.name p text
+    | _ -> C.fail p "Expected the name of the benchmark, a string"
+  in
+  let parameter =
+    match C.peek p with
+    | K.Lident _ ->
+      (let n = C.lower p in
+       (match C.peek p with
+        | K.In -> C.advance p
+        | _ -> C.fail p "Expected 'in'");
+       (match C.peek p with
+        | K.Lbracket -> ()
+        | _ -> C.fail p "Expected a list of benchmark arguments");
+       let opener = C.token p in
+       match Parse_items.collection p (fun q -> Parse_expression.expression_mode q false) false with
+       | [], _ ->
+         C.fail_at opener.span "A parameterised benchmark needs an argument"
+       | args, _ -> Some (n, args))
+    | _ -> None
+  in
+  C.equal p;
+  Declaration.Bench (label, parameter, Parse_expression.expression p)
+
+let expect_declaration p =
+  let name =
+    match C.peek p with
+    | K.String text ->
+      let token = C.token p in
+      C.advance p;
+      {Name.text = text; span = token.span}
+    | _ -> C.fail p "Expected the name of the test, a string"
+  in
+  C.equal p;
+  Declaration.Expect_test (name, Parse_expression.expression p)
+
+let mode_relation p =
+  let component _ =
+    let axis =
+      match C.peek p with
+      | K.Lident s -> Parse_type.mode_axis p s
+      | _ -> C.fail p "Expected a mode axis"
+    in
+    C.advance p;
+    (match C.peek p with
+     | K.Lparen -> C.advance p
+     | _ -> C.fail p "Expected '('");
+    let vars = C.separated p C.comma C.tyvar in
+    C.close p;
+    (axis, vars)
+  in
+  let target_axis axis =
+    match Parse_type.mode_bound p true with
+    | Mode.At_most (Mode.Projection (target, [dest])) ->
+      (match Mode.equal_axis axis target with
+       | true -> dest
+       | false -> C.fail p "Incompatible mode projections")
+    | _ -> C.fail p "Expected an upper bound on a projected mode"
+  in
+  match (C.peek p, C.next p) with
+  | K.Tyvar _, K.Colon ->
+    let v = C.tyvar p in
+    C.colon p;
+    (match C.peek p with
+     | K.Lident "unsized" ->
+       C.advance p;
+       Type_expr.Kind (v, Type_expr.Unsized)
+     | K.Lident "pointer_free" ->
+       C.advance p;
+       Type_expr.Kind (v, Type_expr.Pointer_free)
+     | _ -> C.fail p "Expected 'unsized' or 'pointer_free'")
+  | K.Tyvar _, _ ->
+    let v = C.tyvar p in
+    Type_expr.Whole (v, Parse_type.mode_bound p true)
+  | K.Lident "release", K.Lparen ->
+    C.advance p;
+    C.advance p;
+    let at = C.start p in
+    (match component () with
+     | Mode.Locality, sources ->
+       C.close p;
+       Type_expr.Release (sources, target_axis Mode.Locality)
+     | _ -> C.fail_at (C.since p at) "'release' requires a locality projection")
+  | K.Lident "meet", K.Lparen ->
+    C.advance p;
+    C.advance p;
+    (match component () with
+     | axis, sources ->
+       (match C.peek p with
+        | K.Comma -> C.advance p
+        | _ -> C.fail p "Expected ','");
+       let at = C.start p in
+       let a = Parse_type.mode_atom p in
+       (match Mode.equal_axis axis (Mode.axis a) with
+        | true -> ()
+        | false ->
+          C.fail_at (C.since p at) "Mode atom does not match the projected axis");
+       C.close p;
+       Type_expr.Meet (axis, sources, a, target_axis axis))
+  | _ ->
+    match component () with
+    | axis, sources -> Type_expr.Component (axis, sources, target_axis axis)
+
+let with_relations p first (body : Type_expr.t) =
+  match C.peek p with
+  | K.With ->
+    C.advance p;
+    let separator k =
+      match k with
+      | K.Lident "and" -> true
+      | _ -> false
+    in
+    let relations = C.separated p separator mode_relation in
+    Parse_type.ty p first (Type_expr.Relations (body, relations))
+  | _ -> body
+
+let value_spec p =
+  let mutable_ =
+    match C.peek p with
+    | K.Mut ->
+      C.advance p;
+      true
+    | _ -> false
+  in
+  let n = C.lower p in
+  C.colon p;
+  let first = C.start p in
+  let body = Parse_type.modality p Parse_type.type_expr in
+  let sig_ty = with_relations p first body in
+  match mutable_ with
+  | true -> Declaration.Val_mut (n, sig_ty)
+  | false -> Declaration.Val (n, sig_ty)
+
+let expansion p interface =
+  let loop acc =
+    match (C.peek p, interface) with
+    | K.Rbracket, true | K.End_inline, false ->
+      C.advance p;
+      List.rev acc
+    | K.Eof, true -> C.fail p "Expected ']' after generated items"
+    | K.Eof, false -> C.fail p "Expected 'end%inline'"
+    | _ ->
+      let first = C.start p in
+      let desc = declaration p interface in
+      let item = {Declaration.desc = desc; span = C.since p first} in
+      loop (Cons (Box.make (item, acc)))
+  in
+  loop []
+
+let declaration p interface =
+  let first = C.start p in
+  let wrap macros inner =
+    let span = C.since p first in
+    let apply desc m =
+      Declaration.Apply_macro
+        (m, Box.make {Declaration.desc = desc; span = span})
+    in
+    List.fold_left apply inner macros
+  in
+  let annotated parse =
+    let macros = Parse_expression.reversed_macros p in
+    wrap macros (parse ())
+  in
+  let expected _ =
+    match interface with
+    | true -> C.fail p "Expected a signature item"
+    | false -> C.fail p "Expected a declaration"
+  in
+  let simple parse =
+    C.advance p;
+    annotated (fun _ -> parse p)
+  in
+  match (C.peek p, interface) with
+  | K.Lident "default", _ ->
+    (match C.default_apply p with
+     | true ->
+       C.advance p;
+       Declaration.Default_apply (Parse_expression.macro_target p)
+     | false -> expected ())
+  | K.Percent_percent_apply, _ -> Declaration.Apply_rest (Parse_expression.macro_target p)
+  | K.Include_inline, false | K.Module_inline, false ->
+    let keyword = C.peek p in
+    C.advance p;
+    annotated
+      (fun _ ->
+         let name =
+           match keyword with
+           | K.Module_inline ->
+             let n = C.upper p in
+             C.equal p;
+             Some n
+           | _ -> None
+         in
+         (match C.peek p with
+          | K.Splice -> C.advance p
+          | _ -> C.fail p "Expected a declaration splice after the inline header");
+         let at_ = C.start p in
+         let body = match Parse_expression.postfix p with e, _ -> {e with span = C.since p at_} in
+         let items = expansion p false in
+         let desc = Declaration.Include_inline (body, items) in
+         match name with
+         | None -> desc
+         | Some n ->
+           (* A named inline expansion is a structure containing the same
+              splice. Keep its original span for source corrections. *)
+           let item = {Declaration.desc = desc; span = C.since p first} in
+           let rhs = module_expr p first (Declaration.Structure [item]) in
+           Declaration.Module (n, None, rhs))
+  | K.Include, _ ->
+    (C.advance p;
+     let macros = Parse_expression.reversed_macros p in
+     match (macros, C.peek p, C.next p, interface) with
+     | Cons *(last, outer), K.Lparen, K.Struct, false
+     | Cons *(last, outer), K.Lparen, K.Sig, true ->
+       C.advance p;
+       C.advance p;
+       let items = declarations p interface true in
+       C.close p;
+       wrap outer (Declaration.Include_apply (last, items))
+     | _, K.Splice, _, _ ->
+       C.advance p;
+       let body = match Parse_expression.postfix p with e, _ -> e in
+       wrap macros (Declaration.Include_splice body)
+     | _, _, _, true -> wrap macros (Declaration.Include (module_type p))
+     | _, _, _, false -> C.fail p "Expected a structure block or a splice")
+  | K.Module, _ ->
+    (C.advance p;
+     match C.peek p with
+     | K.Type ->
+       C.advance p;
+       annotated
+         (fun _ ->
+            let n = C.upper p in
+            C.equal p;
+            Declaration.Module_type (n, module_type p))
+     | _ -> annotated (fun _ -> module_declaration p interface))
+  | K.Implicit, _ ->
+    C.advance p;
+    module_keyword p;
+    annotated (fun _ -> implicit_declaration p interface)
+  | K.External, false -> simple external_declaration
+  | K.Exception, _ ->
+    simple (fun q -> Declaration.Exception (constructor true q))
+  | K.Type, _ -> simple type_declaration
+  | K.Let_bench, false -> simple bench_declaration
+  | K.Let_expect_test, false -> simple expect_declaration
+  | K.Let, false ->
+    simple (fun q -> Declaration.Let (Parse_expression.binding q first Parse_expression.declaration_name))
+  | K.Val, true -> simple value_spec
+  | _, _ -> expected ()
+
+let declarations (p : C.t) interface nested : list[Declaration.t] =
+  let loop rev =
+    match (C.peek p, nested) with
+    | K.End, true ->
+      C.advance p;
+      List.rev rev
+    | K.Eof, _ ->
+      (match nested with
+       | false -> ()
+       | true ->
+         C.report
+           p
+           (D.error
+              "syntax"
+              (Source.Origin.direct (C.token p).span)
+              "Expected 'end'"));
+      List.rev rev
+    | _ ->
+      let first = C.start p in
+      let saved_rest = C.remaining p in
+      let add desc =
+        let decl = {Declaration.desc = desc; span = C.since p first} in
+        loop (Cons (Box.make (decl, rev)))
+      in
+      let parse _ =
+        match (C.peek p, interface, nested) with
+        | K.Generated_open, true, false ->
+          C.advance p;
+          let label =
+            match C.peek p with
+            | K.Uident _ -> Some (C.upper p)
+            | K.Lident _ | K.Yield -> Some (C.type_name p)
+            | _ -> None
+          in
+          Declaration.Generated (label, expansion p true)
+        | _ -> declaration p interface
+      in
+      match C.attempt parse with
+      | Ok desc -> add desc
+      | Error d ->
+        C.report p d;
+        Parse_recovery.after_failure p saved_rest first nested;
+        add Declaration.Error
+  in
+  loop []
