@@ -1,0 +1,194 @@
+module C = Session.Compiler
+module D = Session.Declarations
+
+let input name text =
+  let source = Source.Snapshot.create (Source.File_id.create "notebook" name) text in
+  {Session.Input.name = name; implementation = Syntax.Parser.parse source; interface_file = None}
+
+let checked units =
+  match C.check units with
+  | Error ds -> raise (Failure (Source.Diagnostic.message (Core.List.hd_exn ds)))
+  | Ok program -> program
+
+let graph program =
+  let identify (site : D.site) =
+    match site.owner, site.name with
+    | ["Orders"], ("price" | "salary") -> Some 1
+    | ["Orders"], "count" -> Some 2
+    | ["Orders"], "amount" -> Some 3
+    | ["Summary"], "amount" -> Some 4
+    | ["Summary"], "unchanged" -> Some 5
+    | _, _ -> None
+  in
+  match C.declarations program identify with
+  | Error _ -> raise (Failure "index rejected")
+  | Ok index -> index
+
+let%expect_test "resolved value dependencies survive shifts, renames and unlabelled intermediates" =
+  let build text =
+    graph (checked [
+      input "Summary" "let amount = Orders.amount let unchanged = let amount = 5 in amount";
+      input "Orders" text])
+  in
+  let first = build "let price = 12 let count = 3 let intermediate = Int.mul price count let amount = intermediate" in
+  let next = build "let header = 1 let salary = 7 let count = 3 let intermediate = Int.mul salary count let amount = intermediate" in
+  let show index edited =
+    print_endline (String.concat " " (Core.List.map Int.to_string (D.affected index edited)))
+  in
+  show first [1];
+  show next [1; 1];
+  show next [2; 99];
+  show next [4];
+  (match D.find first 1, D.find next 1 with
+   | Some a, Some b ->
+     (match Int.lt (Source.Span.start a.span) (Source.Span.start b.span) with
+      | true -> print_endline (String.concat " " [a.name; b.name])
+      | false -> raise (Failure "locations did not move"))
+   | _, _ -> raise (Failure "missing identity"));
+  [%expect {|
+    1 3 4
+    1 3 4
+    2 3 4
+    4
+    price salary
+  |}]
+
+let%expect_test "recursive references terminate and duplicate keys point to both declarations" =
+  let program = checked [input "Cycle" "let a x = b x let b x = a x let c = a"] in
+  let identify (site : D.site) = Some site.name in
+  (match C.declarations program identify with
+   | Ok index -> print_endline (String.concat " " (D.affected index ["b"]))
+   | Error _ -> raise (Failure "cycle rejected"));
+  (match C.declarations program (fun _ -> Some 1) with
+   | Error (D.Duplicate_ids [d; _]) ->
+     (match Source.Diagnostic.related d with
+      | [_] -> print_endline (Source.Diagnostic.code d)
+      | _ -> raise (Failure "missing original declaration"))
+   | _ -> raise (Failure "duplicate identity accepted"));
+  [%expect {|
+    a b c
+    duplicate-declaration-id
+  |}]
+
+let%expect_test "invalid assemblies are rejected before assigning any identities" =
+  let group dependencies unit_ =
+    match C.check_group [] dependencies [unit_] with
+    | Ok g -> g
+    | Error _ -> raise (Failure "could not check unit")
+  in
+  let old = group [] (input "Data" "let n = 1") in
+  let fresh = group [] (input "Data" "let n = 2") in
+  let user = group [old] (input "Client" "let output = Data.n") in
+  let invalid groups =
+    let identify _ : option[int] = raise (Failure "identity callback ran") in
+    match C.declarations (C.assemble groups) identify with
+    | Error D.Invalid_program -> print_endline "rejected"
+    | _ -> raise (Failure "invalid assembly accepted")
+  in
+  invalid [old; fresh];
+  invalid [user];
+  invalid [fresh; user];
+  [%expect {|
+    rejected
+    rejected
+    rejected
+  |}]
+
+let%expect_test "a module alias keeps a dependency through a private implementation" =
+  let data = input "Data" "let n = 10 let hidden = Int.add n n let public_value = Int.add hidden 22" in
+  let signature_source = Source.Snapshot.create (Source.File_id.create "notebook" "data.stagi")
+    "val n : int val public_value : int" in
+  let api = Syntax.Parser.parse_interface signature_source in
+  let client = input "Consumer" "module Alias = Data let output = Alias.public_value" in
+  let program = checked [{data with interface_file = Some api}; client] in
+  let identify (site : D.site) =
+    match site.name with
+    | "n" | "public_value" | "output" -> Some site.name
+    | _ -> None
+  in
+  (match C.declarations program identify with
+   | Ok index -> print_endline (String.concat " " (D.affected index ["n"]))
+   | Error _ -> raise (Failure "index rejected"));
+  [%expect {| n public_value output |}]
+
+let%expect_test "a shared functor application preserves both dependency edges in either sibling order" =
+  let lib = input "Lib" {|
+    module type S = sig val n : int end
+    module Data = struct let n = 42 end
+    module F (X : S) = struct let derived = Int.add X.n 1 end
+  |} in
+  let a = input "A" "module Applied = Lib.F(Lib.Data) let left = Applied.derived" in
+  let b = input "B" "module Applied = Lib.F(Lib.Data) let right = Applied.derived" in
+  let identify (site : D.site) =
+    match site.name with
+    | "n" | "left" | "right" -> Some site.name
+    | "derived" -> raise (Failure "shared implementation acquired an unstable site")
+    | _ -> None
+  in
+  let group deps unit_ =
+    match C.check_group [] deps [unit_] with
+    | Ok g -> g
+    | Error ds -> raise (Failure (Source.Diagnostic.message (Core.List.hd_exn ds)))
+  in
+  let base = group [] lib in
+  let left = group [base] a in
+  let right = group [base] b in
+  let check groups =
+    match C.declarations (C.assemble groups) identify with
+    | Error _ -> raise (Failure "index rejected")
+    | Ok graph ->
+      let keys = D.affected graph ["n"] in
+      print_endline (String.concat " " keys)
+  in
+  check [base; left; right];
+  check [base; right; left];
+  [%expect {|
+    n left right
+    n right left
+  |}]
+
+let%expect_test "generated declarations can have client identities" =
+  let program = checked [input "Generated" {|
+    include .~[Stag.Toplevel.let_ "answer" [] (Stag.Expr.int 42)]
+    let dependent = Int.add answer 1
+  |}] in
+  let identify (site : D.site) = Some site.name in
+  (match C.declarations program identify with
+   | Ok index -> print_endline (String.concat " " (D.affected index ["answer"]))
+   | Error _ -> raise (Failure "index rejected"));
+  [%expect {| answer dependent |}]
+
+let%expect_test "sealing wrappers preserve dependencies without duplicating the source identity" =
+  let impl = input "Lib" "let code = .< 42 >." in
+  let api = Source.Snapshot.create (Source.File_id.create "notebook" "Lib.stagi")
+    "val code : <int>{}" in
+  let lib = {impl with interface_file = Some (Syntax.Parser.parse_interface api)} in
+  let client = input "User" "let copy = Lib.code" in
+  let group =
+    match C.check_group [] [] [lib; client] with
+    | Ok g -> g
+    | Error ds -> raise (Failure (Source.Diagnostic.message (Core.List.hd_exn ds)))
+  in
+  let verify g =
+    let identify (site : D.site) = Some site.name in
+    match C.declarations (C.assemble [g]) identify with
+    | Ok index -> print_endline (String.concat " " (D.affected index ["code"]))
+    | Error _ -> raise (Failure "generated binding acquired a client identity")
+  in
+  verify group;
+  let snapshot path =
+    match path with
+    | "Lib" -> Some (Source.Span.snapshot lib.implementation.first_span)
+    | "Lib.stagi" -> Some api
+    | "User" -> Some (Source.Span.snapshot client.implementation.first_span)
+    | _ -> None
+  in
+  let digest _ = Core.String.make 64 '0' in
+  let bytes = C.encode_group digest [] group in
+  (match C.decode_group digest snapshot [] [["Lib"]; ["User"]] bytes with
+   | Ok restored -> verify restored
+   | Error message -> raise (Failure message));
+  [%expect {|
+    code copy
+    code copy
+  |}]

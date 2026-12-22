@@ -182,6 +182,14 @@ To follow edits to a shared set of virtual modules, use `Cell.environment state 
 
 `Cell.handle` returns a typed handle to an evaluated result. `Cell.read` returns `None` as soon as the revision expires. `Cell.same` compares identities even for different result types. It never reads, compares or casts the underlying values. The salary example in `harness/embedding/salary.stag` keeps input state separate from the replaceable formula scope and computes the two views with Sink.
 
+### Tracking declaration dependencies
+
+`Session.Compiler.declarations program identify` builds a value dependency index from the checked program. The callback receives a declaration's owner, nested module path, name and span. Return `Some key` for a client-owned identity or `None` to leave an intermediate binding unlabelled. Macro-generated declarations can receive keys. Shared functor implementations and sealing wrappers stay internal. The implicit `Ord` instance supplies the key ordering. Assign the same key after a rename or line insertion. Reusing a key twice in one revision reports both sites.
+
+`Session.Declarations.find index key` locates the declaration in this revision. `Session.Declarations.affected index edited` returns the edited keys and all their value dependants in checked binding order, following references through unlabelled bindings and cycles. It follows resolved references, so a local name shadowing a global creates no edge to that global.
+
+Use this index to plan updates to views of a successfully checked program. Recheck edits that can change name resolution or types, including new definitions that might repair a failed lookup. The index alone cannot establish that a runtime value or its layout can be reused.
+
 ## Benchmarks
 
 Use `bootstrap/node _build/stag2_build.mjs bench [FILTER ...]` in a Stag project. It selects `let%bench` cases by substring, evaluates each selected argument once and reports the median of five timed batches. The runner initialises targets with selected cases and discards program output during benchmarking. These timings measure the Stag 2 interpreter. See [the comparison harness](harness/bench/README.md) to compare the same workloads across interpreters, generated JS and LLVM.
