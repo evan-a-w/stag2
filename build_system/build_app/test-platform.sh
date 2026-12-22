@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+unset CDPATH
+compiler=$1
+host=$(cd -P "$(dirname "$0")/../.." && pwd)/bootstrap/node
+tmp=$(mktemp -d)
+tmp=$(cd -P "$tmp" && pwd)
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+export STAG_CACHE=1 STAG_CACHE_DIR="$tmp/cache"
+build() { "$host" "$compiler" "$@"; }
+touch stag-project
+mkdir -p app lib/{node,browser,native,portable} adapter unused
+cat > lib/stag <<'EOF'
+(library (name example)
+ (select platform
+  ((js node) (implementation node/platform.stag)
+             (libraries adapter) (js_externals node/value.mjs))
+  ((js browser) (implementation browser/platform.stag))
+  ((native posix) (implementation native/platform.stag))
+  ((interpreter) (implementation portable/platform.stag))))
+EOF
+echo 'val answer : int' > lib/platform.stagi
+echo '(library (name adapter))' > adapter/stag
+echo 'let n = 2' > adapter/value.stag
+echo 'export const base = 40n' > lib/node/value.mjs
+cat > lib/node/platform.stag <<'EOF'
+external base : int = "base" [@@js]
+let answer = Int.add base Adapter.Value.n
+EOF
+echo 'let answer = 12' > lib/portable/platform.stag
+echo 'let answer = 24' > lib/browser/platform.stag
+echo 'let answer = 36' > lib/native/platform.stag
+echo '(executable (name demo) (libraries example))' > app/stag
+echo 'let _ = print_int Example.Platform.answer' > app/main.stag
+echo '(library (name unrelated) (compiled_only) (select host ((native) (implementation posix/host.stag))))' > unused/stag
+build test unrelated
+for pass in cold warm; do
+  test "$(build exec demo)" = 12
+  build compile --target=js -o node.mjs demo
+  test "$(node node.mjs)" = 42
+  build compile --target=browser -o browser.mjs demo
+  test "$(node --input-type=module -e 'globalThis.__stag_host = {stdout: s => process.stdout.write(s)}; await import("./browser.mjs")')" = 24
+  build compile --target=llvm -o "$pass.ll" demo
+done
+cmp cold.ll warm.ll
+if [[ -n ${STAG2_JIT:-} ]]; then
+  test "$(build exec --jit demo)" = 36
+fi
+# Reuse the same implementation and plan in two different JS hosts.
+echo 'let _ = print_int 123' > app/main.stag
+echo '(executable (name demo))' > app/stag
+build compile --target=js -o node.mjs demo
+build compile --target=browser -o browser.mjs demo
+test "$(node --input-type=module -e 'globalThis.__stag_host = {stdout: s => process.stdout.write("browser" + s)}; await import("./browser.mjs")')" = browser123
+echo '(executable (name demo) (libraries example))' > app/stag
+echo 'let _ = print_int Example.Platform.answer' > app/main.stag
+echo 'let answer = true' > lib/browser/platform.stag
+if build compile --target=browser -o wrong.mjs demo 2>err; then exit 1; fi
+grep -q 'platform.stag' err
+test "$(build exec demo)" = 12
+echo "Platform selection and warm-cache checks passed"

@@ -69,6 +69,7 @@ echo 'Default Stag 2 library and test suites passed under --js'
 
 bash cli/app/test.sh "$out/stag2.mjs" "$out/cli-project"
 bash build_system/build_app/test.sh "$build_js" "$out/build-project"
+bash build_system/build_app/test-platform.sh "$build_js"
 mkdir "$out/macros-project"
 touch "$out/macros-project/stag-project"
 cp -R frontend/macros frontend/macros_test "$out/macros-project/"
