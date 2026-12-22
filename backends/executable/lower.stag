@@ -8,7 +8,7 @@ module L = Core.List
 
 module Registers = struct
   type slots = Core.Map.t[Names.Binder.t, int, gc]
-  type global = Slot of int | External of Types.Foreign.t[Names.Binder.t]
+  type global = Slot of int * list[int] | External of Types.Foreign.t[Names.Binder.t]
 
   type frame_context = {
     layout : Types.Ty.frame;
@@ -25,51 +25,55 @@ module Registers = struct
     loops : list[Names.Binder.t * int];
     frame : option[frame_context];
     next : ptr[int];
+    next_tag : ptr[int];
     labels : ptr[Core.Map.t[string, int, gc]];
     ids : ptr[slots];
     tags : ptr[slots];
     globals : Core.Map.t[Names.Binder.t, global, gc];
   }
 
-  let create staging storage globals = {
+  let create staging storage globals next_tag labels tags = {
     storage = storage; sizes = [];
     pattern_variables = Ptr.make Core.Map.empty;
     staging = staging;
     loops = [];
     frame = None;
     next = Ptr.make 0;
-    labels = Ptr.make Core.Map.empty;
+    next_tag = Ptr.make next_tag;
+    labels = Ptr.make labels;
     ids = Ptr.make Core.Map.empty;
-    tags = Ptr.make Core.Map.empty;
+    tags = Ptr.make tags;
     globals = globals;
   }
 
-  let fresh (t : t) =
-    let id = t.next.* in
-    t.next.* <- Core.Int.succ id;
+  let allocate next =
+    let id = next.* in
+    next.* <- Core.Int.succ id;
     id
+
+  let fresh (t : t) = allocate t.next
 
   let find entries name = Core.Map.find Names.Binder.compare entries name
 
   let bind (t : t) name slot =
     t.ids.* <- Core.Map.add Names.Binder.compare t.ids.* name slot
 
-  let intern (t : t) slots compare key =
+  let intern next slots compare key =
     match Core.Map.find compare slots.* key with
     | Some slot -> slot
     | None ->
-      let slot = fresh t in
+      let slot = allocate next in
       slots.* <- Core.Map.add compare slots.* key slot;
       slot
 
-  let resolve (t : t) name = intern t t.ids Names.Binder.compare name
+  let resolve (t : t) name = intern t.next t.ids Names.Binder.compare name
 
-  let poly_tag (t : t) label = intern t t.labels String.compare label
+  let poly_tag (t : t) label = intern t.next_tag t.labels String.compare label
 
   let tag (t : t) (name : Names.Binder.t) =
     match Int.lt name.slot 0 with
     | true -> name.slot
-    | false -> intern t t.tags Names.Binder.compare name
+    | false -> intern t.next_tag t.tags Names.Binder.compare name
 
   let param t name =
     match name with
@@ -228,7 +232,7 @@ let expr (b : Builder.t) (e : E.t) =
   in
   let fetch name =
     (match Registers.find regs.globals name with
-     | Some (Registers.Slot index) -> emit (B.Global index)
+     | Some (Registers.Slot (index, _)) -> emit (B.Global index)
      | Some (Registers.External item) ->
        emit (B.Foreign (Types.Foreign.relocate (Registers.tag regs) item))
      | None -> Registers.resolve regs name)
@@ -765,33 +769,68 @@ let lower_binding (b : Builder.t) (binding : E.binding) =
   | None -> ()
   | Some name -> Registers.bind b.regs name result
 
-let prepare_bindings staging tables extra bindings =
+(* Only immutable linker snapshots are shared between entries. In particular
+   constructor tags and global indices must survive a change in reachability.
+   Local register allocation and storage analysis remain per lowering. *)
+type image = {
+  epoch : int;
+  store : Program.store;
+  libraries : Core.Map.t[list[string], Types.Ty.identity, gc];
+  slots : Core.Map.t[Names.Binder.t, Registers.global, gc];
+  labels : Core.Map.t[string, int, gc];
+  tags : Registers.slots;
+  next_tag : int;
+}
+
+let empty_image = {
+  epoch = 0;
+  store = Program.empty_store;
+  libraries = Core.Map.empty;
+  slots = Core.Map.empty;
+  labels = Core.Map.empty;
+  tags = Core.Map.empty;
+  next_tag = 0;
+}
+
+let extend (base : image) staging tables extra bindings changed =
   let storage = Storage.analyse tables bindings extra in
-  let slots = Ptr.make Core.Map.empty in
-  let next = Ptr.make 0 in
+  let slots = Ptr.make base.slots in
+  let next = Ptr.make (Program.size base.store) in
   let bind name slot =
+    changed.* <- true;
     slots.* <- Core.Map.add Names.Binder.compare slots.* name slot
   in
   let register (binding : E.binding) =
-    match (binding.name, binding.value.desc.*) with
-    | Some name, E.Foreign item ->
-      bind name (Registers.External item);
-      false
-    | name, _ ->
-      (match name with
-       | None -> ()
-       | Some id -> bind id (Registers.Slot next.*));
-      next.* <- Core.Int.succ next.*;
-      true
+    let parameters = Storage.parameters storage binding in
+    match Core.Option.bind binding.name (Registers.find base.slots) with
+    | Some (Registers.Slot (_, prior)) ->
+      (match L.equal Int.equal prior parameters with
+       | true -> false
+       | false -> raise (Storage.Unsupported "Incompatible layout dictionary order"))
+    | Some (Registers.External _) -> false
+    | None ->
+      match (binding.name, binding.value.desc.*) with
+      | Some name, E.Foreign item ->
+        bind name (Registers.External item);
+        false
+      | name, _ ->
+        (match name with
+         | None -> ()
+         | Some id -> bind id (Registers.Slot (next.*, parameters)));
+        next.* <- Core.Int.succ next.*;
+        true
   in
   let nonrec bindings = L.filter register bindings in
-  let regs = Registers.create staging storage slots.* in
+  let regs = Registers.create staging storage slots.* base.next_tag base.labels base.tags in
   let lower (binding : E.binding) =
     let init = Builder.create regs in
     let output = initialise init binding in
     Builder.finish init output
   in
   (regs, L.map lower bindings)
+
+let prepare_bindings staging tables extra bindings =
+  extend empty_image staging tables extra bindings (Ptr.make false)
 
 let prepare bodies extra =
   match prepare_bindings false (Typed.Body.layouts bodies) extra (Typed.Body.linked_bindings bodies) with
@@ -812,7 +851,7 @@ let fragment_inner table bindings count body =
     let classify (binding : E.binding) =
       let register id policy =
         match Registers.find regs.globals id with
-        | Some (Registers.Slot i) -> Some (i, policy)
+        | Some (Registers.Slot (i, _)) -> Some (i, policy)
         | _ -> raise (Failure "Missing stage global") in
       match binding.kind, binding.name, Types.Ty.view binding.scheme.body with
       | Syntax.Ast.Expr.Mutable, Some id, _ -> register id Program.Runtime_only
@@ -858,11 +897,107 @@ let entry bodies id =
         match prepare_bindings false (Typed.Body.layouts bodies) [] bindings with
         | regs, globals ->
           match Registers.find regs.globals id with
-          | Some (Registers.Slot index) ->
+          | Some (Registers.Slot (index, _)) ->
             let b = Builder.create regs in
             let value = Builder.emit b (B.Global index) in
             Program.verify_with_globals globals (Builder.finish b value)
           | _ -> Error "Expected a defined global entry")
+
+type linker = {imports : list[Typed.Body.t]; image : ptr[image]}
+
+let linker imports = {imports = imports; image = Ptr.make empty_image}
+
+(* The entry is a fresh expression on each invocation. Its binding is never
+   installed in the shared global namespace. *)
+let pin changed libraries identity =
+  let compare = L.compare String.compare in
+  let path = Types.Ty.owner identity in
+  match Core.Map.find compare libraries path with
+  | None ->
+    changed.* <- true;
+    Core.Map.add compare libraries path identity
+  | Some previous ->
+    match Types.Ty.same_identity previous identity with
+    | true -> libraries
+    | false -> raise (Storage.Unsupported "Stale library in live expression")
+
+let propose (session : linker) body =
+  let base = session.image.* in
+  let bodies = L.append session.imports [body] in
+  match Typed.Body.validate bodies, Typed.Body.bindings body with
+  | false, _ -> Error "Missing or stale checked dependency"
+  | true, [item] ->
+    (match item.kind, item.name, item.scheme.quantified with
+     | Syntax.Ast.Expr.Mutable, _, _ -> Error "Mutable expression entry"
+     | Syntax.Ast.Expr.Nonrecursive, Some id, [] ->
+       let imported (b : E.binding) =
+         match b.name with
+         | Some name -> Core.Bool.not (Names.Binder.equal id name)
+         | None -> false
+       in
+       let dependencies = L.filter imported (Typed.Body.entry_bindings bodies id) in
+       protect (fun _ ->
+         let changed = Ptr.make false in
+         let libraries = L.fold_left (pin changed) base.libraries (Typed.Body.library_identities bodies) in
+         match extend base false (Typed.Body.layouts bodies) [item.value] dependencies changed with
+         | regs, globals ->
+           let builder = Builder.create regs in
+           let code = Builder.finish builder (expr builder item.value) in
+           match Program.extend base.store globals code with
+           | Error message -> Error message
+           | Ok program ->
+             let next =
+               match changed.*, Int.equal regs.next_tag.* base.next_tag with
+               | false, true -> None
+               | _ ->
+                 Some {
+                   epoch = Core.Int.succ base.epoch;
+                   store = Program.definitions program;
+                   libraries = libraries;
+                   slots = regs.globals; labels = regs.labels.*; tags = regs.tags.*;
+                   next_tag = regs.next_tag.*;
+                 }
+             in
+             Ok (base.epoch, next, program))
+     | _, _, _ -> Error "Expected a closed nonrecursive expression")
+  | true, _ -> Error "Expected one expression binding"
+
+(* A Sink check can be cancelled or replayed. Publish only on explicit
+   dispatch, relinking against newer slots if another entry ran first. *)
+type plan =
+  | Prepared of Typed.Body.t * int * image * Program.linked
+  | Installed of Program.linked
+  | Rejected of string
+
+let commit (session : linker) state (_ : unit) =
+  match state.* with
+  | Installed program -> Ok program
+  | Rejected message -> Error message
+  | Prepared (body, epoch, image, program) ->
+    let proposal =
+      match Int.equal epoch session.image.*.epoch with
+      | true -> Ok (epoch, Some image, program)
+      | false -> propose session body
+    in
+    match proposal with
+    | Error message ->
+      state.* <- Rejected message;
+      Error message
+    | Ok (_, next, linked) ->
+      (match next with None -> () | Some changed -> session.image.* <- changed);
+      state.* <- Installed linked;
+      Ok linked
+
+let link (session : linker) body =
+  match propose session body with
+  | Error message -> Error message
+  | Ok (epoch, next, program) ->
+    let initial =
+      match next with
+      | None -> Installed program
+      | Some image -> Prepared (body, epoch, image, program)
+    in
+    Ok (commit session (Ptr.make initial))
 
 let ends_in_match (e : E.t) =
   match e.desc.* with

@@ -1,14 +1,74 @@
 module I = Sink.Incr
 module E = Session.Expression
 
+type generation = {version : int; runtime : E.instance}
+type environment = {
+  state : I.State.t;
+  output : string -> unit;
+  generation : I.Var.t[generation];
+}
+
+let environment state program output =
+  let initial = {version = 0; runtime = E.instance program output} in
+  {state = state; output = output; generation = I.Var.create state initial}
+
+let current_instance (env : environment) = (I.Var.value env.generation).runtime
+
+let replace (env : environment) inputs =
+  match Session.Compiler.check inputs with
+  | Error diagnostics -> Error diagnostics
+  | Ok program ->
+    let version = Core.Int.succ (I.Var.value env.generation).version in
+    I.Var.set env.generation {version = version; runtime = E.instance program env.output};
+    Ok (Session.Compiler.warnings program)
+
+type scope = Fresh of Session.Compiler.t | Live of E.instance
+type attachment = Fixed of scope | Following of environment
+
 type revision = {
   number : int;
   source : Source.Snapshot.t;
-  program : Session.Compiler.t;
+  attachment : attachment;
   path : list[string];
 }
-type publication['a] = {input : revision; outcome : option[result['a, string]]}
-type owner['a] = {state : I.State.t; current : I.Var.t[publication['a]]}
+type publication['a] = {input : revision; outcome : option[int * result['a, string]]}
+
+(* A revision advances on both source edits and environment replacement.
+   Only a fixed attachment can replace a following attachment. *)
+let resolve (r : revision) (g : generation) =
+  (Int.add r.number g.version, Live g.runtime)
+
+let latest (r : revision) =
+  match r.attachment with
+  | Fixed scope -> (r.number, scope)
+  | Following env -> resolve r (I.Var.value env.generation)
+
+let number r = match latest r with n, _ -> n
+
+let outcome (p : publication['a]) n =
+  match p.outcome with
+  | Some (version, value) ->
+    (match Int.equal n version with true -> Some value | false -> None)
+  | None -> None
+type owner['a] = {
+  state : I.State.t;
+  current : I.Var.t[publication['a]];
+  identity : exn;
+  owns : exn -> bool;
+}
+
+type handle['a] = {cell : owner['a]; revision : int}
+
+let same (a : handle['a]) (b : handle['b]) =
+  match Int.equal a.revision b.revision with
+  | false -> false
+  | true -> a.cell.owns b.cell.identity
+
+let read (h : handle['a]) =
+  let current = I.Var.value h.cell.current in
+  match Int.equal h.revision (number current.input), outcome current h.revision with
+  | true, Some (Ok value) -> Some value
+  | _, _ -> None
 
 type request['a] = {owner : owner['a]; number : int; checked : E.t['a]}
 
@@ -21,25 +81,41 @@ type status['a] =
 type observation['a] = {revision : int; source : Source.Snapshot.t; warnings : list[Source.Diagnostic.t]; status : status['a]}
 type t['a] = {owner : owner['a]; node : I.t[observation['a]]}
 
-let create {R : E.Read} state (ty : Stag.Type.t[R.t]) source =
-  let input = {number = 0; source = source; program = Session.Compiler.assemble []; path = []} in
+let make {R : E.Read} state attachment path (ty : Stag.Type.t[R.t]) source =
+  let input = {number = 0; source = source; attachment = attachment; path = path} in
   let current = I.Var.create state {input = input; outcome = None} in
-  let owner = {state = state; current = current} in
-  let check (r : revision) =
-    match E.check_in r.program r.path ty r.source with
-    | Error ds -> Error (Source.Diagnostic.partition ds)
-    | Ok expression -> Ok {owner = owner; number = r.number; checked = expression}
+  (* Node numbers are local to a Sink state. A generative tag keeps handles
+     distinct across graphs without inspecting either stored value. *)
+  let module Identity = struct
+    exception Tag
+    let owns x = match x with Tag -> true | _ -> false
+  end in
+  let owner = {state = state; current = current; identity = Identity.Tag; owns = Identity.owns} in
+  let check (r : revision) n scope =
+    let checked =
+      match scope with
+      | Fresh program -> E.check_in program r.path ty r.source
+      | Live runtime -> E.check_live runtime r.path ty r.source
+    in
+    let result =
+      match checked with
+      | Error ds -> Error (Source.Diagnostic.partition ds)
+      | Ok expression -> Ok {owner = owner; number = n; checked = expression}
+    in
+    (n, result)
   in
-  let observe checked (published : publication['a]) =
+  let observe pair (published : publication['a]) =
+    match pair with
+    | n, checked ->
     let item warnings status =
-      {revision = published.input.number; source = published.input.source;
+      {revision = n; source = published.input.source;
        warnings = warnings; status = status}
     in
     match checked with
     | Error (errors, warnings) -> item warnings (Invalid errors)
     | Ok request ->
       let status =
-        match published.outcome with
+        match outcome published n with
         | None -> Pending request
         | Some (Ok value) -> Evaluated value
         | Some (Error message) -> Failed message
@@ -53,24 +129,53 @@ let create {R : E.Read} state (ty : Stag.Type.t[R.t]) source =
     Int.equal a.number b.number
   in
   let input = I.map_with_cutoff (I.Cutoff.of_equal same) published (fun p -> p.input) in
-  let checked = I.map input check in
+  let follow (r : revision) =
+    match r.attachment with
+    | Fixed scope -> I.return state (check r r.number scope)
+    | Following env ->
+      I.map (I.Var.watch env.generation) (fun g ->
+        match resolve r g with n, scope -> check r n scope)
+  in
+  let checked = I.bind input follow in
   {owner = owner; node = I.map2 checked published observe}
+
+let create {R : E.Read} state (ty : Stag.Type.t[R.t]) source =
+  make {R} state (Fixed (Fresh (Session.Compiler.assemble []))) [] ty source
+
+let create_in {R : E.Read} (env : environment) path (ty : Stag.Type.t[R.t]) source =
+  make {R} env.state (Following env) path ty source
 
 let revise (cell : t['a]) change =
   let owner = cell.owner in
   let previous = (I.Var.value owner.current).input in
-  let input = change {previous with number = Core.Int.succ previous.number} in
+  let next = change previous in
+  let base =
+    match next.attachment with
+    | Fixed _ -> number previous
+    | Following _ -> previous.number
+  in
+  let input = {next with number = Core.Int.succ base} in
   I.Var.set owner.current {input = input; outcome = None}
 
 let update cell source =
   revise cell (fun (r : revision) -> {r with source = source})
 
 let set_scope cell program path =
-  revise cell (fun (r : revision) -> {r with program = program; path = path})
+  revise cell (fun (r : revision) -> {r with attachment = Fixed (Fresh program); path = path})
+
+let set_instance cell runtime path =
+  revise cell (fun (r : revision) -> {r with attachment = Fixed (Live runtime); path = path})
 
 let watch (cell : t['a]) = cell.node
 
-type dispatch = Completed | Obsolete | Already_run | Stabilizing
+let handle (cell : t['a]) =
+  let current = I.Var.value cell.owner.current in
+  let n = number current.input in
+  match outcome current n with
+  | Some (Ok _) -> Some {cell = cell.owner; revision = n}
+  | _ -> None
+
+type dispatch = Completed | Obsolete | Already_run | Stabilizing | Busy
 
 let evaluate fuel (request : request['a]) =
   let owner = request.owner in
@@ -78,10 +183,23 @@ let evaluate fuel (request : request['a]) =
   | true -> Stabilizing
   | false ->
     let current = I.Var.value owner.current in
-    match Int.equal request.number current.input.number, current.outcome with
+    match Int.equal request.number (number current.input), outcome current request.number with
     | false, _ -> Obsolete
     | true, Some _ -> Already_run
     | true, None ->
-      let outcome = E.evaluate fuel request.checked in
-      I.Var.set owner.current {current with outcome = Some outcome};
-      Completed
+      (* The VM holds the dispatch claim during every host callback.
+         Another cell on the same instance must remain retryable. *)
+      let finish outcome =
+        let latest = I.Var.value owner.current in
+        match Int.equal (number latest.input) request.number with
+        | false -> Obsolete
+        | true ->
+          I.Var.set owner.current {latest with outcome = Some (request.number, outcome)};
+          Completed
+      in
+      match E.try_evaluate fuel request.checked with
+      | None -> Busy
+      | Some outcome -> finish outcome
+      | exception exn ->
+        let _ = finish (Error "Evaluation interrupted by an exception") in
+        raise exn

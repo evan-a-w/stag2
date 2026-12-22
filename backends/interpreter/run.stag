@@ -25,7 +25,7 @@ module Registers = struct
 end
 
 module Global = struct
-  type t = Runtime_only | Pending of B.t * option[Names.Binder.t] | Running | Ready of V.t | Failed of V.t
+  type t = Runtime_only | Pending of B.t * option[Names.Binder.t] | Running | Aborted of string | Ready of V.t | Failed of V.t
 end
 
 module Frame = struct
@@ -646,6 +646,7 @@ let evaluate_in host reflect spend output expect next_tag globals initial body =
            raise (Runtime_error "A mutable toplevel is only available at runtime")
          | Global.Ready value -> resume value
          | Global.Failed value -> unwind globals value stack
+         | Global.Aborted message -> raise (Runtime_error message)
          | Global.Running ->
            raise (Runtime_error "Cyclic global initialisation")
          | Global.Pending (code, owner) ->
@@ -855,6 +856,21 @@ let splice fuel target span constructor describe p =
   | exception Syntax_data.Invalid message -> Error message
   | exception Limit -> Error "Splice instruction limit exceeded"
 
+(* Only immutable projections cross the VM boundary. In particular no
+   caller can replace a field of a shared tuple or retain a raw cell. *)
+type output = V.t
+
+let literal value =
+  match value with V.Literal item -> Some item | _ -> None
+
+let pair value =
+  match value with
+  | V.Tuple fields ->
+    (match Array.length fields with
+     | 2 -> Some (fields.[0], fields.[1])
+     | _ -> None)
+  | _ -> None
+
 let value fuel p =
   let output _ = raise (Runtime_error "Output is unavailable in this evaluation") in
   match evaluate_in sandboxed None (budget (Some fuel) unlimited) output unexpected
@@ -862,6 +878,73 @@ let value fuel p =
   | result -> Ok result
   | exception Runtime_error message -> Error message
   | exception Limit -> Error "Evaluation instruction limit exceeded"
+
+(* The linker and the heap belong to one checked scope. Each entry contains
+   a verified prefix of the image, so preparing a later entry never changes
+   what an older closure's global slots or constructor tags mean. *)
+type instance = {
+  linker : Executable.Lower.linker;
+  globals : array[Global.t];
+  next_tag : ptr[int];
+  output : string -> unit;
+  busy : ptr[bool];
+}
+
+let instance imports output = {
+  linker = Executable.Lower.linker imports;
+  globals = [||];
+  next_tag = Ptr.make 0;
+  output = output;
+  busy = Ptr.make false;
+}
+
+let prepare (vm : instance) body =
+  match Executable.Lower.link vm.linker body with
+  | Error message -> Error message
+  | Ok commit ->
+    let evaluate p fuel =
+      let globals = vm.globals in
+      Program.install p (Array.length globals)
+        (fun code -> Array.push globals (Global.Pending (code, None)));
+      (* A partially executed initialiser may already have produced effects.
+         Never retry it implicitly after interruption. *)
+      let abort message =
+        let stop index =
+          match Int.lt index (Array.length globals) with
+          | false -> ()
+          | true ->
+            (match globals.[index] with
+             | Global.Running -> globals.[index] <- Global.Aborted message
+             | _ -> ());
+            stop (Core.Int.succ index)
+        in
+        stop 0;
+        Error message
+      in
+      match evaluate_in sandboxed None (budget (Some fuel) unlimited) vm.output unexpected
+              vm.next_tag globals M.empty (Program.expression p) with
+      | result -> Ok result
+      | exception Runtime_error message -> abort message
+      | exception Limit -> abort "Evaluation instruction limit exceeded"
+      | exception exn ->
+        let _ = abort "Initialisation interrupted by host" in
+        raise exn
+    in
+    let run fuel =
+      match commit () with
+      | Error message -> Error message
+      | Ok p -> evaluate p fuel
+    in
+    let execute fuel =
+      match vm.busy.* with
+      | true -> None
+      | false ->
+        vm.busy.* <- true;
+        match run fuel with
+        | result -> vm.busy.* <- false; Some result
+        | exception exn -> vm.busy.* <- false; raise exn
+    in
+    Ok execute
 
 let stream output p =
   match evaluate sandboxed None output unexpected (Ptr.make 0) (initialise p) (Program.body p) with

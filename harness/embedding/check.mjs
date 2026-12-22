@@ -12,4 +12,4 @@ const context = vm.createContext({
 const client = new vm.SourceTextModule(readFileSync(process.argv[2], "utf8"), { context })
 await client.link(specifier => { throw new Error("Unexpected browser import " + specifier) })
 await client.evaluate()
-assert.equal(output, "36\n9223372036854775808\n")
+assert.equal(output, "36\n9223372036854775808\n48\n36 36\n48 48\n#NAME #NAME\n28 28\n")
