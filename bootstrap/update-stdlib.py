@@ -60,6 +60,19 @@ def generate():
         last = prelude.index(stop, first)
         return prelude[first:last]
 
+    # Extend only the pinned literal variant. Keep the rest of the reflected
+    # syntax, including inter-module comments, exactly as supplied upstream.
+    literals = section("  module Lit = struct", "  module Code = struct")
+    header, variant, close, rest = literals.split("\n", 3)
+    if not variant.startswith("    type t = ") or close != "  end":
+        raise ValueError("review the Stag.Lit extension for this standard library revision")
+    scalar_cases = ("I32", "U32", "F32", "F64")
+    for case in scalar_cases:
+        if case in variant.split():
+            raise ValueError(f"Stag.Lit.{case} is already provided by the standard library")
+    extra = "      " + " ".join(f"| {case} of {case.lower()}" for case in scalar_cases)
+    literals = "\n".join((header, variant, extra, close, rest))
+
     # The checker supplies box, offset, list, never and built-in exceptions.
     foundation = (
         section("type option[", "type never =")
@@ -76,7 +89,7 @@ def generate():
         + section("module Shared = struct", "module Offset = struct")
         + section("implicit module Unit_ord :", "module Stag = struct\n")
         + section("module Stag = struct\n", "  module Internal = struct")
-        + section("  module Lit = struct", "  module Code = struct")
+        + literals
         + section("  module Type = struct", "  module Layout = struct")
         + section("  module Internal = struct", "  module Lit = struct")
         + "end\n"
