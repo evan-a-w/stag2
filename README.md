@@ -182,6 +182,14 @@ To follow edits to a shared set of virtual modules, use `Cell.environment state 
 
 `Cell.handle` returns a typed handle to an evaluated result. `Cell.read` returns `None` as soon as the revision expires. `Cell.same` compares identities even for different result types. It never reads, compares or casts the underlying values. The salary example in `harness/embedding/salary.stag` keeps input state separate from the replaceable formula scope and computes the two views with Sink.
 
+### Revising a live program
+
+Use `Session.Expression.revise vm checked previous current` to install an already checked program in a new instance. The last two arguments map declaration sites in the old and new revisions to client IDs. Use the same function twice when your identity mapping is unchanged. `Workspace.Cell.revise env checked previous current` performs the same operation and publishes the new instance to following cells on success. It expires their previous requests and results. Fixed cells remain attached to their original instance.
+
+A matching ID nominates a declaration for reuse. The interpreter checks the actual stored literal against both declared scalar types and verifies mutability, initialiser operations and the identity of each dependency. A changed dependency invalidates its transitive dependants. Supported initialisers use literals, scalar references, reads, assignments, sequences and primitive applications. Other initialisers, including closures and user-defined function calls, start pending in the new instance. Requesting them can repeat their effects. Revision itself runs no guest code.
+
+A retained mutable scalar is shared between both instances. The instances share an output callback and reject reentrant execution. A failed or interrupted initialiser may already have changed shared state. Revision reports `Failed_initialiser (path, name)` until its old ID is explicitly retired by including it in the previous mapping and omitting it from the new one. Omitting it from both mappings does not acknowledge a retry. If an internal binding fails and has no client ID, use a fresh instance to reset the entire runtime.
+
 ### Tracking declaration dependencies
 
 `Session.Compiler.declarations program identify` builds a value dependency index from the checked program. The callback receives a declaration's owner, nested module path, name and span. Return `Some key` for a client-owned identity or `None` to leave an intermediate binding unlabelled. Macro-generated declarations can receive keys. Shared functor implementations and sealing wrappers stay internal. The implicit `Ord` instance supplies the key ordering. Assign the same key after a rename or line insertion. Reusing a key twice in one revision reports both sites.
