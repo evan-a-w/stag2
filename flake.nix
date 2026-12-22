@@ -64,6 +64,7 @@
               runHook preInstall
               # Preserve the driver's relative import of the JS host and its workers.
               mkdir -p "$out/lib/stag2/"{_build,build_system/build_app,cli/driver} "$out/bin"
+              install -Dm644 -t "$out/lib/stag2/backends/native/jit" backends/native/jit/host.{c,h}
               cp cli/driver/native.mjs "$out/lib/stag2/cli/driver/"
               cp build_system/build_app/{host,js_test_coord,js_test_worker}.mjs \
                 "$out/lib/stag2/build_system/build_app/"
