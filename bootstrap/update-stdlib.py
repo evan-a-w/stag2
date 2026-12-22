@@ -96,7 +96,9 @@ def generate():
     header, variant, close, rest = literals.split("\n", 3)
     if not variant.startswith("    type t = ") or close != "  end":
         raise ValueError("review the Stag.Lit extension for this standard library revision")
-    scalar_cases = ("I32", "U32", "F32", "F64")
+    scalar_cases = ("I32", "U32", "F32", "F64", "I8", "U8", "I16", "U16")
+    integers = [(name, int(name[1:]), name.startswith("I"))
+                for name in scalar_cases if name.startswith(("I", "U"))]
     for case in scalar_cases:
         if case in variant.split():
             raise ValueError(f"Stag.Lit.{case} is already provided by the standard library")
@@ -114,8 +116,7 @@ def generate():
         + section("  module Int = struct\n    let lsl =", "  module Raw_ptr =")
         + "end\n"
         + (ROOT / "bootstrap/int_of_string.stag.in").read_text()
-        + fixed_integer("I32", 32, True)
-        + fixed_integer("U32", 32, False)
+        + "".join(fixed_integer(*spec) for spec in integers)
         + (ROOT / "bootstrap/array.stag.in").read_text()
         + section("  let empty (_ : unit) = [| |]", "\nimplicit module Unit_ord :")
         + section("module Shared = struct", "module Offset = struct")

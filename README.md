@@ -79,9 +79,9 @@ let ratio = F32.div 1f32 3f32
 let scaled = F64.mul 2.5 1e-3
 ```
 
-`Stag.Layout.size_of` reports four bytes for `i32`, `u32` and `f32`, and eight for `f64`. Runtime slots can be wider than these layout sizes.
+`Stag.Layout.size_of` reports one byte for `i8` and `u8`, two bytes for `i16` and `u16`, four bytes for `i32`, `u32` and `f32`, and eight for `f64`. Runtime slots can be wider than these layout sizes.
 
-- For `i32` and `u32`, arithmetic wraps modulo 2³². Literals must fit their type. `I32.of_int` and `U32.of_int` retain the low 32 bits. The corresponding `to_int` functions sign-extend and zero-extend respectively. Shift counts must be in the range 0 to 31.
+- For an N-bit integer, arithmetic wraps modulo 2ᴺ. Literals must fit their type. `of_int` keeps the low N bits. `to_int` sign-extends signed values and zero-extends unsigned values. Shift counts must be nonnegative and less than N.
 - Decimal floating-point literals round directly to the selected precision, with ties to even. Overflowing literals are rejected. Underflow can produce signed zero.
 - Floating arithmetic rounds after each operation. `add`, `sub`, `mul` and `div` produce canonical NaNs. `neg` and `abs` change only the sign bit and preserve NaN payloads. `F32.to_bits` and `F32.of_bits` use `u32`. The current `F64` equivalents use `int` as a 64-bit bit carrier. Bitcasts preserve NaN payloads and signed zero.
 - Literal patterns compare exact bits, so they distinguish `-0f32` from `0f32`. `F32.equal` and `F64.equal` use IEEE equality, which treats the two zeros as equal and returns false for NaN.
