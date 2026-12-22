@@ -62,7 +62,7 @@ A recursive group cannot force an uninitialised value. The `initialisation` diag
 
 Use `make stag2` or `make stag2_build` to build just one tool. `make clean` removes only `_build/stag2.mjs` and `_build/stag2_build.mjs`, preserving the project cache and other build outputs.
 
-Run the freshly built project driver `_build/stag2_build.mjs` with `bootstrap/node` from a directory in a Stag project. It accepts `build`, `bench [FILTER ...]`, `test [--js [-j N]|--jit|-fuel N] [NAME ...]`, `promote`, `exec NAME [-- ARG...]`, `exec --jit NAME [-- ARG...]` and `compile --target=js|--target=llvm|--target=native -o OUT NAME`. It currently uses a Node adapter for filesystem discovery. Executable builds support per-file interfaces. Whole-library interfaces are available for separate checking only. JS compilation links `[@@js]` declarations using `js_externals` from the target and its dependencies. See the [standard library notes](bootstrap/stdlib.md) for Core coverage.
+Run the freshly built project driver `_build/stag2_build.mjs` with `bootstrap/node` from a directory in a Stag project. It accepts `build`, `bench [FILTER ...]`, `test [--js [-j N]|--jit|-fuel N] [NAME ...]`, `promote`, `exec NAME [-- ARG...]`, `exec --jit NAME [-- ARG...]` and `compile --target=js|--target=browser|--target=llvm|--target=native -o OUT NAME`. It currently uses a Node adapter for filesystem discovery. Executable builds support per-file interfaces. Whole-library interfaces are available for separate checking only. JS compilation links `[@@js]` declarations using `js_externals` from the target and its dependencies. See the [standard library notes](bootstrap/stdlib.md) for Core coverage.
 
 Run `test` without names for all libraries and test targets except those listed in `manual_tests`, or give specific target names. Each file starts with fresh globals. Tests in that file share state in source order. Use `-fuel N` to limit interpreter steps separately for initialisation and each test. A mismatch writes a proposed source file under `_stag/` with the suffix `.corrected`. Review the changes before running `promote`, which verifies both the original source and the proposed correction against their saved digests before replacing each file. Rerunning tests replaces old proposals for completed files. Skipped tests retain their proposals while their source is unchanged.
 
@@ -130,6 +130,34 @@ The build driver starts at the nearest `stag-project` and recursively discovers 
 ```
 
 Each entry names a directory relative to the project root. Use `/` between components and quotes around paths containing spaces. Multiple paths and repeated clauses are allowed. A skipped directory's children are never scanned. The entry above excludes the native library and its executable, which require C externals.
+
+### Platform-specific library modules
+
+A library can supply different implementations of one module behind a shared interface. Use the rebuilt project driver for these declarations.
+
+```lisp
+(library
+ (name filesystem)
+ (select platform
+  ((js node) (implementation node/platform.stag)
+             (libraries node_support) (js_externals node/filesystem.mjs))
+  ((js browser) (implementation browser/platform.stag))
+  ((native posix) (implementation posix/platform.stag))
+  ((interpreter) (implementation portable/platform.stag))))
+```
+
+Put `platform.stagi` beside the library's `stag` file. Each implementation must use the same basename in a subdirectory of that library. A nested target owns its own subtree. Paths cannot cross a target boundary or contain `.` or `..` components. Common source files and dependencies apply to every branch.
+
+Every predicate in a branch must match. Each selected module needs exactly one matching branch. Planning fails if multiple branches match the requested platform, regardless of order. Only matching implementations, dependencies and JS externals enter the plan. The project driver checks the selected implementation against the shared interface. Run each supported target to check all variants.
+
+| Command | Matching predicates |
+| --- | --- |
+| `compile --target=js`, `test --js` | `js`, `node` |
+| `compile --target=browser` | `js`, `browser` |
+| `compile --target=native`, `compile --target=llvm`, `exec --jit`, `test --jit` | `native`, `posix` |
+| `exec`, interpreted `test`, `bench`, `build` | `interpreter` |
+
+The requested output determines selection, even when the compiler itself runs under Node. Whole-project `build` and `bench` plan every target. Benchmark filters select individual benchmarks after planning. An interpreted test run skips `compiled_only` roots before checking their dependencies. Those libraries still participate when needed by a selected root.
 
 ### Opt-in tests
 
