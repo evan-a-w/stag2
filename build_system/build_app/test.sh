@@ -67,6 +67,33 @@ reject 'Unknown test or library' test missing
 reject 'is an executable' test demo
 run_build promote
 
+# Root-relative exclusions prune only the selected directory. Nested
+# projects otherwise participate in the parent build and keep their own root.
+(
+  mkdir _discovery
+  cd _discovery
+  mkdir -p dep/native/broken dep/native_extra other/native "name with spaces"
+  touch dep/stag-project
+  printf '(library (name included))\n' > dep/native_extra/stag
+  printf 'let n = 40\n' > dep/native_extra/value.stag
+  printf '(library (name other))\n' > other/native/stag
+  printf 'let n = 2\n' > other/native/value.stag
+  printf 'invalid\n' > dep/native/broken/stag
+  printf 'invalid\n' > "name with spaces/stag"
+  printf '(executable (name root) (libraries included other))\n' > stag
+  printf 'let _ = print_int (Int.add Included.Value.n Other.Value.n)\n' > main.stag
+  printf '(ignored_dirs dep/native "name with spaces")\n' > stag-project
+  run_build build
+  test "$(run_build exec root)" = 42
+  printf '(ignored_dirs ../dep)\n' > stag-project
+  reject invalid-project build
+  printf '(ignored_dirs dep/native)\n(ignored_dirs "name with spaces")\n' > stag-project
+  run_build build
+  printf '(executable (name nested))\n' > dep/native/broken/stag
+  printf 'let _ = print_int 7\n' > dep/native/broken/main.stag
+  (cd dep && test "$(run_build exec nested)" = 7)
+)
+
 # A library is cached as one unit even when its files recurse. Check the
 # interpreter and generated program against the same expected result.
 (

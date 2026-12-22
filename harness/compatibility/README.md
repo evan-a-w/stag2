@@ -1,6 +1,6 @@
 # Stag 1 compatibility inventory
 
-From Stag 2, set `STAG_ROOT` and `SINK_ROOT` to the clean checkouts pinned in [bootstrap/pins](../../bootstrap/pins) and build the Stag 1 CLI (`(cd "$STAG_ROOT" && nix develop -c dune build bin/stag/main.exe bin/stag_build/main.exe)`). Use a clean Stag checkout so Dune only sees the intended inputs.
+From Stag 2, initialise the Sink submodule, set `STAG_ROOT` to the clean Stag 1 checkout pinned in [bootstrap/pins](../../bootstrap/pins) and build the Stag 1 CLI (`(cd "$STAG_ROOT" && nix develop -c dune build bin/stag/main.exe bin/stag_build/main.exe)`). Use a clean Stag checkout so Dune only sees the intended inputs.
 
 ```sh
 mkdir -p _build

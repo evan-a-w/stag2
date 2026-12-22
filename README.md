@@ -2,6 +2,17 @@
 
 A compiler written in Stag, under development. See [the plan](PLAN.md) and [the code design](DESIGN.md). Stag 2 is self-hosted on Node from a checked-in JS seed ([bootstrap/seed/stag2_build.mjs](bootstrap/seed/stag2_build.mjs)); Stag 1 is optional and used only as a reference for compatibility and benchmarks.
 
+## Getting the sources
+
+Clone with the two pinned Git submodules.
+
+```sh
+git clone --recurse-submodules https://github.com/evan-a-w/stag2.git
+cd stag2
+```
+
+For an existing checkout, run `git submodule update --init --recursive` after pulling or switching branches. This fetches [Sink](https://github.com/evan-a-w/sink) into `sink/` and the [Stag standard library](https://github.com/evan-a-w/stag-stdlib) into `stag-stdlib/`. Once both are present, the bootstrap works offline. GitHub's source archives omit submodule contents.
+
 ## Running the compiler
 
 The commands below assume the compiler repository is the current directory and Node is on PATH. No Stag 1 checkout is required.
@@ -73,7 +84,7 @@ bootstrap/node bootstrap/seed/stag2_build.mjs test --js
 bootstrap/check.sh
 ```
 
-`bootstrap/check.sh` runs offline with Node alone (no `STAG_ROOT` required). It checks the self-hosted `stag2_build` fixed point (`Seed -> Gen1 -> Gen2 [-> Gen3]` with `STAG_CACHE=0`), verifies compiler layering, parses the syntax corpus, checks reproducible JS emission, builds all targets, runs all library and test suites under `--js`, and exercises the project driver, binding macros, stdlib, JS backend and CLI smoke tests.
+`bootstrap/check.sh` runs offline with the initialised submodules, Node, Bash and Python 3. It checks the self-hosted `stag2_build` fixed point (`Seed -> Gen1 -> Gen2 [-> Gen3]` with `STAG_CACHE=0`), verifies compiler layering, parses the syntax corpus, checks reproducible JS emission, builds all targets, runs all library and test suites under `--js`, and exercises the project driver, binding macros, stdlib, JS backend and CLI smoke tests.
 
 With `STAG2_JIT` set, `bootstrap/check.sh` also exercises native LLVM emission and project JIT tests (using `--no-runtime` unless `STAG2_RUNTIME` is set). With `STAG_ROOT` optionally set to the pinned Stag 1 checkout in [bootstrap/pins](bootstrap/pins), it additionally compares emitted JS against Stag 1 on the shared fixtures; you can also compare the syntax corpus against Stag 1:
 
@@ -85,6 +96,16 @@ node frontend/syntax_test/corpus/run.mjs _build/corpus.mjs > _build/corpus.json
 
 To refresh the checked-in seed after compiler changes, run `bootstrap/update-seed.sh`. It performs a clean fixed-point rebuild (`STAG_CACHE=0`) and verifies byte-for-byte self-reproduction before replacing `bootstrap/seed/stag2_build.mjs`.
 
-[Sink](https://github.com/evan-a-w/sink) is vendored unchanged under vendor/sink. Set SINK_ROOT to a local clone when running bootstrap/check.sh to compare it with the pinned Git tree. Only the library sources are needed to build. To refresh, run `SINK_ROOT=/path/to/sink bootstrap/update-sink.sh COMMIT` from the repository root. The script checks the old and new trees against Git archives. Review the diff including removals and commit `bootstrap/pins` and `vendor/sink` together. The current pin includes `Sink.Let_syntax` from the `stag2-macros` branch.
+## Project discovery
 
-The [Stag standard library](https://github.com/evan-a-w/stag-stdlib) (`stdlib/prelude` and `stdlib/core`) is vendored unchanged under `vendor/stdlib`. Set `STDLIB_ROOT` to a local clone when running `bootstrap/check.sh` to compare it with the pinned Git archive. To refresh, run `STDLIB_ROOT=/path/to/stag-stdlib bootstrap/update-stdlib.sh COMMIT` from the repository root, which updates `vendor/stdlib`, `bootstrap/pins` and `frontend/check/prelude_source.stag`. Regenerating `frontend/check/prelude_source.stag` with `python3 -B bootstrap/update-stdlib.py` works offline directly from `vendor/stdlib`.
+The build driver starts at the nearest `stag-project` and recursively discovers targets, including those in nested projects. Directories starting with `.` or `_` are skipped. To exclude a subtree, add an `ignored_dirs` clause to the root `stag-project`.
+
+```lisp
+(ignored_dirs stag-stdlib/native)
+```
+
+Each entry names a directory relative to the project root. Use `/` between components and quotes around paths containing spaces. Multiple paths and repeated clauses are allowed. A skipped directory's children are never scanned. The entry above excludes the native library and its executable, which require C externals.
+
+## Updating dependencies
+
+Git records the exact dependency revisions. Check out the desired commit in the corresponding submodule. For a standard library change, regenerate the embedded sources with `python3 -B bootstrap/update-stdlib.py`. Refresh the seed, run the bootstrap checks and review `git diff --submodule=log` before committing the submodule pointer and any generated changes. See [the standard library notes](bootstrap/stdlib.md).

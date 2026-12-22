@@ -1,6 +1,7 @@
 // Baseline adapter. Ask the pinned OCaml test runners for registered tests.
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { dirname, join, resolve } from 'node:path'
 
 const root = resolve(process.env.STAG_ROOT ?? process.argv[2] ?? '.')
@@ -61,7 +62,9 @@ for (const file of tracked) {
   if (file.startsWith('editors/vscode/')) excluded.push({ file, reason: 'VS Code' })
   else if (!file.startsWith('stdlib/') && !file.startsWith('stag_runtime/')) fixtures.push(file)
 }
-const sinkRoot = resolve(process.env.SINK_ROOT ?? '../sink')
+const compilerRoot = fileURLToPath(new URL('../../', import.meta.url))
+const sinkRoot = resolve(process.env.SINK_ROOT ?? join(compilerRoot, 'sink'))
+pins.sink = run('git', ['rev-parse', ':sink'], compilerRoot).trim()
 const sink = run('git', ['ls-tree', '-r', '--name-only', '-z', pins.sink, '--', 'test'],
   sinkRoot).split('\0').filter(file => /\.stagi?$/.test(file))
 // Stag 1 has no test listing command. Keep lexical declarations separate
