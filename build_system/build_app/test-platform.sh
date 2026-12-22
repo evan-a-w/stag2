@@ -48,6 +48,18 @@ if build test checks 2>err; then exit 1; fi
 grep -Fq 'unsupported-platform' err
 grep -Fq 'unused/stag' err
 mkdir cached
+check_cache() {
+  local entry
+  local entries=(cache/v1/t3/*/*.s2bc)
+  test "${#entries[@]}" -eq 3
+  for entry in "${entries[@]}"; do
+    if [[ $1 == cold ]]; then
+      ln "$entry" cached/
+    else
+      test "$entry" -ef "cached/${entry##*/}"
+    fi
+  done
+}
 for pass in cold warm; do
   test "$(build exec demo)" = 12
   build compile --target=js -o node.mjs demo
@@ -57,20 +69,25 @@ for pass in cold warm; do
   build compile --target=llvm -o "$pass.ll" demo
   # A miss publishes a replacement inode. Keep a hard link to the cold
   # artefacts so a rewritten entry cannot reuse the original inode.
-  entries=(cache/v1/t3/*/*.s2bc)
-  test "${#entries[@]}" -eq 3
-  for entry in "${entries[@]}"; do
-    if [[ $pass == cold ]]; then
-      ln "$entry" cached/
-    else
-      test "$entry" -ef "cached/${entry##*/}"
-    fi
-  done
+  check_cache "$pass"
 done
 cmp cold.ll warm.ll
 if [[ -n ${STAG2_JIT:-} ]]; then
   test "$(build exec --jit demo)" = 36
 fi
+# An edit confined to the browser must leave the other artefacts warm.
+echo 'let answer = 25' > lib/browser/platform.stag
+build compile --target=js -o unchanged.mjs demo
+unchanged=$(node unchanged.mjs)
+test "$unchanged" = 42
+build compile --target=llvm -o unchanged.ll demo
+cmp cold.ll unchanged.ll
+check_cache warm
+build compile --target=browser -o browser.mjs demo
+changed=$(node --input-type=module -e 'globalThis.__stag_host = {stdout: s => process.stdout.write(s)}; await import("./browser.mjs")')
+test "$changed" = 25
+entries=(cache/v1/t3/*/*.s2bc)
+test "${#entries[@]}" -eq 4
 # Reuse the same implementation and plan in two different JS hosts.
 echo 'let _ = print_int 123' > app/main.stag
 echo '(executable (name demo))' > app/stag
