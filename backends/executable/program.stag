@@ -18,12 +18,24 @@ exception Invalid of string
 (* Shapes known at a definition survive capture and pattern binding.
    Calls and imports may have no local producer. Constructor arity
    depends on the selected tag, and array lengths can change after binding. *)
+type width = Exact of int | Mixed of int
+
+let minimum width =
+  match width with Exact n | Mixed n -> n
+
+let join_width a b =
+  match a, b with
+  | Exact n, Exact m ->
+    (match Int.equal n m with true -> a | false -> Mixed (Core.Int.min n m))
+  | _ -> Mixed (Core.Int.min (minimum a) (minimum b))
+
 type shape =
   | Unknown
   | Conflict
   | Scalar
   | Record
-  | Tuples of int * Core.Map.t[int, array[shape], gc]
+  | Tuples of width * Core.Map.t[int, array[shape], gc]
+  | Callable of box[shape]
   | Variant
   | Array
 type scope = Core.Map.t[int, shape, gc]
@@ -59,8 +71,9 @@ let join_shapes a b =
   | Scalar, Scalar | Record, Record | Variant, Variant | Array, Array -> a
   | Tuples (n, left), Tuples (m, right) ->
     let add id fields acc = Core.Map.add Int.compare acc id fields in
-    let width = match Int.lt n m with true -> n | false -> m in
-    Tuples (width, Core.Map.fold add left right)
+    Tuples (join_width n m, Core.Map.fold add left right)
+  | Callable left, Callable right ->
+    Callable (Box.make (join_shapes left.* right.*))
   | _ -> Conflict
 
 let field_shape subject field =
@@ -70,7 +83,7 @@ let field_shape subject field =
   | Variant, B.Payload _ | Array, B.Element _ -> Unknown
   | Tuples (width, producers), B.Product (Types.Step.Index i) ->
     let project _ fields acc = join_shapes acc fields.[i] in
-    (match Int.lt i width with
+    (match Int.lt i (minimum width) with
      | false -> raise (Invalid "tuple projection out of bounds")
      | true -> Core.Map.fold project producers Unknown)
   | _ -> raise (Invalid "incompatible pattern projection")
@@ -84,10 +97,20 @@ let parameter_shape representation =
   | B.Tuple_fields width ->
     (match Int.lt width 0 with
      | true -> raise (Invalid "negative tuple width")
-     | false -> Tuples (width, Core.Map.empty))
+     | false -> Tuples (Exact width, Core.Map.empty))
   | B.Record_fields -> Record
   | B.Constructor -> Variant
   | B.Elements -> Array
+
+let check_argument expected actual =
+  match expected, actual with
+  | Unknown, _ | _, Unknown -> ()
+  | Scalar, Scalar | Record, Record | Variant, Variant | Array, Array -> ()
+  | Tuples (Exact n, _), Tuples (Exact m, _) ->
+    (match Int.equal n m with
+     | true -> ()
+     | false -> raise (Invalid "incompatible tuple argument width"))
+  | _ -> raise (Invalid "incompatible argument representation")
 
 let shape next scope op =
   match op with
@@ -95,12 +118,12 @@ let shape next scope op =
     let items = Array.of_list (L.map (lookup scope) fields) in
     let id = next.* in
     next.* <- Core.Int.succ id;
-    Tuples (Array.length items, Core.Map.singleton id items)
+    Tuples (Exact (Array.length items), Core.Map.singleton id items)
   | B.Project (base, step) -> field_shape (lookup scope base) (B.Product step)
   | B.Construct (_, _, _) -> Variant
   | B.Array _ -> Array
   | B.Poly_record (_, _, _) -> Record
-  | B.Literal _ -> Scalar
+  | B.Literal _ | B.Layout (_, _) -> Scalar
   | _ -> Unknown
 
 let unique labels =
@@ -198,20 +221,26 @@ let check_block next context count scope (block : B.t) =
      | B.Offset [] -> raise (Invalid "empty offset")
      | B.Offset fields -> L.iter projection fields
      | B.Field_cell (_, index) -> projection index
-     | B.Closure (self, arg, captures, code) ->
-       let capture local id = define local id (lookup scope id) in
-       let local_scope = L.fold_left capture (empty ()) captures in
-       let params = define local_scope arg.register (parameter_shape arg.representation) in
-       let inner =
-         match self with
-         | Some id -> bind params id
-         | None -> params
-       in
-       let _ = check_block next context count inner code.* in
-       ()
+     | B.Call (fn, arg) ->
+       (match lookup scope fn with
+        | Callable domain -> check_argument domain.* (lookup scope arg)
+        | _ -> ())
      | _ -> ());
     let result =
       match op with
+      | B.Closure (self, arg, captures, code) ->
+        let capture local id = define local id (lookup scope id) in
+        let local_scope = L.fold_left capture (empty ()) captures in
+        let domain = parameter_shape arg.representation in
+        let callable = Callable (Box.make domain) in
+        let params = define local_scope arg.register domain in
+        let inner =
+          match self with
+          | Some id -> define params id callable
+          | None -> params
+        in
+        let _ = check_block next context count inner code.* in
+        callable
       | B.Select (root, arms) ->
         L.fold_left (branch (lookup scope root)) Unknown arms
       | B.Handle (subject, values, raised) ->
