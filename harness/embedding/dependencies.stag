@@ -13,8 +13,8 @@ let overview = unit_ "Overview" {|
   module Totals = struct let b1 = Orders.amount end
 |}
 
-let identify (site : D.site) =
-  match site.owner, site.nested, site.name with
+let key owner nested name =
+  match owner, nested, name with
   | ["Orders"], [], "price" -> Some "B2"
   | ["Orders"], [], "count" -> Some "C2"
   | ["Orders"], [], "amount" -> Some "D2"
@@ -22,12 +22,67 @@ let identify (site : D.site) =
   | ["Overview"], ["Totals"], "b1" -> Some "B1"
   | _ -> None
 
-let check install text edits expected =
-  let program =
-    match C.check [overview; unit_ "Orders" text] with
-    | Error ds -> raise (Failure (Source.Diagnostic.message (Core.List.hd_exn ds)))
-    | Ok p -> p
+let identify (site : D.site) = key site.owner site.nested site.name
+
+module E = Session.Expression
+module L = Syntax.Literal
+module Diag = Source.Diagnostic
+
+let require result =
+  match result with
+  | Ok x -> x
+  | Error ds -> raise (Failure (Diag.message (Core.List.hd_exn ds)))
+
+let snapshot name text = Source.Snapshot.create (Source.File_id.create "invoice" name) text
+
+(* Keep the source binding and its ID. Replace only its RHS, preserving
+   the override's own snapshot for errors inside the editable expression. *)
+let orders text override =
+  let module A = Syntax.Ast.Declaration in
+  let input = unit_ "Orders" text in
+  let tree = input.implementation in
+  let found = Ptr.make false in
+  let replace (d : A.t) =
+    match d.desc, override with
+    | A.Let binding, Some rhs ->
+      (match binding.name with
+       | Some name ->
+         (match key [input.name] [] name.text with
+          | Some "B2" ->
+            (match found.* with
+             | true -> raise (Failure "ambiguous override")
+             | false -> found.* <- true);
+            {d with desc = A.Let {binding with value = rhs}}
+          | _ -> d)
+       | None -> d)
+    | _ -> d
   in
+  let declarations = Core.List.map replace tree.declarations in
+  match override, found.* with
+  | Some _, false -> raise (Failure "missing override target")
+  | _ -> {input with implementation = {tree with declarations = declarations}}
+
+let revise vm program =
+  match E.revise vm program identify identify with
+  | Ok next -> next
+  | Error _ -> raise (Failure "workbook revision failed")
+
+let scalar vm cell expression =
+  match require (E.infer_live vm [] (snapshot cell expression)) with
+  | _, entry ->
+    match E.evaluate 100000 entry with
+    | Ok value -> value
+    | Error message -> raise (Failure message)
+
+let totals vm expected =
+  match scalar vm "D2" "Orders.amount", scalar vm "B1" "Overview.Totals.b1" with
+  | L.Int left, L.Int right ->
+    (match Int.equal left expected, Int.equal right expected with
+     | true, true -> ()
+     | _ -> raise (Failure "stale workbook total"))
+  | _ -> raise (Failure "wrong total types")
+
+let check program edits expected =
   let graph =
     match C.declarations program identify with
     | Ok index -> index
@@ -36,50 +91,82 @@ let check install text edits expected =
   (match Core.List.equal String.equal expected (D.affected graph edits) with
    | false -> raise (Failure "wrong workbook invalidation")
    | true -> ());
-  let vm = install program in
-  let read cell expression =
-    let source = Source.Snapshot.create (Source.File_id.create "invoice" cell) expression in
-    match Session.Expression.check_live vm [] (type int) source with
-    | Error ds -> raise (Failure (Source.Diagnostic.message (Core.List.hd_exn ds)))
-    | Ok entry ->
-      match Session.Expression.evaluate 100000 entry with
-      | Error message -> raise (Failure message)
-      | Ok value -> value
-  in
   match D.find graph "C2" with
   | None -> raise (Failure "lost count declaration")
-  | Some site -> (vm, Source.Span.start site.span, read "D2" "Orders.amount", read "B1" "Overview.Totals.b1")
+  | Some site -> Source.Span.start site.span
+
+let diagnostic problem code file contents start text =
+  let span = Source.Origin.primary (Diag.origin problem) in
+  let actual = Source.Span.snapshot span in
+  match String.equal (Diag.code problem) code,
+        Source.File_id.equal (Source.Snapshot.file actual) (Source.File_id.create "invoice" file),
+        String.equal (Source.Snapshot.contents actual) contents,
+        Int.equal (Source.Span.start span) start,
+        String.equal (Source.Span.text span) text with
+  | true, true, true, true, true -> ()
+  | _ -> raise (Failure (Diag.message problem))
 
 let run (_ : unit) =
   let calls = Ptr.make 0 in
   let output _ = calls.* <- Core.Int.succ calls.* in
-  let start program = Session.Expression.instance program output in
-  let before = check start {|
+  let inputs = {|
     let input x = x
     let price = input 12
     let count = print_int 4; 4
-    let amount = Int.mul price count
     let initial = print_int 1
-  |} ["C2"] ["C2"; "D2"; "B1"] in
-  let revise program =
-    (match calls.* with 1 -> () | _ -> raise (Failure "unexpected initial evaluation count"));
-    match before with
-    | vm, _, _, _ ->
-      match Session.Expression.revise vm program identify identify with
-      | Ok next -> next
-      | Error _ -> raise (Failure "workbook revision failed")
+  |} in
+  let reader = "let amount = Int.mul " in
+  let prefix definitions = String.append definitions (String.append inputs reader) in
+  let contents definitions = String.append (prefix definitions) "price count" in
+  let workbook definitions override =
+    C.check [overview; orders (contents definitions) override]
   in
-  let after = check revise {|
-    let salary = 7
-    let input x = x
-    let price = salary
-    let count = print_int 4; 4
-    let amount = Int.mul price count
-    let initial = print_int 1
-  |} ["salary"] ["salary"; "B2"; "D2"; "B1"] in
-  match before, after, calls.* with
-  | (_, old, 48, 48), (_, current, 28, 28), 1 ->
-    (match Int.lt old current with
-     | true -> ()
-     | false -> raise (Failure "count source did not shift"))
-  | _ -> raise (Failure "wrong totals or repeated count initialisation")
+  let before = require (workbook "" None) in
+  let old = check before ["C2"] ["C2"; "D2"; "B1"] in
+  let original = E.instance before output in
+  totals original 48;
+  let edit text = Some (require (Syntax.Parser.expression (snapshot "B2" text))) in
+  let salary = edit "salary" in
+  (match workbook "" salary with
+   | Error [d] -> diagnostic d "unbound-value" "B2" "salary" 0 "salary"
+   | _ -> raise (Failure "expected an unresolved override"));
+  (match scalar original "C2" "Orders.count" with
+   | L.Int 4 -> ()
+   | _ -> raise (Failure "failed edit lost count"));
+  let repaired = require (workbook "let salary = 7\n" salary) in
+  let shifted = check repaired ["salary"] ["salary"; "B2"; "D2"; "B1"] in
+  (match Int.lt old shifted with true -> () | false -> raise (Failure "count did not move"));
+  let seven = revise original repaired in
+  totals seven 28;
+  let definitions = "let salary = 8\n" in
+  let updated = require (workbook definitions salary) in
+  let eight = revise seven updated in
+  totals eight 32;
+  let text = edit "\"abc\"" in
+  (match workbook definitions text with
+   | Error [d] ->
+     diagnostic d "type-mismatch" "Orders" (contents definitions)
+       (String.length (prefix definitions)) "price"
+   | _ -> raise (Failure "string price accepted by multiplication"));
+  (* Check the independent inputs without the rejected reader. Display
+     their current values without evaluating the last good amount. *)
+  let partial = require (C.check [orders (String.append definitions inputs) text]) in
+  let visible = revise eight partial in
+  (match scalar visible "B2" "Orders.price", scalar visible "C2" "Orders.count" with
+   | L.String "abc", L.Int 4 -> ()
+   | _ -> raise (Failure "type error hid the input values"));
+  let absent cell expression =
+    match E.infer_live visible [] (snapshot cell expression) with
+    | Error [d] -> diagnostic d "unbound-value" cell expression 0 expression
+    | _ -> raise (Failure "stale reader visible")
+  in
+  absent "D2" "Orders.amount";
+  absent "B1" "Overview.Totals.b1";
+  let recovered = revise visible (require (workbook "let salary = 9\n" salary)) in
+  totals recovered 36;
+  (* count is declared after price. A module-level forward reference is legal. *)
+  let forward = revise recovered (require (workbook "" (edit "count"))) in
+  totals forward 16;
+  match calls.* with
+  | 1 -> ()
+  | _ -> raise (Failure "count repeated or unrelated initialiser ran")
