@@ -454,8 +454,18 @@ let expr (b : Builder.t) (e : E.t) =
   | E.Fun (params, body) ->
     emit (function_op {regs with loops = []; frame = None} None (Some e.ty) params body)
   | E.Match (x, arms) ->
-    let scrutinee = sub x in
-    emit (B.Select (scrutinee, L.map branch arms))
+    (match x.desc.* with
+     | E.Tuple items ->
+       let fields = L.map sub items in
+       let branches = L.map branch arms in
+       (match B.tuple_match fields branches with
+        | Some choice -> emit choice
+        | None ->
+          let subject = emit (B.Tuple fields) in
+          emit (B.Select (subject, branches)))
+     | _ ->
+       let scrutinee = sub x in
+       emit (B.Select (scrutinee, L.map branch arms)))
   | E.Handle (subject, values, raised) ->
     let protected = nested subject in
     let normal = L.map branch values in
@@ -507,6 +517,7 @@ let abstract_layout (outer : Builder.t) self keys args code =
       | B.Check _ -> Some test
       | B.Bind _ | B.Rest (_, _) -> None
       | B.Field (step, xs) -> Some (B.Field (step, decisions xs))
+      | B.Subject (r, xs) -> Some (B.Subject (r, decisions xs))
       | B.Deref xs -> Some (B.Deref (decisions xs))
       | B.Either (a, b) -> Some (B.Either (decisions a, decisions b))
     in
@@ -524,6 +535,8 @@ let abstract_layout (outer : Builder.t) self keys args code =
         match test with
         | B.Field (step, children) ->
           L.map (lift (fun xs -> B.Field (step, xs))) (paths id output children)
+        | B.Subject (r, children) ->
+          L.map (lift (fun xs -> B.Subject (r, xs))) (paths id output children)
         | B.Deref children -> L.map (lift (fun xs -> B.Deref xs)) (paths id output children)
         | B.Either (left, right) -> L.append (paths id output left) (paths id output right)
         | B.Bind _ -> [([test], [B.Bind output])]
@@ -548,24 +561,37 @@ let abstract_layout (outer : Builder.t) self keys args code =
        register would shadow it when the arm assigns the result. *)
     let output = Registers.fresh here.regs in
     let extract projections =
-      let arm = {B.tests = projections; body = B.Return output} in
-      B.Select (subject, [arm])
+      (* A specialised binding within a forwarded field depends only on
+         that field. Do not capture the outer selection subject as well. *)
+      let select root tests =
+        let arm = {B.tests = tests; body = B.Return output} in
+        B.Select (root, [arm])
+      in
+      match projections with
+      | [B.Subject (r, nested)] -> select r nested
+      | _ -> select subject projections
     in
     match paths id output tests with
     | [(_, projections)] -> extract projections
     | alternatives ->
-      let choice pair =
+      (* Decide the path against the eager sample, then read all its
+         inputs from the specialised environment. A closure over the
+         sample would retain the wrong layout for secondary subjects. *)
+      let choice i pair =
         match pair with
         | original, projections ->
-          let local = Builder.create here.regs in
+          let tag = Syntax.Literal.Int i in
+          let key = Registers.fresh here.regs in
+          let selected = B.Let (key, B.Literal tag, Box.make (B.Return key)) in
           let out = Registers.fresh here.regs in
           let code = B.Let (out, extract projections, Box.make (B.Return out)) in
-          let captures = Capture.closure None subject code in
-          let fn = Builder.emit local (B.Closure (None, B.parameter subject, captures, Box.make code)) in
-          {B.tests = decisions original; body = Builder.finish local fn}
+          ({B.tests = decisions original; body = selected},
+           {B.tests = [B.Check (B.Equals tag)]; body = code})
       in
-      let fn = Builder.emit here (B.Select (subject, L.map choice alternatives)) in
-      B.Call (fn, subject)
+      match L.unzip (L.mapi choice alternatives) with
+      | choices, reads ->
+        let selected = Builder.emit here (B.Select (subject, choices)) in
+        B.Select (selected, reads)
   in
   let put (b : Builder.t) r op =
     b.ops.* <- Cons (Box.make ((r, op), b.ops.*))
@@ -605,10 +631,11 @@ let abstract_layout (outer : Builder.t) self keys args code =
       | _, B.Select (subject, arms) ->
         force env subject;
         let branch (arm : B.arm) =
-          L.iter (force env) (B.test_inputs arm.tests);
+          let test_inputs = B.test_inputs arm.tests in
+          L.iter (force env) test_inputs;
           let here = Builder.create eager.regs in
           let ids =
-            match pending env subject with
+            match L.exists (pending env) (Cons (Box.make (subject, test_inputs))) with
             | false -> []
             | true -> L.filter specialised (B.bound arm.tests)
           in
