@@ -1,0 +1,209 @@
+module T = Types.Ty
+module S = Types.Signature
+module L = Syntax.Literal
+module P = Syntax.Pattern
+module Q = Typed.Pattern
+module List = Core.List
+
+let literal lit =
+  match lit with
+  | L.Int _ -> T.Int
+  | L.String _ -> T.String
+  | L.Char _ -> T.Char
+  | L.Bool _ -> T.Bool
+  | L.Unit -> T.Unit
+
+let arity span =
+  Solver.fail span "constructor-arity" "Wrong number of constructor arguments"
+
+let pattern (env : Scope.t) expected source p =
+  let s = env.services.solver in
+  let loop expected (p : P.t) names reuse =
+    let make desc = {Q.desc = Box.make desc; ty = expected; span = p.span} in
+    let member (n : Syntax.Name.t) (v : S.value) =
+      String.equal n.text v.binder.name
+    in
+    let duplicate n =
+      match List.exists (member n) names.* with
+      | true ->
+        Solver.fail n.span "duplicate-pattern" "Repeated pattern variable"
+      | false -> ()
+    in
+    let member_pattern ty modality x =
+      let child : Q.t = loop ty x names reuse in
+      match modality with
+      | [] -> child
+      | _ -> {child with desc = Box.make (Q.Member (modality, child))}
+    in
+    let children check args fields =
+      match List.map2 check args fields with
+      | Some items -> items
+      | None -> arity p.span
+    in
+    match p.desc.* with
+    | P.Wildcard -> make Q.Wildcard
+    | P.Literal v ->
+      Solver.unify s p.span expected (Solver.make s (literal v));
+      make (Q.Literal v)
+    | P.Variable n ->
+      duplicate n;
+      let id =
+        match List.find (member n) reuse with
+        | None -> Scope.binder env n
+        | Some v ->
+          Solver.unify s p.span expected v.scheme.body;
+          v.binder
+      in
+      let entry = {
+        S.access = S.Immutable;
+        binder = id;
+        scheme = Solver.mono s expected;
+        sealed_frames = [];
+      } in
+      names.* <- Cons (Box.make (entry, names.*));
+      make (Q.Variable (id, entry.scheme.value))
+    | P.Deref x ->
+      let item = Solver.fresh s in
+      let container =
+        match Solver.view s expected with
+        | T.Box _ -> T.Box item
+        | _ -> T.Ptr (item, Solver.fresh_cell s)
+      in
+      Solver.unify s p.span expected (Solver.make s container);
+      make (Q.Deref (loop item x names reuse))
+    | P.Array (xs, rest) ->
+      let item = Solver.fresh s in
+      Solver.unify s p.span expected (Solver.make s (T.Array item));
+      make (Q.Array (List.map (fun x -> loop item x names reuse) xs, rest))
+    | P.List xs ->
+      let shape = Primitive_types.list_shape s in
+      Solver.unify s p.span expected shape.spine;
+      let empty = make (Q.Construct (Q.Static Names.Binder.nil, [])) in
+      let cons tail head =
+        let pair = {
+          Q.desc = Box.make (Q.Tuple [head; tail]);
+          ty = shape.pair;
+          span = p.span;
+        } in
+        let field =
+          {Q.desc = Box.make (Q.Deref pair); ty = shape.payload; span = p.span}
+        in
+        make (Q.Construct (Q.Static Names.Binder.cons, [field]))
+      in
+      let items = List.map (fun x -> loop shape.item x names reuse) xs in
+      List.fold_left cons empty (List.rev items)
+    | P.Tuple xs ->
+      let fields = List.map (fun _ -> Solver.fresh s) xs in
+      Solver.unify s p.span expected (Solver.make s (T.Tuple fields));
+      make (Q.Tuple (children (fun x ty -> loop ty x names reuse) xs fields))
+    | P.Poly_record (entries, rest) ->
+      let labels = Poly_record.labels entries in
+      let fields = Poly_record.fresh s labels in
+      let tail =
+        match rest with
+        | P.Closed -> None
+        | _ -> Some (Solver.fresh s)
+      in
+      Solver.unify s p.span expected (Poly_record.make s fields tail);
+      let child pair =
+        match pair with (_, x), (label, ty) -> (label, loop ty x names reuse)
+      in
+      let items = List.map child (List.zip_exn entries fields) in
+      let remainder =
+        match rest with
+        | P.Closed | P.Open -> None
+        | P.Bind n ->
+          let x = {P.desc = Box.make (P.Variable n); span = n.span} in
+          Some (loop (Poly_record.make s [] tail) x names reuse)
+      in
+      make (Q.Poly_record (items, remainder))
+    | P.Record entries ->
+      let paths =
+        List.map (fun pair -> match pair with name, _ -> name) entries
+      in
+      let record = Record.resolve env p.span None (Some expected) paths in
+      let child (field : Record.field) =
+        let find pair =
+          match pair with
+          | path, x ->
+            match Int.equal (Record.field record path).index field.index with
+            | true -> Some x
+            | false -> None
+        in
+        match List.find_map find entries with
+        | None -> {Q.desc = Box.make Q.Wildcard; ty = field.ty; span = p.span}
+        | Some x -> member_pattern field.ty field.modality x
+      in
+      make (Q.Tuple (List.map child record.fields))
+    | P.Poly_variant (label, arg) ->
+      let item = Solver.fresh s in
+      let row =
+        Solver.make s (T.Variant ([(label.text, item)], Some (Solver.fresh s)))
+      in
+      Solver.unify s p.span expected row;
+      let child =
+        match arg with
+        | Some pat -> loop item pat names reuse
+        | None ->
+          Solver.unify s p.span item (Solver.make s T.Unit);
+          {Q.desc = Box.make (Q.Literal L.Unit); ty = item; span = p.span}
+      in
+      make (Q.Poly_variant (label.text, child))
+    | P.Exception _ ->
+      Solver.fail
+        p.span
+        "misplaced-exception"
+        "Exception patterns must cover the whole match case"
+    | P.Construct (path, xs) ->
+      (Argument.settle_for_var env expected;
+       match Value_lookup.constructor env (Some expected) path with
+       | id, fields, result ->
+         let tag =
+           match Scope.local_exception env id with
+           | None -> Q.Static id
+           | Some entry ->
+             Closure.lookup_exception s env.lexical.closure path.span entry;
+             Q.Dynamic id
+         in
+         Solver.unify s p.span expected result;
+         let args =
+           match (fields, xs) with
+           | [_], Cons *(_, Cons _) ->
+             [{P.desc = Box.make (P.Tuple xs); span = p.span}]
+           | _ -> xs
+         in
+         let check x pair =
+           match pair with ty, modality -> member_pattern ty modality x
+         in
+         make (Q.Construct (tag, children check args fields)))
+    | P.Or (a, b) ->
+      let before = names.* in
+      let left = loop expected a names reuse in
+      let other = Ptr.make before in
+      let right = loop expected b other (List.append names.* reuse) in
+      let bound (v : S.value) =
+        List.exists
+          (fun (w : S.value) -> Names.Binder.equal w.binder v.binder)
+          other.*
+      in
+      match
+        (List.for_all bound names.*,
+         Int.equal (List.length names.*) (List.length other.*))
+      with
+      | true, true -> make (Q.Or (left, right))
+      | _ ->
+        Solver.fail
+          p.span
+          "or-pattern"
+          "Both alternatives must bind the same variables"
+  in
+  let names = Ptr.make [] in
+  let result = loop expected p names [] in
+  let components =
+    Components.pattern s env.lexical.components source result names.*
+  in
+  (result,
+   Scope.with_lexical env (fun l -> {l with
+     components = components;
+     locals = List.append names.* l.locals;
+   }))

@@ -1,0 +1,574 @@
+module T = Types.Ty
+module S = Types.Signature
+module A = Syntax.Ast.Expr
+module E = Typed.Expr
+module List = Core.List
+
+let access kind =
+  match kind with
+  | A.Mutable -> S.Mutable
+  | _ -> S.Immutable
+
+let enter_function (env : Scope.t) =
+  Scope.with_lexical env (fun l -> {l with
+    components = Components.empty ();
+    closure =
+      Closure.enter
+        env.services.solver
+        l.closure
+        (List.append l.module_locals l.locals);
+  })
+
+let function_body (env : Scope.t) publish declare replay expected (b : A.binding) : E.t =
+  let ips = b.implicit_params in
+  let initial = b.parameters in
+  let annot = b.annotation in
+  let rhs = b.value in
+  let span = b.binding_span in
+  let kind = b.kind in
+  (* Adjacent unannotated lambdas share a region and partial applications. *)
+  let groups params (inner : A.t) =
+    match inner.desc.* with
+    | A.Fun ([], more, rest) ->
+      (match groups more rest with
+       | later, body -> (List.append params later, body))
+    | _ -> (params, inner)
+  in
+  let function_parts =
+    match (initial, annot, replay) with
+    | Cons _, None, None -> groups initial rhs
+    | _ -> (initial, rhs)
+  in
+  match function_parts with
+  | params, body ->
+    let vars = Annotation.child env.lexical.annotations in
+    let s = env.services.solver in
+    let parameters
+        (local : Scope.t)
+        (pending : list[Syntax.Ast.Declaration.parameter])
+        ids
+        types
+        evidence =
+      match pending with
+      | [] -> (local, ids, types, evidence)
+      | Cons *(p, rest) ->
+        (* Constraints on the parameter's module type share the
+           binding's type variables. *)
+        let api =
+          Template.elaborate_parameter
+            (Scope.child local p.parameter_name)
+            (Annotation.for_binding vars)
+            p.parameter_type
+        in
+        let param = Evidence.bind local p api in
+        let domain = Evidence.domain param in
+        let arrow = Solver.fresh_arrow s in
+        let mode = Flow.parameter s p.parameter_span domain arrow None in
+        parameters
+          (Evidence.scope param)
+          rest
+          (Cons (Box.make (Some (Evidence.binder param), ids)))
+          (Cons (Box.make ((domain, arrow), types)))
+          (Cons (Box.make ((param, mode), evidence)))
+    in
+    match
+      parameters
+        (Scope.with_lexical env (fun l -> {l with annotations = vars}))
+        ips
+        []
+        []
+        []
+    with
+    | outer, initial_ids, initial_types, evidence ->
+      (* A method used from an implicit module contributes its declared
+         capabilities to the closure. Unused methods impose no bound. *)
+      let locals =
+        match (ips, params) with
+        | [], [] -> outer
+        | _ -> enter_function outer
+      in
+      let body_implicits =
+        match evidence with
+        | [] -> None
+        | Cons _ -> Some (Pending_implicits.child env.lexical.implicits)
+      in
+      let nonrec locals =
+        match body_implicits with
+        | None -> locals
+        | Some q -> Scope.with_implicits locals q
+      in
+      let loop
+          (scope : Scope.t)
+          wanted
+          (ps : list[Syntax.Ast.Parameter.t])
+          ids
+          types =
+        match ps with
+        | [] ->
+          (let annotation =
+             match annot with
+             | None -> (wanted, None)
+             | Some item ->
+               match Annotation.binding locals vars item with
+               | ty, m -> (Some ty, m)
+           in
+           match annotation with
+           | expected_ty, mode ->
+             let nonrec scope =
+               match types with
+               | [] -> scope
+               | Cons *((_, last), _) ->
+                 Scope.with_closure
+                   scope
+                   (Closure.returning scope.lexical.closure last)
+             in
+             let arrow result pair =
+               match pair with
+               | arg, m -> Solver.make s (T.Arrow (Box.make (arg, result), m))
+             in
+             let header result = List.fold_left arrow result types in
+             (* A back edge into this binding sees its declared shape
+                before the body is checked, so field and constructor
+                lookups in the rest of its component can use it. *)
+             (match (evidence, expected_ty) with
+              | [], Some ty -> declare (header ty)
+              | _ -> ());
+             let finish =
+               match evidence with
+               | [] -> fun _ -> ()
+               | _ ->
+                 let params =
+                   List.map (fun pair -> match pair with p, _ -> p) evidence
+                 in
+                 Evidence.recursive s span params publish header expected_ty
+             in
+             let value =
+               match replay with
+               | None -> Infer.infer scope expected_ty body
+               | Some expand -> expand scope expected_ty
+             in
+             let result_ty =
+               match expected_ty with
+               | None -> value.ty
+               | Some ty -> ty
+             in
+             finish result_ty;
+             let rigid =
+               List.concat_map
+                 (fun pair -> match pair with p, _ -> Evidence.parameters p)
+                 evidence
+             in
+             let body_bubbled =
+               match body_implicits with
+               | None -> []
+               | Some child ->
+                 let weak =
+                   List.append
+                     env.lexical.module_locals
+                     (List.append env.lexical.locals (env.resolution.pending ()))
+                 in
+                 let extra =
+                   match expected with
+                   | None -> []
+                   | Some ty -> [ty]
+                 in
+                 Argument.settle_or_bubble
+                   s
+                   weak
+                   extra
+                   rigid
+                   child
+                   env.lexical.implicits
+             in
+             let nonrec mode =
+               match (kind, types, mode) with
+               | A.Mutable, [], None -> Some (Flow.fresh s)
+               | _ -> mode
+             in
+             match types with
+             | [] ->
+               let held =
+                 Flow.annotate s value.span result_ty value.mode mode
+               in
+               let projection =
+                 match mode with
+                 | None -> value.projection
+                 | Some _ -> E.Whole
+               in
+               {value with ty = result_ty; mode = held; projection = projection}
+             | Cons *((_, last), _) ->
+               let checked = {value with ty = result_ty} in
+               (match mode with
+                | None -> ()
+                | Some annotation -> Flow.equal s span last.result annotation);
+               Flow.result s span last checked;
+               let abstract acc pair =
+                 match pair with param, _ -> Evidence.abstract param acc
+               in
+               let unpack acc pair =
+                 match pair with param, held -> Evidence.unpack param held acc
+               in
+               let abstract_body acc pair =
+                 match pair with param, _ -> Evidence.abstract_expr param acc
+               in
+               let ty = List.fold_left abstract (header result_ty) evidence in
+               (match (body_bubbled, rigid) with
+                | Cons _, Cons _ ->
+                  Pending_implicits.add_check
+                    env.lexical.implicits
+                    (fun _ ->
+                       List.iter
+                         (fun pair ->
+                            match pair with
+                            | param, _ ->
+                              Evidence.check_escape param ty body_bubbled)
+                         evidence)
+                | _ -> ());
+               let nonrec checked = List.fold_left unpack checked evidence in
+               let nonrec checked =
+                 List.fold_left abstract_body checked evidence
+               in
+               let mode = Closure.finish s span scope.lexical.closure types in
+               Flow.reference s span (E.Fun (List.rev ids, checked)) ty mode)
+        | Cons *(param, rest) ->
+          let arrow =
+            match wanted with
+            | None -> None
+            | Some t ->
+              match Solver.view s t with
+              | T.Arrow (pair, _) -> Some pair.*
+              | _ -> None
+          in
+          let domain =
+            match arrow with
+            | None -> Solver.fresh s
+            | Some (ty, _) -> ty
+          in
+          let result =
+            match arrow with
+            | None -> None
+            | Some (_, ty) -> Some ty
+          in
+          let annotation =
+            match param.annotation with
+            | None -> None
+            | Some item ->
+              match Annotation.binding locals vars item with
+              | ty, m ->
+                Solver.unify s item.span domain ty;
+                m
+          in
+          let modes = Solver.fresh_arrow s in
+          let mode = Flow.parameter s param.span domain modes annotation in
+          let more = Cons (Box.make ((domain, modes), types)) in
+          match param.name with
+          | None -> loop scope result rest (Cons (Box.make (None, ids))) more
+          | Some name ->
+            let id = Scope.binder env name in
+            let nested =
+              Scope.add scope S.Immutable id (Solver.mono_at mode domain)
+            in
+            let closure =
+              Closure.parameter nested.lexical.closure domain modes.domain
+            in
+            loop
+              (Scope.with_closure nested closure)
+              result
+              rest
+              (Cons (Box.make (Some id, ids)))
+              more
+      in
+      let wanted =
+        match ips with
+        | [] -> expected
+        | _ -> None
+      in
+      loop locals wanted params initial_ids initial_types
+
+let lambda env expected ips params body span =
+  function_body env (fun _ -> ()) (fun _ -> ()) None expected
+    {
+      A.name = None;
+      kind = A.Nonrecursive;
+      implicit_params = ips;
+      parameters = params;
+      annotation = None;
+      value = body;
+      binding_span = span;
+    }
+
+let nonexpansive in_coroutine suspending (e : E.t) =
+  let recur = nonexpansive in_coroutine suspending in
+  match e.desc.* with
+  | E.Reference (_, x) -> recur x
+  | E.Size_of | E.Describe -> true
+  | E.Residual inner -> recur inner
+  (* Only the callable carries a quote's type parameters. Its syntax
+     payload has a fixed type, and user splices are outer let bindings.
+     Coroutine literals are not generalised in local bindings so any
+     captured coroutine frame keeps its concrete instantiation types;
+     top-level coroutine literals are generalised in [scheme]. *)
+  | E.Coroutine (_, _, _) -> false
+  | E.Suspension (_, _)
+  | E.Suspend_loop (_, _, _, _)
+  | E.Suspend_jump (_, _)
+  | E.Yield _
+  | E.Yield_from (_, _, _, _) ->
+    false
+  | E.Code (_, q, _) -> List.for_all recur (Typed.Template.inputs q)
+  | E.Hole _
+  | E.Foreign _
+  | E.Offset _
+  | E.Literal _
+  | E.Var _
+  | E.Primitive _ ->
+    true
+  | E.Deferred cell ->
+    (match cell.* with
+     | Some inner -> recur inner
+     | None -> false)
+  | E.Fun (_, rhs) ->
+    (match in_coroutine with
+     | false -> true
+     | true -> Core.Bool.not (E.body_suspends suspending rhs))
+  | E.Poly_variant (_, value) -> recur value
+  | E.Construct (_, xs) | E.Tuple xs -> List.for_all recur xs
+  | E.Field (x, _) | E.Deref x -> recur x
+  | E.Record (base, _, fields) ->
+    (let field pair = match pair with _, x -> recur x in
+     match base with
+     | None -> List.for_all field fields
+     | Some x ->
+       match recur x with
+       | true -> List.for_all field fields
+       | false -> false)
+  | E.Apply (fn, arg) ->
+    (match fn.desc.* with
+     | E.Primitive Types.Primitive.Box_make -> recur arg
+     | _ -> false)
+  | E.Let (b, body) ->
+    (match (b.kind, recur b.value) with
+     | A.Mutable, _ -> false
+     | _, true -> recur body
+     | _ -> false)
+  | E.Expect _
+  | E.Load _
+  | E.Store (_, _)
+  | E.Readonly_cell _
+  | E.Array_cell (_, _)
+  | E.Field_cell (_, _)
+  | E.Index_set (_, _, _) ->
+    false
+  | E.Match (subject, arms) ->
+    (match recur subject with
+     | false -> false
+     | true -> List.for_all (fun (arm : E.arm) -> recur arm.body) arms)
+  | E.Array _ | E.Index (_, _) | E.Handle (_, _, _) | E.Seq (_, _)
+  | E.Fresh_tag _ ->
+    false
+
+let generalisable top in_coroutine suspending kind (value : E.t) =
+  match (kind, top, (E.unwrap_ref value).desc.*) with
+  | A.Mutable, _, _ -> false
+  | _, true, E.Coroutine (_, _, _) -> true
+  | _ -> nonexpansive in_coroutine suspending value
+
+let validate_member (env : Scope.t) span eligible =
+  match (S.parameterised env.modules.globals, eligible) with
+  | true, false ->
+    Solver.fail span "effectful-provider" "Type providers require immutable, non-expansive bindings"
+  | _ -> ()
+
+let scheme_for s weak eligible (value : E.t) =
+  match eligible with
+  | true -> Solver.generalise_at s weak value.mode value.ty
+  | false -> Solver.mono_at value.mode (Solver.apply s value.ty)
+
+let member_scheme (env : Scope.t) span weak kind (value : E.t) =
+  let eligible = generalisable true false [] kind value in
+  validate_member env span eligible;
+  scheme_for env.services.solver weak eligible value
+
+let is_outer_non_static (env : Scope.t) ref_id =
+  match
+    List.mem Names.Binder.equal ref_id env.lexical.frame_locals.static_functions
+  with
+  | true -> false
+  | false ->
+    List.exists
+      (fun (v : S.value) -> Names.Binder.equal v.binder ref_id)
+      (List.append env.lexical.module_locals env.lexical.locals)
+
+let binding_in member (env : Scope.t) (b : A.binding) : E.binding * Scope.t =
+  let s = env.services.solver in
+  let id =
+    match b.name with
+    | None -> None
+    | Some name -> Some (Scope.binder env name)
+  in
+  let ty = Solver.fresh s in
+  let provisional = Solver.mono s ty in
+  let reference = Ptr.make (fun _ -> ty) in
+  let local =
+    match (member, id) with
+    | Some [], _ -> env
+    | Some evidence, Some key ->
+      Scope.with_lexical env (fun l -> {l with
+        supplied = List.append (Evidence.members evidence [key]) l.supplied;
+      })
+    | _ -> env
+  in
+  let scope =
+    match (id, b.kind) with
+    | Some n, A.Recursive ->
+      let demand (v : S.value) =
+        match Names.Binder.equal v.binder n with
+        | false -> env.resolution.demand v
+        | true ->
+          Some {v with scheme = {provisional with body = reference.* ()}}
+      in
+      let inner =
+        match b.implicit_params with
+        | [] -> local
+        | Cons _ -> Scope.with_resolution local (fun r -> {r with demand = demand})
+      in
+      let closure = Closure.defining inner.lexical.closure n in
+      Scope.add (Scope.with_closure inner closure) S.Immutable n provisional
+    | _ -> local
+  in
+  let child_implicits = Pending_implicits.child env.lexical.implicits in
+  let value =
+    function_body (Scope.with_implicits scope child_implicits)
+      (fun f -> reference.* <- f)
+      (fun shape -> Solver.unify s b.binding_span ty shape)
+      None None b
+  in
+  Solver.unify s b.binding_span ty value.ty;
+  Flow.equal s b.binding_span provisional.value value.mode;
+  let weak =
+    List.append
+      env.lexical.module_locals
+      (List.append env.lexical.locals (env.resolution.pending ()))
+  in
+  let in_coroutine =
+    match env.lexical.coroutine with
+    | Some _ -> true
+    | None -> false
+  in
+  let poly =
+    generalisable false in_coroutine env.lexical.frame_locals.suspending b.kind value
+  in
+  (match member with
+   | Some _ -> validate_member env b.binding_span poly
+   | None -> ());
+  let extra =
+    match poly with
+    | true -> []
+    | false -> [value.ty]
+  in
+  let bubbled =
+    Argument.settle_or_bubble
+      s
+      weak
+      extra
+      []
+      child_implicits
+      env.lexical.implicits
+  in
+  (match (id, b.kind, bubbled) with
+   | Some n, A.Recursive, [] -> Initialisation.check n value
+   | Some n, A.Recursive, Cons _ ->
+     Pending_implicits.add_check
+       env.lexical.implicits
+       (fun _ -> Initialisation.check n value)
+   | _ -> ());
+  (* A local value without type or nested mode parameters is shared.
+     Copying its constraint graph at each use expands joins exponentially.
+     A binding with bubbled implicits must stay monomorphic so its live
+     closure mode node receives constraints when those implicits settle. *)
+  let body = Solver.apply s value.ty in
+  let nonrec scheme =
+    match (bubbled, T.variables body, T.mode_nodes body) with
+    | Cons _, _, _ | [], [], [] -> Solver.mono_at value.mode body
+    | [], _, _ ->
+      scheme_for s weak poly value
+  in
+  ({
+    E.name = id;
+    kind = b.kind;
+    scheme = scheme;
+    value = value;
+    binding_span = b.binding_span;
+  }, local)
+
+let bind env b = bind_in None env b
+
+let bind_member evidence env b = bind_in (Some evidence) env b
+
+let bind_in member env b =
+  match binding_in member env b with
+  | item, local -> finish_binding local b item
+
+let finish_binding (env : Scope.t) b (item : E.binding) =
+  let stage_locals =
+    match env.stage.quote with
+    | None -> env.stage.stage_locals
+    | Some _ -> Cons (Box.make ((item, b), env.stage.stage_locals))
+  in
+  let scope = {env with
+    stage = {env.stage with stage_locals = stage_locals};
+    lexical = {env.lexical with
+      components = Components.bind env.lexical.components item;
+    };
+  } in
+  match item.name with
+  | None -> (item, scope, None)
+  | Some id ->
+    let is_suspending =
+      match (env.lexical.coroutine, E.unwrap_fun item.value) with
+      | Some _, Some (_, rhs) ->
+        E.body_suspends env.lexical.frame_locals.suspending rhs
+      | _ -> false
+    in
+    let suspending =
+      match is_suspending with
+      | true -> Cons (Box.make (id, scope.lexical.frame_locals.suspending))
+      | false -> scope.lexical.frame_locals.suspending
+    in
+    let static_functions =
+      match
+        (is_suspending,
+         Frame_plan.is_closed_static
+           env.services.solver
+           (is_outer_non_static env)
+           id
+           item)
+      with
+      | false, true ->
+        Cons (Box.make (id, scope.lexical.frame_locals.static_functions))
+      | _ -> scope.lexical.frame_locals.static_functions
+    in
+    let v = {
+      S.binder = id;
+      access = access item.kind;
+      scheme = item.scheme;
+      sealed_frames = [];
+    } in
+    (item,
+     Scope.with_lexical scope (fun l -> {l with
+       locals = Cons (Box.make (v, l.locals));
+       frame_locals = {l.frame_locals with
+         suspending = suspending;
+         static_functions = static_functions;
+       };
+     }),
+     Some v)
+
+let toplevel (env : Scope.t) publish declare replay (b : A.binding) =
+  let scope =
+    match (b.kind, b.parameters) with
+    | (A.Nonrecursive | A.Recursive), [] ->
+      Scope.with_closure env (Closure.alias env.lexical.closure)
+    | _ -> env
+  in
+  function_body scope publish declare replay None b
