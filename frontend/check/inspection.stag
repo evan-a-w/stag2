@@ -1,0 +1,155 @@
+module E = Typed.Expr
+module P = Typed.Pattern
+module T = Types.Ty
+module V = Syntax_value
+module L = Core.List
+module M = Core.Map
+
+(* Intern into a quote-local namespace. Solver and binder indices never
+   become part of the representation returned to a macro. *)
+let intern compare =
+  let entries = Ptr.make M.empty in
+  let next = Ptr.make 0 in
+  fun key ->
+    match M.find compare entries.* key with
+    | Some index -> index
+    | None ->
+      let index = next.* in
+      entries.* <- M.add compare entries.* key index;
+      next.* <- Core.Int.succ index;
+      index
+
+let tree (env : Scope.t) span index literal share (root : E.t) =
+  let s = env.services.solver in
+  let binders = intern Names.Binder.compare in
+  let variables = intern Int.compare in
+  let integer = Solver.make s T.Int in
+  let string = Solver.make s T.String in
+  let make = Flow.expr s span in
+  let number n = make (E.Literal (Syntax.Literal.Int n)) integer in
+  let text name = make (E.Literal (Syntax.Literal.String name)) string in
+  let binder id = number (binders id) in
+  let variable key = number (variables key) in
+  let optional id = V.optional env span integer (Core.Option.map binder id) in
+  let shape_ty = V.named env ["Inspection"; "Shape"] in
+  let node_ty = V.named env ["Inspection"] in
+  let form = V.construct env span ["Inspection"; "Form"] in
+  let shape = V.construct env span ["Inspection"; "Shape"] in
+  let shapes xs = V.list env span shape_ty xs in
+  let reflect recur ty =
+    let named reference xs =
+      shape "Named" [Reference.make env span reference; shapes (L.map recur xs)]
+    in
+    let builtin name xs = named (Names.Reference.Builtin name) xs in
+    let row tag fields tail =
+      let field pair = match pair with label, t -> V.tuple env span [text label; recur t] in
+      let item = Solver.make s (T.Tuple [string; shape_ty]) in
+      let rest = match tail with None -> [] | Some t -> [recur t] in
+      shape tag [V.list env span item (L.map field fields); shapes rest]
+    in
+    let result =
+      match T.declared ty with
+      | T.Var key -> shape "Variable" [variable key]
+      | T.Named (id, xs) -> named (Names.Reference.Declared id) xs
+      | T.Scalar k -> builtin (Source.Scalar.name k) []
+      | T.Int -> builtin "int" []
+      | T.Bool -> builtin "bool" []
+      | T.Char -> builtin "char" []
+      | T.String -> builtin "string" []
+      | T.Unit -> builtin "unit" []
+      | T.Exn -> builtin "exn" []
+      | T.Array x -> builtin "array" [x]
+      | T.List x -> builtin "list" [x]
+      | T.Box x -> builtin "box" [x]
+      | T.Ptr (x, _) -> builtin "ptr" [x]
+      | T.Offset (x, y, _) -> builtin "offset" [x; y]
+      | T.Arrow (pair, _) ->
+        (match pair.* with
+         | a, b ->
+           let args = V.tuple env span [recur a; recur b] in
+           let fn = make (E.primitive Types.Primitive.Box_make)
+             (Solver.arrow s args.ty (Solver.make s (T.Box args.ty))) in
+           shape "Function" [make (E.Apply (fn, args)) (Solver.make s (T.Box args.ty))])
+      | T.Tuple xs -> shape "Tuple" [shapes (L.map recur xs)]
+      | T.Poly_record (fields, tail) -> row "Record" fields tail
+      | T.Variant (fields, tail) -> row "Variant" fields tail
+      | T.Evidence (id, xs) ->
+        shape "Evidence" [binder id; text id.name; shapes (L.map recur xs)]
+      | _ -> shape "Opaque" []
+    in
+    share result
+  in
+  let frozen = T.memoise reflect in
+  let solve = Solver.snapshot_types s in
+  let describe ty =
+    match T.variables ty with
+    | [] -> frozen ty
+    | _ -> frozen (solve ty)
+  in
+  let node kind ty children =
+    V.construct env span ["Inspection"] "Node"
+      [kind; describe ty; V.list env span node_ty children]
+  in
+  let identifier (id : Names.Binder.t) = form "Identifier" [binder id; text id.name] in
+  let constructor tag =
+    match tag with
+    | P.Static id | P.Dynamic id -> form "Construct" [binder id; text id.name]
+  in
+  let lit x = form "Literal" [literal x] in
+  let pattern (p : P.t) =
+    let build kind xs = node kind p.ty (L.map pattern xs) in
+    let other xs = build (form "Pattern" []) xs in
+    match p.desc.* with
+    | P.Wildcard -> other []
+    | P.Literal x -> build (lit x) []
+    | P.Variable (id, _) -> build (identifier id) []
+    | P.Construct (tag, xs) -> build (constructor tag) xs
+    | P.Tuple xs -> build (form "Tuple" []) xs
+    | P.Array (xs, _) -> other xs
+    | P.Member (_, x) | P.Deref x | P.Poly_variant (_, x) -> other [x]
+    | P.Or (x, y) -> other [x; y]
+    | P.Poly_record (fields, tail) ->
+      let rest = match tail with None -> [] | Some x -> [x] in
+      other (L.append (L.map (fun pair -> match pair with _, x -> x) fields) rest)
+  in
+  let classify (e : E.t) =
+    match e.desc.* with
+    | E.Var id | E.Readonly_cell id ->
+      (match M.mem Names.Binder.compare index id with
+       | false -> identifier id
+       | true -> form "Global" [Reference.make env span (Names.Reference.Value id)])
+    | E.Primitive (_, Some (modules, name)) ->
+      form "Global" [Reference.make env span (Names.Reference.Primitive (modules, name))]
+    | E.Literal x -> lit x
+    | E.Apply (_, _) -> form "Apply" []
+    | E.Fun (params, _) ->
+      let opt = Solver.make s (T.Named ((V.option_declaration env).id, [integer])) in
+      form "Function" [V.list env span opt (L.map optional params)]
+    | E.Let (binding, _) ->
+      let param (p : Types.Scheme.parameter) = variable p.id in
+      let keys = V.list env span integer (L.map param binding.scheme.quantified) in
+      form "Binding" [optional binding.name; keys; describe binding.scheme.body]
+    | E.Field (_, Types.Step.Index i) -> form "Projection" [number i]
+    | E.Field (_, Types.Step.Label name) -> form "Member" [text name]
+    | E.Tuple _ -> form "Tuple" []
+    | E.Match (_, _) -> form "Match" []
+    | E.Construct (tag, _) -> constructor tag
+    | E.Hole i -> form "Hole" [number i]
+    | _ -> form "Other" []
+  in
+  let visit (e : E.t) =
+    match e.desc.* with
+    | E.Residual _ -> Code_view.sealed env span
+    | E.Deferred slot ->
+      (match slot.* with
+       | Some child -> visit child
+       | None -> node (form "Other" []) e.ty [])
+    | E.Code (_, _, _) -> node (form "Quote" []) e.ty []
+    | E.Reference (_, _) -> node (form "Other" []) e.ty []
+    | _ ->
+      let children = Ptr.make [] in
+      let add child = children.* <- Cons (Box.make (child, children.*)) in
+      E.iter_parts (fun p -> add (pattern p)) (fun x -> add (visit x)) e;
+      node (classify e) e.ty (L.rev children.*)
+  in
+  visit root
