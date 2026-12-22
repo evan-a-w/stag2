@@ -1,20 +1,40 @@
 module D = Source.Diagnostic
 
+type imports = Pending of Core.Map.t[string, string, gc] | Ordered of list[Target.t]
+
 type t = {
   targets : list[Target.t];
-  dependencies : Core.Map.t[string, list[Target.t], gc];
+  dependencies : Core.Map.t[string, ptr[imports], gc];
 }
 
 let targets (t : t) = t.targets
 let files (t : t) = Core.List.concat_map Target.files t.targets
 
+(* Dependency visibility is shared across the snapshot. The requesting
+   root determines sibling order, so only the plan owns the ordered list. *)
 let dependencies (t : t) target =
   match Core.Map.find String.compare t.dependencies (Target.name target) with
-  | Some items -> items
   | None -> raise (Invalid_argument "target outside plan")
+  | Some entry ->
+    match entry.* with
+    | Ordered members -> members
+    | Pending names ->
+      let included library =
+        let name = Target.name library in
+        match Core.Map.find String.compare names (Core.String.capitalize name) with
+        | Some found -> String.equal name found
+        | None -> false
+      in
+      let members =
+        match Core.Map.is_empty names with
+        | true -> []
+        | false -> Core.List.filter included t.targets
+      in
+      entry.* <- Ordered members;
+      members
 
 module Step = struct
-  type t = Enter of Target.t | Need_library of Stanza.Name.t | Leave of Target.t
+  type t = Enter of Target.declaration | Need_library of Stanza.Name.t | Leave of Target.t
 end
 
 module Status = struct
@@ -44,8 +64,7 @@ let cycle (name : Stanza.Name.t) stack =
 
 (* Targets arrive in dependency order. Track each target's visible libraries
    separately so a sibling target's dependencies cannot shadow a local module. *)
-let check_modules order =
-  let dependencies = Ptr.make Core.Map.empty in
+let check_modules previous order =
   let visible = Ptr.make Core.Map.empty in
   let errors = [||] in
   let check target =
@@ -56,28 +75,27 @@ let check_modules order =
         | Some modules -> modules
         | None -> raise (Failure "dependency missing from validated plan")
       in
+      (* Share the taller tree. Later dependencies take precedence. *)
       let merge key library acc = Core.Map.add String.compare acc key library in
-      let all = Core.Map.fold merge inherited names in
+      let keep key library acc =
+        match Core.Map.mem String.compare acc key with
+        | true -> acc
+        | false -> merge key library acc
+      in
+      let all =
+        match Int.lt (Core.Map.height names) (Core.Map.height inherited) with
+        | true -> Core.Map.fold keep names inherited
+        | false -> Core.Map.fold merge inherited names
+      in
       Core.Map.add String.compare all (Core.String.capitalize dep.text) dep.text
     in
+    let key = Target.name target in
     let deps =
-      Core.List.fold_left include_dep Core.Map.empty stanza.libraries
+      match Core.Map.find String.compare previous.* key with
+      | Some names -> names
+      | None -> Core.List.fold_left include_dep Core.Map.empty stanza.libraries
     in
-    let imported =
-      Core.List.filter
-        (fun library ->
-           let key = Target.name library in
-           match
-             Core.Map.find String.compare deps (Core.String.capitalize key)
-           with
-           | Some name -> String.equal name key
-           | None -> false)
-        order
-    in
-    dependencies.* <-
-      Core.Map.add String.compare dependencies.* (Target.name target) imported;
-    visible.* <-
-      Core.Map.add String.compare visible.* (Target.name target) deps;
+    visible.* <- Core.Map.add String.compare visible.* key deps;
     Core.List.iter
       (fun (u : Target.Unit.t) ->
          match Core.Map.find String.compare deps u.name with
@@ -95,15 +113,27 @@ let check_modules order =
   in
   Core.List.iter check order;
   match Array.length errors with
-  | 0 -> Ok {targets = order; dependencies = dependencies.*}
+  | 0 ->
+    (* Reuse common subgraphs between consecutive plans without retaining
+       every unrelated root for the lifetime of the planner. *)
+    previous.* <- visible.*;
+    let dependencies = Core.Map.map (fun _ names -> Ptr.make (Pending names)) visible.* in
+    Ok {targets = order; dependencies = dependencies}
   | _ -> Error (Array.to_list errors)
 
-let create
-    (manifest : Manifest.t)
+let root (plan : t) = Core.List.last_exn plan.targets
+
+let plan configure previous (manifest : Manifest.t)
     (root : Stanza.Name.t) : result[t, list[D.t]] =
   let visit stack seen order errors =
     match stack with
-    | Cons *(Step.Enter target, tail) ->
+    | Cons *(Step.Enter declaration, tail) ->
+      (match configure declaration with
+       | Error ds ->
+         let name = (Target.declared declaration).name.text in
+         visit tail (Core.Map.add String.compare seen name Status.Finished) order
+           (Core.List.rev_append ds errors)
+       | Ok target ->
       let next =
         Core.List.fold_left
           (fun rest dep -> Cons (Box.make (Step.Need_library dep, rest)))
@@ -114,10 +144,10 @@ let create
         next
         (Core.Map.add String.compare seen (Target.name target) Status.Visiting)
         order
-        errors
+        errors)
     | Nil ->
       (match errors with
-       | Nil -> check_modules (Core.List.rev order)
+       | Nil -> check_modules previous (Core.List.rev order)
        | Cons _ -> Error (Core.List.rev errors))
     | Cons *(Step.Leave target, tail) ->
       visit
@@ -135,7 +165,7 @@ let create
              name.origin
              (String.append "Unknown library " name.text))
       | Some target ->
-        match (Target.stanza target).kind with
+        match (Target.declared target).kind with
         | Stanza.Kind.Executable | Stanza.Kind.Test ->
           fail
             (D.error
@@ -158,3 +188,20 @@ let create
         (String.append "Unknown target " root.text);
     ]
   | Some target -> visit [Step.Enter target] Core.Map.empty [] []
+
+(* Reuse selections across roots of one immutable project snapshot. *)
+let for_platform platform manifest =
+  let selected = Ptr.make Core.Map.empty in
+  let configure declaration =
+    let key = (Target.declared declaration).name.text in
+    match Core.Map.find String.compare selected.* key with
+    | Some result -> result
+    | None ->
+      let result = Target.configure platform declaration in
+      selected.* <- Core.Map.add String.compare selected.* key result;
+      result
+  in
+  let previous = Ptr.make Core.Map.empty in
+  fun root -> plan configure previous manifest root
+
+let create manifest name = for_platform Platform.Interpreter manifest name
