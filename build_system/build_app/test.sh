@@ -455,6 +455,108 @@ cmp wanted actual
 printf '(executable (name demo) (libraries absent))\n' > stag
 reject 'unknown-library' exec demo
 
+# A successful macro's warnings accompany both executable and backend cache hits.
+(
+  mkdir located_macro
+  cd located_macro
+  touch stag-project
+  export STAG_CACHE=1 STAG_CACHE_DIR="$PWD/cache"
+  echo '(executable (name located))' > stag
+  cat > main.stag <<'STAG'
+let advise (tree : Stag.Located.t) =
+  match Stag.Located.children tree with
+  | [rhs; _] ->
+    let note = (Stag.Located.binding_span tree, "binding here") in
+    let warning = Stag.Diagnostic.At (Stag.Located.span rhs, "check value", [note]) in
+    Stag.Expansion.Expand (Stag.Located.syntax tree, [warning])
+  | _ -> Stag.Expansion.reject (Stag.Diagnostic.at Stag.Span.Synthetic "expected a let")
+let answer = let%apply.advise total = 42 in total
+let _ = print_int answer
+STAG
+  cold=$(run_build exec located 2>cold.err)
+  test "$cold" = 42
+  grep -Eq 'main\.stag:8:39: macro-warning: check value$' cold.err
+  grep -Eq 'main\.stag:8:31: note: binding here$' cold.err
+  test "$(wc -l < cold.err)" -eq 2
+  check_warm() {
+    local tier=$1
+    shift
+    local before=("$STAG_CACHE_DIR"/v1/"$tier"/*/*.s2bc)
+    test -f "${before[0]}"
+    mkdir -p retained
+    for entry in "${before[@]}"; do
+      ln -f "$entry" "retained/${entry##*/}"
+    done
+    run_build "$@" >warm.out 2>warm.err
+    cmp cold.err warm.err
+    local after=("$STAG_CACHE_DIR"/v1/"$tier"/*/*.s2bc)
+    test "${#before[@]}" -eq "${#after[@]}"
+    for entry in "${after[@]}"; do
+      test "$entry" -ef "retained/${entry##*/}"
+    done
+  }
+  check_warm t2 exec located
+  test "$(cat warm.out)" = "$cold"
+  for target in js llvm; do
+    export STAG_CACHE_DIR="$PWD/cache-$target"
+    run_build compile --target="$target" -o "out.$target" located 2>compile.err
+    cmp cold.err compile.err
+    check_warm t3 compile --target="$target" -o "out.$target" located
+  done
+
+  mkdir lib tests
+  sed '$d' main.stag >lib/values.stag
+  echo '(library (name measures))' >lib/stag
+  echo '(test (name checks) (libraries measures))' >tests/stag
+  echo '(executable (name located) (libraries measures))' >stag
+  echo 'let _ = print_int Measures.Values.answer' >main.stag
+  cat >tests/check.stag <<'STAG'
+let%expect_test "answer" = print_int Measures.Values.answer; [%expect {| 42 |}]
+let%bench "answer" = Measures.Values.answer
+STAG
+  run_build build 2>cold.err
+  grep -Fq 'macro-warning: check value' cold.err
+  test "$(wc -l < cold.err)" -eq 2
+  for action in test bench; do
+    export STAG_CACHE_DIR="$PWD/cache-$action"
+    run_build "$action" >out 2>first.err
+    cmp cold.err first.err
+    check_warm t2 "$action"
+  done
+
+  # Both test targets own a Check module. Their shared dependency reports once.
+  mkdir other
+  echo '(test (name others) (libraries measures))' >other/stag
+  for dir in tests other; do
+    echo 'let result = let%apply.Measures.Values.advise x = 42 in x' >"$dir/check.stag"
+  done
+  export STAG_CACHE_DIR="$PWD/cache-tests"
+  run_build test checks others 2>cold.err
+  test "$(grep -c 'macro-warning:' cold.err)" -eq 3
+  for path in tests/check other/check lib/values; do
+    grep -F "$path.stag:" cold.err | grep -Fq 'macro-warning:'
+  done
+  check_warm t2 test checks others
+
+  # Reassign the first target's old name to a newly checked client.
+  echo '(test (name renamed) (libraries measures))' >tests/stag
+  echo '(test (name checks) (libraries measures))' >other/stag
+  echo 'let new_value = result' >>other/check.stag
+  run_build test renamed checks 2>renamed.err
+  cmp cold.err renamed.err
+
+  echo 'let x = missing' >other/check.stag
+  for action in 'test checks' build bench; do
+    read -r -a args <<< "$action"
+    reject 'unbound-value' "${args[@]}"
+    test "$(grep -c 'lib/values.stag:.*macro-warning:' err)" -eq 1
+  done
+  echo 'let bad = missing_library_value' >>lib/values.stag
+  reject 'unbound-value' bench
+  test "$(grep -c 'lib/values.stag:.*macro-warning:' err)" -eq 1
+  test "$(grep -c 'lib/values.stag:.*unbound-value:' err)" -eq 1
+)
+
 # Reflected patterns obey the same literal contract before and after cache reuse.
 (
   mkdir scalar_splice

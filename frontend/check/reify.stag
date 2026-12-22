@@ -9,28 +9,35 @@ module L = Syntax.Literal
 let construct = Syntax_value.construct
 let list = Syntax_value.list
 
-let with_token (env : Scope.t) span hint build =
+let bind (env : Scope.t) (value : E.t) =
+  let id = Scope.symbol env "" in
+  let binding = {
+    E.name = Some id; kind = A.Nonrecursive; value = value;
+    scheme = Solver.mono_at value.mode value.ty; binding_span = value.span;
+  } in
+  (binding, Flow.reference env.services.solver value.span (E.Var id) value.ty value.mode)
+
+let install (env : Scope.t) (body : E.t) (binding : E.binding) =
+  Flow.expr env.services.solver binding.binding_span (E.Let (binding, body)) body.ty
+
+let token (env : Scope.t) span hint =
   let s = env.services.solver in
   let make = Flow.expr s span in
   let fresh = Syntax_value.value env span ["Binder"] "fresh" in
   let ty = Syntax_value.named env ["Binder"] in
   let text = make (E.Literal (L.String hint)) (Solver.make s T.String) in
-  let value = make (E.Apply (fresh, text)) ty in
-  let id = Scope.symbol env "" in
-  let token = Flow.reference s span (E.Var id) ty value.mode in
-  let binding = {
-    E.name = Some id; kind = A.Nonrecursive; value = value;
-    scheme = Solver.mono_at value.mode ty; binding_span = span;
-  } in
-  let result : E.t = build token in
-  make (E.Let (binding, result)) result.ty
+  make (E.Apply (fresh, text)) ty
 
-let reify (env : Scope.t) splice binders (source : A.t) =
+let with_token env span hint build =
+  match bind env (token env span hint) with
+  | binding, reference -> install env (build reference) binding
+
+let node (env : Scope.t) descend fresh splice binders (source : A.t) =
   let s = env.services.solver in
   let span = source.span in
   let syntax = construct env span ["Expr"] in
   let make = Flow.expr s span in
-  let recur = reify env splice binders in
+  let recur = descend splice binders in
   let string = Solver.make s T.String in
   let text x = make (E.Literal (L.String x)) string in
   let label n =
@@ -148,10 +155,11 @@ let reify (env : Scope.t) splice binders (source : A.t) =
      | Some reference -> reference
      | _ -> Solver.fail span "unbound-binder" "Generated binder used outside its scope")
   | A.Let_fresh (hint, rhs, body) ->
-    with_token env span hint (fun token ->
+    fresh span hint (fun token ->
       let reference = syntax "Bound" [token] in
-      let nested = reify env splice (Cons (Box.make (reference, binders))) body in
-      packed "Let_fresh" [token; recur rhs; nested])
+      let value = recur rhs in
+      let nested = descend splice (Cons (Box.make (reference, binders))) body in
+      packed "Let_fresh" [token; value; nested])
   | A.Var p -> syntax "Var" [path p; annot]
   | A.Type_witness ty -> syntax "Type" [Reflection.written env ty]
   | A.Annotated (body, ty) ->
@@ -179,7 +187,7 @@ let reify (env : Scope.t) splice binders (source : A.t) =
   | A.Exclave x -> syntax "Exclave" [ptr (recur x)]
   | A.Region x -> syntax "Region" [ptr (recur x)]
   | A.Nontail x -> syntax "Nontail" [ptr (recur x)]
-  | A.Quote x -> syntax "Quote" [ptr (reify env None binders x)]
+  | A.Quote x -> syntax "Quote" [ptr (descend None binders x)]
   | A.Splice (body, None) ->
     (match splice with
      | Some apply -> apply body
@@ -193,7 +201,7 @@ let reify (env : Scope.t) splice binders (source : A.t) =
       Reference.make env span Names.Reference.box_make
     in
     let box = syntax "Var" [construct env span ["Path"] "Ref" [fn]; annot] in
-    spine "Expr" recur (fun item -> packed "App" [box; item]) xs
+    spine "Expr" (fun item -> item) (fun item -> packed "App" [box; item]) (Core.List.map recur xs)
   | A.Tuple xs -> syntax "Tuple" [many xs]
   | A.Array xs -> syntax "Array" [many xs]
   | A.Apply (fn, x) -> packed "App" [recur fn; recur x]
@@ -265,29 +273,75 @@ let reify (env : Scope.t) splice binders (source : A.t) =
       "unsupported-reification"
       "Cannot convert this expression to syntax"
 
+let reify env splice binders source =
+  node env (reify env) (with_token env) splice binders source
+
 let expression env splice source = reify env splice [] source
 let expr env source = expression env None source
 
-(* Return the tokens alongside the result, outermost first. The decoder
-   restores the same scope even for an argument that the macro discards. *)
-let macro (site : Scope.t) (source : A.t) =
-  let scoped entries env apply =
-    let span = source.span in
-    let wrap tokens entries =
-      match entries with
-      | [] ->
-        let reference token = construct env span ["Expr"] "Bound" [token] in
-        let refs = Core.List.map reference (Core.List.rev tokens) in
-        let result = apply (reify env None refs source) in
-        Syntax_value.tuple env span (Typed.Splice.pack_macro result tokens)
-      | Cons *((hint, _), rest) ->
-        with_token env span hint (fun token -> wrap (Cons (Box.make (token, tokens))) rest)
-    in
-    wrap [] entries
+(* Bind each child once in its parent and project the syntax from it.
+   Independent subtrees do not extend one another's lexical scope. *)
+let located (env : Scope.t) spans binders source =
+  let location span =
+    (* Source_span.t is an opaque index into this expansion's snapshots. *)
+    let index = Array.length spans in
+    Array.push spans span;
+    let handle = Flow.expr env.services.solver span (E.Literal (L.Int index))
+      (Syntax_value.named env ["Source_span"]) in
+    construct env span ["Span"] "Source" [handle]
   in
-  match site.lexical.generated with
-  | [] -> (Typed.Splice.Code, fun env apply -> apply (expr env source))
-  | entries -> (Typed.Splice.Scoped_macro (Core.List.length entries), scoped entries)
+  let visit splice refs (item : A.t) =
+    let bindings = Ptr.make [] in
+    let share value =
+      match bind env value with
+      | binding, reference ->
+        bindings.* <- Cons (Box.make (binding, bindings.*));
+        reference
+    in
+    let fresh span hint build = build (share (token env span hint)) in
+    let children = [||] in
+    let child active scope inner =
+      let tree = share (visit active scope inner) in
+      Array.push children tree;
+      let project = Syntax_value.value env item.span ["Located"] "syntax" in
+      Flow.application env.services.solver item.span project tree (Syntax_value.named env ["Expr"]) None
+    in
+    let syntax = node env child fresh splice refs item in
+    let label =
+      match item.desc.* with
+      | A.Let (b, _) ->
+        (match b.name with
+         | Some n -> location n.span
+         | None -> construct env item.span ["Span"] "Synthetic" [])
+      | _ -> construct env item.span ["Span"] "Synthetic" []
+    in
+    let items = list env item.span (Syntax_value.named env ["Located"]) (Array.to_list children) in
+    let tree = construct env item.span ["Located"] "Node" [syntax; location item.span; label; items] in
+    Core.List.fold_left (install env) tree bindings.*
+  in
+  visit None binders source
+
+let macro (site : Scope.t) env (source : A.t) locations apply =
+  let span = source.span in
+  let wrap tokens entries =
+    match entries with
+    | [] ->
+      let reference value = construct env span ["Expr"] "Bound" [value] in
+      let refs = Core.List.map reference (Core.List.rev tokens) in
+      let argument =
+        match locations with
+        | None -> reify env None refs source
+        | Some spans -> located env spans refs source
+      in
+      let result = apply argument in
+      (match tokens with
+       | [] -> result
+       | _ -> Syntax_value.tuple env span (Typed.Splice.pack_macro result tokens))
+    | Cons *((hint, _), rest) ->
+      with_token env span hint (fun value -> wrap (Cons (Box.make (value, tokens))) rest)
+  in
+  let entries = site.lexical.generated in
+  (Typed.Splice.Macro (Core.List.length entries, locations), wrap [] entries)
 
 (* Reify only complete trees. A partial decoding must retain the opaque
    template, including its bindings and captures. *)
