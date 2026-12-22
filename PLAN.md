@@ -161,7 +161,8 @@ Rag and Vision supply use cases and acceptance criteria. Keep implementation in 
 4. **Target and dependency handling.** Select roots before lowering tests and benchmarks. Reject reachable unsupported externals at their source locations. Support pinned cross-project libraries, local overrides and JS assets. Expose typed native imports and exports, object files and link dependencies. Use numeric layouts to validate ABI boundaries.
 5. **Browser and embedding support.** Complete the browser and persistent-session contracts below. The browser host and compiler libraries already exist. Test the public entry points from a clean consumer.
 6. **Optimisation and native runtime.** Continue type, layout and mode preservation, specialise generic code and implicit dictionaries, uncurry saturated calls, optimise tail calls, inline and remove dead code. Lower to native IR for unboxed data, local and region allocation, GC and ABI work. Track performance and semantic parity separately.
-7. **Remaining tooling and syntax.** Continue shared-graph editor diagnostics, LSP and formatting. Keep the broader infix and prefix operator redesign last.
+7. **Infix and prefix operators.** Settle precedence, associativity, overload resolution and short-circuit behaviour before implementing editor tooling.
+8. **LSP and formatter.** Use the shared compiler graph for editor diagnostics and references. Verify formatting preserves operator grouping and round-trips through the parser.
 
 ### Numeric acceptance criteria
 
