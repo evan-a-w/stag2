@@ -49,7 +49,26 @@ fi
 echo 'Self-hosted stag2_build fixed point passed'
 
 "$host" "$build_js" compile --target=js -o "$out/layers.mjs" check_layers
-node "$out/layers.mjs" frontend/*/stag backends/*/stag build_system/*/stag cli/*/stag sink/sink/stag
+# Audit the compiler source trees even if excluded by local project settings.
+find frontend backends build_system cli sink/sink \
+  -type d \( -name '_*' -o -name '.*' \) -prune -o \
+  -type f \( -name stag -o -name '*.stag' -o -name '*.stagi' \) -print0 > "$out/layers.files"
+layer_files=()
+while IFS= read -r -d '' file; do
+  layer_files+=("$file")
+done < "$out/layers.files"
+node "$out/layers.mjs" "${layer_files[@]}"
+# The dependency rule also applies to branches outside the frontend closure.
+mkdir "$out/conditional"
+cat > "$out/conditional/stag" <<'EOF'
+(library (name forbidden)
+ (select platform ((js node) (implementation node/platform.stag) (libraries sink))))
+EOF
+if node "$out/layers.mjs" "${layer_files[@]}" "$out/conditional/stag" > "$out/layers.log" 2>&1; then
+  echo 'Layer check accepted conditional Sink import' >&2
+  exit 1
+fi
+grep -Fq 'forbidden imports Sink outside workspace' "$out/layers.log"
 "$host" "$build_js" compile --target=js -o "$out/corpus.mjs" syntax_corpus
 node frontend/syntax_test/corpus/run.mjs "$out/corpus.mjs" > "$out/corpus.json"
 echo 'All Stag 2 sources and interfaces parsed cleanly'
@@ -69,6 +88,7 @@ echo 'Default Stag 2 library and test suites passed under --js'
 
 bash cli/app/test.sh "$out/stag2.mjs" "$out/cli-project"
 bash build_system/build_app/test.sh "$build_js" "$out/build-project"
+bash build_system/build_app/test-platform.sh "$build_js"
 mkdir "$out/macros-project"
 touch "$out/macros-project/stag-project"
 cp -R frontend/macros frontend/macros_test "$out/macros-project/"
