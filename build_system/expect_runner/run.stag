@@ -42,6 +42,7 @@ let failure span context issue output =
   match issue with
   | I.Failed message ->
     describe "test-runtime" (S.append "failed with " message)
+  | I.Timed_out -> describe "test-timeout" "exceeded the file's time limit"
   | I.Exhausted ->
     describe "fuel-exhausted" "exhausted its instruction allowance"
 
@@ -59,10 +60,16 @@ type event =
 (* Each suite contains one file, so its marker and test indices are byte
    offsets in exactly one snapshot. Never merge sites between suites. *)
 type runner =
-  | Live of option[int]
+  | Live of (option[string -> unit] -> P.suite -> (P.case -> I.sink) -> I.completion)
   | Recorded of ((string -> unit) -> (P.case -> I.sink) -> option[I.issue])
 
-let interpret fuel suites = Ok (L.map (fun _ -> Live fuel) suites)
+let sink output = match output with Some print -> print | None -> fun _ -> ()
+
+let interpret fuel suites =
+  Ok (L.map (fun _ -> Live (fun output -> I.tests fuel (sink output))) suites)
+
+let interpret_timed fuel start suites =
+  Ok (L.map (fun _ -> Live (fun output -> I.tests_timed fuel (start ()) output)) suites)
 
 let replay_events invalid_msg table stream output tests =
   let invalid = Some (I.Failed invalid_msg) in
@@ -249,19 +256,32 @@ let run_suite runner print suite =
            (S.append "Uncaptured output\n" actual));
       record (C.trailing item actual)
     | Stopped (item, issue, output) ->
-      reject
-        (Set.singleton (index item))
-        (failure item.name.span (S.append "Test " item.name.text) issue output)
+      reject (Set.singleton (index item)) (failure item.name.span (S.append "Test " item.name.text) issue output)
   in
   let count = L.length (P.cases suite) in
   let outcome =
     match runner with
-    | Live fuel -> I.tests fuel print suite begin_test
-    | Recorded execute -> execute print begin_test
+    | Live execute -> execute print suite begin_test
+    | Recorded execute ->
+      match execute (sink print) begin_test with
+      | Some issue -> I.Setup_failed issue
+      | None -> I.Finished
+  in
+  let report skipped corrections unexecuted =
+    Ok {
+      count = count;
+      failed = Int.add skipped (Set.cardinal failed.*);
+      diagnostics = Array.to_list diagnostics;
+      corrections = corrections;
+      unexecuted = unexecuted;
+    }
   in
   match outcome with
-  | Some issue -> Error issue
-  | None ->
+  | I.Setup_failed issue -> Error issue
+  | I.Interrupted skipped ->
+    L.iter inspect (Array.to_list events);
+    report skipped [] (L.filter_map suite_file [suite])
+  | I.Finished ->
     L.iter inspect (Array.to_list events);
     let corrections =
       match (edits.*, suite_span suite) with
@@ -271,14 +291,7 @@ let run_suite runner print suite =
         [{original = original; corrected = C.apply original changes}]
       | _, None -> raise (Failure "Correction without a test")
     in
-    Ok
-      {
-        count = count;
-        failed = Set.cardinal failed.*;
-        diagnostics = Array.to_list diagnostics;
-        corrections = corrections;
-        unexecuted = [];
-      }
+    report 0 corrections []
 
 let run_suites prepare print first suites =
   let total reports get =
@@ -302,24 +315,29 @@ let run_suites prepare print first suites =
     match pending with
     | [] -> combine acc
     | Cons *((suite, runner), rest) ->
-      let next report remaining =
-        loop (fun _ -> ()) remaining (Cons (Box.make (report, acc)))
+      let next sink report remaining =
+        loop sink remaining (Cons (Box.make (report, acc)))
       in
       match run_suite runner output suite with
-      | Ok report -> next report rest
+      | Ok report -> next None report rest
       | Error issue ->
         (* Live suites share deterministic setup. Recorded suites have
            already run independently and each stream must be consumed. *)
         let setup = failure first "Initialisation" issue "" in
         let diagnostic =
-          match runner, suite_span suite with
-          | Recorded _, Some span ->
+          match runner, issue, suite_span suite with
+          | Recorded _, _, Some span | Live _, I.Timed_out, Some span ->
             D.with_related setup [{D.Related.span = span; message = "While running this file"}]
           | _ -> setup
         in
         let failed affected remaining =
           let count = total affected (fun s -> L.length (P.cases s)) in
-          next
+          let sink =
+            match (runner, issue) with
+            | Live _, I.Timed_out -> output
+            | _ -> None
+          in
+          next sink
             {
               count = count;
               failed = count;
@@ -329,15 +347,15 @@ let run_suites prepare print first suites =
             }
             remaining
         in
-        match runner with
-        | Recorded _ -> failed [suite] rest
-        | Live _ -> failed (L.map (fun pair -> match pair with s, _ -> s) pending) []
+        match (runner, issue) with
+        | Recorded _, _ | Live _, I.Timed_out -> failed [suite] rest
+        | Live _, _ -> failed (L.map (fun pair -> match pair with s, _ -> s) pending) []
   in
   match prepare suites with
   | Error message ->
     {empty with diagnostics = [error first "test-backend" message];
                 unexecuted = L.filter_map suite_file suites}
-  | Ok runners -> loop print (L.zip_exn suites runners) []
+  | Ok runners -> loop (Some print) (L.zip_exn suites runners) []
 
 let run_with prepare print program files =
   match Session.Compiler.tests program files with

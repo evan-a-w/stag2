@@ -69,6 +69,7 @@ function safeSend(child, msg, onError) {
 
 function runWorkerOnce(initialTask) {
   return new Promise(resolveWorker => {
+    let deadline = performance.now() + suiteTimeoutMs
     const child = spawn(execPath, [...stackFlags, worker, bundle], {
       stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
       detached: true
@@ -85,9 +86,18 @@ function runWorkerOnce(initialTask) {
       if (timer !== null) { clearTimeout(timer); timer = null }
       if (shutdownTimer !== null) { clearTimeout(shutdownTimer); shutdownTimer = null }
     }
-    const arm = label => {
-      if (timer !== null) clearTimeout(timer)
-      timer = setTimeout(() => fail(`JS test worker timed out (${label})`), suiteTimeoutMs)
+    // Worker startup counts towards its first suite's deadline.
+    let phase = 'startup'
+    const checkDeadline = () => {
+      const remaining = Math.ceil(deadline - performance.now())
+      if (remaining <= 0) return fail(`JS test worker timed out (${phase})`)
+      if (timer === null) {
+        timer = setTimeout(() => {
+          timer = null
+          checkDeadline()
+        }, remaining)
+      }
+      return true
     }
     const requestShutdown = () => {
       if (timer !== null) { clearTimeout(timer); timer = null }
@@ -108,7 +118,8 @@ function runWorkerOnce(initialTask) {
         task = tasks[nextTask++]
       }
       if (task !== null) {
-        arm(`suite ${task.idx}`)
+        phase = `suite ${task.idx}`
+        if (!checkDeadline()) return
         safeSend(child, task, err => {
           if (!failed) fail(err.message)
         })
@@ -116,14 +127,19 @@ function runWorkerOnce(initialTask) {
         requestShutdown()
       }
     }
-    arm('startup')
+    checkDeadline()
     child.on('message', msg => {
       if (failed || !msg) return
+      if (!checkDeadline()) return
       if (msg.ready) {
         dispatch()
       } else if (typeof msg.done === 'number') {
+        clearTimers()
         if (isolate) requestShutdown()
-        else dispatch()
+        else {
+          deadline = performance.now() + suiteTimeoutMs
+          dispatch()
+        }
       }
     })
     child.on('error', err => {

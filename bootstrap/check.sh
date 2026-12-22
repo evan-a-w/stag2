@@ -7,14 +7,12 @@ source bootstrap/pins
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 export STAG_CACHE_DIR="$out/cache"
-if [[ -n ${SINK_ROOT:-} ]]; then
-  git -C "$SINK_ROOT" archive "$sink" sink | tar -x -C "$out"
-  git -c core.fileMode=true diff --no-index --exit-code --no-ext-diff --no-textconv "$out/sink" vendor/sink
+if [[ ! -f sink/sink/stag || ! -f stag-stdlib/stdlib/prelude/prelude.stag ]]; then
+  echo 'Missing dependency sources. Run git submodule update --init --recursive' >&2
+  exit 1
 fi
-if [[ -n ${STDLIB_ROOT:-} ]]; then
-  mkdir "$out/stdlib-pin"
-  git -C "$STDLIB_ROOT" archive "$stdlib" stdlib | tar -x -C "$out/stdlib-pin"
-  git -c core.fileMode=true diff --no-index --exit-code --no-ext-diff --no-textconv "$out/stdlib-pin/stdlib" vendor/stdlib
+if [[ -e .git ]]; then
+  git diff --exit-code --ignore-submodules=none -- sink stag-stdlib
 fi
 
 STAG_CACHE=0 "$host" "$seed" compile --target=js -o "$out/gen1.mjs" stag2_build
@@ -29,7 +27,7 @@ fi
 echo 'Self-hosted stag2_build fixed point passed'
 
 "$host" "$build_js" compile --target=js -o "$out/layers.mjs" check_layers
-node "$out/layers.mjs" frontend/*/stag backends/*/stag build_system/*/stag cli/*/stag vendor/sink/stag
+node "$out/layers.mjs" frontend/*/stag backends/*/stag build_system/*/stag cli/*/stag sink/sink/stag
 "$host" "$build_js" compile --target=js -o "$out/corpus.mjs" syntax_corpus
 node frontend/syntax_test/corpus/run.mjs "$out/corpus.mjs" > "$out/corpus.json"
 echo 'All Stag 2 sources and interfaces parsed cleanly'
@@ -45,12 +43,13 @@ echo 'JS node, layout, reproducible emission, arguments and file I/O passed'
 "$host" "$build_js" compile --target=js -o "$out/stag2.mjs" stag2
 "$host" "$build_js" build
 "$host" "$build_js" test --js -j "${STAG2_JOBS:-4}"
-echo 'All Stag 2 library and test suites passed under --js'
+echo 'Default Stag 2 library and test suites passed under --js'
 
 bash cli/app/test.sh "$out/stag2.mjs" "$out/cli-project"
 bash build_system/build_app/test.sh "$build_js" "$out/build-project"
 mkdir "$out/macros-project"
-cp -R stag-project frontend/macros frontend/macros_test "$out/macros-project/"
+touch "$out/macros-project/stag-project"
+cp -R frontend/macros frontend/macros_test "$out/macros-project/"
 (cd "$out/macros-project" && "$host" "$build_js" test macros_test)
 echo 'Stag 2 expanded and tested its own binding macros'
 python3 -B bootstrap/update-stdlib.py --check
