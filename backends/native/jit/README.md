@@ -22,6 +22,15 @@ This also checks each fixture against a native executable compiled by Stag 1 at 
 
 Both modes run fixtures in sorted order followed by reverse order in one worker per archive. They compare the combined output byte for byte and verify each program's timing record and exit status. Additional cases check an invalid entry point, a process-wide callback and a nonzero return. The reported wall times include launching the worker or compiling and running the Clang executables. Fixture preparation and reference runs are excluded.
 
+## Running a single Stag 2 executable
+
+Use `stag-jit --exec PROGRAM.ll [ARG...]` with a file emitted by
+`stag compile --target=llvm`. The module path becomes `argv[0]` and the guest
+receives all following arguments verbatim, including flags. Standard streams
+belong to the guest and its exit code becomes the worker status. This mode runs
+one trusted program per process. Batch mode rejects calls to libc `exit` so a
+guest cannot accidentally terminate the remaining cases.
+
 ## Stag 1 native differential corpus
 
 Run the following from the same shell after building the worker and helper above. This needs the development shell for cases that require a linked executable.
