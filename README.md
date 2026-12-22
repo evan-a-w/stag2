@@ -160,11 +160,15 @@ let main =
     | Error message -> print_endline message
 ```
 
-`E.check` uses the expected type during inference. It runs compile-time expansions and leaves runtime evaluation to the caller. `E.warnings` returns the successful check's diagnostics. Each `E.evaluate` starts a fresh interpreter with the given instruction budget and no guest I/O. The budget leaves allocation, primitive costs, checking time and wall time unbounded. Run untrusted inputs inside a resource-limited host.
+`E.check` uses the expected type during inference. It runs compile-time expansions and leaves runtime evaluation to the caller. `E.warnings` returns the successful check's diagnostics. With `E.check` or `E.check_in`, each `E.evaluate` starts a fresh interpreter with the given instruction budget and no guest I/O. The budget leaves allocation, primitive costs, checking time and wall time unbounded. Run untrusted inputs inside a resource-limited host.
 
 The witness selects an implicit `E.Read` module. Built-in instances cover unit, booleans, characters, strings, integers, fixed-width scalars and nested pairs. They inspect interpreter tags and reconstruct caller values, preserving floating-point bits. A type without an instance is rejected when compiling the client. See `harness/embedding` for a complete example.
 
 Use `E.check_in program ["Orders"] (type int) input` with a successful `Session.Compiler.check` result to bring the public exports of the exact compilation unit `Orders` into scope. An empty path leaves imports available by qualified name. The selected unit's sibling modules still need their ordinary paths from the root. Local bindings can shadow imported values. Only the globals needed by the expression are linked, and each evaluation starts with fresh storage. This operation does not run a module's unrelated top-level effects.
+
+To share live module state, create `let vm = E.instance program print_string` once and use `E.check_live vm ["Orders"] (type int) input`. The output callback is the only host capability enabled. Checking prepares verified code without changing the live instance. Explicit evaluation installs any new definitions, relinking first if another expression changed the instance. It runs the expression each time, while module initialisers run only on first demand. Closures, mutable globals, exception identities and failed initialisations persist within an instance. If execution is interrupted partway through an initialiser, later reads return its failure without repeating effects. The VM does not roll back earlier writes. A callback cannot re-enter the same VM during evaluation.
+
+An instance belongs to one immutable checked program. Create a separate instance for independent state. Retaining any live expression keeps its instance and linked definitions alive.
 
 For a persistent, editable expression, depend on `workspace` and `sink` as well. Create a `Workspace.Cell` on the caller's `Sink.Incr.State.t`. Keep that cell when the source changes and pass new snapshots to `Cell.update`. Observe `Cell.watch` and drive stabilisation from the application. The observation includes the exact snapshot, warnings and one of four states.
 
@@ -172,7 +176,11 @@ For a persistent, editable expression, depend on `workspace` and `sink` as well.
 - `Pending request` allows the caller to invoke `Cell.evaluate fuel request` outside stabilisation. Editing expires old requests immediately.
 - `Evaluated value` and `Failed message` appear after stabilising the evaluation result. Repeated delivery of the same request cannot run the initialiser twice.
 
-Release Sink observers when the view closes and discard obsolete requests. Each request retains the program and graph. Use `Cell.set_scope cell program ["Orders"]` to recheck the original formula against a new module environment. Replacing the environment currently invalidates the entire cell. Cells do not yet share an interpreter environment.
+Release Sink observers when the view closes and discard obsolete requests. Each request retains the program and graph. Use `Cell.set_scope cell program ["Orders"]` to recheck the original formula against a new module environment. Use `Cell.set_instance cell vm ["Orders"]` to attach multiple cells to the same live module state. Replacing the environment invalidates the cell. Editing a formula leaves the instance intact. A completed cell stores the result of its last evaluation. Changes to guest mutable state do not automatically invalidate other cells.
+
+To follow edits to a shared set of virtual modules, use `Cell.environment state program output` and `Cell.create_in env ["Orders"] (type int) input`. Pass the new source units to `Cell.replace env inputs`. A failed check returns diagnostics and leaves the existing runtime and requests intact. A successful check installs a new instance and expires every following cell's old requests and values immediately. Stabilisation rechecks the observed formulas. A cell attached with `Cell.set_instance` keeps that particular runtime until explicitly rebound.
+
+`Cell.handle` returns a typed handle to an evaluated result. `Cell.read` returns `None` as soon as the revision expires. `Cell.same` compares identities even for different result types. It never reads, compares or casts the underlying values. The salary example in `harness/embedding/salary.stag` keeps input state separate from the replaceable formula scope and computes the two views with Sink.
 
 ## Benchmarks
 

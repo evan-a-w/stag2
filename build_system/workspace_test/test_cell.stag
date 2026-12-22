@@ -30,7 +30,7 @@ let%expect_test "stabilisation, stale requests, failure and recovery" =
     | C.Completed -> print_endline "ran"
     | C.Already_run -> print_endline "already run"
     | C.Obsolete -> print_endline "obsolete"
-    | C.Stabilizing -> raise (Failure "unexpected stabilisation")
+    | C.Stabilizing | C.Busy -> raise (Failure "unexpected dispatch conflict")
   in
   I.State.stabilize state;
   let first = pending obs in
@@ -177,4 +177,231 @@ let%expect_test "a missing name recovers when the module changes, without editin
   [%expect {|
     unbound-value salary
     salary 7
+  |}]
+
+let%expect_test "callbacks cannot overwrite edits, replay effects or consume a busy request" =
+  let state = I.State.create () in
+  let callback = Ptr.make (fun (_ : unit) -> ()) in
+  let host _ = callback.* () in
+  let context = Session.Compiler.assemble [] in
+  let vm = Session.Expression.instance context host in
+  let create text =
+    let cell = C.create state (type int) (source text) in
+    C.set_instance cell vm [];
+    cell
+  in
+  let cell = create "print_int 1; 42" in
+  let other = create "4" in
+  let obs = I.Observer.create (C.watch cell) in
+  let second = I.Observer.create (C.watch other) in
+  let request obs =
+    let view : C.observation[int] = I.Observer.value_exn obs in
+    match view.status with
+    | C.Pending r -> r
+    | _ -> raise (Failure "expected a request")
+  in
+  let dispatch r =
+    match C.evaluate 10000 r with
+    | C.Busy -> print_endline "busy"
+    | C.Completed -> print_endline "completed"
+    | C.Obsolete -> print_endline "obsolete"
+    | C.Already_run -> print_endline "claimed"
+    | C.Stabilizing -> raise (Failure "unexpected stabilisation")
+  in
+  let handle cell =
+    match C.handle cell with
+    | Some h -> h
+    | None -> raise (Failure "expected a live result")
+  in
+  I.State.stabilize state;
+  let first = request obs in
+  let next = request second in
+  callback.* <- (fun _ ->
+    dispatch first;
+    dispatch next;
+    C.update cell (source "print_int 2; 7"));
+  dispatch first;
+  dispatch next;
+  let count = handle other in
+  I.State.stabilize state;
+  let replacement = request obs in
+  callback.* <- (fun _ -> raise (Failure "host"));
+  (match dispatch replacement with
+   | exception Failure msg -> print_endline msg
+   | () -> raise (Failure "expected callback failure"));
+  dispatch replacement;
+  I.State.stabilize state;
+  C.update cell (source "print_int 3; 12");
+  I.State.stabilize state;
+  callback.* <- (fun _ ->
+    C.set_scope cell context [];
+    C.update cell (source "28");
+    I.State.stabilize state;
+    dispatch (request obs));
+  dispatch (request obs);
+  I.State.stabilize state;
+  (match C.read (handle cell) with
+   | Some 28 -> print_endline "replacement survived"
+   | _ -> raise (Failure "lost replacement"));
+  C.set_instance cell vm [];
+  C.update cell (source "print_int 4; 21");
+  I.State.stabilize state;
+  let superseded = request obs in
+  callback.* <- (fun _ ->
+    C.set_scope cell context [];
+    C.update cell (source "29");
+    I.State.stabilize state;
+    dispatch (request obs);
+    raise (Failure "after replacement"));
+  (match dispatch superseded with
+   | exception Failure msg -> print_endline msg
+   | () -> raise (Failure "callback exception lost"));
+  I.State.stabilize state;
+  (match C.read (handle cell) with
+   | Some 29 -> ()
+   | _ -> raise (Failure "host exception overwrote a newer result"));
+  dispatch superseded;
+  (match C.same count (handle other), C.read count with
+   | true, Some n -> print_endline (Int.to_string n)
+   | _, _ -> raise (Failure "other cell changed"));
+  C.update other (source "5");
+  (match C.read count with None -> print_endline "expired" | Some _ -> raise (Failure "stale"));
+  I.Observer.disallow_future_use obs;
+  I.Observer.disallow_future_use second;
+  [%expect {|
+    busy
+    busy
+    obsolete
+    completed
+    host
+    claimed
+    completed
+    obsolete
+    replacement survived
+    completed
+    after replacement
+    obsolete
+    4
+    expired
+  |}]
+
+let%expect_test "matching revision numbers in independent graphs have distinct handles" =
+  let make {R : Session.Expression.Read} (ty : Stag.Type.t[R.t]) text =
+    let state = I.State.create () in
+    let cell = C.create state ty (source text) in
+    let obs = I.Observer.create (C.watch cell) in
+    I.State.stabilize state;
+    let item = I.Observer.value_exn obs in
+    (match item.status with
+     | C.Pending request ->
+       (match C.evaluate 10000 request with
+        | C.Completed -> ()
+        | _ -> raise (Failure "could not evaluate"))
+     | _ -> raise (Failure "not pending"));
+    I.Observer.disallow_future_use obs;
+    I.State.stabilize state;
+    match C.handle cell with
+    | Some h -> h
+    | None -> raise (Failure "missing result")
+  in
+  let x = make (type int) "1" in
+  let y = make (type bool) "true" in
+  (match C.same x y, C.read x, C.read y with
+   | false, Some 1, Some true -> print_endline "independent"
+   | _, _, _ -> raise (Failure "handle collision"));
+  [%expect {| independent |}]
+
+let%expect_test "environment replacement commits only checked modules and expires dependent work" =
+  let state = I.State.create () in
+  let inputs text =
+    let tree = Syntax.Parser.parse (source text) in
+    [{Session.Input.name = "M"; implementation = tree; interface_file = None}]
+  in
+  let program =
+    match Session.Compiler.check (inputs "let x = 1") with
+    | Ok p -> p
+    | Error _ -> raise (Failure "invalid initial context")
+  in
+  let env = C.environment state program print_string in
+  let x = C.create_in env ["M"] (type int) (source "x") in
+  let y = C.create_in env ["M"] (type int) (source "Int.add x 1") in
+  let a = I.Observer.create (C.watch x) in
+  let b = I.Observer.create (C.watch y) in
+  let pending observer =
+    let view : C.observation[int] = I.Observer.value_exn observer in
+    match view.status with
+    | C.Pending work -> work
+    | _ -> raise (Failure "expected pending")
+  in
+  let run work =
+    match C.evaluate 5000 work with
+    | C.Completed -> ()
+    | _ -> raise (Failure "lost request")
+  in
+  let replace text =
+    match C.replace env (inputs text) with
+    | Ok _ -> ()
+    | Error _ -> raise (Failure "replacement failed")
+  in
+  I.State.stabilize state;
+  let first = pending a in
+  let old = pending b in
+  (match C.replace env (inputs "let x = missing") with
+   | Error _ -> ()
+   | Ok _ -> raise (Failure "bad edit accepted"));
+  run first;
+  let held = match C.handle x with Some h -> h | None -> raise (Failure "missing handle") in
+  I.Observer.disallow_future_use b;
+  I.State.stabilize state;
+  replace "let x = 4";
+  (match C.evaluate 5000 old, C.read held with
+   | C.Obsolete, None -> print_endline "expired before stabilisation"
+   | _, _ -> raise (Failure "stale work"));
+  C.update x (source "Int.mul x 2");
+  replace "let x = 21";
+  let restored = I.Observer.create (C.watch y) in
+  I.State.stabilize state;
+  run (pending a);
+  run (pending restored);
+  I.State.stabilize state;
+  let result observer =
+    let view : C.observation[int] = I.Observer.value_exn observer in
+    match view.status with
+    | C.Evaluated n -> print_endline (Int.to_string n)
+    | _ -> raise (Failure "missing value")
+  in
+  result a;
+  result restored;
+  C.update x (source "Int.add x 2");
+  I.State.stabilize state;
+  let following = pending a in
+  C.set_instance x (C.current_instance env) ["M"];
+  I.State.stabilize state;
+  let pinned = pending a in
+  replace "let x = 30";
+  (match I.State.stabilize_with_fuel state 1 with
+   | I.State.Outcome.Incomplete -> ()
+   | _ -> raise (Failure "expected a paused stabilisation"));
+  (match C.evaluate 5000 pinned with
+   | C.Stabilizing -> ()
+   | _ -> raise (Failure "dispatch during stabilisation"));
+  I.State.cancel state;
+  replace "let x = 40";
+  (match C.evaluate 5000 following with
+   | C.Obsolete -> ()
+   | _ -> raise (Failure "detachment revived an earlier request"));
+  run pinned;
+  I.State.stabilize state;
+  run (pending restored);
+  I.State.stabilize state;
+  result a;
+  result restored;
+  I.Observer.disallow_future_use a;
+  I.Observer.disallow_future_use restored;
+  [%expect {|
+    expired before stabilisation
+    42
+    22
+    23
+    41
   |}]
