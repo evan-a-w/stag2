@@ -45,6 +45,123 @@ let global (env : Scope.t) id =
   | Some v -> Some v
   | None -> List.find_map (fun (i : Imports.t) -> visit i.api) env.modules.imports
 
+let instantiate (env : Scope.t) span (v : S.value) =
+  let s = env.services.solver in
+  match Solver.instance s v.scheme with
+  | ty, mode ->
+    Closure.lookup s env.lexical.closure span
+      (E.Var v.binder, Scope.local_type env ty, v.access, mode)
+
+let generated (env : Scope.t) span depth =
+  match List.nth env.lexical.generated depth with
+  | Some (_, Some value) -> instantiate env span value
+  | _ -> Solver.fail span "unbound-binder" "Generated binder used outside its scope"
+
+type resolution = Entry of S.value | Namespace of list[string] | Forgotten
+
+let resolve_name (env : Scope.t) (path : Syntax.Path.t) =
+  let s = env.services.solver in
+  let named (v : S.value) = String.equal path.name.text v.binder.name in
+  let forgotten =
+    match (path.root, path.modules) with
+    | false, [] -> List.mem String.equal path.name.text env.stage.forgotten
+    | _ -> false
+  in
+  let local =
+    match (path.root, path.modules) with
+    | false, [] -> List.find named env.lexical.locals
+    | _ -> None
+  in
+  match (local, forgotten) with
+  | None, true ->
+    Forgotten
+  | Some v, _ ->
+    (match env.resolution.demand v with
+     | Some value -> Entry value
+     | None ->
+       Solver.fail path.span "unbound-value" "Unavailable local binding")
+  | None, false ->
+    Scope.visible env path (fun api -> List.exists named api.values);
+    match Scope.lookup_path env path with
+    | None -> Namespace (Scope.prefix path)
+    | Some api ->
+      let nonrec api =
+        match path.modules with
+        | [] -> api
+        | _ ->
+          match api.prerequisites with
+          | [] -> Provider_view.fresh s api
+          | _ ->
+            Solver.fail
+              path.span
+              "unspecialised-provider"
+              "A provider method needs its implicit modules"
+      in
+      let candidate v =
+        match named v with
+        | true -> env.resolution.demand v
+        | false -> None
+      in
+      match List.find_map candidate api.values with
+      | Some v ->
+        (match env.stage.observe_global with
+         | None -> ()
+         | Some observe ->
+           let same (entry : S.value) =
+             Names.Binder.equal entry.binder v.binder
+           in
+           match List.exists same env.lexical.module_locals with
+           | true -> ()
+           | false -> observe (Typed.Template.Written path) (Names.Reference.Value v.binder));
+        Entry v
+      | None ->
+        match path.modules with
+        | [] -> Namespace []
+        | _ ->
+          (* Foundation modules can extend a primitive namespace. A
+             shadowing user module must stand on its own. *)
+          let origin =
+            match Scope.foundation env with
+            | None -> None
+            | Some base ->
+              let find names (root : S.t) =
+                List.find_map
+                  (fun pair ->
+                     match pair with
+                     | name, child ->
+                       match S.same api.identity (S.view child).identity with
+                       | true -> Some (List.append names [name])
+                       | false -> None)
+                  root.modules
+              in
+              match find [] base with
+              | Some modules -> Some modules
+              | None ->
+                match Scope.descend base ["Stag"] with
+                | Some stag -> find ["Stag"] stag
+                | None -> None
+          in
+          match origin with
+          | Some modules -> Namespace modules
+          | None ->
+            Solver.fail
+              path.span
+              "unbound-value"
+              (String.append "Unbound value " path.name.text)
+
+(* A supplied field has already resolved once. Check the same namespace
+   without instantiating the scheme or capturing it a second time. *)
+let check_field (env : Scope.t) (path : Syntax.Path.t) =
+  match resolve_name env path with
+  | Entry _ | Forgotten -> ()
+  | Namespace modules ->
+    match env.stage.observe_global with
+    | Some observe ->
+      observe (Typed.Template.Written path) (Names.Reference.Primitive (modules, path.name.text))
+    | None -> ()
+
+exception Unknown_builtin
+
 let value (env : Scope.t) (path : Syntax.Path.t) =
   let s = env.services.solver in
   let missing mode _ =
@@ -66,8 +183,12 @@ let value (env : Scope.t) (path : Syntax.Path.t) =
         "unbound-value"
         (String.append "Unbound value " path.name.text)
   in
-  let builtin modules =
-    let mode = Flow.fresh s in
+  let observe reference =
+    match env.stage.observe_global with
+    | None -> ()
+    | Some record -> record (Typed.Template.Written path) reference
+  in
+  let resolve_builtin modules mode =
     let named modules args =
       Solver.make
         s
@@ -200,30 +321,20 @@ let value (env : Scope.t) (path : Syntax.Path.t) =
       (E.Fun ([Some id], body), Solver.arrow s code syntax, S.Immutable, mode)
     | _ ->
       match
-        Primitive_types.primitive s env.options.in_prelude modules path (missing mode)
+        Primitive_types.primitive s env.options.in_prelude modules path (fun _ -> raise Unknown_builtin)
       with
       | desc, ty -> (desc, ty, S.Immutable, mode)
   in
-  let named (v : S.value) = String.equal path.name.text v.binder.name in
-  let found (v : S.value) =
-    match Solver.instance s v.scheme with
-    | ty, mode ->
-      Closure.lookup
-        s
-        env.lexical.closure
-        path.span
-        (E.Var v.binder, Scope.local_type env ty, v.access, mode)
+  let builtin modules =
+    let mode = Flow.fresh s in
+    match resolve_builtin modules mode with
+    | result ->
+      observe (Names.Reference.Primitive (modules, path.name.text));
+      result
+    | exception Unknown_builtin ->
+      match missing mode () with desc, ty -> (desc, ty, S.Immutable, mode)
   in
-  let forgotten =
-    match (path.root, path.modules) with
-    | false, [] -> List.mem String.equal path.name.text env.stage.forgotten
-    | _ -> false
-  in
-  let local =
-    match (path.root, path.modules) with
-    | false, [] -> List.find named env.lexical.locals
-    | _ -> None
-  in
+  let found = instantiate env path.span in
   match path.reference with
   | Some (Names.Reference.Value id) ->
     (let invalid _ =
@@ -238,9 +349,7 @@ let value (env : Scope.t) (path : Syntax.Path.t) =
        match env.resolution.demand v with
        | None -> invalid ()
        | Some entry ->
-         (match env.stage.observe_global with
-          | Some observe -> observe entry.binder
-          | None -> ());
+         observe (Names.Reference.Value entry.binder);
          found entry)
   | Some (Names.Reference.Primitive (modules, name)) ->
     (let resolved = {path with name = {path.name with text = name}} in
@@ -250,86 +359,17 @@ let value (env : Scope.t) (path : Syntax.Path.t) =
      match
        Primitive_types.primitive s env.options.in_prelude modules resolved fail
      with
-     | desc, ty -> (desc, ty, S.Immutable, Flow.fresh s))
+     | desc, ty ->
+       observe (Names.Reference.Primitive (modules, name));
+       (desc, ty, S.Immutable, Flow.fresh s))
   | Some _ -> Solver.fail path.span "unbound-value" "Expected a value reference"
   | None ->
-    match (local, forgotten) with
-    | None, true ->
-      (let mode = Flow.fresh s in
-       match missing mode () with desc, ty -> (desc, ty, S.Immutable, mode))
-    | Some v, _ ->
-      (match env.resolution.demand v with
-       | Some value -> found value
-       | None ->
-         Solver.fail path.span "unbound-value" "Unavailable local binding")
-    | None, false ->
-      Scope.visible env path (fun api -> List.exists named api.values);
-      match Scope.lookup_path env path with
-      | None -> builtin (Scope.prefix path)
-      | Some api ->
-        let nonrec api =
-          match path.modules with
-          | [] -> api
-          | _ ->
-            match api.prerequisites with
-            | [] -> Provider_view.fresh s api
-            | _ ->
-              Solver.fail
-                path.span
-                "unspecialised-provider"
-                "A provider method needs its implicit modules"
-        in
-        let candidate v =
-          match named v with
-          | true -> env.resolution.demand v
-          | false -> None
-        in
-        match List.find_map candidate api.values with
-        | Some v ->
-          (match env.stage.observe_global with
-           | None -> ()
-           | Some observe ->
-             let same (entry : S.value) =
-               Names.Binder.equal entry.binder v.binder
-             in
-             match List.exists same env.lexical.module_locals with
-             | true -> ()
-             | false -> observe v.binder);
-          found v
-        | None ->
-          match path.modules with
-          | [] -> builtin []
-          | _ ->
-            (* Foundation modules can extend a primitive namespace. A
-               shadowing user module must stand on its own. *)
-            let origin =
-              match Scope.foundation env with
-              | None -> None
-              | Some base ->
-                let find names (root : S.t) =
-                  List.find_map
-                    (fun pair ->
-                       match pair with
-                       | name, child ->
-                         match S.same api.identity (S.view child).identity with
-                         | true -> Some (List.append names [name])
-                         | false -> None)
-                    root.modules
-                in
-                match find [] base with
-                | Some modules -> Some modules
-                | None ->
-                  match Scope.descend base ["Stag"] with
-                  | Some stag -> find ["Stag"] stag
-                  | None -> None
-            in
-            match origin with
-            | Some modules -> builtin modules
-            | None ->
-              Solver.fail
-                path.span
-                "unbound-value"
-                (String.append "Unbound value " path.name.text)
+    match resolve_name env path with
+    | Entry v -> found v
+    | Namespace modules -> builtin modules
+    | Forgotten ->
+      let mode = Flow.fresh s in
+      match missing mode () with desc, ty -> (desc, ty, S.Immutable, mode)
 
 let constructor (env : Scope.t) expected (path : Syntax.Path.t) =
   let s = env.services.solver in
