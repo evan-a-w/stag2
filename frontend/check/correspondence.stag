@@ -1,0 +1,358 @@
+module List = Core.List
+
+module S = Types.Signature
+
+module T = Types.Ty
+
+type purpose = Seal | Check | Constraint | Instance_head
+
+type t = {
+  actual : Names.Binder.t -> option[Types.Signature.declaration];
+  reveal : Types.Ty.t -> Types.Ty.t;
+  reveal_self : Types.Ty.t -> Types.Ty.t;
+  project : Types.Ty.t -> Types.Ty.t;
+  source : Types.Signature.identity -> Types.Signature.identity;
+  package_key : Types.Signature.identity -> Types.Signature.identity;
+  declaration :
+    bool -> Types.Signature.declaration -> Types.Signature.declaration;
+  declaration_at :
+    Source.Span.t ->
+    bool ->
+    Types.Signature.declaration ->
+    Types.Signature.declaration;
+  child : Types.Signature.t -> string -> Types.Signature.child -> Types.Signature.child;
+  module_type : Types.Signature.t -> string -> Types.Signature.t;
+}
+
+(* Project a functor parameter's declarations along with the references
+   to them, both when specialising its result and when publishing it. *)
+let project_declaration solver (link : t) (d : S.declaration) =
+  match link.actual d.id, d.definition with
+  | Some _, (S.Abstract | S.Unsized) ->
+    let ty = Solver.make solver (T.Named (d.id, Solver.formal_args solver d)) in
+    {d with definition = S.Alias (link.project ty)}
+  | Some actual, (S.Record _ | S.Variant _) -> {d with id = actual.id}
+  | _ -> d
+
+let member purpose (entry : S.child) =
+  match (entry.sharing, purpose, entry.priority) with
+  | S.View, (Seal | Check), _ | S.View, Constraint, S.Ordinary -> Some entry.api
+  | _ -> None
+
+let rewrite_keys solver named source package_key ty =
+  let contract kind id =
+    let key =
+      match kind with
+      | T.Evidence_key -> source
+      | T.Package_key -> package_key
+    in
+    match key (S.Module id) with
+    | S.Module actual -> actual
+    | S.File _ -> raise (Failure "Expected a module type binder")
+  in
+  Solver.rename_keys solver contract (Solver.reveal solver named ty)
+
+let rewrite solver named source ty = rewrite_keys solver named source source ty
+
+(* A module type binds fresh names. They correspond while comparing two
+   signatures, but remain bound when projecting the enclosing structure. *)
+type use = Compare | Publish
+
+let visible use entry =
+  match use, entry with
+  | Publish, Some (true, _) | _, None -> None
+  | _, Some (_, item) -> Some item
+
+let align_under scope prior solver span purpose actual required =
+  let mapping = Ptr.make [] in
+  let sources = Ptr.make [] in
+  let parameters = Ptr.make Core.Map.empty in
+  let wrong (_ : unit) =
+    Solver.fail
+      span
+      "signature-type"
+      "Type declaration does not match signature"
+  in
+  (* An alias requirement checks identity. A structural requirement
+     observes the current public members of the offered module. *)
+  let child (api : S.t) label (wanted : S.child) =
+    match List.assoc String.equal label api.modules with
+    | None -> Solver.fail span "missing-module" "Missing signature module"
+    | Some offered ->
+      match wanted.sharing with
+      | S.Alias_of -> offered
+      | S.View ->
+        match scope with
+        | None -> offered
+        | Some env -> {offered with api = Scope.resolve_child env offered}
+  in
+  let module_type (api : S.t) label =
+    match List.assoc String.equal label api.module_types with
+    | None ->
+      Solver.fail span "missing-module-type" "Missing signature module type"
+    | Some t -> t
+  in
+  let align in_spec (impl : S.t) (spec : S.t) =
+    (match (impl.arrow, spec.arrow) with
+     | None, None | Some _, Some _ -> ()
+     | _ -> Solver.fail span "functor-kind" "Expected an ordinary module");
+    (* The contract itself is a member of the enclosing module. Evidence
+       and packages exported by the functor must use its actual identity. *)
+    sources.* <- Cons (Box.make ((spec.identity, (S.contract_key impl, S.package_key impl)), sources.*));
+    let pair formal actual =
+      parameters.* <-
+        Core.Map.add Names.Binder.compare parameters.* formal (in_spec, actual)
+    in
+    (* Only head matching can inspect a provider before its parameters
+       have been supplied. A public view must bind all its parameters. *)
+    (match purpose with
+     | Instance_head -> ()
+     | Seal | Check | Constraint ->
+       match
+         (List.iter2 pair spec.provider_params impl.provider_params,
+          List.iter2 pair spec.provider_witnesses impl.provider_witnesses)
+       with
+       | Some (), Some () -> ()
+       | _ ->
+         Solver.fail
+           span
+           "signature-implicit"
+           "Provider parameter arity differs");
+    let declare (d : S.declaration) =
+      let matches (a : S.declaration) = String.equal a.id.name d.id.name in
+      match List.find matches impl.declarations with
+      | None -> Solver.fail span "missing-type" "Missing signature type"
+      | Some a ->
+        match List.equal Core.Bool.equal (S.kinds a) (S.kinds d) with
+        | false -> wrong ()
+        | true -> mapping.* <- Cons (Box.make ((d.id, (in_spec, a)), mapping.*))
+    in
+    List.iter declare spec.declarations;
+    List.iter
+      (fun pair ->
+         match pair with
+         | label, entry ->
+           match member purpose entry with
+           | Some t -> align in_spec (S.view (child impl label entry)) t
+           | None -> ())
+      spec.modules;
+    match purpose with
+    | Constraint | Instance_head -> ()
+    | Seal | Check ->
+      List.iter
+        (fun pair ->
+           match pair with label, t -> align true (module_type impl label) t)
+        spec.module_types
+  in
+  align false actual required;
+  let find use id = visible use (List.assoc Names.Binder.equal id mapping.*) in
+  (* A peer alias may bring this file's public identities back into its
+     implementation. Compare both sides in that same lexical view. *)
+  let local =
+    match (purpose, required.identity) with
+    | Seal, S.File owner ->
+      let lookup (id : Names.Binder.t) =
+        match List.equal String.equal id.owner owner with
+        | true -> Core.Option.map (fun decl -> (span, decl)) (find Publish id)
+        | false -> None
+      in
+      let resolve = Alias_expansion.implementation solver lookup in
+      (* An abstract export may never be used by a value. Close its
+         representation here too, before any scheme comparison unfolds it. *)
+      let check pair =
+        match pair with
+        | id, (false, d) ->
+          (match d.S.definition with
+           | S.Alias _ ->
+             let _ = resolve id (Solver.formal_args solver d) in
+             ()
+           | _ -> ())
+        | _ -> ()
+      in
+      List.iter check mapping.*;
+      Some resolve
+    | Seal, S.Module _ ->
+      (match scope with
+       | None -> None
+       | Some env -> Scope.local_types env)
+    | _ -> None
+  in
+  let named use id args =
+    let self =
+      match (use, local) with
+      | Compare, Some resolve -> resolve id args
+      | _ -> None
+    in
+    match self with
+    | Some _ -> self
+    | None ->
+      match find use id with
+      | None ->
+        (match visible use (Core.Map.find Names.Binder.compare parameters.* id) with
+         | None -> None
+         | Some actual -> Some (Solver.make solver (T.Named (actual, args))))
+      | Some a ->
+        match a.definition with
+        | S.Alias rhs -> Some (Solver.specialise_type solver a args rhs)
+        | _ -> Some (Solver.make solver (T.Named (a.id, args)))
+  in
+  let reveal_self =
+    match local with
+    | Some resolve -> Solver.reveal solver resolve
+    | None -> fun ty -> ty
+  in
+  let identity select id =
+    match List.assoc S.same id sources.* with
+    | None -> id
+    | Some keys -> select keys
+  in
+  let source id = identity (fun pair -> match pair with actual, _ -> actual) id in
+  let package_key id = identity (fun pair -> match pair with _, key -> key) id in
+  (* Dependent parameter constraints see earlier actual arguments. Their
+     declared types retain the abstract identities in the functor body. *)
+  let substitute use ty =
+    let previous value (link : t) =
+      match use with
+      | Compare -> link.reveal value
+      | Publish -> link.project value
+    in
+    List.fold_left previous (rewrite_keys solver (named use) source package_key ty) prior
+  in
+  let reveal = substitute Compare in
+  let declaration_at item_span exact (spec : S.declaration) =
+    let wrong (_ : unit) =
+      Solver.fail
+        item_span
+        "signature-type"
+        "Type declaration does not match signature"
+    in
+    let impl =
+      match find Compare spec.id with
+      | Some d -> d
+      | None -> raise (Failure "Missing type correspondence")
+    in
+    let scheme (d : S.declaration) fields =
+      let args = Solver.formal_args solver d in
+      let ids =
+        List.filter (fun i -> Core.Bool.not (S.mode_parameter d i)) d.parameters
+      in
+      let body = Solver.make solver (T.Tuple (List.append args fields)) in
+      let value = Flow.fresh solver in
+      let modes =
+        Mode.Graph.freeze (Solver.graph solver) (Modes.roots value body) []
+      in
+      {
+        Types.Scheme.quantified =
+          List.map
+            (fun id ->
+               {Types.Scheme.id = id; pointer_free = false; guards = None})
+            ids;
+        value = value;
+        body = body;
+        modes = Some modes;
+      }
+    in
+    let check xs ys =
+      let actual = scheme impl (List.map reveal_self xs) in
+      (* A module constraint checks manifest types before it strengthens
+         abstract ones. A seal instead interprets Self in the implementation. *)
+      let expected =
+        match purpose with
+        | Constraint -> ys
+        | Seal | Check | Instance_head -> List.map reveal ys
+      in
+      let required = scheme spec expected in
+      Solver.equivalent solver item_span actual required
+    in
+    let record_sealed _ =
+      match (purpose, exact, spec.definition) with
+      | Seal, false, S.Abstract ->
+        (match Names.Binder.equal impl.id spec.id with
+         | true -> ()
+         | false ->
+           let alias =
+             Solver.make
+               solver
+               (T.Named (impl.id, Solver.formal_args solver spec))
+           in
+           Layout.record_sealed_type
+             (Solver.layouts solver)
+             item_span
+             {spec with definition = S.Alias alias})
+      | _ -> ()
+    in
+    match (impl.definition, spec.definition) with
+    | S.Abstract, S.Abstract ->
+      record_sealed ();
+      spec
+    | S.Unsized, S.Unsized -> spec
+    | S.Unsized, S.Abstract -> wrong ()
+    | _, (S.Abstract | S.Unsized) ->
+      ((match spec.definition with
+        | S.Abstract ->
+          Solver.require_sized
+            solver
+            item_span
+            (Solver.make
+               solver
+               (T.Named (impl.id, Solver.formal_args solver impl)))
+        | _ -> ());
+       match exact with
+       | true -> wrong ()
+       | false ->
+         record_sealed ();
+         spec)
+    | S.Alias x, S.Alias y ->
+      check [x] [y];
+      spec
+    | _, S.Alias y ->
+      (match (exact, purpose, impl.definition) with
+       | true, _, _ | _, Constraint, (S.Record _ | S.Variant _) -> wrong ()
+       | _ -> ());
+      let args = Solver.formal_args solver impl in
+      check [Solver.make solver (T.Named (impl.id, args))] [y];
+      spec
+    | S.Record fields, S.Record requested ->
+      (let pair (x : S.field) (y : S.field) =
+         match
+           (String.equal x.label y.label, S.same_modality x.modality y.modality)
+         with
+         | true, true -> check [x.field_ty] [y.field_ty]
+         | _ -> wrong ()
+       in
+       match List.iter2 pair fields requested with
+       | None -> wrong ()
+       | Some () -> spec)
+    | S.Variant cs, S.Variant requested ->
+      (let pair (c : S.constructor) (public : S.constructor) =
+         match String.equal c.tag.name public.tag.name with
+         | false -> wrong ()
+         | true ->
+           let equal (a : S.argument) (b : S.argument) =
+             S.same_modality a.argument_mode b.argument_mode
+           in
+           (match List.equal equal c.fields public.fields with
+            | false -> wrong ()
+            | true -> check (S.argument_types c) (S.argument_types public));
+           {public with tag = c.tag}
+       in
+       match List.map2 pair cs requested with
+       | None -> wrong ()
+       | Some tags -> {spec with definition = S.Variant tags})
+    | _ -> wrong ()
+  in
+  let declaration exact spec = declaration_at span exact spec in
+  {
+    actual = find Publish;
+    reveal = reveal;
+    reveal_self = reveal_self;
+    project = substitute Publish;
+    source = source;
+    package_key = package_key;
+    declaration = declaration;
+    declaration_at = declaration_at;
+    child = child;
+    module_type = module_type;
+  }
+
+let align = align_under None []

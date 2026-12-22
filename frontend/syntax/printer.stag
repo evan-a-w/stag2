@@ -1,0 +1,905 @@
+module A = Ast.Expr
+
+module T = Ast.Type_expr
+
+module D = Ast.Declaration
+
+module P = Pattern
+
+module M = Mode
+
+module F = Document
+
+module L = Core.List
+
+module S = Core.String
+
+type namespace = Value | Constructor | Field | Type | Module | Signature
+
+type context = {
+  path : list[namespace * string] -> namespace -> Path.t -> Path.t;
+}
+
+exception Unsupported
+
+let text = F.text
+let cat = F.cat
+let group = F.group
+let line = F.line
+let br = F.break
+let nest x = F.nest 2 x
+let none = text ""
+let name (n : Name.t) = text n.text
+let label n = cat [text "`"; name n]
+let variable n = cat [text "'"; name n]
+let path ctx kind p = F.path (ctx.path [] kind p)
+
+let inside ctx names = {path = fun locals -> ctx.path (L.append names locals)}
+
+let named space (n : Name.t) = (space, n.text)
+
+let binding_name (b : A.binding) =
+  match b.name with
+  | None -> []
+  | Some n -> [named Value n]
+
+let parameters_in ctx ips ps =
+  let formal (p : D.parameter) = named Module p.parameter_name in
+  let argument (p : Ast.Parameter.t) =
+    match p.name with
+    | None -> None
+    | Some n -> Some (named Value n)
+  in
+  inside ctx (L.append (L.map formal ips) (L.filter_map argument ps))
+
+let pattern_names (p : P.t) =
+  let fields xs =
+    L.concat_map (fun pair -> match pair with _, v -> pattern_names v) xs
+  in
+  match p.desc.* with
+  | P.Wildcard | P.Literal _ | P.Poly_variant (_, None) -> []
+  | P.Variable n -> [named Value n]
+  | P.Or (child, _)
+  | P.Exception child
+  | P.Deref child
+  | P.Poly_variant (_, Some child) ->
+    pattern_names child
+  | P.List xs | P.Array (xs, _) | P.Tuple xs | P.Construct (_, xs) ->
+    L.concat_map pattern_names xs
+  | P.Record xs -> fields xs
+  | P.Poly_record (xs, rest) ->
+    match rest with
+    | P.Bind n -> Cons (Box.make (named Value n, fields xs))
+    | _ -> fields xs
+
+let declared (item : D.t) =
+  match item.desc with
+  | D.Let b -> binding_name b
+  | D.Implicit_module (h, _, _, _) -> [named Module h.module_name]
+  | D.Module (n, _, _) | D.Module_spec (n, _) -> [named Module n]
+  | D.Module_type (n, _) -> [named Signature n]
+  | D.Exception c -> [named Constructor c.name]
+  | D.Type (_, n, _, definition) ->
+    let members =
+      match definition with
+      | D.Record xs -> L.map (fun (f : D.field) -> named Field f.field_name) xs
+      | D.Variant xs ->
+        L.map (fun (c : D.constructor) -> named Constructor c.name) xs
+      | _ -> []
+    in
+    Cons (Box.make (named Type n, members))
+  | D.Val (n, _) | D.Val_mut (n, _) -> [named Value n]
+  | _ -> []
+
+let optional f x =
+  match x with
+  | None -> none
+  | Some v -> f v
+
+let surround l x r = cat [text l; x; text r]
+let parens x = surround "(" x ")"
+
+let prec context own x =
+  match Int.gt context own with
+  | false -> x
+  | true -> parens x
+
+let follow lead body = group (cat [lead; nest (cat [br; body])])
+let separated separator xs = group (F.join (cat [text separator; br]) xs)
+let comma xs = separated "," xs
+let values l r items = surround l (separated ";" items) r
+
+let brackets items =
+  match items with
+  | [] -> none
+  | _ -> surround "[" (comma items) "]"
+
+let assign l r = follow (cat [l; text " ="]) r
+let tuple xs = parens (comma xs)
+
+let literal l =
+  match l with
+  | Literal.Int x -> text (Int.to_string x)
+  | Literal.Bool x ->
+    text
+      (match x with
+       | true -> "true"
+       | false -> "false")
+  | Literal.Unit -> text "()"
+  | Literal.String x -> surround "\"" (text (S.escaped x)) "\""
+  | Literal.Char c ->
+    let s =
+      match c with
+      | '\'' -> "\\'"
+      | _ -> S.escaped (S.of_char c)
+    in
+    surround "'" (text s) "'"
+
+let mode_atom a =
+  text
+    (match a with
+     | M.Const -> "const"
+     | M.Portable -> "portable"
+     | M.Nonportable -> "nonportable"
+     | M.Static -> "static"
+     | M.Gc -> "gc"
+     | M.External -> "external"
+     | M.Global -> "global"
+     | M.Regional -> "regional"
+     | M.Local -> "local"
+     | M.Writable -> "writable"
+     | M.Read_only -> "read_only")
+
+let mode_axis a =
+  text
+    (match a with
+     | M.Stage -> "stage"
+     | M.Provenance -> "provenance"
+     | M.Locality -> "locality"
+     | M.Access -> "access")
+
+let mode_words xs = F.join (text " ") xs
+
+let mode_target item =
+  match item with
+  | M.Constants atoms -> mode_words (L.map mode_atom atoms)
+  | M.Variable n -> variable n
+  | M.Projection (a, ns) ->
+    cat [mode_axis a; parens (comma (L.map variable ns))]
+
+let mode_bound item =
+  match item with
+  | M.At_least x -> cat [text ">= "; mode_target x]
+  | M.At_most x -> cat [text "<= "; mode_target x]
+
+let mode (x : M.t) =
+  let var n =
+    match n with
+    | M.Named v -> variable v
+    | M.Anonymous -> text "_"
+  in
+  match x.desc.* with
+  | M.Atoms atoms -> mode_words (L.map mode_atom atoms)
+  | M.Var (n, bs) -> cat [var n; brackets (L.map mode_bound bs)]
+  | M.Var_at (point, n) -> cat [mode_atom point; text " "; var n]
+  | M.Meet (a, b) -> surround "meet(" (comma [var a; var b]) ")"
+  | M.Exclave inner -> surround "exclave(" (mode inner) ")"
+  | M.Bounded (base, bs) ->
+    let bounds = L.map mode_bound bs in
+    parens
+      (mode_words
+         (match base with
+          | None -> bounds
+          | Some m -> Cons (Box.make (mode m, bounds))))
+
+let relation (r : T.relation) =
+  let projection a ns = cat [mode_axis a; parens (comma (L.map variable ns))] in
+  match r with
+  | T.Whole (n, b) -> cat [variable n; text " "; mode_bound b]
+  | T.Component (a, srcs, dst) ->
+    cat [projection a srcs; text " <= "; projection a [dst]]
+  | T.Release (srcs, dst) ->
+    cat
+      [
+        text "release(";
+        projection M.Locality srcs;
+        text ") <= ";
+        projection M.Locality [dst];
+      ]
+  | T.Meet (a, srcs, atom, dst) ->
+    cat
+      [
+        text "meet(";
+        projection a srcs;
+        text ", ";
+        mode_atom atom;
+        text ") <= ";
+        projection a [dst];
+      ]
+  | T.Kind (n, k) ->
+    let label =
+      match k with
+      | T.Unsized -> "unsized"
+      | T.Pointer_free -> "pointer_free"
+    in
+    cat [variable n; text " : "; text label]
+
+let ty ctx context (value : T.t) =
+  let plain = ty ctx 0 in
+  let argument = ty ctx 3 in
+  let arrow a body b =
+    prec context 1 (follow (cat [ty ctx 2 a; body]) (plain b))
+  in
+  let row poly (r : T.row) =
+    let field pair =
+      match pair with
+      | n, raw ->
+        let item : T.t = raw in
+        let nonrec n =
+          match poly with
+          | true -> label n
+          | false -> name n
+        in
+        match item.desc.* with
+        | T.Maybe_present (flag, v) ->
+          cat [n; text "?"; variable flag; text " : "; plain v]
+        | _ -> cat [n; text " : "; plain item]
+    in
+    let rest =
+      match r.tail with
+      | None -> []
+      | Some n -> [cat [text ".."; variable n]]
+    in
+    values "{" "}" (L.append (L.map field r.fields) rest)
+  in
+  let frame (f : T.frame) =
+    let inner =
+      match f.frame_desc with
+      | T.Wildcard T.Opaque -> text "_"
+      | T.Wildcard T.Copyable -> text "_ : Copy"
+      | T.Wildcard T.Freeable -> text "_ : Free"
+      | T.Concrete t -> plain t
+    in
+    surround "[" inner "]"
+  in
+  let framed body f =
+    match f with
+    | None -> prec context 1 body
+    | Some fr -> cat [parens body; frame fr]
+  in
+  match value.desc.* with
+  | T.Infer -> text "_"
+  | T.Variable n -> variable n
+  | T.Named (p, args) -> cat [path ctx Type p; brackets (L.map plain args)]
+  | T.Applied (base, n, args) ->
+    cat [module_expr ctx base; text "."; name n; brackets (L.map plain args)]
+  | T.Package spec -> parens (cat [text "module "; signature ctx spec])
+  | T.Splice e -> cat [text ".~"; expression ctx 6 e]
+  | T.Tuple fields -> prec context 2 (separated " *" (L.map argument fields))
+  | T.Arrow (a, b) -> arrow a (text " ->") b
+  | T.Implicit_arrow (p, b) ->
+    prec context 1 (follow (cat [evidence ctx p; text " ->"]) (plain b))
+  | T.Unboxed_arrow (a, r, f) ->
+    framed (follow (cat [ty ctx 2 a; text " =>"]) (plain r)) f
+  | T.Coroutine (a, y, r, f) ->
+    framed (cat [ty ctx 2 a; text " =["; plain y; text "]=> "; plain r]) f
+  | T.Curried_arrow (a, m, b) ->
+    let grouped =
+      match m.desc.* with
+      | M.Bounded (_, _) -> mode m
+      | _ -> parens (mode m)
+    in
+    arrow a (cat [text " -> @"; grouped]) b
+  | T.Mode_argument m -> mode m
+  | T.Moded (None, m) -> cat [text "@ "; mode m]
+  | T.Moded (Some x, m) -> prec context 2 (cat [argument x; text " @ "; mode m])
+  | T.Modality (x, m) -> cat [argument x; text " @@ "; mode m]
+  | T.Poly_record r -> row true r
+  | T.Code (x, r) -> cat [surround "<" (plain x) ">"; row false r]
+  | T.Relations (body, relations) ->
+    cat [plain body; text " with "; separated " and" (L.map relation relations)]
+  | T.Poly_variant (fields, tail) ->
+    let field pair =
+      match pair with
+      | n, None -> label n
+      | n, Some arg -> cat [label n; text " of "; plain arg]
+    in
+    let body =
+      match (fields, tail) with
+      | [], None -> none
+      | [], Some n -> cat [text ".."; variable n]
+      | _, None -> separated " |" (L.map field fields)
+      | _, Some n ->
+        cat [separated " |" (L.map field fields); text "; .."; variable n]
+    in
+    surround "[" body "]"
+  | _ -> raise Unsupported
+
+let annotation ctx signature =
+  optional
+    (fun (x : T.t) ->
+       match x.desc.* with
+       | T.Moded (None, _) -> cat [text " "; ty ctx 0 x]
+       | _ -> cat [text " : "; ty ctx 0 x])
+    signature
+
+let apply head args =
+  match args with
+  | [] -> head
+  | [one] -> follow head one
+  | _ -> follow head (tuple args)
+
+(* Reification represents lists using references to the actual constructors,
+   even in modules that also declare Cons, Nil or Box. *)
+let spine inspect payload source =
+  let loop rev item =
+    match inspect item with
+    | Some (p, args) ->
+      (match (p.Path.reference, args) with
+       | Some (Names.Reference.Builtin_constructor id), [] ->
+         (match Names.Binder.equal id Names.Binder.nil with
+          | true -> Some (L.rev rev)
+          | false -> None)
+       | Some (Names.Reference.Builtin_constructor id), [x] ->
+         (match (Names.Binder.equal id Names.Binder.cons, payload x) with
+          | true, Some (head, tail) -> loop (Cons (Box.make (head, rev))) tail
+          | _ -> None)
+       | _ -> None)
+    | _ -> None
+  in
+  loop [] source
+
+let pattern_list (x : P.t) =
+  let inspect (p : P.t) =
+    match p.desc.* with
+    | P.Construct (k, args) -> Some (k, args)
+    | _ -> None
+  in
+  let payload (p : P.t) =
+    match p.desc.* with
+    | P.Deref pair ->
+      (match pair.desc.* with
+       | P.Tuple [a; b] -> Some (a, b)
+       | _ -> None)
+    | _ -> None
+  in
+  spine inspect payload x
+
+let expression_list (x : A.t) =
+  let inspect (e : A.t) =
+    match e.desc.* with
+    | A.Construct (k, args) -> Some (k, args)
+    | _ -> None
+  in
+  let payload (e : A.t) =
+    match e.desc.* with
+    | A.Apply (f, pair) ->
+      (match (f.desc.*, pair.desc.*) with
+       | A.Var p, A.Tuple [a; b] ->
+         (match p.reference with
+          | Some (Names.Reference.Primitive (modules, label)) ->
+            (match
+               Names.Reference.is_primitive
+                 modules
+                 label
+                 Names.Reference.box_make
+             with
+             | true -> Some (a, b)
+             | false -> None)
+          | _ -> None)
+       | _ -> None)
+    | _ -> None
+  in
+  spine inspect payload x
+
+let pat_parens (first : P.t) doc =
+  match first.desc.* with
+  | P.Deref _ -> surround "( " doc " )"
+  | _ -> parens doc
+
+let pattern ctx context (item : P.t) =
+  let recur = pattern ctx 0 in
+  let args = pattern ctx 1 in
+  let pat_tuple xs =
+    match xs with
+    | [] -> text "()"
+    | Cons *(first, _) -> pat_parens first (comma (L.map recur xs))
+  in
+  let construct head children =
+    match children with
+    | [] -> head
+    | [one] ->
+      let rendered =
+        match one.P.desc.* with
+        | P.Tuple _ -> parens (args one)
+        | _ -> args one
+      in
+      prec context 0 (follow head rendered)
+    | Cons *(first, _) ->
+      prec context 0 (follow head (pat_parens first (comma (L.map args children))))
+  in
+  match item.desc.* with
+  | P.Wildcard -> text "_"
+  | P.Variable n -> name n
+  | P.Literal l -> literal l
+  | P.Deref p -> cat [text "*"; args p]
+  | P.Tuple xs -> pat_tuple xs
+  | P.List xs -> values "[" "]" (L.map recur xs)
+  | P.Array (xs, open_) ->
+    let items = L.map recur xs in
+    let full =
+      match open_ with
+      | false -> items
+      | true -> L.append items [text ".."]
+    in
+    values "[|" "|]" full
+  | P.Record fields ->
+    let field pair =
+      match pair with k, v -> assign (path ctx Field k) (recur v)
+    in
+    values "{" "}" (L.map field fields)
+  | P.Poly_record (fields, rest) ->
+    let field pair = match pair with k, v -> assign (label k) (recur v) in
+    let tail =
+      match rest with
+      | P.Closed -> []
+      | P.Open -> [text ".."]
+      | P.Bind n -> [cat [text ".."; name n]]
+    in
+    values "{" "}" (L.append (L.map field fields) tail)
+  | P.Construct (k, xs) ->
+    (match pattern_list item with
+     | Some contents -> values "[" "]" (L.map recur contents)
+     | None -> construct (path ctx Constructor k) xs)
+  | P.Poly_variant (k, x) ->
+    (match x with
+     | None -> label k
+     | Some y -> prec context 0 (follow (label k) (args y)))
+  | P.Exception p -> prec context 0 (cat [text "exception "; args p])
+  | P.Or (a, b) -> pat_parens a (cat [recur a; text " | "; recur b])
+
+let parameter ctx (p : Ast.Parameter.t) =
+  let n =
+    match p.name with
+    | None -> text "_"
+    | Some n -> name n
+  in
+  match p.annotation with
+  | None -> n
+  | Some _ -> parens (cat [n; annotation ctx p.annotation])
+
+let arguments items =
+  match items with
+  | [] -> none
+  | _ -> nest (cat [br; F.join br items])
+
+let parameters ctx ips ps =
+  arguments (L.append (L.map (evidence ctx) ips) (L.map (parameter ctx) ps))
+
+let evidence ctx (p : D.parameter) =
+  surround
+    "{"
+    (cat [name p.parameter_name; text " : "; signature ctx p.parameter_type])
+    "}"
+
+let binding ctx macros (b : A.binding) =
+  let kind =
+    match b.kind with
+    | A.Mutable -> " mut "
+    | A.Recursive -> " "
+    | A.Nonrecursive -> " nonrec "
+  in
+  let n =
+    match b.name with
+    | None -> text "_"
+    | Some n -> name n
+  in
+  let head =
+    group
+      (cat
+         [
+           text "let";
+           macros;
+           text kind;
+           n;
+           parameters ctx b.implicit_params b.parameters;
+           annotation ctx b.annotation;
+         ])
+  in
+  let body = parameters_in ctx b.implicit_params b.parameters in
+  assign head (expression body 0 b.value)
+
+(* Expression precedence tiers matching parser.stag:
+   0: Seq, Let, Let_module, Apply_macro, Match, Fun, Coroutine, Forget, Assign, Index_set, Store
+   1: Tuple / non-seq items
+   2: Stack, Exclave, Region, Yield, Yield_from
+   3: Construct (with args), Poly_variant (with payload), Nontail, Implicit_fallback
+   4: Apply, Implicit_apply (LHS 4, RHS 5)
+   5: Addr, Splice (operand 6)
+   6: Field, Poly_field, Poly_restrict, Deref, Index, At_offset (LHS 6, .@ RHS 7)
+   7: Atoms *)
+let expression ctx context (item : A.t) =
+  let render = expression ctx in
+  let recur = render 0 in
+  let atom = render 7 in
+  let low doc = prec context 0 doc in
+  let kw doc = prec context 2 doc in
+  let app_end doc = prec context 3 doc in
+  let app doc = prec context 4 doc in
+  let pfx doc = prec context 5 doc in
+  let post doc = prec context 6 doc in
+  let callee (f : A.t) =
+    match f.desc.* with
+    | A.Construct (_, []) | A.Poly_variant (_, None) -> parens (atom f)
+    | _ -> render 4 f
+  in
+  let record_base (x : A.t) =
+    match x.desc.* with
+    | A.Poly_variant (_, _) -> parens (recur x)
+    | _ -> atom x
+  in
+  let post_recv (dot : bool) (x : A.t) =
+    match (x.desc.*, dot) with
+    | A.Poly_variant (_, None), _ -> parens (atom x)
+    | A.Construct (_, []), true -> parens (atom x)
+    | _ -> render 6 x
+  in
+  let construct head xs =
+    match xs with
+    | [] -> head
+    | [one] ->
+      let rendered =
+        match one.A.desc.* with
+        | A.Tuple _ -> parens (atom one)
+        | _ -> atom one
+      in
+      app_end (follow head rendered)
+    | _ -> app_end (apply head (L.map atom xs))
+  in
+  let local names head body =
+    low (cat [head; text " in"; line; expression (inside ctx names) 0 body])
+  in
+  let indexed a i = post (cat [post_recv false a; surround ".[" (recur i) "]"]) in
+  let store dst x = low (follow (cat [dst; text " <-"]) (render 2 x)) in
+  let field_doc p =
+    let resolved = ctx.path [] Field p in
+    match resolved.root with
+    | true -> parens (F.path resolved)
+    | false -> F.path resolved
+  in
+  let poly_field pair =
+    match pair with n, x -> assign (label n) (render 1 x)
+  in
+  match item.desc.* with
+  | A.Literal l -> literal l
+  | A.Var p -> path ctx Value p
+  | A.Tuple items -> tuple (L.map (render 2) items)
+  | A.Apply (f, x) -> app (follow (callee f) (render 5 x))
+  | A.Implicit_apply (f, m) ->
+    app (follow (callee f) (surround "{" (module_expr ctx m) "}"))
+  | A.Construct (k, xs) ->
+    (match expression_list item with
+     | Some contents -> values "[" "]" (L.map (render 1) contents)
+     | None -> construct (path ctx Constructor k) xs)
+  | A.Poly_variant (n, x) ->
+    (match x with
+     | None -> label n
+     | Some y -> app_end (follow (label n) (atom y)))
+  | A.Field (x, p) -> post (cat [post_recv true x; text "."; field_doc p])
+  | A.Poly_field (x, n) -> post (cat [post_recv true x; text "."; label n])
+  | A.Record (base, fields) ->
+    let field pair =
+      match pair with p, x -> assign (path ctx Field p) (render 1 x)
+    in
+    let head = optional (fun x -> cat [record_base x; text " with "]) base in
+    surround "{" (cat [head; separated ";" (L.map field fields)]) "}"
+  | A.Poly_record fields -> values "{" "}" (L.map poly_field fields)
+  | A.Poly_update (base, fields) ->
+    surround
+      "{"
+      (cat [record_base base; text " with "; separated ";" (L.map poly_field fields)])
+      "}"
+  | A.Poly_extend (fields, base) ->
+    surround
+      "{"
+      (cat [separated ";" (L.map poly_field fields); text " | "; render 1 base])
+      "}"
+  | A.Poly_restrict (x, n) -> post (cat [post_recv false x; text "\\"; label n])
+  | A.Offset steps ->
+    let step s =
+      match s with
+      | Ast.Offset_step.Poly_field n -> cat [text "."; label n]
+      | Ast.Offset_step.Field p -> cat [text "."; field_doc p]
+    in
+    parens (cat (L.map step steps))
+  | A.List xs -> values "[" "]" (L.map (render 1) xs)
+  | A.Array xs -> values "[|" "|]" (L.map (render 1) xs)
+  | A.Index (a, i) -> indexed a i
+  | A.Assign (p, x) -> store (path ctx Value p) x
+  | A.Index_set (a, i, x) ->
+    store (cat [post_recv false a; surround ".[" (recur i) "]"]) x
+  | A.Store (p, x) -> store (render 6 p) x
+  | A.At_offset (p, o) -> post (cat [post_recv false p; text ".@"; atom o])
+  | A.Addr x -> pfx (cat [text "&"; render 6 x])
+  | A.Deref x -> post (cat [post_recv false x; text ".*"])
+  | A.Stack x -> kw (cat [text "stack_ "; atom x])
+  | A.Exclave x -> kw (cat [text "exclave_ "; atom x])
+  | A.Region x -> kw (cat [text "region_ "; atom x])
+  | A.Yield x -> kw (cat [text "yield "; atom x])
+  | A.Yield_from (co, arg) ->
+    kw (cat [text "yield_from "; render 5 co; text " "; render 5 arg])
+  | A.Coroutine c ->
+    let arg_doc =
+      match (c.arg.desc.*, c.arg_annotation) with
+      | (P.Wildcard | P.Variable _ | P.Literal Literal.Unit), None ->
+        pattern ctx 0 c.arg
+      | _ ->
+        pat_parens c.arg (cat [pattern ctx 0 c.arg; annotation ctx c.arg_annotation])
+    in
+    let ret_doc =
+      optional (fun r -> cat [text " : "; ty ctx 2 r]) c.return_annotation
+    in
+    let sep =
+      match c.unboxed_closure with
+      | false -> " =>"
+      | true -> " =>>"
+    in
+    let head = group (cat [text "fun "; arg_doc; ret_doc; text sep]) in
+    low (follow head (expression (inside ctx (pattern_names c.arg)) 0 c.coroutine_body))
+  | A.Pack (m, spec) ->
+    parens (cat [text "module "; module_expr ctx m; seal ctx spec])
+  | A.Nontail x -> app_end (cat [render 4 x; text " [@nontail]"])
+  | A.Implicit_fallback x -> app_end (cat [render 4 x; text " [@implicit.fallback]"])
+  | A.Quote x -> surround ".< " (recur x) " >."
+  | A.Quote_structure items ->
+    cat [text ".< "; block ctx "struct" items; text " >."]
+  | A.Splice (x, None) -> pfx (cat [text ".~"; render 6 x])
+  | A.Splice (x, Some subs) ->
+    let sub pair =
+      match pair with
+      | n, None -> name n
+      | n, Some e -> assign (name n) (render 1 e)
+    in
+    pfx (cat [text ".~"; render 6 x; values ".{" "}" (L.map sub subs)])
+  | A.Forget (names, body) ->
+    low (cat [text "forget "; comma (L.map name names); text " in"; line; recur body])
+  | A.Type_witness t -> surround "(type " (ty ctx 3 t) ")"
+  | A.Fun (ips, ps, body) ->
+    let head = group (cat [text "fun"; parameters ctx ips ps; text " ->"]) in
+    low (follow head (expression (parameters_in ctx ips ps) 0 body))
+  | A.Let (_, _) | A.Let_module (_, _, _, _, _) | A.Apply_macro (_, _) ->
+    let bind macros (node : A.t) =
+      match node.desc.* with
+      | A.Apply_macro (m, inner) ->
+        let target =
+          match m.target with
+          | Ast.Macro.Path p -> path ctx Value p
+          | Ast.Macro.Expr e -> parens (recur e)
+        in
+        bind (cat [macros; text "%apply."; target]) inner
+      | A.Let (b, body) -> local (binding_name b) (binding ctx macros b) body
+      | A.Let_module (implicit_, n, spec, m, body) ->
+        let kind =
+          match implicit_ with
+          | true -> " implicit module "
+          | false -> " module "
+        in
+        let start = cat [text "let"; macros; text kind] in
+        local [named Module n] (module_binding ctx start n spec m) body
+      | _ -> raise Unsupported
+    in
+    bind none item
+  | A.Match (x, arms) ->
+    (match arms with
+     | [] -> low (cat [text "match "; recur x; text " with"])
+     | _ ->
+       let arm (a : A.arm) =
+         follow
+           (cat [text "| "; pattern ctx 0 a.pattern; text " ->"])
+           (expression (inside ctx (pattern_names a.pattern)) 1 a.body)
+       in
+       low
+         (cat
+            [
+              text "match ";
+              recur x;
+              text " with";
+              line;
+              F.join line (L.map arm arms);
+            ]))
+  | A.Seq (x, y) -> low (cat [render 1 x; text ";"; line; recur y])
+  | A.Annotated (x, t) -> parens (cat [recur x; annotation ctx (Some t)])
+  | _ -> raise Unsupported
+
+let block ctx start items =
+  match items with
+  | [] -> cat [text start; text " end"]
+  | _ ->
+    cat [text start; nest (cat [line; program ctx items]); line; text "end"]
+
+let module_expr ctx (m : D.module_expr) =
+  let recur = module_expr ctx in
+  let arg (x : D.module_expr) =
+    match x.expr_desc.* with
+    | D.Unpack (_, _) | D.Constrained (_, _) -> recur x
+    | _ -> parens (recur x)
+  in
+  let fn_head (x : D.module_expr) =
+    match x.expr_desc.* with
+    | D.Apply (_, _) | D.Structure _ -> parens (recur x)
+    | _ -> recur x
+  in
+  match m.expr_desc.* with
+  | D.Module_path p -> path ctx Module p
+  | D.Structure items -> block ctx "struct" items
+  | D.Unpack (e, spec) ->
+    parens (cat [text "val "; expression ctx 0 e; seal ctx spec])
+  | D.Constrained (body, spec) ->
+    parens (cat [recur body; text " : "; signature ctx spec])
+  | D.Apply (fn, args) -> cat [fn_head fn; arguments (L.map arg args)]
+  | D.Select (base, n) -> cat [recur base; text "."; name n]
+  | _ -> raise Unsupported
+
+let seal ctx spec = optional (fun t -> cat [text " : "; signature ctx t]) spec
+
+let module_binding ctx prefix n spec (m : D.module_expr) =
+  match (spec, m.expr_desc.*) with
+  | None, D.Functor (params, result, items) ->
+    let param (p : D.parameter) =
+      parens (cat [name p.parameter_name; text " : "; signature ctx p.parameter_type])
+    in
+    cat
+      [
+        prefix;
+        name n;
+        text " ";
+        F.join (text " ") (L.map param params);
+        seal ctx result;
+        text " = ";
+        block ctx "struct" items;
+      ]
+  | _ -> cat [prefix; name n; seal ctx spec; text " = "; module_expr ctx m]
+
+let signature ctx (spec : D.module_type) =
+  let recur = signature ctx in
+  let with_base (b : D.module_type) =
+    match b.type_desc.* with
+    | D.Functor_type (_, _) -> parens (recur b)
+    | _ -> recur b
+  in
+  match spec.type_desc.* with
+  | D.Named m ->
+    (match m.expr_desc.* with
+     | D.Module_path p -> path ctx Signature p
+     | _ -> module_expr ctx m)
+  | D.Signature items -> block ctx "sig" items
+  | D.With_type (base, p, ps, rhs) ->
+    assign
+      (cat
+         [
+           with_base base;
+           text " with type ";
+           path ctx Type p;
+           brackets (L.map variable ps);
+         ])
+      (ty ctx 0 rhs)
+  | D.With_module (base, n, m) ->
+    assign
+      (cat [with_base base; text " with module "; name n])
+      (module_expr ctx m)
+  | D.Functor_type (params, result) ->
+    let param (p : D.parameter) =
+      parens (cat [name p.parameter_name; text " : "; recur p.parameter_type])
+    in
+    cat
+      [
+        text "functor ";
+        F.join (text " ") (L.map param params);
+        text " -> ";
+        recur result;
+      ]
+
+let constructor ctx (x : D.constructor) =
+  match x.arguments with
+  | [] -> name x.name
+  | xs ->
+    follow
+      (cat [name x.name; text " of"])
+      (separated " *" (L.map (ty ctx 3) xs))
+
+let type_parameter (p : D.type_parameter) =
+  match p.kind with
+  | D.Sized -> variable p.parameter
+  | D.Unsized -> cat [variable p.parameter; text " : unsized"]
+  | D.Mode -> cat [variable p.parameter; text " : mode"]
+
+let declaration ctx (item : D.t) =
+  match item.desc with
+  | D.Let b -> binding ctx none b
+  | D.Module (n, spec, m) -> module_binding ctx (text "module ") n spec m
+  | D.Implicit_module (h, spec, m, fallback) ->
+    let head =
+      group
+        (cat
+           [
+             text "implicit module ";
+             name h.module_name;
+             brackets (L.map type_parameter h.type_params);
+             arguments (L.map (evidence ctx) h.implicit_params);
+             seal ctx spec;
+             text " = ";
+           ])
+    in
+    let tail =
+      match fallback with
+      | true -> text " [@@implicit.fallback]"
+      | false -> none
+    in
+    cat [head; module_expr ctx m; tail]
+  | D.Implicit_spec (h, spec, fallback) ->
+    let tail =
+      match fallback with
+      | true -> text " [@@implicit.fallback]"
+      | false -> none
+    in
+    group
+      (cat
+         [
+           text "implicit module ";
+           name h.module_name;
+           brackets (L.map type_parameter h.type_params);
+           arguments (L.map (evidence ctx) h.implicit_params);
+           text " : ";
+           signature ctx spec;
+           tail;
+         ])
+  | D.Module_type (n, spec) ->
+    assign (cat [text "module type "; name n]) (signature ctx spec)
+  | D.Module_spec (n, spec) ->
+    cat [text "module "; name n; text " : "; signature ctx spec]
+  | D.Include spec -> cat [text "include "; signature ctx spec]
+  | D.Include_splice x -> cat [text "include .~"; expression ctx 6 x]
+  | D.Exception c -> cat [text "exception "; constructor ctx c]
+  | D.External f ->
+    let attr a =
+      match a with
+      | D.Js _ -> text " [@@js]"
+    in
+    cat
+      [
+        text "external ";
+        name f.external_name;
+        text " : ";
+        ty ctx 0 f.external_type;
+        text " = ";
+        literal (Literal.String f.symbol.text);
+        cat (L.map attr f.attributes);
+      ]
+  | D.Type (rec_, n, ps, def) ->
+    (let kw =
+       match rec_ with
+       | D.Recursive -> "type "
+       | D.Nonrecursive -> "type nonrec "
+     in
+     let head = cat [text kw; name n; brackets (L.map type_parameter ps)] in
+     match def with
+     | D.Abstract -> head
+     | D.Abstract_unsized -> cat [head; text " : unsized"]
+     | D.Alias x -> assign head (ty ctx 0 x)
+     | D.Record fields ->
+       let field (f : D.field) =
+         cat [name f.field_name; text " : "; ty ctx 0 f.field_type]
+       in
+       assign head (values "{" "}" (L.map field fields))
+     | D.Variant [] -> assign head (text "|")
+     | D.Variant cs ->
+       assign head (separated " |" (L.map (constructor ctx) cs)))
+  | D.Val (n, t) -> cat [text "val "; name n; text " : "; ty ctx 0 t]
+  | D.Val_mut (n, t) -> cat [text "val mut "; name n; text " : "; ty ctx 0 t]
+  | _ -> raise Unsupported
+
+let program ctx items =
+  let nonrec ctx = inside ctx (L.concat_map declared items) in
+  F.join (cat [line; line]) (L.map (declaration ctx) items)
+
+let render ctx width items = F.render width (program ctx items)

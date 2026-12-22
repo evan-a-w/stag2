@@ -1,0 +1,133 @@
+module E = Typed.Expr
+
+module B = Names.Binder
+
+module L = Core.List
+
+(* Collect direct local-function call edges inside a coroutine body
+   (stopping at nested coroutine/fun boundaries) so indirect recursive
+   calls such as [outer -> helper -> outer] are caught in non-tail position. *)
+let call_graph body =
+  let edges = Ptr.make [] in
+  let collect owner (e : E.t) =
+    match e.desc.* with
+    | E.Coroutine (_, _, _) -> ()
+    | E.Let (b, inner) ->
+      (match (b.name, E.unwrap_fun b.value) with
+       | Some id, Some (_, rhs) ->
+         let callees = Ptr.make [] in
+         collect (Some callees) rhs;
+         edges.* <- Cons (Box.make ((id, callees.*), edges.*))
+       | _ -> collect owner b.value);
+      collect owner inner
+    | E.Fun (_, _) -> ()
+    | E.Var id ->
+      (match owner with
+       | Some callees ->
+         (match L.mem B.equal id callees.* with
+          | true -> ()
+          | false -> callees.* <- Cons (Box.make (id, callees.*)))
+       | None -> ())
+    | _ -> E.iter_children (collect owner) e
+  in
+  collect None body;
+  edges.*
+
+let reaches edges from target =
+  let seen = Ptr.make [] in
+  let step id =
+    match B.equal id target with
+    | true -> true
+    | false ->
+      match L.mem B.equal id seen.* with
+      | true -> false
+      | false ->
+        seen.* <- Cons (Box.make (id, seen.*));
+        match L.assoc B.equal id edges with
+        | None -> false
+        | Some callees -> L.exists step callees
+  in
+  step from
+
+let check env args arg body =
+  let functions = E.suspending body in
+  let edges = call_graph body in
+  let active id = L.mem B.equal id functions in
+  let visit allowed current tail params (item : E.t) =
+    let sub = visit allowed current false params in
+    let next = visit allowed current tail params in
+    let reject _ =
+      Solver.fail
+        item.span
+        "escaping-suspension"
+        "A yielding local function requires a direct saturated call"
+    in
+    let arm (a : E.arm) = next a.body in
+    match item.desc.* with
+    | E.Coroutine (_, _, nested) ->
+      (* Nested bodies have their own suspension domain. They cannot
+         capture a helper that will be inlined away in the outer one. *)
+      E.iter_references
+        (fun id -> match active id with true -> reject () | false -> ())
+        nested
+    | E.Yield _ | E.Yield_from (_, _, _, _) ->
+      (match allowed with
+       | true -> E.iter_children sub item
+       | false -> reject ())
+    | E.Fun (_, rhs) -> visit false [] true params rhs
+    | E.Let (b, inner) ->
+      (match (b.name, E.unwrap_fun b.value) with
+       | Some id, Some (args, rhs) ->
+         let more = Cons (Box.make ((id, L.length args), params)) in
+         let fn_allowed =
+           match (allowed, active id) with
+           | true, true -> true
+           | _ -> false
+         in
+         visit fn_allowed (Cons (Box.make (id, current))) true more rhs;
+         visit allowed current tail more inner
+       | _ ->
+         sub b.value;
+         next inner)
+    | E.Seq (a, b) ->
+      sub a;
+      next b
+    | E.Match (x, arms) ->
+      sub x;
+      L.iter arm arms
+    | E.Handle (x, arms, errors) ->
+      sub x;
+      L.iter arm arms;
+      L.iter arm errors
+    | E.Reference (_, x) -> next x
+    | E.Var _ | E.Apply (_, _) ->
+      (match Frame_normalise.application item with
+       | head, args ->
+         L.iter (fun pair -> match pair with _, x -> sub x) (L.rev args);
+         match head.desc.* with
+         | E.Var id ->
+           (match active id with
+            | false -> ()
+            | true ->
+              match (allowed, L.assoc B.equal id params) with
+              | true, Some arity ->
+                let direct_tail =
+                  match Frame_normalise.saturation arity args with
+                  | Frame_normalise.Partial -> reject ()
+                  | Frame_normalise.Saturated -> tail
+                  | Frame_normalise.Over_applied -> false
+                in
+                (match (direct_tail, L.exists (reaches edges id) current) with
+                 | false, true ->
+                   Solver.fail
+                     item.span
+                     "recursive-suspension"
+                     "Recursive calls to a yielding function must be in tail position"
+                 | _ -> ())
+              | _ -> reject ())
+         | _ -> sub head)
+    | _ -> E.iter_children sub item
+  in
+  visit true [] true [] body;
+  let prepared = Frame_normalise.prepare env functions body in
+  (prepared, Frame_plan.build env args arg prepared)

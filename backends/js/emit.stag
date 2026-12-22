@@ -1,0 +1,788 @@
+module A = Js_ast
+module B = Executable.Block
+module P = Types.Primitive
+module L = Core.List
+module M = Core.Map
+
+let reg id = Atom.register id
+let reg_var id = A.var (reg id)
+
+let step item =
+  match item with
+  | Types.Step.Index i -> A.int i
+  | Types.Step.Label name -> A.string name
+
+let projection root index =
+  match index with
+  | Types.Step.Index i -> A.opt_index root (A.int i)
+  | Types.Step.Label name ->
+    A.opt_member (A.opt_index (A.opt_member root "fields") (A.string name)) "value"
+
+type value_shape = Tuple_shape | Construct_shape | Array_shape
+
+let unify_shape a b =
+  match (a, b) with
+  | Construct_shape, Construct_shape -> Construct_shape
+  | Array_shape, Array_shape -> Array_shape
+  | _ -> Tuple_shape
+
+let field_access shape root index =
+  match index with
+  | Types.Step.Label name ->
+    A.opt_member (A.opt_index (A.opt_member root "fields") (A.string name)) "value"
+  | Types.Step.Index i ->
+    match shape with
+    | Tuple_shape -> A.opt_index root (A.int i)
+    | Array_shape -> A.index (A.member root "$buf") (A.int i)
+    | Construct_shape -> A.member root (String.append "_" (Int.to_string i))
+
+let record base fields removed =
+  let patch pair =
+    match pair with key, id -> A.key key (reg_var id)
+  in
+  A.call_id
+    "record"
+    [base; A.obj (L.map patch fields); A.array (L.map A.string removed)]
+
+let condition x test =
+  match test with
+  | B.Length (size, at_least) ->
+    A.call_id "matchesLength" [x; A.int size; A.bool at_least]
+  | B.Tag (B.Static tag) ->
+    A.binop A.Strict_eq (A.opt_member x "tag") (A.int tag)
+  | B.Tag (B.Dynamic r) ->
+    A.binop A.Strict_eq (A.opt_member x "tag") (reg_var r)
+  | B.Equals value -> A.binop A.Strict_eq x (Atom.literal value)
+
+let predicate add_stmt root tests =
+  let next_temp = Ptr.make 0 in
+  let and_ acc expr =
+    match acc with
+    | None -> Some expr
+    | Some prev -> Some (A.binop A.And prev expr)
+  in
+  let finish acc =
+    match acc with
+    | None -> A.bool true
+    | Some expr -> expr
+  in
+  let step_all init_shape value acc items =
+    let step_one state test =
+      match state with
+      | acc, shape ->
+        let descend access nested =
+          match nested with
+          | [B.Bind id] ->
+            ( and_
+                acc
+                (A.seq (A.assign_var (reg id) (A.call_id "binding" [access])) (A.bool true)),
+              shape )
+          | _ ->
+            let n = next_temp.* in
+            next_temp.* <- Int.add n 1;
+            let child = String.append "p" (Int.to_string n) in
+            add_stmt (A.Let_decl (child, None));
+            let bind_child =
+              A.seq (A.assign_var child (A.call_id "binding" [access])) (A.bool true)
+            in
+            match step_all Tuple_shape (A.var child) (and_ acc bind_child) nested with
+            | next_acc, _ -> (next_acc, shape)
+        in
+        match test with
+        | B.Check expected ->
+          let next_shape =
+            match expected with
+            | B.Tag _ -> Construct_shape
+            | B.Length (_, _) -> Array_shape
+            | B.Equals _ -> shape
+          in
+          (and_ acc (condition value expected), next_shape)
+        | B.Rest (removed, id) ->
+          ( and_ acc (A.seq (A.assign_var (reg id) (record value [] removed)) (A.bool true)),
+            shape )
+        | B.Bind id ->
+          ( and_ acc (A.seq (A.assign_var (reg id) (A.call_id "binding" [value])) (A.bool true)),
+            shape )
+        | B.Deref nested -> descend (A.call_id "load" [value]) nested
+        | B.Field (index, nested) -> descend (field_access shape value index) nested
+        | B.Either (left, right) ->
+          match step_all shape value None left with
+          | le, ls ->
+            match step_all shape value None right with
+            | re, rs ->
+              (and_ acc (A.binop A.Or (finish le) (finish re)), unify_shape ls rs)
+    in
+    L.fold_left step_one (acc, init_shape) items
+  in
+  match step_all Tuple_shape root None tests with e, _ -> finish e
+
+type dest = Tail | Assign of A.ident * A.ident
+
+type loop_ctx = {self : int; param : A.ident; label : A.ident}
+
+type use_counts = {total : M.t[int, int, gc]; callee : M.t[int, int, gc]}
+
+type known_prim = {prim : P.t; rev_args : list[int]}
+
+let bump map id =
+  let count =
+    match M.find Int.compare map id with
+    | None -> 1
+    | Some n -> Int.add n 1
+  in
+  M.add Int.compare map id count
+
+let lookup_count map id =
+  match M.find Int.compare map id with
+  | None -> 0
+  | Some n -> n
+
+let count_uses (root_block : B.t) =
+  let total = Ptr.make M.empty in
+  let callee = Ptr.make M.empty in
+  let add_total id = total.* <- bump total.* id in
+  let add_callee id = callee.* <- bump callee.* id in
+  let walk (block : B.t) =
+    match block with
+    | B.Return r -> add_total r
+    | B.Let (_, op, next) ->
+      (match op with
+       | B.Call (fn, arg) ->
+         add_callee fn;
+         add_total fn;
+         add_total arg
+       | _ -> L.iter add_total (B.inputs op));
+      (match op with
+       | B.Select (_, arms) ->
+         L.iter
+           (fun (arm : B.arm) ->
+              L.iter add_total (B.test_inputs arm.tests);
+              walk arm.body)
+           arms
+       | B.Handle (subject, values, raised) ->
+         walk subject.*;
+         L.iter
+           (fun (arm : B.arm) ->
+              L.iter add_total (B.test_inputs arm.tests);
+              walk arm.body)
+           values;
+         L.iter
+           (fun (arm : B.arm) ->
+              L.iter add_total (B.test_inputs arm.tests);
+              walk arm.body)
+           raised
+       | _ -> ());
+      walk next.*
+  in
+  walk root_block;
+  {total = total.*; callee = callee.*}
+
+let callee_only (uses : use_counts) id =
+  let total = lookup_count uses.total id in
+  match Int.lt 0 total with
+  | false -> false
+  | true -> Int.equal total (lookup_count uses.callee id)
+
+let has_self_tail_call self (block : B.t) =
+  match block with
+  | B.Return _ -> false
+  | B.Let (id, op, next) ->
+    let is_tail =
+      match next.* with
+      | B.Return res -> Int.equal res id
+      | _ -> false
+    in
+    match is_tail with
+    | false -> has_self_tail_call self next.*
+    | true ->
+      match op with
+      | B.Call (fn, _) -> Int.equal fn self
+      | B.Select (_, arms) ->
+        L.exists (fun (arm : B.arm) -> has_self_tail_call self arm.body) arms
+      | B.Handle (_, values, raised) ->
+        (match L.exists (fun (arm : B.arm) -> has_self_tail_call self arm.body) values with
+         | true -> true
+         | false -> L.exists (fun (arm : B.arm) -> has_self_tail_call self arm.body) raised)
+      | _ -> false
+
+let param_captured param (block : B.t) =
+  let walk (b : B.t) =
+    match b with
+    | B.Return _ -> false
+    | B.Let (_, op, next) ->
+      let in_op =
+        match op with
+        | B.Closure (_, _, captures, _) -> L.exists (Int.equal param) captures
+        | B.Select (_, arms) ->
+          L.exists (fun (arm : B.arm) -> walk arm.body) arms
+        | B.Handle (subject, values, raised) ->
+          (match walk subject.* with
+           | true -> true
+           | false ->
+             match L.exists (fun (arm : B.arm) -> walk arm.body) values with
+             | true -> true
+             | false -> L.exists (fun (arm : B.arm) -> walk arm.body) raised)
+        | _ -> false
+      in
+      match in_op with
+      | true -> true
+      | false -> walk next.*
+  in
+  walk block
+
+let emit_return add dest expr =
+  match dest with
+  | Tail -> add (A.Return (Some expr))
+  | Assign (target, label) ->
+    add (A.Expr_stmt (A.assign_var target expr));
+    add (A.Break (Some label))
+
+let make_emitter on_expect =
+  let next_id = Ptr.make 0 in
+  let fresh prefix =
+    let n = next_id.* in
+    next_id.* <- Int.add n 1;
+    String.append prefix (Int.to_string n)
+  in
+  let emit_fn_body (root_body : B.t) (loop_ctx : option[loop_ctx]) =
+    let uses = count_uses root_body in
+    let emit_block dest lctx known (body : B.t) =
+      let out = [||] in
+      let add s = Array.push out s in
+      let emit_arms_into emit_into d lc kn root arms fallback =
+        L.iter
+          (fun (arm : B.arm) ->
+             let arm_stmts = [||] in
+             let add_arm s = Array.push arm_stmts s in
+             L.iter (fun r -> add_arm (A.Let_decl (reg r, None))) (B.bound arm.tests);
+             let test = predicate add_arm root arm.tests in
+             add_arm (A.If (test, emit_block d lc kn arm.body, None));
+             emit_into (A.Block (Array.to_list arm_stmts)))
+          arms;
+        emit_into fallback
+      in
+      let emit_handle_into emit_into d lc kn subject values raised =
+        let n = next_id.* in
+        next_id.* <- Int.add n 1;
+        let suffix = Int.to_string n in
+        let subj_var = String.append "$s" suffix in
+        let err_var = String.append "$e" suffix in
+        let ok_var = String.append "$ok" suffix in
+        let subj_lbl = String.append "$h" suffix in
+        emit_into (A.Let_decl (subj_var, None));
+        emit_into (A.Let_decl (err_var, None));
+        emit_into (A.Let_decl (ok_var, Some (A.bool false)));
+        let subj_stmts =
+          emit_block (Assign (subj_var, subj_lbl)) None kn subject
+        in
+        let try_body = [
+          A.Labeled (subj_lbl, subj_stmts);
+          A.Expr_stmt (A.assign_var ok_var (A.bool true));
+        ] in
+        let catch_body = [
+          A.If
+            ( A.unop A.Not (A.binop A.Instanceof (A.var "$err") (A.var "Guest")),
+              [A.Throw (A.var "$err")],
+              None );
+          A.Expr_stmt (A.assign_var err_var (A.var "$err"));
+        ] in
+        emit_into (A.Try (try_body, "$err", catch_body));
+        let val_out = [||] in
+        emit_arms_into
+          (fun s -> Array.push val_out s)
+          d
+          lc
+          kn
+          (A.var subj_var)
+          values
+          (A.Throw (A.new_ (A.var "Error") [A.string "Match failure"]));
+        let err_out = [||] in
+        emit_arms_into
+          (fun s -> Array.push err_out s)
+          d
+          lc
+          kn
+          (A.member (A.var err_var) "value")
+          raised
+          (A.Throw (A.var err_var));
+        emit_into
+          (A.If (A.var ok_var, Array.to_list val_out, Some (Array.to_list err_out)))
+      in
+      let rec_block kn (b : B.t) =
+        match b with
+        | B.Return id -> emit_return add dest (reg_var id)
+        | B.Let (id, op, next) ->
+          let is_tail_return =
+            match next.* with
+            | B.Return result -> Int.equal result id
+            | _ -> false
+          in
+          let finish_expr expr =
+            match is_tail_return with
+            | true -> emit_return add dest expr
+            | false ->
+              add (A.Const (reg id, expr));
+              rec_block kn next.*
+          in
+          match op with
+          | B.Suspend _ | B.Transfer (_, _) ->
+            raise (Failure "Unconverted suspension")
+          | B.Reference (_, _) | B.Describe | B.Template _ ->
+            raise (Failure "Splice in verified application")
+          | B.Expect marker ->
+            (match on_expect with
+             | None -> raise (Failure "Checkpoint in verified application")
+             | Some record ->
+               finish_expr (A.call_id "$checkpoint" [A.int (record marker)]))
+          | B.Global index -> finish_expr (A.call_id "force" [A.int index])
+          | B.Offset path ->
+            finish_expr (A.new_ (A.var "Offset") [A.array (L.map step path)])
+          | B.Layout (_, n) -> finish_expr (Atom.literal (Syntax.Literal.Int n))
+          | B.Literal x -> finish_expr (Atom.literal x)
+          | B.Foreign item -> finish_expr (Foreign.expression item)
+          | B.Primitive p ->
+            let prim_expr = Atom.primitive p in
+            let next_kn = M.add Int.compare kn id {prim = p; rev_args = []} in
+            (match (is_tail_return, callee_only uses id) with
+             | false, true -> rec_block next_kn next.*
+             | true, _ -> emit_return add dest prim_expr
+             | false, false ->
+               add (A.Const (reg id, prim_expr));
+               rec_block next_kn next.*)
+          | B.Project (target, index) ->
+            finish_expr (A.call_id "binding" [projection (reg_var target) index])
+          | B.Cell x -> finish_expr (A.call_id "cell" [reg_var x])
+          | B.Array_cell (value, index) ->
+            finish_expr (A.call_id "arrayCell" [reg_var value; reg_var index])
+          | B.Field_cell (value, index) ->
+            finish_expr (A.call_id "fieldCell" [reg_var value; step index])
+          | B.Load x -> finish_expr (A.call_id "load" [reg_var x])
+          | B.Store (value, x) ->
+            finish_expr (A.call_id "store" [reg_var value; reg_var x])
+          | B.Array args ->
+            finish_expr (A.new_ (A.var "StagArray") [A.array (L.map reg_var args)])
+          | B.Index (value, index) ->
+            finish_expr (A.call_id "arrayIndex" [reg_var value; reg_var index])
+          | B.Poly_record (base, patch, removed) ->
+            let original =
+              match base with
+              | None -> A.Null
+              | Some r -> reg_var r
+            in
+            finish_expr (record original patch removed)
+          | B.Tuple args ->
+            finish_expr (A.array (L.map reg_var args))
+          | B.Fresh_tag label ->
+            let args =
+              match label with
+              | None -> []
+              | Some name -> [A.string name]
+            in
+            finish_expr (A.call_id "Symbol" args)
+          | B.Construct (tag, label, args) ->
+            let tag_expr =
+              match tag with
+              | B.Static n -> A.int n
+              | B.Dynamic r -> reg_var r
+            in
+            let field_props =
+              L.mapi
+                (fun i r -> A.key (String.append "_" (Int.to_string i)) (reg_var r))
+                args
+            in
+            let props =
+              match label with
+              | None -> Cons (Box.make (A.key "tag" tag_expr, field_props))
+              | Some name ->
+                Cons
+                  (Box.make
+                     ( A.key "tag" tag_expr,
+                       Cons
+                         (Box.make (A.key "exceptionName" (A.string name), field_props)) ))
+            in
+            finish_expr (A.obj props)
+          | B.Call (fn, arg) ->
+            (match M.find Int.compare kn fn with
+             | Some info ->
+               let new_rev = Cons (Box.make (arg, info.rev_args)) in
+               let count = L.length new_rev in
+               let arity = P.arity info.prim in
+               (match Int.equal count arity with
+                | true ->
+                  let arg_exprs = L.map reg_var (L.rev new_rev) in
+                  finish_expr (Atom.saturated info.prim arg_exprs)
+                | false ->
+                  let next_kn =
+                    M.add Int.compare kn id {prim = info.prim; rev_args = new_rev}
+                  in
+                  let partial_expr _ =
+                    L.fold_left
+                      (fun f a -> A.call f [reg_var a])
+                      (Atom.primitive info.prim)
+                      (L.rev new_rev)
+                  in
+                  match (is_tail_return, callee_only uses id) with
+                  | false, true -> rec_block next_kn next.*
+                  | true, _ -> emit_return add dest (partial_expr ())
+                  | false, false ->
+                    add (A.Const (reg id, partial_expr ()));
+                    rec_block next_kn next.*)
+             | None ->
+               match is_tail_return with
+               | true ->
+                 (match dest with
+                  | Tail ->
+                    (match lctx with
+                     | Some lc ->
+                       (match Int.equal fn lc.self with
+                        | true ->
+                          add (A.Expr_stmt (A.assign_var lc.param (reg_var arg)));
+                          add (A.Continue (Some lc.label))
+                        | false ->
+                          add
+                            (A.Return
+                               (Some
+                                  (A.new_
+                                     (A.var "$Bounce")
+                                     [reg_var fn; reg_var arg]))))
+                     | None ->
+                       add
+                         (A.Return
+                            (Some
+                               (A.new_
+                                  (A.var "$Bounce")
+                                  [reg_var fn; reg_var arg]))))
+                  | Assign (_, _) ->
+                    emit_return
+                      add
+                      dest
+                      (A.call_id "$run" [A.call (reg_var fn) [reg_var arg]]))
+               | false ->
+                 add
+                   (A.Const
+                      ( reg id,
+                        A.call_id "$run" [A.call (reg_var fn) [reg_var arg]] ));
+                 rec_block kn next.*)
+          | B.Closure (self, parameter, _, code) ->
+            let closure_expr =
+              match self with
+              | None ->
+                A.arrow_block [reg parameter] (emit_fn_body code.* None)
+              | Some key ->
+                match has_self_tail_call key code.* with
+                | false ->
+                  A.fn (Some (reg key)) [reg parameter] (emit_fn_body code.* None)
+                | true ->
+                  let loop_lbl = fresh "$loop" in
+                  match param_captured parameter code.* with
+                  | false ->
+                    let lc = {self = key; param = reg parameter; label = loop_lbl} in
+                    let loop_body = emit_fn_body code.* (Some lc) in
+                    A.fn
+                      (Some (reg key))
+                      [reg parameter]
+                      [A.Labeled (loop_lbl, [A.While (A.bool true, loop_body)])]
+                  | true ->
+                    let loop_param = String.append "$a_" (reg parameter) in
+                    let lc = {self = key; param = loop_param; label = loop_lbl} in
+                    let loop_body =
+                      Cons
+                        (Box.make
+                           ( A.Const (reg parameter, A.var loop_param),
+                             emit_fn_body code.* (Some lc) ))
+                    in
+                    A.fn
+                      (Some (reg key))
+                      [loop_param]
+                      [A.Labeled (loop_lbl, [A.While (A.bool true, loop_body)])]
+            in
+            finish_expr closure_expr
+          | B.Handle (subject, values, raised) ->
+            (match is_tail_return with
+             | true ->
+               emit_handle_into add dest lctx kn subject.* values raised
+             | false ->
+               let lbl = fresh "$L" in
+               add (A.Let_decl (reg id, None));
+               let h_out = [||] in
+               emit_handle_into
+                 (fun s -> Array.push h_out s)
+                 (Assign (reg id, lbl))
+                 None
+                 kn
+                 subject.*
+                 values
+                 raised;
+               add (A.Labeled (lbl, Array.to_list h_out));
+               rec_block kn next.*)
+          | B.Select (root, arms) ->
+            let fallback =
+              A.Throw (A.new_ (A.var "Error") [A.string "Match failure"])
+            in
+            match is_tail_return with
+            | true ->
+              emit_arms_into add dest lctx kn (reg_var root) arms fallback
+            | false ->
+              let lbl = fresh "$L" in
+              add (A.Let_decl (reg id, None));
+              let s_out = [||] in
+              emit_arms_into
+                (fun s -> Array.push s_out s)
+                (Assign (reg id, lbl))
+                None
+                kn
+                (reg_var root)
+                arms
+                fallback;
+              add (A.Labeled (lbl, Array.to_list s_out));
+              rec_block kn next.*
+      in
+      rec_block known body;
+      Array.to_list out
+    in
+    emit_block Tail loop_ctx M.empty root_body
+  in
+  emit_fn_body
+
+let emit_globals add emit_fn_body verified =
+  L.iter
+    (fun init ->
+       add
+         (A.Expr_stmt
+            (A.call
+               (A.member (A.var "globals") "push")
+               [
+                 A.obj
+                   [
+                     A.key "state" (A.int 0);
+                     A.key "value" A.Undefined;
+                     A.key "failed" A.Undefined;
+                     A.key "init" (A.arrow_block [] (emit_fn_body init None));
+                   ];
+               ])))
+    (Executable.Program.globals verified)
+
+let body_stmts verified =
+  let emit_fn_body = make_emitter None in
+  let stmts = [||] in
+  let add s = Array.push stmts s in
+  emit_globals add emit_fn_body verified;
+  add
+    (A.Expr_stmt
+       (A.call_id
+          "$run"
+          [A.call (A.arrow_block [] (emit_fn_body (Executable.Program.body verified) None)) []]));
+  Array.to_list stmts
+
+let bundle_stmts setup case_groups =
+  let events = [||] in
+  let record ev =
+    let id = Array.length events in
+    Array.push events ev;
+    id
+  in
+  let failed_id = record Executable.Program.Failed in
+  let diag_id = record Executable.Program.Diagnostic in
+  let init_id = record Executable.Program.Initialised in
+  let completed_id = record Executable.Program.Completed in
+  let emit_fn_body =
+    make_emitter (Some (fun m -> record (Executable.Program.Hit m)))
+  in
+  let stmts = [||] in
+  let add s = Array.push stmts s in
+  add (A.Let_decl ("$events", Some (A.array [])));
+  add (A.Let_decl ("$chunks", Some (A.array [])));
+  add
+    (A.Raw
+       {js|function $checkpoint(id) { $events.push([id, $chunks.join("")]); $chunks.length = 0; return null; }|js});
+  add
+    (A.Const
+       ( "$fail",
+         A.arrow_block
+           ["e"]
+           [
+             A.Expr_stmt (A.call_id "$checkpoint" [A.int failed_id]);
+             A.Let_decl ("msg", None);
+             A.Try
+               ( [
+                   A.If
+                     ( A.binop A.Instanceof (A.var "e") (A.var "Guest"),
+                       [A.Expr_stmt (A.assign_var "msg" (A.member (A.var "e") "message"))],
+                       Some
+                         [
+                           A.If
+                             ( A.binop
+                                 A.And
+                                 (A.binop A.Instanceof (A.var "e") (A.var "Error"))
+                                 (A.binop
+                                    A.Strict_eq
+                                    (A.unop A.Typeof (A.member (A.var "e") "message"))
+                                    (A.string "string")),
+                               [
+                                 A.Expr_stmt
+                                   (A.assign_var
+                                      "msg"
+                                      (A.call_id
+                                         "$utf8ToLatin1"
+                                         [A.member (A.var "e") "message"]));
+                               ],
+                               Some
+                                 [
+                                   A.Expr_stmt
+                                     (A.assign_var
+                                        "msg"
+                                        (A.call_id
+                                           "$utf8ToLatin1"
+                                           [A.call_id "String" [A.var "e"]]));
+                                 ] );
+                         ] );
+                 ],
+                 "$err",
+                 [
+                   A.Expr_stmt
+                     (A.assign_var "msg" (A.string "Uncaught non-Error exception"));
+                 ] );
+             A.Expr_stmt
+               (A.call (A.member (A.var "$chunks") "push") [A.var "msg"]);
+             A.Expr_stmt (A.call_id "$checkpoint" [A.int diag_id]);
+           ] ));
+  let run_thunk block =
+    A.Expr_stmt
+      (A.call_id "$run" [A.call (A.arrow_block [] (emit_fn_body block None)) []])
+  in
+  let emit_cases cases =
+    L.map
+      (fun (item : Executable.Program.case) ->
+         A.Try
+           ( [
+               run_thunk item.code;
+               A.Expr_stmt (A.call_id "$checkpoint" [A.int completed_id]);
+             ],
+             "e",
+             [A.Expr_stmt (A.call_id "$fail" [A.var "e"])] ))
+      cases
+  in
+  let global_inits =
+    L.map
+      (fun init -> A.arrow_block [] (emit_fn_body init None))
+      (Executable.Program.globals setup)
+  in
+  add (A.Const ("$globalInits", A.array global_inits));
+  add
+    (A.Const
+       ("$setup", A.arrow_block [] (emit_fn_body (Executable.Program.body setup) None)));
+  add
+    (A.Const
+       ( "$suites",
+         A.array
+           (L.map (fun cases -> A.arrow_block [] (emit_cases cases)) case_groups) ));
+  let make_cell =
+    A.arrow_expr
+      ["init"]
+      (A.obj
+         [
+           A.key "state" (A.int 0);
+           A.key "value" A.Undefined;
+           A.key "failed" A.Undefined;
+           A.key "init" (A.var "init");
+         ])
+  in
+  let detach_return = [
+    A.Const ("out", A.var "$events");
+    A.Expr_stmt (A.assign_var "$events" (A.array []));
+    A.Return (Some (A.var "out"));
+  ] in
+  let run_body = [
+    A.Expr_stmt
+      (A.assign_var
+         "globals"
+         (A.call (A.member (A.var "$globalInits") "map") [make_cell]));
+    A.Expr_stmt (A.assign_var "$events" (A.array []));
+    A.Expr_stmt (A.assign_var "$chunks" (A.array []));
+    A.Try_finally
+      ( L.concat
+          [
+            [
+              A.Try
+                ( [A.Expr_stmt (A.call_id "$run" [A.call_id "$setup" []])],
+                  "e",
+                  Cons (Box.make (A.Expr_stmt (A.call_id "$fail" [A.var "e"]), detach_return)) );
+              A.Expr_stmt (A.call_id "$checkpoint" [A.int init_id]);
+              A.Expr_stmt
+                (A.call
+                   (A.index (A.var "$suites") (A.binop A.Nullish (A.var "idx") (A.int 0)))
+                   []);
+            ];
+            detach_return;
+          ],
+        [
+          A.Expr_stmt (A.assign_var "globals" (A.array []));
+          A.Expr_stmt (A.assign_var "$chunks" (A.array []));
+        ] );
+  ] in
+  add (A.Export_default_fn ("run", ["idx"], run_body));
+  (Array.to_list stmts, events)
+
+let emit_suite_module urls setup case_groups =
+  let caps = Host.scan_bundle setup case_groups in
+  let uses_ext =
+    match (caps.external_, urls) with
+    | false, [] -> false
+    | _ -> true
+  in
+  let host_imports = Host.suite_imports caps in
+  let ext_imports =
+    match uses_ext with
+    | false -> []
+    | true -> Foreign.imports urls
+  in
+  let host_helpers = Host.suite_helpers caps in
+  let ext_helpers =
+    match uses_ext with
+    | false -> []
+    | true -> Foreign.helpers urls
+  in
+  match bundle_stmts setup case_groups with
+  | body, events ->
+    let full =
+      L.concat [host_imports; ext_imports; Runtime.core; host_helpers; ext_helpers; body]
+    in
+    (Print.program full, events)
+
+let linked_with host urls verified =
+  let caps = Host.scan verified in
+  let uses_ext =
+    match (caps.external_, urls) with
+    | false, [] -> false
+    | _ -> true
+  in
+  let host_imports = Host.imports host caps in
+  let ext_imports =
+    match uses_ext with
+    | false -> []
+    | true -> Foreign.imports urls
+  in
+  let host_helpers = Host.helpers host caps in
+  let ext_helpers =
+    match uses_ext with
+    | false -> []
+    | true -> Foreign.helpers urls
+  in
+  let body = body_stmts verified in
+  let full =
+    L.concat [host_imports; ext_imports; Runtime.core; host_helpers; ext_helpers; body]
+  in
+  Print.program full
+
+let linked urls verified = linked_with Host.Node urls verified
+
+let program verified = linked [] verified
+
+let suites_bundle urls setup case_groups =
+  emit_suite_module urls setup case_groups
+
+let suite urls verified =
+  suites_bundle
+    urls
+    (Executable.Program.setup verified)
+    [Executable.Program.cases verified]

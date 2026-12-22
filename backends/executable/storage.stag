@@ -1,0 +1,340 @@
+module E = Typed.Expr
+module T = Types.Ty
+module S = Types.Signature
+module N = Names.Binder
+module B = Block
+module L = Core.List
+module P = Types.Primitive
+
+exception Unsupported of string
+type tables = list[S.layout_table]
+type requirements = {template : T.t; keys : list[int]}
+type t = {tables : tables; needs : Core.Map.t[N.t, requirements, gc]}
+
+type plan =
+  | Constant of int * int * int
+  | Variable of int
+  | Product of list[plan]
+  | Sum of bool * list[list[plan]]
+
+type dictionary = Parameter of int | Discarded
+let unit_layout = Constant (0,1,0)
+let pointer_layout = Constant (8, 8, 4096)
+
+let plan tables ty =
+  let arena = T.arena [] in
+  let layout depth ty =
+    let recur x = layout (Int.add depth 1) x in
+    let payload pair = match pair with _, value -> recur value in
+    match Int.gt depth 256 with
+    | true -> raise (Unsupported "Layout nesting limit exceeded")
+    | false ->
+      match T.view ty with
+      | T.Unit -> unit_layout
+      | T.Bool -> Constant (1,1,254)
+      | T.Char -> Constant (1,1,0)
+      | T.Int | T.Offset (_,_,_) -> Constant (8,8,0)
+      | T.String | T.Box _ | T.Ptr (_,_) | T.List _ | T.Array _
+      | T.Exn | T.Package (_,_)
+      | T.Arrow (_,_) | T.Code _ -> pointer_layout
+      | T.Coroutine c -> recur c.frame
+      | T.Frame (_, frame) ->
+        (let slots = Array.of_list frame.held in
+         let held i =
+           match slots.[i].storage with
+           | T.Value ty -> recur ty
+           | T.Cell _ | T.Shared_cell | T.Instance -> pointer_layout
+         in
+         let cases =
+           L.map (fun indices -> L.map held indices) (Types.Frame_member.cases frame)
+         in
+         Product [pointer_layout; Sum (false, cases)])
+      | T.Sealed_frame sf ->
+        let find (table : S.layout_table) =
+          Core.Map.find N.compare table.layout_frames sf.id
+        in
+        (match L.find_map find tables with
+         | None ->
+           raise
+             (Unsupported
+                (String.append "No layout witness for frame " sf.id.name))
+         | Some w ->
+           let subst = L.zip_exn w.witness_params sf.sealed_args in
+           recur
+             (T.rewrite
+                arena
+                (fun _ -> None)
+                (fun k -> L.assoc Int.equal k subst)
+                (fun _ _ -> None)
+                w.witness_body))
+      | T.Var key -> Variable key
+      | T.Fix (_,body) -> recur body
+      | T.Tuple fields -> Product (L.map recur fields)
+      | T.Poly_record (fields,None) -> Product (L.map payload fields)
+      | T.Variant (fields,None) -> Sum (true,L.map (fun pair -> [payload pair]) fields)
+      | T.Named (id,args) ->
+        let find (table : S.layout_table) =
+          match Core.Map.find N.compare table.layout_declarations id with
+          | Some (d) ->
+            (match d.definition with S.Abstract | S.Unsized -> None | _ -> Some d)
+          | None -> None
+        in
+        (match L.find_map find tables with
+         | None -> raise (Unsupported (String.append "No concrete layout for " id.name))
+         | Some d ->
+           let subst = L.zip_exn d.parameters args in
+           let field x =
+             recur (T.rewrite arena (fun _ -> None) (fun k -> L.assoc Int.equal k subst) (fun _ _ -> None) x)
+           in
+           match d.definition with
+           | S.Alias x -> field x
+           | S.Record fields -> Product (L.map (fun (f : S.field) -> field f.field_ty) fields)
+           | S.Variant cases -> Sum (false,L.map (fun c -> L.map field (S.argument_types c)) cases)
+           | S.Abstract | S.Unsized -> raise (Unsupported "Abstract layout"))
+      | _ -> raise (Unsupported "Expected a closed value layout")
+  in layout 0 ty
+
+let witness ty =
+  match T.view ty with
+  | T.Arrow (pair,_) ->
+    (match pair.* with domain,_ ->
+       match T.view domain with
+       | T.Named (_, [x]) -> x
+       | _ -> raise (Unsupported "Expected a type witness"))
+  | _ -> raise (Unsupported "Expected a layout function")
+
+let children ty =
+  match T.view ty with
+  | T.Arrow (pair,_) -> (match pair.* with a,b -> [a;b])
+  | T.Tuple xs | T.Named (_,xs) | T.Evidence (_,xs) -> xs
+  | T.Coroutine c -> T.channels c
+  | T.Frame (_, frame) -> T.frame_types frame
+  | T.Sealed_frame sf -> sf.sealed_args
+  | T.Array x | T.List x | T.Box x | T.Ptr (x,_) | T.Code x -> [x]
+  | T.Offset (x,y,_) -> [x;y]
+  | T.Fix (_,x) -> [x]
+  | _ -> []
+
+let arguments state name ty =
+  match Core.Map.find N.compare state.needs name with
+  | None -> []
+  | Some req ->
+    let instance key =
+      let search pair =
+        match pair with
+        | formal,actual ->
+          match T.view formal, T.view actual with
+          | T.Var k, _ -> (match Int.equal k key with true -> Some actual | false -> None)
+          | T.Row (xs,_), T.Row (ys,_)
+          | T.Poly_record (xs,_), T.Poly_record (ys,_)
+          | T.Variant (xs,_), T.Variant (ys,_) ->
+            (* Row tails have row kind and do not supply value layouts.
+               Match visible fields in stable label order, consuming each
+               occurrence once so shadowed fields remain distinct. *)
+            let payload t =
+              match T.view t with T.Maybe_present (_, x) -> x | _ -> t
+            in
+            let fields left right =
+              match left, right with
+              | Cons *((x, a), more), Cons *((y, b), rest) ->
+                (match String.compare x y with
+                 | 0 ->
+                   (match search (payload a, payload b) with
+                    | None -> fields more rest
+                    | Some found -> Some found)
+                 | n ->
+                   match Int.lt n 0 with
+                   | true -> fields more right
+                   | false -> fields left rest)
+              | _ -> None
+            in
+            fields xs ys
+          | T.Package (id,xs), T.Package (other,ys) ->
+            (* Package equations are canonical and invariant. *)
+            let equations left right =
+              match left, right with
+              | Cons *((label, a), more), Cons *((name, b), rest) ->
+                (match String.equal label name with
+                 | false -> None
+                 | true ->
+                   match search (a,b) with
+                   | Some found -> Some found
+                   | None -> equations more rest)
+              | _ -> None
+            in
+            (match N.equal id other with
+             | true -> equations xs ys
+             | false -> None)
+          | _ ->
+            let xs = children formal in
+            let ys = children actual in
+            match Int.equal (L.length xs) (L.length ys) with
+            | true -> L.find_map search (L.zip_exn xs ys)
+            | false -> None
+      in
+      match search (req.template,ty) with
+      | None -> raise (Unsupported "Missing layout type argument")
+      | Some x -> plan state.tables x
+    in L.map instance req.keys
+
+let collect_plan use p =
+  match p with
+  | Constant (_, _, _) -> ()
+  | Variable k -> use k
+  | Product xs -> L.iter (collect_plan use) xs
+  | Sum (_, xss) -> L.iter (L.iter (collect_plan use)) xss
+
+let parameters state (b : E.binding) =
+  match b.name with
+  | Some id ->
+    (match Core.Map.find N.compare state.needs id with
+     | None -> []
+     | Some req -> req.keys)
+  | None -> []
+
+let analyse tables bindings extra =
+  let state = Ptr.make {tables = tables; needs = Core.Map.empty} in
+  let changed = Ptr.make false in
+  let binding visit outer (b : E.binding) =
+    match b.name with
+    | None ->
+      let use k =
+        match L.exists (fun (p : Types.Scheme.parameter) -> Int.equal p.id k) b.scheme.quantified with
+        | true -> ()
+        | false -> outer k
+      in
+      visit use b.value
+    | Some name ->
+      let keys = Ptr.make (parameters state.* b) in
+      let use k =
+        match L.exists (fun (p : Types.Scheme.parameter) -> Int.equal p.id k) b.scheme.quantified with
+        | false -> outer k
+        | true ->
+          match L.mem Int.equal k keys.* with
+          | true -> ()
+          | false ->
+            keys.* <- Cons (Box.make (k, keys.*));
+            changed.* <- true
+      in
+      visit use b.value;
+      match keys.* with
+      | [] -> ()
+      | Cons _ ->
+        let req = {template = b.scheme.body; keys = keys.*} in
+        state.* <- {state.* with needs = Core.Map.add N.compare state.*.needs name req}
+  in
+  let visit use (e : E.t) =
+    match e.desc.* with
+    | E.Let (b, body) -> binding visit use b; visit use body
+    | E.Var id -> L.iter (collect_plan use) (arguments state.* id e.ty)
+    | E.Size_of -> collect_plan use (plan tables (witness e.ty))
+    | _ -> E.iter_children (visit use) e
+  in
+  let root _ = raise (Unsupported "Unresolved type in layout query") in
+  let loop _ =
+    changed.* <- false;
+    L.iter (binding visit root) bindings;
+    L.iter (visit root) extra;
+    match changed.* with true -> loop () | false -> state.*
+  in loop ()
+
+type term = Known of int * int | Register of int
+
+let register emit value =
+  match value with
+  | Known (n,j) -> emit (B.Layout (n,j))
+  | Register r -> r
+
+let evaluate emit sizes layout =
+  let put = register emit in
+  let binary op x y =
+    let f = emit (B.Primitive op) in
+    let partial = emit (B.Call (f,put x)) in
+    emit (B.Call (partial,put y))
+  in
+  let calc op fn a b =
+    match a,b with
+    | Known (x,y), Known (u,v) -> Known (fn x u,fn y v)
+    | _ -> Register (binary (P.Int_binary op) a b)
+  in
+  let add = calc P.Add Int.add in
+  let choose a b yes no =
+    match a,b,yes,no with
+    | Known (x,y),Known (u,v),Known (p,q),Known (r,s) ->
+      let select l h t f = match Int.ge l h with true -> t | false -> f in
+      Known (select x u p r,select y v q s)
+    | _ ->
+      let test = binary (P.Int_predicate P.Ge) a b in
+      let left = {B.tests = [B.Check (B.Equals (Syntax.Literal.Bool true))]; body = B.Return (put yes)} in
+      let right = {B.tests = []; body = B.Return (put no)} in
+      Register (emit (B.Select (test,[left;right])))
+  in
+  let maximum a b = choose a b a b in
+  let zero = Known (0,0) in
+  let one = Known (1,1) in
+  let align n a =
+    let top = calc P.Sub Int.sub (add n a) (Known (1,1)) in
+    calc P.Mul Int.mul (calc P.Div Int.div top a) a
+  in
+  let product loop header fields =
+    let step acc field =
+      match acc,loop field with
+      | (offset,m,spare),(n,a,available) ->
+        (add (align offset a) n, maximum m a,maximum spare available)
+    in
+    match L.fold_left step (Known (0,header),one,zero) fields with
+    | n,a,spare -> (align n a,a,spare)
+  in
+  let loop p =
+    match p with
+    | Constant (n,a,spare) -> (Known (n,8), Known (a,1), Known (spare,0))
+    | Variable k ->
+      (match L.assoc Int.equal k sizes with
+       | None -> raise (Unsupported "Missing layout dictionary")
+       | Some Discarded -> loop unit_layout
+       | Some (Parameter arg) ->
+         let part i = Register (emit (B.Project (arg,Types.Step.Index i))) in
+         (part 0,part 1,part 2))
+    | Product fields -> product loop 24 fields
+    | Sum (structural,cases) ->
+      let count = L.length cases in
+      let tag = match Int.le count 256 with
+        | true -> (1,Int.sub 256 count)
+        | false -> match Int.le count 65536 with
+          | true -> (2,Int.sub 65536 count)
+          | false -> (4,Int.sub 4294967296 count)
+      in
+      match tag with width,available ->
+      let header = match count with 0 | 1 -> Known (0,32) | _ -> Known (width,32) in
+      let base = match structural with true -> Known (0,8) | false -> zero in
+      let step acc fields =
+        match acc,product loop 0 fields with
+        | (largest,m,spare,nonempty),(n,a,available) ->
+          (maximum largest n,maximum m a,maximum spare available,
+           add nonempty (choose n one one zero))
+      in
+      match L.fold_left step (base,Known (width,1),zero,zero) cases with
+      | largest,a,spare,nonempty ->
+        let tagged = align (add (align header a) largest) a in
+        let need = Known (Core.Int.max 0 (Int.sub count 1),Int.add count 1) in
+        let can_pack = choose one nonempty spare zero in
+        (choose can_pack need largest tagged,a,
+         choose can_pack need (calc P.Sub Int.sub spare need) (Known (available,0)))
+  in loop layout
+
+let size state emit sizes ty =
+  match evaluate emit sizes (plan state.tables (witness ty)) with
+  | n,_,_ -> register emit n
+
+let dictionary emit sizes layout =
+  match evaluate emit sizes layout with
+  | n,a,spare ->
+    B.Tuple [register emit n; register emit a; register emit spare]
+
+let unit_dictionary emit = dictionary emit [] unit_layout
+
+let specialise state emit sizes name ty fn =
+  let apply f layout =
+    let arg = emit (dictionary emit sizes layout) in
+    emit (B.Call (f,arg))
+  in L.fold_left apply fn (arguments state name ty)

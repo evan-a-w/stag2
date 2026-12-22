@@ -1,0 +1,399 @@
+module P = Typed.Pattern
+
+module L = Syntax.Literal
+
+module S = Types.Signature
+
+module T = Types.Ty
+
+module List = Core.List
+
+let expand (head : option[P.t]) tail =
+  match head with
+  | None -> [Cons (Box.make (None, tail))]
+  | Some p ->
+    match p.desc.* with
+    | P.Wildcard | P.Variable (_, _) | P.Array ([], true) ->
+      [Cons (Box.make (None, tail))]
+    | P.Member (_, child) -> expand (Some child) tail
+    | P.Or (left, right) ->
+      List.append (expand (Some left) tail) (expand (Some right) tail)
+    | _ -> [Cons (Box.make (head, tail))]
+
+let split row =
+  match row with
+  | [] -> raise (Failure "Empty row")
+  | Cons *(head, tail) -> expand head tail
+
+(* In one matrix the column types are fixed, so only the discriminants and
+   their children matter. Variable names and locations do not affect coverage. *)
+let same_pattern (a : P.t) (b : P.t) =
+  match (a.desc.*, b.desc.*) with
+  | (P.Variable (_, _) | P.Wildcard), (P.Variable (_, _) | P.Wildcard) -> true
+  | P.Literal (L.Bool x), P.Literal (L.Bool y) -> Core.Bool.equal x y
+  | P.Literal L.Unit, P.Literal L.Unit -> true
+  | P.Literal (L.Int x), P.Literal (L.Int y) -> Int.equal x y
+  | P.Literal (L.String x), P.Literal (L.String y) -> String.equal x y
+  | P.Literal (L.Char x), P.Literal (L.Char y) -> Char.equal x y
+  | P.Poly_variant (a, x), P.Poly_variant (b, y) ->
+    (match String.equal a b with
+     | true -> same_pattern x y
+     | false -> false)
+  | P.Construct (x, xs), P.Construct (y, ys) ->
+    (match P.same_tag x y with
+     | false -> false
+     | true -> List.equal same_pattern xs ys)
+  | P.Deref x, P.Deref y -> same_pattern x y
+  | P.Array (xs, a), P.Array (ys, b) ->
+    (match Core.Bool.equal a b with
+     | false -> false
+     | true -> List.equal same_pattern xs ys)
+  | P.Poly_record (xs, _), P.Poly_record (ys, _) ->
+    let field x y =
+      match (x, y) with
+      | (a, p), (b, q) ->
+        match String.equal a b with
+        | true -> same_pattern p q
+        | false -> false
+    in
+    List.equal field xs ys
+  | P.Tuple xs, P.Tuple ys -> List.equal same_pattern xs ys
+  | P.Or (x, xs), P.Or (y, ys) ->
+    (match same_pattern x y with
+     | false -> false
+     | true -> same_pattern xs ys)
+  | _ -> false
+
+let same_cell a b =
+  match (a, b) with
+  | None, None -> true
+  | Some x, Some y -> same_pattern x y
+  | _ -> false
+
+let same_row a b = List.equal same_cell a b
+
+let distinct rows =
+  let add acc row =
+    match List.mem same_row row acc with
+    | true -> acc
+    | false -> Cons (Box.make (row, acc))
+  in
+  List.fold_left add [] rows
+
+(* Specialise one column at a time. If it consists only of wildcards,
+   drop it without expanding a possibly recursive type. *)
+let covered (env : Scope.t) uninhabited rows =
+  let complete = Ptr.make Core.Map.empty in
+  let same_domain (a : option[P.t]) (b : option[P.t]) =
+    match (a, b) with
+    | Some x, Some y ->
+      (match T.same_node x.ty y.ty with
+       | false -> false
+       | true -> same_pattern x y)
+    | None, None -> true
+    | _ -> false
+  in
+  let solve rows =
+    match rows with
+    | [] -> false
+    | Cons *([], _) -> true
+    | _ ->
+      let matrix = List.concat_map split rows in
+      let any = List.find_map List.hd_exn matrix in
+      (* Branches can converge after different numbers of projections.
+         Share completed subproblems across the entire match. *)
+      let branch arity select =
+        let project (row : list[option[P.t]]) =
+          let tail = List.tl_exn row in
+          match List.hd_exn row with
+          | None -> Some (List.append (List.init arity (fun _ -> None)) tail)
+          | Some p ->
+            match select p.desc.* with
+            | None -> None
+            | Some xs -> Some (List.append (List.map (fun x -> Some x) xs) tail)
+        in
+        let residual = distinct (List.filter_map project matrix) in
+        let count =
+          match residual with
+          | [] -> 0
+          | Cons *(r, _) -> List.length r
+        in
+        let cached _ =
+          match Core.Map.find Int.compare complete.* count with
+          | Some entries -> entries
+          | None -> []
+        in
+        match
+          List.mem (List.equal (List.equal same_domain)) residual (cached ())
+        with
+        | true -> true
+        | false ->
+          match solve residual with
+          | false -> false
+          | true ->
+            complete.* <-
+              Core.Map.add
+                Int.compare
+                complete.*
+                count
+                (Cons (Box.make (residual, cached ())));
+            true
+      in
+      let constructor tag arity =
+        branch
+          arity
+          (fun desc ->
+             match desc with
+             | P.Construct (P.Static id, xs) ->
+               (match Names.Binder.equal tag id with
+                | true -> Some xs
+                | false -> None)
+             | _ -> None)
+      in
+      match any with
+      | None -> solve (List.map List.tl_exn matrix)
+      | Some p ->
+        match Solver.view env.services.solver p.ty with
+        | T.Bool ->
+          (let bool v =
+             branch
+               0
+               (fun desc ->
+                  match desc with
+                  | P.Literal (L.Bool b) ->
+                    (match (b, v) with
+                     | true, true | false, false -> Some []
+                     | _ -> None)
+                  | _ -> None)
+           in
+           match bool true with
+           | true -> bool false
+           | false -> false)
+        | T.Unit -> branch 0 (fun _ -> Some [])
+        | T.Box _ | T.Ptr (_, _) ->
+          branch
+            1
+            (fun desc ->
+               match desc with
+               | P.Deref x -> Some [x]
+               | _ -> None)
+        | T.List item ->
+          (match constructor Names.Binder.nil 0 with
+           | false -> false
+           | true ->
+             match constructor Names.Binder.cons 1 with
+             | true -> true
+             | false -> uninhabited item)
+        | T.Array item ->
+          (* Matching rows change at prefix minima and at the two boundaries
+             of each exact length. Only project columns those rows inspect. *)
+          (let sizes = Ptr.make Core.Map.empty in
+           let add n = sizes.* <- Core.Map.add Int.compare sizes.* n () in
+           add 0;
+           let width xs =
+             let loop n last (fields : list[P.t]) =
+               match fields with
+               | [] -> last
+               | Cons *(x, rest) ->
+                 let next = Core.Int.succ n in
+                 match x.desc.* with
+                 | P.Variable (_, _) | P.Wildcard | P.Array ([], true) ->
+                   loop next last rest
+                 | _ -> loop next next rest
+             in
+             loop 0 0 xs
+           in
+           let array (row : list[option[P.t]]) =
+             match List.hd_exn row with
+             | None -> None
+             | Some head ->
+               match head.desc.* with
+               | P.Array (xs, rest) ->
+                 let n = List.length xs in
+                 add n;
+                 (match rest with
+                  | true -> ()
+                  | false -> add (Core.Int.succ n));
+                 Some (n, rest, width xs)
+               | _ -> None
+           in
+           let arrays = List.filter_map array matrix in
+           let wildcard =
+             {P.desc = Box.make P.Wildcard; ty = item; span = p.span}
+           in
+           let fit n xs =
+             match (n, xs) with
+             | 0, _ -> []
+             | _, [] -> List.init n (fun _ -> wildcard)
+             | _, Cons *(x, rest) -> Cons (Box.make (x, fit (Int.sub n 1) rest))
+           in
+           let size pair =
+             let len = match pair with n, _ -> n in
+             let accepts n rest =
+               match rest with
+               | true -> Int.le n len
+               | false -> Int.equal n len
+             in
+             let required count entry =
+               match entry with
+               | n, rest, columns ->
+                 match accepts n rest with
+                 | true -> Core.Int.max count columns
+                 | false -> count
+             in
+             let count = List.fold_left required 0 arrays in
+             let select desc =
+               match desc with
+               | P.Array (xs, rest) ->
+                 (match accepts (List.length xs) rest with
+                  | true -> Some (fit count xs)
+                  | false -> None)
+               | _ -> None
+             in
+             branch count select
+           in
+           match List.for_all size (Core.Map.to_list sizes.*) with
+           | true -> true
+           | false ->
+             match uninhabited item with
+             | true -> size (0, ())
+             | false -> false)
+        | T.Variant (tags, tail) ->
+          (let case pair =
+             match pair with
+             | label, payload ->
+               let select desc =
+                 match desc with
+                 | P.Poly_variant (tag, value) ->
+                   (match String.equal label tag with
+                    | true -> Some [value]
+                    | false -> None)
+                 | _ -> None
+               in
+               match branch 1 select with
+               | true -> true
+               | false -> uninhabited payload
+           in
+           match (List.for_all case tags, tail) with
+           | false, _ -> false
+           | true, None -> true
+           | true, Some _ -> branch 0 (fun _ -> None))
+        | T.Poly_record (fields, _) ->
+          let unique acc pair =
+            match pair with
+            | key, _ ->
+              match List.assoc String.equal key acc with
+              | None -> Cons (Box.make (pair, acc))
+              | Some _ -> acc
+          in
+          let visible = List.fold_left unique [] fields in
+          let select desc =
+            match desc with
+            | P.Poly_record (items, _) ->
+              let field pair =
+                match pair with
+                | label, ty ->
+                  match List.assoc String.equal label items with
+                  | Some x -> x
+                  | None ->
+                    {P.desc = Box.make P.Wildcard; ty = ty; span = p.span}
+              in
+              Some (List.map field visible)
+            | _ -> None
+          in
+          branch (List.length visible) select
+        | T.Tuple fields ->
+          branch
+            (List.length fields)
+            (fun desc ->
+               match desc with
+               | P.Tuple xs -> Some xs
+               | _ -> None)
+        | T.Named (id, args) ->
+          (match Scope.declaration env id with
+           | Some d ->
+             (match d.definition with
+              | S.Record fields ->
+                branch
+                  (List.length fields)
+                  (fun desc ->
+                     match desc with
+                     | P.Tuple xs -> Some xs
+                     | _ -> None)
+              | S.Variant cs ->
+                let case (c : S.constructor) =
+                  match constructor c.tag (List.length c.fields) with
+                  | true -> true
+                  | false ->
+                    let subst = List.zip_exn d.parameters args in
+                    let impossible field =
+                      uninhabited (Solver.substitute env.services.solver subst field)
+                    in
+                    List.exists impossible (S.argument_types c)
+                in
+                List.for_all case cs
+              | _ -> false)
+           | None -> false)
+        | _ -> branch 0 (fun _ -> None)
+  in
+  solve rows
+
+(* A catch-all receives only the alternatives still reachable at this point.
+   A refutable payload leaves its tag in the row. *)
+let residual (env : Scope.t) subject previous =
+  let s = env.services.solver in
+  match Solver.view s subject with
+  | T.Variant (fields, tail) ->
+    (let empty = Emptiness.create env in
+     let remove labels (p : P.t) =
+       match p.desc.* with
+       | P.Poly_variant (label, payload) ->
+         (match covered env empty [[Some payload]] with
+          | true -> Cons (Box.make (label, labels))
+          | false -> labels)
+       | P.Or (a, b) -> remove (remove labels a) b
+       | _ -> labels
+     in
+     let arm labels (a : Typed.Expr.arm) = remove labels a.pattern in
+     let labels = List.fold_left arm [] previous in
+     match labels with
+     | [] -> subject
+     | _ ->
+       let removed = Ptr.make [] in
+       let retain pair =
+         match pair with
+         | name, _ ->
+           match
+             (List.mem String.equal name labels,
+              List.mem String.equal name removed.*)
+           with
+           | true, false ->
+             removed.* <- Cons (Box.make (name, removed.*));
+             false
+           | _ -> true
+       in
+       Solver.make s (T.Variant (List.filter retain fields, tail)))
+  | _ -> subject
+
+let check (env : Scope.t) span subject arms =
+  let s = env.services.solver in
+  let rows = List.map (fun (a : Typed.Expr.arm) -> [Some a.pattern]) arms in
+  (match Solver.view s subject with
+   | T.Variant (_, Some rest) ->
+     (let explicit row =
+        match List.hd_exn row with
+        | Some _ -> true
+        | None -> false
+      in
+      match List.for_all explicit (List.concat_map split rows) with
+      | false -> ()
+      | true ->
+        Solver.unify s span rest (Solver.make s (T.Row ([], None))))
+   | _ -> ());
+  let uninhabited = Emptiness.create env in
+  match covered env uninhabited rows with
+  | true -> ()
+  | false ->
+    match uninhabited (Solver.apply s subject) with
+    | true -> ()
+    | false -> Solver.fail span "non-exhaustive" "This match is not exhaustive"

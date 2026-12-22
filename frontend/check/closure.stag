@@ -1,0 +1,396 @@
+module A = Mode.Axis
+
+module G = Mode.Graph
+
+module V = Mode.Value
+
+module S = Types.Signature
+
+module T = Types.Ty
+
+module E = Typed.Expr
+
+module L = Core.List
+
+type boundary = Function of V.t | Region | Exclave
+type frame = {outside : list[S.value]; boundary : boundary}
+type position = Nontail | Returns of V.t | Ends of V.t | Applied
+type use = Value | Alias | Callee
+
+type t = {
+  frames : list[frame];
+  parameters : list[T.t * V.t];
+  quoted : list[S.value];
+  embeddings : ptr[list[Source.Span.t * T.t * V.t * list[G.fact]]];
+  stack : option[Source.Span.t * ptr[bool]];
+  defining : list[Names.Binder.t];
+  position : position;
+  use : use;
+  aliases : Intrinsic.t;
+}
+
+let create imports = {
+  frames = [];
+  parameters = [];
+  quoted = [];
+  embeddings = Ptr.make [];
+  stack = None;
+  defining = [];
+  position = Nontail;
+  use = Value;
+  aliases = Intrinsic.create imports;
+}
+
+let defining ctx id = {ctx with defining = Cons (Box.make (id, ctx.defining))}
+let register ctx item = Intrinsic.register ctx.aliases item
+let primitives ctx = ctx.aliases
+let alias ctx = {ctx with use = Alias}
+
+(* A branch or continuation retains tail position, but its value is not
+   itself a bare primitive reference at the original application site. *)
+let continuation ctx = {ctx with use = Value; stack = None}
+let part ctx = {ctx with position = Nontail; use = Value}
+let nontail ctx = {ctx with position = Nontail; use = Value; stack = None}
+
+let reference s ctx span desc ty mode =
+  let value = Flow.reference s span desc ty mode in
+  (match (ctx.use, Intrinsic.resolve ctx.aliases desc) with
+   | Value, Some op ->
+     (match Solver.view s ty with
+      | T.Arrow (pair, arrow) ->
+        (match pair.* with
+         | _, result ->
+           match Int.gt (Types.Primitive.arity op) 1 with
+           | true -> Flow.global s span result arrow.result
+           | false -> ())
+      | _ -> ())
+   | _ -> ());
+  value
+
+let returning ctx (arrow : T.arrow) = {ctx with position = Returns arrow.result}
+
+(* A tail call bypasses the expression's own locality. Bound what it
+   gives to the caller separately, without restricting sibling branches. *)
+let annotated s span ctx ty annotation =
+  match (ctx.position, annotation) with
+  | (Returns target | Ends target), Some bound ->
+    let given = Flow.fresh s in
+    Flow.move s span V.Same ty given bound;
+    Flow.move s span V.Same ty given target;
+    let position =
+      match ctx.position with
+      | Ends _ -> Ends given
+      | _ -> Returns given
+    in
+    {ctx with position = position}
+  | _ -> ctx
+
+type call = {site : position; curried : bool; primitives : Intrinsic.t}
+
+(* An annotation interrupts the application chain even when it erases to
+   an application in the typed tree. *)
+let call ctx curried =
+  let callee =
+    match (ctx.position, curried) with
+    | (Returns _ | Applied), true -> {ctx with position = Applied}
+    | _ -> nontail ctx
+  in
+  ({callee with use = Callee},
+   {site = ctx.position; curried = curried; primitives = ctx.aliases})
+
+let push ctx locals boundary position =
+  let frame = {outside = locals; boundary = boundary} in
+  {ctx with
+    frames = Cons (Box.make (frame, ctx.frames));
+    stack = None;
+    position = position;
+    use = Value;
+  }
+
+let enter s ctx locals = push ctx locals (Function (Flow.fresh s)) Nontail
+
+let parameter ctx ty domain =
+  {ctx with parameters = Cons (Box.make ((ty, domain), ctx.parameters))}
+
+let quote ctx locals = {ctx with quoted = locals; embeddings = Ptr.make []}
+
+let validate_quote s ctx =
+  let graph = Solver.graph s in
+  let validate item =
+    match item with
+    | span, ty, mode, bounds ->
+      let portable =
+        match (Solver.crossing s ty).physical with
+        | V.Always -> true
+        | V.While_pointer_free guard ->
+          A.same (G.upper graph guard) A.Pointer_free
+        | V.Never -> false
+      in
+      match portable with
+      | true -> ()
+      | false ->
+        let nonrec bounds =
+          match (Solver.crossing s ty).physical with
+          | V.While_pointer_free guard ->
+            Cons (Box.make ({Mode.Clause.node = guard; point = A.Has_pointers}, bounds))
+          | _ -> bounds
+        in
+        let stage = G.lower_assuming graph bounds (V.component mode A.Stage) in
+        match A.le stage A.Portable with
+        | false ->
+          Solver.fail
+            span
+            "nonportable-capture"
+            "A quote can only embed portable values"
+        | true -> ()
+  in
+  L.iter validate ctx.embeddings.*
+
+let region ctx locals dst = push ctx locals Region (Ends dst)
+
+let exclave ctx span locals =
+  match ctx.position with
+  | Returns dst | Ends dst -> (push ctx locals Exclave Nontail, dst)
+  | Applied | Nontail ->
+    Solver.fail
+      span
+      "exclave-position"
+      "An exclave must end a function or region"
+
+let lower x p = G.Lower (V.component x (A.axis p), p)
+let upper x p = G.Upper (V.component x (A.axis p), p)
+let relate x y axis map = G.Le (V.component x axis, map, V.component y axis)
+
+(* A binding is captured by each enclosing closure whose lexical environment
+   already contained the binder. A toplevel symbol never crosses a frame. *)
+let outside id frame =
+  L.exists (fun (v : S.value) -> Names.Binder.equal v.binder id) frame.outside
+
+let crossed ctx desc =
+  match desc with
+  | E.Var id ->
+    let loop acc frames =
+      match frames with
+      | [] -> acc
+      | Cons *(frame, rest) ->
+        match outside id frame with
+        | false -> acc
+        | true -> loop (Cons (Box.make (frame.boundary, acc))) rest
+    in
+    loop [] ctx.frames
+  | _ -> []
+
+let direction boundary =
+  match boundary with
+  | Function _ | Region -> V.Enter
+  | Exclave -> V.Exit
+
+let read_path ctx desc = L.map direction (crossed ctx desc)
+
+let write_path s ctx desc (value : E.t) =
+  let step acc boundary =
+    match boundary with
+    | Function _ ->
+      Flow.global s value.span value.ty value.mode;
+      Cons (Box.make (V.Exit, acc))
+    | Region -> Cons (Box.make (V.Exit, acc))
+    | Exclave -> Cons (Box.make (V.Enter, acc))
+  in
+  L.fold_left step [] (crossed ctx desc)
+
+(* Capturing the address owns a reference into the enclosing region
+   even when the value itself can cross a region boundary. *)
+let immutable_address s ctx span id item held =
+  (match L.exists (Names.Binder.equal id) ctx.defining with
+   | false -> ()
+   | true ->
+     Solver.fail
+       span
+       "recursive-address"
+       "A binding has no address in its own definition");
+  let ptr = Flow.immutable_address s span id item held in
+  let boundaries = crossed ctx (E.Var id) in
+  let capture mode boundary =
+    (match boundary with
+     | Region | Exclave -> ()
+     | Function allocation ->
+       Flow.require
+         s
+         span
+         "This closure captures a local address"
+         [
+           lower allocation A.Nonportable;
+           lower allocation A.Gc;
+           relate mode allocation A.Locality A.Identity;
+         ]);
+    Flow.transfer s span ptr.ty mode (direction boundary)
+  in
+  {ptr with mode = L.fold_left capture ptr.mode boundaries}
+
+let lookup s ctx span entry =
+  match entry with
+  | E.Var id, ty, access, mode ->
+    (let captured (v : S.value) = Names.Binder.equal id v.binder in
+     (match L.exists captured ctx.quoted with
+      | false -> ()
+      | true ->
+        match access with
+        | S.Immutable ->
+          let graph = Solver.graph s in
+          let maxima pair =
+            match pair with
+            | ty, domain ->
+              let stage n =
+                match A.equal (G.axis n) A.Stage with
+                | false -> None
+                | true -> Some {Mode.Clause.node = n; point = G.upper graph n}
+              in
+              L.filter_map stage (Modes.roots domain (Solver.apply s ty))
+          in
+          let bounds = L.concat_map maxima ctx.parameters in
+          ctx.embeddings.* <-
+            Cons (Box.make ((span, ty, mode, bounds), ctx.embeddings.*));
+          Flow.global s span ty mode
+        | _ ->
+          Solver.fail
+            span
+            "stage-mismatch"
+            "A quoted expression cannot capture a mutable binding");
+     let capture source boundary =
+       (match boundary with
+        | Region | Exclave -> ()
+        | Function allocation ->
+          Flow.move s span V.Same ty source allocation;
+          match access with
+          | S.Immutable -> ()
+          | _ ->
+            Flow.require
+              s
+              span
+              "A closure captures a mutable cell"
+              [lower allocation A.Nonportable]);
+       Flow.transfer s span ty source (direction boundary)
+     in
+     let inside = L.fold_left capture mode (crossed ctx (E.Var id)) in
+     match access with
+     | S.Immutable -> (E.Var id, ty, access, inside)
+     | _ -> entry)
+  | _ -> entry
+
+let lookup_exception s ctx span (v : S.value) =
+  let captured (entry : S.value) = Names.Binder.equal v.binder entry.binder in
+  (match L.exists captured ctx.quoted with
+   | false -> ()
+   | true ->
+     Solver.fail
+       span
+       "stage-mismatch"
+       "A quoted expression cannot capture a local exception");
+  let _ =
+    lookup s ctx span (E.Var v.binder, v.scheme.body, v.access, v.scheme.value)
+  in
+  ()
+
+let stack ctx span infer =
+  let found = Ptr.make false in
+  let body : E.t = infer {ctx with stack = Some (span, found)} in
+  match found.* with
+  | true -> {body with span = span}
+  | false ->
+    Solver.fail span "stack-allocation" "Expected an allocation after stack_"
+
+let allocated s ctx (value : E.t) =
+  (match ctx.stack with
+   | None -> ()
+   | Some (span, found) ->
+     Flow.stack s span value;
+     found.* <- true);
+  value
+
+let application_result s ctx (value : E.t) =
+  match (ctx.stack, value.desc.*) with
+  | Some _, E.Apply (fn, _) ->
+    (match Intrinsic.application ctx.aliases fn with
+     | Some (op, 0) ->
+       (match Intrinsic.allocates op with
+        | true -> allocated s ctx value
+        | false -> value)
+     | Some (_, left) ->
+       (match Int.gt left 0 with
+        | true -> allocated s ctx value
+        | false -> value)
+     | None -> value)
+  | _ -> value
+
+let finish s span ctx (reversed : list[T.t * T.arrow]) =
+  let closure =
+    match (L.hd_exn ctx.frames).boundary with
+    | Function allocation -> allocation
+    | _ -> raise (Failure "Expected a function frame")
+  in
+  let require = Flow.require s span in
+  (* Each prefix extends the preceding allocation before its locality
+     is released to the caller. The final arrow returns a genuine value. *)
+  let loop previous (arrows : list[T.t * T.arrow]) =
+    match arrows with
+    | [] -> ()
+    | [(_, last)] ->
+      require "This function returns a value" [upper last.curry A.Regional]
+    | Cons *((domain, arrow), rest) ->
+      let alloc =
+        Flow.partial s span [previous] domain arrow.domain arrow.result
+      in
+      loop alloc rest
+  in
+  loop closure (L.rev reversed);
+  Flow.closure s span closure
+
+let apply s span ctx (fn : E.t) (arg : E.t) ty =
+  let allocator =
+    match Intrinsic.application ctx.primitives fn with
+    | None -> false
+    | Some (op, 0) -> Intrinsic.allocates op
+    | Some (op, left) ->
+      match (Int.gt left 0, ctx.site) with
+      | true, Returns _ -> true
+      | true, _ -> Intrinsic.allocates op
+      | _ -> false
+  in
+  let survives (x : E.t) =
+    let passed = Flow.fresh s in
+    Flow.move s x.span V.Same x.ty x.mode passed;
+    Flow.require
+      s
+      x.span
+      "A tail call ends the current region"
+      [upper passed A.Regional]
+  in
+  let tail =
+    match ctx.site with
+    | Nontail | Ends _ -> None
+    | Returns _ | Applied ->
+      (match allocator with
+       | true -> ()
+       | false ->
+         (match ctx.curried with
+          | true -> ()
+          | false -> survives fn);
+         survives arg);
+      match ctx.site with
+      | Applied ->
+        (match Solver.view s fn.ty with
+         | T.Arrow (_, m) ->
+           Flow.require
+             s
+             span
+             "The tail call supplies further arguments"
+             [relate m.result m.curry A.Locality A.Identity]
+         | _ -> raise (Failure "Expected a function"));
+        None
+      | Returns dst ->
+        (match allocator with
+         | true -> None
+         | false -> Some dst)
+      | Nontail | Ends _ -> None
+  in
+  Flow.application s span fn arg ty tail

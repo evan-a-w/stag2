@@ -1,0 +1,174 @@
+module E = Typed.Expr
+
+module P = Typed.Pattern
+
+module List = Core.List
+
+let pattern_with s in_residual (p : P.t) =
+  let apply_ty ty =
+    match in_residual with
+    | false -> Solver.apply s ty
+    | true ->
+      match
+        Types.Ty.same_identity
+          (Types.Ty.Codec.node_identity ty)
+          (Solver.identity s)
+      with
+      | true -> Solver.apply s ty
+      | false -> ty
+  in
+  let recur = pattern_with s in_residual in
+  let desc =
+    match p.desc.* with
+    | P.Wildcard | P.Variable (_, _) | P.Literal _ -> p.desc.*
+    | P.Array (xs, rest) -> P.Array (List.map recur xs, rest)
+    | P.Member (modality, x) -> P.Member (modality, recur x)
+    | P.Deref x -> P.Deref (recur x)
+    | P.Tuple xs -> P.Tuple (List.map recur xs)
+    | P.Poly_record (fields, rest) ->
+      let field pair = match pair with key, p -> (key, recur p) in
+      P.Poly_record
+        (List.map field fields,
+         match rest with
+         | None -> None
+         | Some x -> Some (recur x))
+    | P.Poly_variant (label, value) -> P.Poly_variant (label, recur value)
+    | P.Construct (id, xs) -> P.Construct (id, List.map recur xs)
+    | P.Or (a, b) -> P.Or (recur a, recur b)
+  in
+  {p with desc = Box.make desc; ty = apply_ty p.ty}
+
+type pass = Publish of Solver.t | Fill of array[E.desc]
+
+let freeze_ty s in_residual ty =
+  match in_residual with
+  | false -> Solver.apply s ty
+  | true ->
+    match
+      Types.Ty.same_identity
+        (Types.Ty.Codec.node_identity ty)
+        (Solver.identity s)
+    with
+    | true -> Solver.apply s ty
+    | false -> ty
+
+let visit pass in_residual (e : E.t) =
+  let recur = visit pass in_residual in
+  let arm (a : E.arm) =
+    let pat =
+      match pass with
+      | Publish s -> pattern_with s in_residual a.pattern
+      | Fill _ -> a.pattern
+    in
+    {a with pattern = pat; body = recur a.body}
+  in
+  match e.desc.* with
+  | E.Deferred cell ->
+    (match pass with
+     | Publish _ ->
+       (match cell.* with
+        | None -> raise (Failure "Unresolved implicit at publication")
+        | Some inner -> recur inner)
+     | Fill _ ->
+       (match cell.* with
+        | None -> e
+        | Some inner -> {e with desc = Box.make (E.Deferred (Ptr.make (Some (recur inner))))}))
+  | _ ->
+  let desc =
+    match e.desc.* with
+    | E.Readonly_cell _
+    | E.Foreign _
+    | E.Offset _
+    | E.Expect _
+    | E.Literal _
+    | E.Fresh_tag _
+    | E.Var _
+    | E.Primitive _
+    | E.Deferred _ ->
+      e.desc.*
+    | E.Reference (id, x) -> E.Reference (id, recur x)
+    | E.Describe -> E.Describe
+    | E.Size_of -> E.Size_of
+    | E.Residual inner -> E.Residual (visit pass true inner)
+    | E.Code (id, q, syntax) -> E.Code (id, Typed.Template.map recur q, recur syntax)
+    | E.Coroutine (id, pat, body) ->
+      let p =
+        match pass with
+        | Publish s -> pattern_with s in_residual pat
+        | Fill _ -> pat
+      in
+      E.Coroutine (id, p, recur body)
+    | E.Suspension (id, E.Suspend_yield e) ->
+      E.Suspension (id, E.Suspend_yield (recur e))
+    | E.Suspension (id, E.Suspend_forward (child, arg, resume)) ->
+      E.Suspension (id, E.Suspend_forward (child, recur arg, resume))
+    | E.Suspend_loop (loop_id, params, body, args) ->
+      let map_param (p : E.loop_param) =
+        match pass with
+        | Publish s -> {p with param_ty = freeze_ty s in_residual p.param_ty}
+        | Fill _ -> p
+      in
+      E.Suspend_loop (loop_id, List.map map_param params, recur body, List.map recur args)
+    | E.Suspend_jump (target, args) ->
+      E.Suspend_jump (target, List.map recur args)
+    | E.Yield e -> E.Yield (recur e)
+    | E.Yield_from (child, ptr, arg, resume) ->
+      E.Yield_from (recur child, ptr, recur arg, recur resume)
+    | E.Hole slot ->
+      (match pass with
+       | Publish _ -> raise (Failure "Unexpanded hole at publication")
+       | Fill values -> values.[slot])
+    | E.Field (x, slot) -> E.Field (recur x, slot)
+    | E.Record (base, count, fields) ->
+      let record =
+        match base with
+        | None -> None
+        | Some e -> Some (recur e)
+      in
+      let field pair = match pair with index, x -> (index, recur x) in
+      E.Record (record, count, List.map field fields)
+    | E.Array xs -> E.Array (List.map recur xs)
+    | E.Load x -> E.Load (recur x)
+    | E.Store (x, y) -> E.Store (recur x, recur y)
+    | E.Array_cell (x, y) -> E.Array_cell (recur x, recur y)
+    | E.Field_cell (x, i) -> E.Field_cell (recur x, i)
+    | E.Index_set (x, i, y) -> E.Index_set (recur x, recur i, recur y)
+    | E.Deref x -> E.Deref (recur x)
+    | E.Index (x, y) -> E.Index (recur x, recur y)
+    | E.Tuple xs -> E.Tuple (List.map recur xs)
+    | E.Poly_variant (label, value) -> E.Poly_variant (label, recur value)
+    | E.Construct (id, xs) -> E.Construct (id, List.map recur xs)
+    | E.Apply (f, x) -> E.Apply (recur f, recur x)
+    | E.Fun (ids, body) -> E.Fun (ids, recur body)
+    | E.Let (b, body) ->
+      let item =
+        match pass with
+        | Publish s -> binding_with s in_residual b
+        | Fill _ -> {b with value = recur b.value}
+      in
+      E.Let (item, recur body)
+    | E.Handle (x, arms, handlers) ->
+      E.Handle (recur x, List.map arm arms, List.map arm handlers)
+    | E.Match (x, arms) -> E.Match (recur x, List.map arm arms)
+    | E.Seq (x, y) -> E.Seq (recur x, recur y)
+  in
+  let ty =
+    match pass with
+    | Publish s -> freeze_ty s in_residual e.ty
+    | Fill _ -> e.ty
+  in
+  {e with ty = ty; desc = Box.make desc}
+
+let fill values body =
+  match Array.length values with
+  | 0 -> body
+  | _ -> visit (Fill values) false body
+
+let expr s body = visit (Publish s) false body
+
+let binding_with s in_residual (b : E.binding) =
+  let scheme = Solver.refresh s b.scheme in
+  let modes = Core.Option.map Mode.Graph.drop_capture scheme.modes in
+  {b with value = visit (Publish s) in_residual b.value; scheme = {scheme with modes = modes}}
+
+let binding s b = binding_with s false b

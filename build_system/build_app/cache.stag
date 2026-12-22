@@ -1,0 +1,377 @@
+module S = Core.String
+module L = Core.List
+module H = Core.Hashtbl
+module Bin = Source.Binary
+module W = Bin.Writer
+module R = Bin.Reader
+module T = Project.Target
+module P = Project.Plan
+module F = Workspace.Files
+module Prog = Executable.Program
+
+type cached_file = {
+  cf_bytes : string;
+  cf_digest : string;
+  cf_snapshot : ptr[option[Source.Snapshot.t]];
+}
+
+type t = {
+  root : string;
+  is_enabled : bool;
+  cache_root : string;
+  tool_id : string;
+  prelude_key : string;
+  files : H.t[string, cached_file];
+}
+
+let tier_path cache_root tier key =
+  let prefix =
+    match Int.ge (String.length key) 2 with
+    | true -> String.sub key 0 2
+    | false -> "00"
+  in
+  S.concat "/" [cache_root; "v1"; tier; prefix; S.append key ".s2bc"]
+
+let read_tier (t : t) tier key =
+  match t.is_enabled with
+  | false -> None
+  | true -> Host.read_optional (tier_path t.cache_root tier key)
+
+let write_tier (t : t) tier key bytes =
+  match t.is_enabled with
+  | false -> ()
+  | true -> Host.write_cache (tier_path t.cache_root tier key) bytes
+
+let create root =
+  let requested =
+    match Host.env "STAG_CACHE" with
+    | Some "0" -> false
+    | _ -> true
+  in
+  let cache_root =
+    match Host.env "STAG_CACHE_DIR" with
+    | Some dir ->
+      (match S.is_empty dir with
+       | true -> Discovery.join root "_stag/cache"
+       | false -> dir)
+    | None -> Discovery.join root "_stag/cache"
+  in
+  match
+    (match requested with
+     | false -> (false, "", "")
+     | true ->
+       let tid = Host.self_digest () in
+       match S.is_empty tid with
+       | true -> (false, "", "")
+       | false -> (true, tid, Session.Compiler.prelude_digest Host.digest))
+  with
+  | is_enabled, tool_id, prelude_key ->
+    let t = {
+      root = root;
+      is_enabled = is_enabled;
+      cache_root = cache_root;
+      tool_id = tool_id;
+      prelude_key = prelude_key;
+      files = H.create 64;
+    } in
+    (match is_enabled with
+     | false -> Session.Compiler.set_prelude_store None
+     | true ->
+       Session.Compiler.set_prelude_store
+         (Some
+            {
+              Session.Compiler.tool_id = tool_id;
+              digest = Host.digest;
+              read = (fun key -> read_tier t "t0" key);
+              write = (fun key bytes -> write_tier t "t0" key bytes);
+            }));
+    t
+
+let enabled (t : t) = t.is_enabled
+
+let workspace_store (t : t) : F.Store.t =
+  match t.is_enabled with
+  | false -> F.Store.none
+  | true ->
+    {
+      F.Store.tool_id = t.tool_id;
+      digest = Host.digest;
+      read = (fun key -> read_tier t "t1" key);
+      write = (fun key bytes -> write_tier t "t1" key bytes);
+    }
+
+let load_file_entry (t : t) path =
+  match H.find t.files path with
+  | Some cf -> cf
+  | None ->
+    let bytes = Discovery.read t.root path in
+    let d =
+      match t.is_enabled with
+      | false -> ""
+      | true -> Host.digest bytes
+    in
+    let cf = {cf_bytes = bytes; cf_digest = d; cf_snapshot = Ptr.make None} in
+    H.set t.files path cf;
+    cf
+
+let read_source (t : t) path = (load_file_entry t path).cf_bytes
+
+(* Strictly restricted to files already loaded for the active plan — never
+   reads arbitrary untrusted paths from cache files. *)
+let snapshot_lookup (t : t) path =
+  match H.find t.files path with
+  | None -> None
+  | Some cf ->
+    match cf.cf_snapshot.* with
+    | Some s -> Some s
+    | None ->
+      let s = Source.Snapshot.create (Source.File_id.create t.root path) cf.cf_bytes in
+      cf.cf_snapshot.* <- Some s;
+      Some s
+
+let snaps_resolver (t : t) =
+  Session.Compiler.snapshot_resolver (snapshot_lookup t)
+
+let load_files (t : t) files ids =
+  let unique = L.dedup Source.File_id.compare ids in
+  let edit id =
+    let path = Source.File_id.path id in
+    F.Disk (path, Some (read_source t path))
+  in
+  F.apply files (L.map edit unique)
+
+let plan_key (t : t) (plan : P.t) =
+  match t.is_enabled with
+  | false -> None
+  | true ->
+    Workspace.Cache_key.plan_key
+      Host.digest
+      t.tool_id
+      t.prelude_key
+      (fun path -> (load_file_entry t path).cf_digest)
+      plan
+
+let derived_key (t : t) domain parts =
+  let w = W.create () in
+  W.string w domain;
+  W.u32le w Bin.format_version;
+  W.string w t.tool_id;
+  W.list w W.string parts;
+  Host.digest (W.finish w)
+
+let selected_paths files =
+  L.map Source.File_id.path files
+
+(* ======================== TIER 2 ======================== *)
+
+let program_key t pkey = derived_key t "stag2-tier2-program-v1" [pkey]
+
+let read_program (t : t) pkey =
+  match read_tier t "t2" (program_key t pkey) with
+  | None -> None
+  | Some bytes ->
+    match Executable.Codec.decode_program Host.digest (snaps_resolver t) bytes with
+    | Ok prog -> Some prog
+    | Error _ -> None
+
+let write_program (t : t) pkey prog =
+  match t.is_enabled with
+  | false -> ()
+  | true ->
+    write_tier
+      t
+      "t2"
+      (program_key t pkey)
+      (Executable.Codec.encode_program Host.digest prog)
+
+let suites_key t pkey files =
+  derived_key t "stag2-tier2-suites-v1" (Cons (Box.make (pkey, selected_paths files)))
+
+let read_suites (t : t) pkey files =
+  match read_tier t "t2" (suites_key t pkey files) with
+  | None -> None
+  | Some bytes ->
+    match Executable.Codec.decode_suites Host.digest (snaps_resolver t) bytes with
+    | Ok res -> Some res
+    | Error _ -> None
+
+let write_suites (t : t) pkey files suites =
+  match t.is_enabled with
+  | false -> ()
+  | true ->
+    write_tier
+      t
+      "t2"
+      (suites_key t pkey files)
+      (Executable.Codec.encode_suites Host.digest suites)
+
+let series_key t pkey files =
+  derived_key t "stag2-tier2-series-v1" (Cons (Box.make (pkey, selected_paths files)))
+
+let read_series (t : t) pkey files =
+  match read_tier t "t2" (series_key t pkey files) with
+  | None -> None
+  | Some bytes ->
+    match Executable.Codec.decode_series Host.digest (snaps_resolver t) bytes with
+    | Ok s -> Some s
+    | Error _ -> None
+
+let write_series (t : t) pkey files series =
+  match t.is_enabled with
+  | false -> ()
+  | true ->
+    write_tier
+      t
+      "t2"
+      (series_key t pkey files)
+      (Executable.Codec.encode_series Host.digest series)
+
+(* ======================== TIER 3 ======================== *)
+
+let read_artefact_bytes expected_sub bytes =
+  Bin.decode
+    Host.digest
+    Bin.Artefact
+    (fun r ->
+       let sub = R.u8 r in
+       (match Int.equal sub expected_sub with
+        | true -> ()
+        | false -> Bin.corrupt "unexpected artefact subtype");
+       R.string r)
+    bytes
+
+let write_artefact_bytes sub data =
+  Bin.encode
+    Host.digest
+    Bin.Artefact
+    (fun w ->
+       W.u8 w sub;
+       W.string w data)
+
+let js_key t pkey urls =
+  derived_key t "stag2-tier3-js-v1" (Cons (Box.make (pkey, urls)))
+
+let read_js (t : t) pkey urls =
+  match read_tier t "t3" (js_key t pkey urls) with
+  | None -> None
+  | Some bytes ->
+    match read_artefact_bytes 0 bytes with
+    | Ok js -> Some js
+    | Error _ -> None
+
+let write_js (t : t) pkey urls js =
+  match t.is_enabled with
+  | false -> ()
+  | true -> write_tier t "t3" (js_key t pkey urls) (write_artefact_bytes 0 js)
+
+let llvm_key t pkey = derived_key t "stag2-tier3-llvm-v1" [pkey]
+
+let read_llvm (t : t) pkey =
+  match read_tier t "t3" (llvm_key t pkey) with
+  | None -> None
+  | Some bytes ->
+    match read_artefact_bytes 1 bytes with
+    | Ok ll -> Some ll
+    | Error _ -> None
+
+let write_llvm (t : t) pkey ll =
+  match t.is_enabled with
+  | false -> ()
+  | true -> write_tier t "t3" (llvm_key t pkey) (write_artefact_bytes 1 ll)
+
+let decode_suite_artefact (t : t) expected_sub bytes =
+  let snaps = snaps_resolver t in
+  let res =
+    Bin.decode
+      Host.digest
+      Bin.Artefact
+      (fun r ->
+         let sub = R.u8 r in
+         (match Int.equal sub expected_sub with
+          | true -> ()
+          | false -> Bin.corrupt "unexpected suite artefact subtype");
+         let code = R.string r in
+         let events =
+           R.list
+             r
+             (fun r ->
+                match R.u8 r with
+                | 0 -> Prog.Initialised
+                | 1 ->
+                  let text = R.string r in
+                  let payload = Executable.Codec.decode_span snaps r in
+                  let span = Executable.Codec.decode_span snaps r in
+                  Prog.Hit
+                    {Syntax.Expectation.text = text; payload = payload; span = span}
+                | 2 -> Prog.Completed
+                | 3 -> Prog.Failed
+                | 4 -> Prog.Diagnostic
+                | _ -> Bin.corrupt "invalid suite event tag")
+         in
+         (code, Array.of_list events))
+      bytes
+  in
+  match res with
+  | Ok pair -> Some pair
+  | Error _ -> None
+
+let encode_suite_artefact sub code (table : array[Prog.suite_event]) =
+  Bin.encode
+    Host.digest
+    Bin.Artefact
+    (fun w ->
+       W.u8 w sub;
+       W.string w code;
+       W.list
+         w
+         (fun w ev ->
+            match ev with
+            | Prog.Initialised -> W.u8 w 0
+            | Prog.Hit ex ->
+              W.u8 w 1;
+              W.string w ex.text;
+              Executable.Codec.encode_span w ex.payload;
+              Executable.Codec.encode_span w ex.span
+            | Prog.Completed -> W.u8 w 2
+            | Prog.Failed -> W.u8 w 3
+            | Prog.Diagnostic -> W.u8 w 4)
+         (Array.to_list table))
+
+let jit_suite_key t key idx =
+  derived_key t "stag2-tier3-jit-v1" [key; Int.to_string idx]
+
+let read_jit_suite (t : t) key idx =
+  match read_tier t "t3" (jit_suite_key t key idx) with
+  | None -> None
+  | Some bytes -> decode_suite_artefact t 2 bytes
+
+let write_jit_suite (t : t) key idx ir table =
+  match t.is_enabled with
+  | false -> ()
+  | true ->
+    write_tier
+      t
+      "t3"
+      (jit_suite_key t key idx)
+      (encode_suite_artefact 2 ir table)
+
+let js_bundle_key t key urls idx =
+  derived_key
+    t
+    "stag2-tier3-js-bundle-v1"
+    (Cons (Box.make (key, Cons (Box.make (Int.to_string idx, urls)))))
+
+let read_js_bundle (t : t) key urls idx =
+  match read_tier t "t3" (js_bundle_key t key urls idx) with
+  | None -> None
+  | Some bytes -> decode_suite_artefact t 4 bytes
+
+let write_js_bundle (t : t) key urls idx js table =
+  match t.is_enabled with
+  | false -> ()
+  | true ->
+    write_tier
+      t
+      "t3"
+      (js_bundle_key t key urls idx)
+      (encode_suite_artefact 4 js table)

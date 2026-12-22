@@ -1,0 +1,651 @@
+#!/usr/bin/env bash
+set -euo pipefail
+compiler=$1
+host=$(cd "$(dirname "$0")/../.." && pwd)/bootstrap/node
+mkdir "$2"
+cd "$2"
+
+run_build() {
+  "$host" "$compiler" "$@"
+}
+
+reject() {
+  local message=$1
+  shift
+  local status=0
+  run_build "$@" >out 2>err || status=$?
+  test "$status" = 1
+  grep -Fq "$message" err
+}
+
+reject 'No stag-project' build
+touch stag-project
+mkdir bin test .ignored _ignored
+printf 'invalid\n' > .ignored/stag
+printf 'invalid\n' > _ignored/stag
+ln -s . loop
+
+# The library lives under a non-UTF-8 directory name on byte-oriented hosts.
+node --input-type=module <<'JS'
+import {mkdirSync, writeFileSync} from 'node:fs'
+const directory = process.platform === 'darwin' ? Buffer.from('máth') : Buffer.from([109, 255])
+mkdirSync(directory)
+const write = (file, contents) =>
+  writeFileSync(Buffer.concat([directory, Buffer.from('/' + file)]), contents)
+write('stag', '(library (name math))\n')
+write('ops.stag', 'let add x y = Int.add x y\nlet hidden = 0\n')
+write('ops.stagi', 'val add : int -> int -> int\n')
+JS
+printf '(executable (name demo) (libraries math))\n' > bin/stag
+printf 'let _ = print_endline (Int.to_string (Math.Ops.add 40 2))\n' > bin/main.stag
+printf '(test (name checks) (libraries math))\n' > test/stag
+printf 'let n = Math.Ops.add 1 2\n' > test/check.stag
+
+cd bin
+run_build build
+printf '42\n' > expected
+run_build exec demo > actual
+cmp expected actual
+run_build compile --target=js -o 'compiled output.mjs' demo
+node 'compiled output.mjs' > actual
+cmp expected actual
+run_build compile demo --target=js
+node demo.mjs > actual
+cmp expected actual
+# Only the tail following -- belongs to the program, even on a cache hit.
+cp main.stag original-main
+printf 'let _ = Core.List.iter print_endline (argv ())\n' > main.stag
+run_build exec demo > actual
+test ! -s actual
+printf '%s\n' 'two words' '' '--jit' '--' > expected_args
+run_build exec demo -- 'two words' '' '--jit' '--' > actual
+cmp expected_args actual
+mv original-main main.stag
+reject 'Expected an executable' exec math
+reject 'Unknown executable' exec missing
+reject 'Unknown test or library' test missing
+reject 'is an executable' test demo
+run_build promote
+
+# A library is cached as one unit even when its files recurse. Check the
+# interpreter and generated program against the same expected result.
+(
+  mkdir _recursive
+  cd _recursive
+  touch stag-project
+  mkdir pair app
+  echo '(library (name pair))' > pair/stag
+  echo '(executable (name parity) (libraries pair))' > app/stag
+  cat > pair/a.stag <<'STAG'
+let f n = match Int.equal n 0 with true -> 7 | false -> B.g (Int.sub n 1)
+STAG
+  cat > pair/b.stag <<'STAG'
+let g n = match Int.equal n 0 with true -> 8 | false -> A.f (Int.sub n 1)
+STAG
+  echo 'let _ = print_int (Pair.A.f 5); print_int (Pair.B.g 5)' > app/main.stag
+  printf '87' > expected
+  for interfaces in none a both b; do
+    case "$interfaces" in
+      a) echo 'val f : int -> int' > pair/a.stagi ;;
+      both) echo 'val g : int -> int' > pair/b.stagi ;;
+      b) rm pair/a.stagi ;;
+    esac
+    run_build exec parity > actual
+    cmp expected actual
+    run_build compile --target=js -o parity.mjs parity
+    node parity.mjs > actual
+    cmp expected actual
+  done
+  echo '(library (name pair) (libraries other))' > pair/stag
+  mkdir other
+  echo '(library (name other) (libraries pair))' > other/stag
+  echo 'let x = 1' > other/x.stag
+  reject 'dependency-cycle' exec parity
+)
+
+# Two clients share a stale dependency. Checking the library last must
+# preserve its correction, and an independent target must also be promoted.
+(
+  mkdir _inline
+  cd _inline
+  touch stag-project
+  mkdir shared first second separate both
+  echo '(library (name shared))' > shared/stag
+  for client in first second; do
+    echo "(test (name $client) (libraries shared))" > "$client/stag"
+    echo 'let n = .Shared.Values.x' > "$client/check.stag"
+  done
+  cat > shared/values.stag <<'STAG'
+include%inline .~[Stag.Toplevel.let_ "x" [] (Stag.Expr.int 42)]
+end%inline
+STAG
+  cat > separate/check.stag <<'STAG'
+module%inline M = .~[Stag.Toplevel.let_ "y" [] (Stag.Expr.int 7)]
+end%inline
+let n = M.y
+STAG
+  echo '(library (name separate))' > separate/stag
+  echo '(test (name both) (libraries shared separate))' > both/stag
+  echo 'let n = Separate.Check.n' > both/check.stag
+  reject 'stale-inline' test both
+  test "$(grep -c 'stale-inline' err)" = 2
+  test -f _stag/shared/values.stag.corrected
+  test -f _stag/separate/check.stag.corrected
+  cp shared/values.stag stale
+  cp _stag/shared/values.stag.corrected shared/values.stag
+  reject 'stale-inline' test both
+  test ! -e _stag/shared/values.stag.corrected
+  mv stale shared/values.stag
+  mkdir broken
+  echo '(test (name broken) (libraries nonexistent))' > broken/stag
+  echo 'let n = 1' > broken/check.stag
+  reject 'stale-inline' test missing broken both
+  grep -Fq 'Unknown test or library missing' err
+  grep -Fq 'nonexistent' err
+  # Block one output path. The other library must still get a correction.
+  mv _stag/separate _stag/saved
+  touch _stag/separate
+  rm _stag/shared/values.stag.corrected
+  reject 'stale-inline' test both
+  test -f _stag/shared/values.stag.corrected
+  rm _stag/separate
+  mv _stag/saved _stag/separate
+  reject 'stale-inline' test first second both shared separate
+  test "$(grep -c 'stale-inline' err)" = 2
+  grep -Fxq '  let x = 42' _stag/shared/values.stag.corrected
+  grep -Fxq '  let y = 7' _stag/separate/check.stag.corrected
+  run_build promote
+  grep -Fxq '  let x = 42' shared/values.stag
+  grep -Fxq '  let y = 7' separate/check.stag
+  run_build test first second both shared separate
+  # A blocked client has not rechecked its own stale expansion.
+  cp both/check.stag client-original
+  cat >> both/check.stag <<'STAG'
+include%inline .~[Stag.Toplevel.let_ "z" [] (Stag.Expr.int 3)]
+end%inline
+STAG
+  reject 'stale-inline' test both
+  cp _stag/both/check.stag.corrected client-fix
+  cp shared/values.stag shared-original
+  echo 'let bad = missing' >> shared/values.stag
+  reject 'unbound-value' test both
+  cmp client-fix _stag/both/check.stag.corrected
+  mv shared-original shared/values.stag
+  mv client-original both/check.stag
+  run_build test both
+  test ! -e _stag/both/check.stag.corrected
+  echo 'let%expect_test "library" = print_int 1; [%expect {| 2 |}]' >> shared/values.stag
+  reject 'expect-mismatch' test shared
+  cp _stag/shared/values.stag.corrected expected-library
+  run_build test both
+  cmp expected-library _stag/shared/values.stag.corrected
+  # The expectation source stays unchanged. Only its dependency changes.
+  echo 'let n = 0' > separate/input.stag
+  echo 'let%expect_test "depends" = print_int Separate.Input.n; [%expect {| 1 |}]' > both/a.stag
+  echo 'let%expect_test "still fails" = print_int 3; [%expect {| 4 |}]' > both/b.stag
+  reject 'expect-mismatch' test both
+  test -f _stag/both/a.stag.corrected
+  test -f _stag/both/b.stag.corrected
+  echo 'let n = 1' > separate/input.stag
+  reject 'expect-mismatch' test both
+  test ! -e _stag/both/a.stag.corrected
+  test -f _stag/both/b.stag.corrected
+  echo 'let n = 0' > both/b.stag
+  run_build test both
+  test ! -e _stag/both/b.stag.corrected
+  echo '(library (name shared) (compiled_only))' > shared/stag
+  run_build test shared | grep -Fq 'tests skipped'
+  cmp expected-library _stag/shared/values.stag.corrected
+)
+
+# A stale generated interface follows the same guarded promotion as tests.
+cat > ../test/check.stag <<'STAG'
+let a = 1
+include .~[Stag.Toplevel.let_ "b" [] (Stag.Code.erase .< 2 >.)]
+module M = struct
+  include .~[Stag.Toplevel.let_ "answer" [] (Stag.Code.erase .< 42 >.)]
+end
+let c = 3
+STAG
+printf '[%%%%generated]\n' > ../test/check.stagi
+reject 'stale-generated' test checks
+cat > expected_api <<'STAG'
+[%%generated
+  val a : int @@ const
+  val b : int @@ const
+  module M : sig
+    val answer : int @@ const
+  end
+  val c : int @@ const
+]
+STAG
+cmp expected_api ../_stag/test/check.stagi.corrected
+run_build promote
+cmp expected_api ../test/check.stagi
+run_build test checks
+rm ../test/check.stagi
+
+source_file=../test/check.stag
+cat > "$source_file" <<'STAG'
+let mut count = 0
+let arg x =
+  count <- Int.add count 1;
+  match Int.equal count 1 with
+  | true -> x
+  | false -> raise (Failure "repeated argument")
+let%bench "addition" n in [arg
+    2; raise (Failure "unselected")] =
+  print_endline "discarded";
+  Math.Ops.add n 1
+let%bench "arg-error" n in [raise (Failure "argument error")] = Int.add n 1
+let%bench "label" n in [let module M = struct end in 1; 1] = n
+let%bench "long" s in ["1234567890123456789012345678901234567890"] = s
+let%bench "failure" = raise (Failure "benchmark error")
+let%bench "after" = 3
+STAG
+run_build test checks >out
+test ! -s out
+run_build bench 'addition/arg 2' >out
+grep -Eq '^checks/addition/arg 2 [0-9]+ ns/op' out
+test "$(wc -l <out)" -eq 1
+run_build bench 'label/let module M' long >out
+grep -Fq 'checks/label/let module M = struct end in 1 ' out
+grep -Fq 'checks/long/"123456789012345678901234567890123456... ' out
+test "$(wc -l <out)" -eq 2
+reject 'argument error' bench arg-error after
+grep -Fq 'checks/after ' out
+reject 'benchmark error' bench failure after
+grep -Fq 'checks/after ' out
+printf 'let bad = missing_value\n' > bad.stag
+reject 'unbound-value' bench after
+grep -Fq 'checks/after ' out
+rm bad.stag
+printf 'let%%bench "duplicate" n in [1;1] = n\n' > "$source_file"
+reject 'Duplicate benchmark name' bench unrelated
+test ! -s out
+cat > "$source_file" <<'STAG'
+let%bench "plain" = 1
+module Other = struct let%bench "plain" = 2 end
+STAG
+run_build build
+run_build test checks
+reject 'Duplicate benchmark name' bench
+test ! -s out
+printf 'let%%bench "plain" = 1\n' > "$source_file"
+printf 'let%%bench "plain" = 2\n' > ../test/second.stag
+reject 'Duplicate benchmark name' bench
+test ! -s out
+rm ../test/second.stag
+printf 'exception E let main : unit = raise E\n' > "$source_file"
+reject 'Uncaught exception' test checks
+cat > "$source_file" <<'STAG'
+let main = print_endline "setup"
+let mut n = 0
+let%expect_test "write" = n <- 1
+let%expect_test "later" = print_int n; [%expect "1"]
+STAG
+cat > ../test/second.stag <<'STAG'
+let%expect_test "isolated" = print_int Check.n; [%expect "0"]
+STAG
+run_build test checks > actual
+printf 'setup\n' > setup_expected
+cmp setup_expected actual
+rm ../test/second.stag
+corrected=../_stag/test/check.stag.corrected
+stamp=../_stag/test/check.stag.digest
+cat > original <<'STAG'
+let%expect_test "sum" =
+  print_endline (Int.to_string (Math.Ops.add 40 2));
+  [%expect "wrong"]
+STAG
+cp original "$source_file"
+run_build build
+run_build test math
+reject '1 of 1 test(s) failed' test checks checks
+test "$(grep -Fc 'test(s) failed' err)" = 1
+cmp original "$source_file"
+test -s "$stamp"
+grep -Fq '[%expect {| 42 |}]' "$corrected"
+cp "$corrected" expected_source
+: > "$corrected"
+reject 'has changed since' promote
+cmp original "$source_file"
+cp expected_source "$corrected"
+printf '\n' >> "$source_file"
+cp "$source_file" edited
+reject 'has changed since' promote
+cmp edited "$source_file"
+cp original "$source_file"
+run_build promote
+cmp expected_source "$source_file"
+test ! -e "$corrected"
+test ! -e "$stamp"
+run_build test
+reject 'fuel-exhausted' test -fuel 0 checks
+cp original "$source_file"
+reject 'expect-mismatch' test
+cp expected_source "$source_file"
+run_build test checks
+test ! -e "$corrected"
+test ! -e "$stamp"
+cp original "$source_file"
+reject 'expect-mismatch' test checks
+printf 'let n = Math.Ops.hidden\n' > ../test/check.stag
+reject 'unbound-value' build
+reject 'unbound-value' test
+test ! -e "$corrected"
+test ! -e "$stamp"
+run_build exec demo > actual
+cmp expected actual
+run_build compile --target llvm -o demo.ll demo
+grep -Fq 'define i32 @main(' demo.ll
+printf '(executable (name demo) (libraries math) (js_externals host.mjs))\n' > stag
+reject 'js-externals' compile --target=js demo
+cat > host.mjs <<'JS'
+export const answer = 40n
+export const add = (x, y) => x + y
+export function start() {
+  if (arguments.length !== 0) throw Error("expected no arguments")
+  return 1n
+}
+export const twice = (f, x) => f(f(x))
+export const wrap = x => ({$tag: 'Got', _0: x})
+export let live = 10n
+export const bump = n => { live += n }
+export const getPoly = () => x => x + 1n
+export const id = x => x
+export const unused = undefined
+export const mutate = a => { a.$buf[0] += BigInt(a.$len) }
+export const option = n => ({$tag: 'Some', _0: {$tag: 'Some', _0: n}})
+JS
+cat > main.stag <<'STAG'
+type item = Got of int | Absent
+external answer : int = "answer" [@@js]
+external add : int -> int -> int = "add" [@@js]
+external start : unit -> int = "start" [@@js]
+external twice : (int -> int) -> int -> int = "twice" [@@js]
+external wrap : int -> item = "wrap" [@@js]
+let inc = add (start ())
+let x = match wrap (twice inc answer) with Got n -> n | Absent -> 0
+let main = print_endline (Int.to_string x)
+STAG
+run_build compile --target=js -o '../with spaces.mjs' demo
+node '../with spaces.mjs' > actual
+cmp expected actual
+reject 'JavaScript external requires JS execution' exec demo
+cat > main.stag <<'STAG'
+external live : int = "live" [@@js]
+external bump : int -> unit = "bump" [@@js]
+external get_poly : unit -> 'a = "getPoly" [@@js]
+external id : 'a -> 'a = "id" [@@js]
+external unused : int = "missing" [@@js]
+external mutate : array[int] -> unit = "mutate" [@@js]
+external option : int -> option[option[int]] = "option" [@@js]
+let loop n = match Int.equal n 0 with true -> live | false -> id loop (Int.sub n 1)
+let a = [|40; 0|]
+let start = live
+let main =
+  print_int start; bump 5; print_int (loop 30000);
+  print_int (get_poly () 41);
+  mutate a;
+  match option a.[0] with Some (Some n) -> print_int n | _ -> ()
+STAG
+run_build compile --target=js demo
+node demo.mjs > actual
+printf '10154242' > wanted
+cmp wanted actual
+printf '(executable (name demo) (libraries absent))\n' > stag
+reject 'unknown-library' exec demo
+
+# Persistent 4-tier disk cache verification. The cold, warm and corruption
+# cases must use the fixture's own default cache, even under bootstrap/check.sh.
+(
+unset STAG_CACHE_DIR STAG_CACHE
+cache_proj=$(mktemp -d)
+cache_reloc=$(mktemp -d)
+cache_dir="$cache_proj/shared-cache"
+mkdir -p "$cache_proj/proj/lib" "$cache_proj/proj/bin" "$cache_proj/proj/sub" "$cache_proj/proj/tests"
+touch "$cache_proj/proj/stag-project"
+printf '(library (name greet))\n' > "$cache_proj/proj/lib/stag"
+printf 'let value = 42\n' > "$cache_proj/proj/lib/v.stag"
+printf '(executable (name app) (libraries greet) (js_externals ext.mjs))\n' > "$cache_proj/proj/bin/stag"
+printf 'export const delta = 10n\n' > "$cache_proj/proj/bin/ext.mjs"
+printf 'external delta : int = "delta" [@@js]\nlet main = print_int (Int.add Greet.V.value delta)\n' > "$cache_proj/proj/bin/main.stag"
+printf '(executable (name pure_app) (libraries greet))\n' > "$cache_proj/proj/sub/stag"
+printf 'let main = print_int Greet.V.value\n' > "$cache_proj/proj/sub/main.stag"
+printf '(test (name suite) (libraries greet))\n' > "$cache_proj/proj/tests/stag"
+printf 'let%%expect_test "ok" = print_int Greet.V.value; [%%expect "42"]\n' > "$cache_proj/proj/tests/t.stag"
+
+(
+  cd "$cache_proj/proj"
+  # 1. Baseline with STAG_CACHE=0
+  STAG_CACHE=0 run_build compile --target=js -o "$cache_proj/nocache-a.mjs" app
+  STAG_CACHE=0 run_build compile --target=js -o "$cache_proj/proj/sub/nocache-b.mjs" app
+  STAG_CACHE=0 run_build compile --target=llvm -o "$cache_proj/nocache.ll" pure_app
+  STAG_CACHE=0 run_build exec pure_app > "$cache_proj/nocache.exec"
+  STAG_CACHE=0 run_build test suite > "$cache_proj/nocache.test"
+
+  # 2. Cold cached runs -> populate _stag/cache/v1/{t0,t1,t2,t3}
+  run_build build
+  run_build compile --target=js -o "$cache_proj/cold-a.mjs" app
+  run_build compile --target=js -o "$cache_proj/proj/sub/cold-b.mjs" app
+  run_build compile --target=llvm -o "$cache_proj/cold.ll" pure_app
+  run_build exec pure_app > "$cache_proj/cold.exec"
+  run_build test suite > "$cache_proj/cold.test"
+  test -d _stag/cache/v1/t0
+  test -d _stag/cache/v1/t1
+  test -d _stag/cache/v1/t2
+  test -d _stag/cache/v1/t3
+
+  # 3. Warm cached runs -> byte-identical against STAG_CACHE=0
+  run_build build
+  run_build compile --target=js -o "$cache_proj/warm-a.mjs" app
+  run_build compile --target=js -o "$cache_proj/proj/sub/warm-b.mjs" app
+  run_build compile --target=llvm -o "$cache_proj/warm.ll" pure_app
+  run_build exec pure_app > "$cache_proj/warm.exec"
+  run_build test suite > "$cache_proj/warm.test"
+
+  cmp "$cache_proj/nocache-a.mjs" "$cache_proj/cold-a.mjs"
+  cmp "$cache_proj/nocache-a.mjs" "$cache_proj/warm-a.mjs"
+  cmp "$cache_proj/proj/sub/nocache-b.mjs" "$cache_proj/proj/sub/cold-b.mjs"
+  cmp "$cache_proj/proj/sub/nocache-b.mjs" "$cache_proj/proj/sub/warm-b.mjs"
+  cmp "$cache_proj/nocache.ll" "$cache_proj/cold.ll"
+  cmp "$cache_proj/nocache.ll" "$cache_proj/warm.ll"
+  cmp "$cache_proj/nocache.exec" "$cache_proj/cold.exec"
+  cmp "$cache_proj/nocache.exec" "$cache_proj/warm.exec"
+  cmp "$cache_proj/nocache.test" "$cache_proj/cold.test"
+  cmp "$cache_proj/nocache.test" "$cache_proj/warm.test"
+
+  # 4. JS external -o relocation: distinct relative URLs and both execute to 52
+  ! cmp -s "$cache_proj/warm-a.mjs" "$cache_proj/proj/sub/warm-b.mjs"
+  node "$cache_proj/warm-a.mjs" > "$cache_proj/out-a"
+  node "$cache_proj/proj/sub/warm-b.mjs" > "$cache_proj/out-b"
+  printf '52' > "$cache_proj/want-52"
+  cmp "$cache_proj/want-52" "$cache_proj/out-a"
+  cmp "$cache_proj/want-52" "$cache_proj/out-b"
+
+  # Missing external still fails even with warm cache
+  mv bin/ext.mjs bin/ext.mjs.bak
+  reject 'js-externals' compile --target=js -o "$cache_proj/warm-a.mjs" app
+  mv bin/ext.mjs.bak bin/ext.mjs
+
+  # 5. promote skips _stag/cache/ cleanly
+  run_build promote
+
+  # 6. Corrupting cache entries on disk recovers cleanly
+  entries="$cache_proj/entries"
+  find _stag/cache/v1 -type f -name '*.s2bc' -print0 > "$entries"
+  test -s "$entries"
+  while IFS= read -r -d '' entry; do
+    printf 'corrupt' > "$entry"
+  done < "$entries"
+  run_build compile --target=js -o "$cache_proj/recovered.mjs" app
+  cmp "$cache_proj/nocache-a.mjs" "$cache_proj/recovered.mjs"
+)
+
+# 7. Moving a project copy to another absolute directory reuses cache keys
+cp -R "$cache_proj/proj" "$cache_reloc/moved"
+rm -rf "$cache_reloc/moved/_stag"
+(
+  cd "$cache_proj/proj"
+  STAG_CACHE_DIR="$cache_dir" run_build compile --target=llvm -o "$cache_proj/orig.ll" pure_app
+)
+count_before=$(find "$cache_dir/v1" -name '*.s2bc' | wc -l)
+(
+  cd "$cache_reloc/moved"
+  STAG_CACHE_DIR="$cache_dir" run_build compile --target=llvm -o "$cache_reloc/moved.ll" pure_app
+)
+count_after=$(find "$cache_dir/v1" -name '*.s2bc' | wc -l)
+test "$count_before" -eq "$count_after"
+cmp "$cache_proj/orig.ll" "$cache_reloc/moved.ll"
+rm -rf "$cache_proj" "$cache_reloc"
+)
+
+# JS test runner (--js, -js, -j N, promote, bytes, exceptions, compiled_only, js_externals)
+js_proj=$(mktemp -d)
+mkdir -p "$js_proj/tests" "$js_proj/extlib/node_modules/my-pkg" "$js_proj/pure"
+touch "$js_proj/stag-project"
+printf '{"name":"my-pkg","type":"module","main":"index.mjs"}\n' > "$js_proj/extlib/node_modules/my-pkg/package.json"
+printf 'export const pkgBonus = 5n\n' > "$js_proj/extlib/node_modules/my-pkg/index.mjs"
+printf '(library (name extlib) (js_externals ext.mjs my-pkg))\n' > "$js_proj/extlib/stag"
+cat > "$js_proj/extlib/ext.mjs" <<'JS'
+export const factor = 7n
+let count = 0n
+export function nextCount() { return ++count }
+export function throwNullObj() { throw Object.create(null) }
+export function throwUnicodeErr() { throw new Error('café') }
+JS
+cat > "$js_proj/extlib/use.stag" <<'STAG'
+external factor : int = "factor" [@@js]
+external pkg_bonus : int = "pkgBonus" [@@js]
+external next_count : unit -> int = "nextCount" [@@js]
+external throw_null_obj : unit -> unit = "throwNullObj" [@@js]
+external throw_unicode_err : unit -> unit = "throwUnicodeErr" [@@js]
+let scale x = Int.mul x factor
+STAG
+printf '(test (name suite) (libraries extlib))\n' > "$js_proj/tests/stag"
+cat > "$js_proj/tests/state.stag" <<'STAG'
+let mut n = 0
+let init = print_string "A\000B\255"
+let bump _ = n <- Int.add n 1; print_int n
+STAG
+cat > "$js_proj/tests/a.stag" <<'STAG'
+let%expect_test "first" =
+  State.bump (); [%expect {| 1 |}];
+  print_int (Int.add (Extlib.Use.scale 6) Extlib.Use.pkg_bonus); [%expect {| 47 |}];
+  print_int (Extlib.Use.next_count ()); [%expect {| 1 |}];
+  print_int (Extlib.Use.next_count ()); [%expect {| 2 |}]
+let%expect_test "second" =
+  State.bump (); [%expect {| 2 |}];
+  print_string "X\000Y\255"; [%expect "X\000Y\255"]
+STAG
+cat > "$js_proj/tests/b.stag" <<'STAG'
+let%expect_test "isolated" =
+  State.bump (); [%expect {| 1 |}];
+  print_int (Extlib.Use.next_count ()); [%expect {| 1 |}]
+STAG
+printf '(test (name pure))\n' > "$js_proj/pure/stag"
+cat > "$js_proj/pure/p.stag" <<'STAG'
+let%expect_test "prerr_endline parity" =
+  prerr_endline "on stderr";
+  [%expect {| on stderr |}]
+STAG
+
+(
+  cd "$js_proj"
+  printf 'A\000B\377' > expected_setup
+  # Invalid flag combinations exit 2
+  for bad in "--js --jit" "--js -fuel 10" "--js -j 0" "--js -j -1" "--js --js" "--js -js" "-j 2" "--jit -j 2" "--jobs=2"; do
+    st=0
+    # shellcheck disable=SC2086
+    run_build test $bad suite >/dev/null 2>bad.err || st=$?
+    test "$st" -eq 2
+  done
+  st=0
+  run_build test -j 2 suite >/dev/null 2>jobs.err || st=$?
+  test "$st" -eq 2
+  grep -Fq -- '-j/--jobs is only supported with --js' jobs.err
+
+  # prerr_endline parity between interpreter and --js
+  run_build test pure
+  run_build test --js pure
+  # Sandboxed read_file parity between interpreter and --js
+  cat > pure/p.stag <<'STAG'
+let%expect_test "fs sandbox" =
+  let _ = read_file "stag-project" in ()
+STAG
+  reject 'File I/O is not allowed during compile-time evaluation' test pure
+  reject 'File I/O is not allowed during compile-time evaluation' test --js pure
+
+  # Cold and warm runs with --js (-j 1 verifies stateful js_externals isolation!) and -js -j 2
+  run_build test --js suite > out_js1
+  cmp expected_setup out_js1
+  run_build test --js -j 1 suite > out_js1b
+  cmp expected_setup out_js1b
+  run_build test -js -j 2 suite > out_js2
+  cmp expected_setup out_js2
+  run_build test --jobs=2 --js suite > out_js3
+  cmp expected_setup out_js3
+  run_build test --js -j 16 suite > out_js4
+  cmp expected_setup out_js4
+
+  # Missing js_externals still fails even with warm cache
+  mv extlib/ext.mjs extlib/ext.mjs.bak
+  reject 'js-externals' test --js suite
+  mv extlib/ext.mjs.bak extlib/ext.mjs
+
+  # Expect mismatch + promote under --js
+  cat >> tests/b.stag <<'STAG'
+let%expect_test "correct" = print_int 123; [%expect {| 9 |}]
+STAG
+  reject 'expect-mismatch' test --js -j 2 suite
+  grep -Fq '123' _stag/tests/b.stag.corrected
+  cp err parallel.err
+  cp _stag/tests/b.stag.corrected parallel.corrected
+  reject 'expect-mismatch' test --js -j 1 suite
+  cmp parallel.err err
+  cmp parallel.corrected _stag/tests/b.stag.corrected
+  run_build promote
+  run_build test -js -j 2 suite > out_after_promote
+  cmp expected_setup out_after_promote
+
+  # Exceptions, local exceptions, unsafe shift bypass, exit, non-Error / Unicode JS throw, and compiled_only
+  cat >> tests/a.stag <<'STAG'
+exception E
+let%expect_test "raises" = raise E
+let%expect_test "raises local" =
+  let module Local = struct exception Boom of int end in
+  raise (Local.Boom 7)
+let%expect_test "invalid shift bypasses handlers" =
+  match Unsafe.Int.lsl 1 64 with
+  | _ -> ()
+  | exception _ -> ()
+let%expect_test "exits" = exit 7
+let%expect_test "null-proto throw" = Extlib.Use.throw_null_obj ()
+let%expect_test "unicode err" = Extlib.Use.throw_unicode_err ()
+let%expect_test "after" = State.bump (); [%expect {| 3 |}]
+STAG
+  reject 'Uncaught exception A.E' test --js -j 2 suite
+  grep -Fq 'Uncaught exception A.Local.Boom' err
+  grep -Fq 'Unsafe.Int.lsl: shift amount out of range 0..63' err
+  grep -Fq 'Program exited with code 7' err
+  grep -Fq 'Uncaught non-Error exception' err
+  grep -Fq 'café' err
+  grep -Fq '6 of 11 test(s) failed' err
+  test ! -e _stag/tests/a.stag.corrected
+
+  printf '(test (name suite) (libraries extlib) (compiled_only))\n' > tests/stag
+  run_build test suite | grep -Fq 'tests skipped (compiled_only)'
+  reject 'Uncaught exception A.E' test --js suite
+
+  # Initialisation failure
+  printf 'exception Init\nlet main : unit = raise Init\n' > tests/a.stag
+  echo 'let%expect_test "setup a" = ()' >> tests/a.stag
+  reject 'Initialisation failed with Uncaught exception A.Init' test --js -j 2 suite
+  for source in a b; do
+    grep -Eq "^tests/$source.stag:[0-9]+:[0-9]+: note: While running this file$" err
+  done
+)
+rm -rf "$js_proj"
+
+echo 'Project discovery, checking, execution and JS compilation passed'

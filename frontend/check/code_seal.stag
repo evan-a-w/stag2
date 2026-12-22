@@ -1,0 +1,945 @@
+module List = Core.List
+
+module S = Types.Signature
+
+module T = Types.Ty
+
+module E = Typed.Expr
+
+module P = Typed.Pattern
+
+module A = Syntax.Ast.Expr
+
+module B = Names.Binder
+
+type status = None_ | Coerce | Reject
+
+let join a b =
+  match (a, b) with
+  | Reject, _ | _, Reject -> Reject
+  | Coerce, _ | _, Coerce -> Coerce
+  | None_, None_ -> None_
+
+(* Keep the instantiated fixpoint node intact until its recursive edge
+   has been recorded. Unfolding it earlier loses both identity and polarity. *)
+let expand solver lookup_decl ty =
+  let step seen current =
+    match T.view current with
+    | T.Named (id, args) ->
+      (match List.mem B.equal id seen with
+       | true -> current
+       | false ->
+         match lookup_decl id with
+         | Some d ->
+           (match d.S.definition with
+            | S.Alias rhs ->
+              step
+                (Cons (Box.make (id, seen)))
+                (Solver.specialise_type solver d args rhs)
+            | _ -> current)
+         | None -> current)
+    | _ -> current
+  in
+  step [] ty
+
+type recursive_head =
+  | Nominal of B.t * list[T.t]
+  | Structural of T.t
+  | Package_head of B.t * list[string * T.t]
+
+let same_seen a b =
+  match (a, b) with
+  | (id1, args1, p1), (id2, args2, p2) ->
+    match B.equal id1 id2 with
+    | true ->
+      (match Core.Bool.equal p1 p2 with
+       | false -> false
+       | true -> List.equal T.same_node args1 args2)
+    | false -> false
+
+let same_head a b =
+  match a, b with
+  | (Nominal (id, args), p), (Nominal (other, actual), q) ->
+    same_seen (id, args, p) (other, actual, q)
+  | (Package_head (id, fields), p), (Package_head (other, actual), q) ->
+    let same_field a b =
+      match a, b with
+      | (label, t), (name, u) ->
+        match String.equal label name with
+        | true -> T.same_node t u
+        | false -> false
+    in
+    (match B.equal id other, Core.Bool.equal p q with
+     | true, true -> List.equal same_field fields actual
+     | _ -> false)
+  | (Structural x, p), (Structural y, q) ->
+    (match T.same_node x y with true -> Core.Bool.equal p q | false -> false)
+  | _ -> false
+
+let fields visit (d : S.declaration) =
+  match d.definition with
+  | S.Abstract | S.Unsized -> ()
+  | S.Alias t -> visit t
+  | S.Record fs -> List.iter (fun (f : S.field) -> visit f.field_ty) fs
+  | S.Variant cs ->
+    List.iter (fun c -> List.iter visit (S.argument_types c)) cs
+
+(* Unlike layout, sealing follows pointers and boxes. Compute the least
+   set of parameters reachable from stored fields. A recursive occurrence
+   only forwards parameters already known to be stored by its callee. *)
+let stored_arguments lookup =
+  let masks = Ptr.make Core.Map.empty in
+  let stored id =
+    match Core.Map.find B.compare masks.* id with
+    | None -> []
+    | Some keys -> keys
+  in
+  let select (d : S.declaration) args =
+    let keys = stored d.id in
+    let keep pair =
+      match pair with
+      | key, arg ->
+        match List.mem Int.equal key keys with
+        | true -> Some arg
+        | false -> None
+    in
+    List.filter_map keep (List.zip_exn d.parameters args)
+  in
+  let solve root =
+    let visited = Ptr.make Core.Map.empty in
+    let changed = Ptr.make false in
+    let inspect (d : S.declaration) =
+      match Core.Map.mem B.compare visited.* d.id with
+      | true -> ()
+      | false ->
+        visited.* <- Core.Map.add B.compare visited.* d.id ();
+        (* Record even an empty mask, so a solved phantom is reusable. *)
+        masks.* <- Core.Map.add B.compare masks.* d.id (stored d.id);
+        let walk recur ty =
+          match T.view ty with
+          | T.Var key ->
+            let keys = stored d.id in
+            (match List.mem Int.equal key d.parameters, List.mem Int.equal key keys with
+             | true, false ->
+               masks.* <- Core.Map.add B.compare masks.* d.id (Cons (Box.make (key, keys)));
+               changed.* <- true
+             | _ -> ())
+          | T.Named (id, args) ->
+            (match args, lookup id with
+             | [], _ | _, None -> ()
+             | _, Some callee ->
+               inspect callee;
+               List.iter recur (select callee args))
+          | _ -> T.iter_children recur ty
+        in
+        fields (T.memoise walk) d
+    in
+    inspect root;
+    match changed.* with true -> solve root | false -> ()
+  in
+  fun (d : S.declaration) args ->
+    match args with
+    | [] -> []
+    | Cons _ ->
+      (* Only consult the cache between complete fixed-point runs. *)
+      (match Core.Map.mem B.compare masks.* d.id with
+       | true -> ()
+       | false -> solve d);
+      select d args
+
+(* A nominal declaration can recur at ever larger arguments. Inspect
+   declarations without substitution to decide whether such a cycle can
+   carry code. This walk is finite even for t[list['a]]. *)
+let may_carry_code lookup_decl resolve_package root =
+  let visited = Ptr.make Core.Map.empty in
+  let pending = Ptr.make [root] in
+  let forward = Ptr.make None in
+  let locals = Ptr.make Core.Map.empty in
+  let lookup id =
+    match Core.Map.find B.compare locals.* id with
+    | Some d -> Some d
+    | None ->
+      match lookup_decl id with
+      | None -> None
+      | Some d ->
+        locals.* <- Core.Map.add B.compare locals.* id d;
+        Some d
+  in
+  let found = Ptr.make false in
+  let once id run =
+    match Core.Map.mem B.compare visited.* id with
+    | true -> ()
+    | false ->
+      visited.* <- Core.Map.add B.compare visited.* id ();
+      run ()
+  in
+  let select = stored_arguments lookup in
+  let visit recur ty =
+    let walk t = pending.* <- Cons (Box.make (t, pending.*)) in
+    match T.view ty with
+    | T.Code _ -> found.* <- true
+    | T.Package (id, equations) ->
+      List.iter recur (T.row_types equations None);
+      (match resolve_package id with
+       | None -> forward.* <- Some id
+       | Some api ->
+         once id (fun _ ->
+           let add (d : S.declaration) =
+             locals.* <- Core.Map.add B.compare locals.* d.id d
+           in
+           List.iter add api.S.declarations;
+           List.iter (fun (v : S.value) -> walk v.scheme.body) api.values))
+    | T.Named (id, args) ->
+      (match lookup id with
+       | None -> ()
+       | Some d ->
+         once id (fun _ -> fields walk d);
+         List.iter recur (select d args))
+    | _ -> T.iter_children recur ty
+  in
+  let walk = T.memoise visit in
+  let drain (_ : unit) =
+    match (found.*, pending.*) with
+    | true, _ -> true
+    | false, [] -> false
+    | false, Cons item ->
+      match item.* with
+      | ty, rest ->
+        pending.* <- rest;
+        walk ty;
+        drain ()
+  in
+  let possible = drain () in
+  (possible, forward.*)
+
+(* Follow an argument back to the same declaration and parameter. A
+   dependency on a different parameter can disappear on the next edge.
+   A cycle through several parameters returns to its starting slot after
+   successive instantiations. *)
+let growing owner seen key prior =
+  (* A package can thread a fresh declaration through several other
+     packages before revisiting the same head. Only owners on that
+     recursive path can introduce fresh binders on every traversal. *)
+  let on_path origin path =
+    match path with
+    | [] -> false
+    | Cons *(head, rest) ->
+      let matches =
+        match head with
+        | Package_head (id, _), _ -> B.equal origin id
+        | _ -> false
+      in
+      match (matches, same_head head prior) with
+      | true, _ -> true
+      | false, true -> false
+      | false, false -> on_path origin rest
+  in
+  let embeds package previous actual =
+    let nested = Ptr.make false in
+    let inspect t =
+      (match T.same_node t actual, T.same_node t previous with
+       | false, true -> nested.* <- true
+       | _ -> ());
+      match package, T.view t with
+      | Some _, T.Named (name, _) ->
+        (match owner name with
+         | Some origin ->
+           (match on_path origin seen with true -> nested.* <- true | false -> ())
+         | None -> ())
+      | _ -> ()
+    in
+    T.iter inspect actual;
+    nested.*
+  in
+  match key, prior with
+  | (Nominal (id, xs), p), (Nominal (other, ys), q) ->
+    (match B.equal id other, Core.Bool.equal p q with
+     | true, true ->
+       List.exists
+         (fun pair -> match pair with x, y -> embeds None y x)
+         (List.zip_exn xs ys)
+     | _ -> false)
+  | (Package_head (id, xs), p), (Package_head (other, ys), q) ->
+    (match B.equal id other, Core.Bool.equal p q with
+     | true, true ->
+       let grows pair =
+         match pair with
+         | label, x ->
+           match List.assoc String.equal label ys with
+           | Some y -> embeds (Some id) y x
+           | None -> false
+       in
+       List.exists grows xs
+     | _ -> false)
+  | _ -> false
+
+let classifier (scope : Scope.t) outer span =
+  let packages = Ptr.make [] in
+  let declarations = Ptr.make Core.Map.empty in
+  let lookup_decl id =
+    match Core.Map.find B.compare declarations.* id with
+    | Some (_, d) -> Some d
+    | None -> outer id
+  in
+  let owner id =
+    match Core.Map.find B.compare declarations.* id with
+    | Some (origin, _) -> Some origin
+    | None -> None
+  in
+  let package id fields =
+    let key = (Package_head (id, fields), true) in
+    match List.assoc same_head key packages.* with
+    | Some api -> api
+    | None ->
+      let name = {Syntax.Name.text = id.name; span = span} in
+      let api =
+        match Package_checks.completed scope.services.package_checks (S.Module id) with
+        | Some template -> Template.refine_package scope name template fields
+        | None -> Template.package scope name id fields
+      in
+      let add (d : S.declaration) =
+        declarations.* <- Core.Map.add B.compare declarations.* d.id (id, d)
+      in
+      List.iter add api.declarations;
+      packages.* <- Cons (Box.make ((key, api), packages.*));
+      api
+  in
+  let registry = scope.services.package_checks in
+  let resolve id =
+    match Package_checks.completed registry (S.Module id) with
+    | Some api -> Some api
+    | None ->
+      match Package_checks.is_pending registry (S.Module id) with
+      | true -> None
+      | false -> Some (Instances.package scope span id)
+  in
+  (* Discovery is conservative. A forward package in a phantom argument
+     can only be judged by checking the original type at its use polarity.
+     Wait for one missing template at a time, then start a fresh traversal. *)
+  let defer id positive ty =
+    let finish layouts _ =
+      let finished name =
+        match lookup_decl name with
+        | Some d -> Some d
+        | None -> Layout.resolved layouts name
+      in
+      match classifier scope finished span with
+      | inspect, _, _ ->
+        match inspect positive ty with
+        | None_ -> ()
+        | Coerce | Reject ->
+          Solver.fail span "sealed-code" "A forward package containing code cannot be sealed"
+    in
+    match Package_checks.when_pending registry (S.Module id) {Package_checks.run = finish} with
+    | true -> None_
+    | false -> raise (Failure "Expected a pending package signature")
+  in
+  let possible = T.memoise (fun _ ty -> may_carry_code lookup_decl resolve ty) in
+  let stop seen key node =
+    match List.mem same_head key seen with
+    | true -> true
+    | false ->
+      match List.exists (growing owner seen key) seen with
+      | false -> false
+      | true ->
+        match possible node with
+        | false, _ -> true
+        | true, _ -> Solver.fail span "sealed-code" "Cannot seal non-regular recursive code"
+  in
+  let solver = scope.services.solver in
+  let classify seen positive ty =
+    (* Prune code-free branches before expanding aliases, including
+       fields of a larger value that does require a wrapper. *)
+    match possible ty with
+    | false, None -> None_
+    | false, Some id -> defer id positive ty
+    | true, _ ->
+      let node = expand solver lookup_decl ty in
+      match T.view node with
+      | T.Int | T.String | T.Char | T.Unit | T.Bool | T.Exn
+      | T.Var _ | T.Mode_argument _ | T.Self
+      | T.Presence _ | T.Presence_join _ | T.Context_join _
+      | T.Evidence (_, _) | T.Offset (_, _, _)
+      | T.Frame (_, _) | T.Sealed_frame _ ->
+        None_
+      | T.Code _ ->
+        (match positive with
+         | true -> Coerce
+         | false -> None_)
+      | T.Arrow (pair, _) ->
+        (match pair.* with
+         | dom, res ->
+           join
+             (classify seen (Core.Bool.not positive) dom)
+             (classify seen positive res))
+      | T.Tuple xs ->
+        List.fold_left (fun acc x -> join acc (classify seen positive x)) None_ xs
+      | T.List elem | T.Box elem | T.Maybe_present (_, elem) ->
+        classify seen positive elem
+      | T.Poly_record (fields, tail) ->
+        let st =
+          List.fold_left
+            (fun acc pair ->
+               match pair with _, t -> join acc (classify seen positive t))
+            None_
+            fields
+        in
+        (match (st, tail) with
+         | Coerce, Some _ -> Reject
+         | _ -> st)
+      | T.Variant (arms, tail) ->
+        let st =
+          List.fold_left
+            (fun acc pair ->
+               match pair with _, t -> join acc (classify seen positive t))
+            None_
+            arms
+        in
+        (match (st, tail) with
+         | Coerce, Some _ -> Reject
+         | _ -> st)
+      | T.Array elem | T.Ptr (elem, _) ->
+        (match join (classify seen true elem) (classify seen false elem) with
+         | None_ -> None_
+         | Coerce | Reject -> Reject)
+      | T.Coroutine c ->
+        let both t = join (classify seen true t) (classify seen false t) in
+        (match join (both c.arg_ty) (join (both c.yield_ty) (both c.ret_ty)) with
+         | None_ -> None_
+         | Coerce | Reject -> Reject)
+      | T.Package (pkg_id, fields) ->
+        let key = (Package_head (pkg_id, fields), positive) in
+        (match (Package_checks.is_pending registry (S.Module pkg_id), stop seen key node) with
+         | true, _ -> defer pkg_id positive node
+         | false, true -> None_
+         | false, false ->
+           let next_seen = Cons (Box.make (key, seen)) in
+           let template = package pkg_id fields in
+           let check_slot acc (slot : S.value) =
+             let slot_ty = slot.scheme.body in
+             match slot.access with
+             | S.Immutable -> join acc (classify next_seen positive slot_ty)
+             | S.Mutable | S.Read_only | S.Read_only_mut ->
+               match
+                 join
+                   (classify next_seen true slot_ty)
+                   (classify next_seen false slot_ty)
+               with
+               | None_ -> acc
+               | Coerce | Reject -> Reject
+           in
+           List.fold_left check_slot None_ template.values)
+      | T.Named (id, args) ->
+        let key = (Nominal (id, args), positive) in
+        (match stop seen key node with
+         | true -> None_
+         | false ->
+           let next_seen = Cons (Box.make (key, seen)) in
+           match lookup_decl id with
+           | None -> None_
+           | Some d ->
+             match d.definition with
+             | S.Abstract | S.Unsized | S.Alias _ -> None_
+             | S.Record fields ->
+               List.fold_left
+                 (fun acc (f : S.field) ->
+                    let ft = Solver.specialise_type solver d args f.field_ty in
+                    join acc (classify next_seen positive ft))
+                 None_
+                 fields
+             | S.Variant ctors ->
+               List.fold_left
+                 (fun acc (c : S.constructor) ->
+                    List.fold_left
+                      (fun acc (a : S.argument) ->
+                         let at =
+                           Solver.specialise_type solver d args a.argument_ty
+                         in
+                         join acc (classify next_seen positive at))
+                      acc
+                      c.fields)
+                 None_
+                 ctors)
+      | T.Row (_, _) -> None_
+      | T.Fix (_, _) ->
+        let key = (Structural node, positive) in
+        match List.mem same_head key seen with
+        | true -> None_
+        | false ->
+          classify (Cons (Box.make (key, seen))) positive (Solver.unfold solver node)
+  in
+  let check positive ty = classify [] positive ty in
+  (check, lookup_decl, package)
+
+(* Exception tags retain their identity across the boundary. Both returning
+   an exception and raising it bypass value wrappers, so a payload requiring
+   a coercion cannot be safely published under that shared tag. *)
+let check_exception scope lookup_decl span (c : S.constructor) =
+  let classify = match classifier scope lookup_decl span with f, _, _ -> f in
+  let check ty =
+    match join (classify true ty) (classify false ty) with
+    | None_ -> ()
+    | Coerce | Reject ->
+      Solver.fail span "sealed-code" "Exception payloads containing code cannot be sealed"
+  in
+  List.iter check (S.argument_types c)
+
+let wrap
+    (scope : Scope.t)
+    lookup_decl
+    span
+    seal_key
+    (offered : S.value)
+    access
+    (wanted : S.value) =
+  let solver = scope.services.solver in
+  let ref_ desc ty mode = Flow.reference solver span desc ty mode in
+  let pat desc ty = {P.desc = Box.make desc; ty = ty; span = span} in
+  match classifier scope lookup_decl span with
+  | classify, lookup_decl, package ->
+  let wrap_code fn code_ty mode expr =
+    match Solver.view solver fn with
+    | T.Arrow (pair, arrow_modes) ->
+      (match pair.* with
+       | domain, result ->
+         let child_id = Scope.symbol scope "" in
+         let child_ref = ref_ (E.Var child_id) code_ty mode in
+         let child_callable =
+           ref_
+             (E.Field
+                (child_ref, Typed.Template.field Typed.Template.Callable))
+             fn
+             mode
+         in
+         let dict = Scope.symbol scope "" in
+         let dict_var = ref_ (E.Var dict) domain arrow_modes.domain in
+         let wrapper_body =
+           ref_ (E.Apply (child_callable, dict_var)) result arrow_modes.result
+         in
+         let wrapper_fn = ref_ (E.Fun ([Some dict], wrapper_body)) fn mode in
+         let inner_id = Scope.symbol scope "" in
+         let inner_ref = ref_ (E.Var inner_id) code_ty mode in
+         let sealed_tag = Syntax_value.constructor scope ["Expr"] "Sealed" in
+         let expr_decl = Syntax_value.declaration scope ["Expr"] in
+         let expr_ty = Solver.make solver (T.Named (expr_decl.id, [])) in
+         let sealed_expr =
+           ref_
+             (E.Construct (P.Static sealed_tag, [inner_ref]))
+             expr_ty
+             mode
+         in
+         let wrapped =
+           ref_
+             (E.Construct (P.Static seal_key, [sealed_expr]))
+             (Solver.make solver T.Exn)
+             mode
+         in
+         let origin = {
+           Typed.Template.source = {
+             A.desc = Box.make (A.Tuple []);
+             span = span;
+           };
+           viewpoint = seal_key;
+           executable = Some dict;
+           exported = None;
+           lexical = [];
+           symbols = [];
+           captured = [];
+         } in
+         let template = {
+           Typed.Template.slot = Typed.Template.Published origin;
+           children = [child_ref];
+           captures = [];
+           thunk = Some wrapper_fn;
+         } in
+         let code_expr =
+           ref_ (E.Code (inner_id, template, wrapped)) code_ty mode
+         in
+         let child_binding = {
+           E.name = Some child_id;
+           kind = A.Nonrecursive;
+           value = expr;
+           scheme = Solver.mono_at mode code_ty;
+           binding_span = span;
+         } in
+         ref_ (E.Let (child_binding, code_expr)) code_ty mode)
+    | _ -> expr
+  in
+  let bind_var expr ty mode k =
+    match expr.E.desc.* with
+    | E.Var _ -> k expr
+    | _ ->
+      let id = Scope.symbol scope "" in
+      let b = {
+        E.name = Some id;
+        kind = A.Nonrecursive;
+        value = expr;
+        scheme = Solver.mono_at mode ty;
+        binding_span = span;
+      } in
+      let body = k (ref_ (E.Var id) ty mode) in
+      ref_ (E.Let (b, body)) body.ty body.mode
+  in
+  (* Install the back edge before descending, including for indirect cycles.
+     A recursive helper is needed only if traversal actually encounters it. *)
+  let recursive_view active key ty mode expr build =
+    match List.assoc same_head key active with
+    | Some (fn_id, fn_ty, used) ->
+      used.* <- true;
+      ref_ (E.Apply (ref_ (E.Var fn_id) fn_ty mode, expr)) ty mode
+    | None ->
+      let fn_id = Scope.symbol scope "" in
+      let param_id = Scope.symbol scope "" in
+      let fn_ty = Solver.arrow solver ty ty in
+      let used = Ptr.make false in
+      let next = Cons (Box.make ((key, (fn_id, fn_ty, used)), active)) in
+      let body = build next (ref_ (E.Var param_id) ty mode) in
+      match used.* with
+      | false ->
+        let b = {
+          E.name = Some param_id;
+          kind = A.Nonrecursive;
+          value = expr;
+          scheme = Solver.mono_at mode ty;
+          binding_span = span;
+        } in
+        ref_ (E.Let (b, body)) ty mode
+      | true ->
+        let fn = ref_ (E.Fun ([Some param_id], body)) fn_ty mode in
+        let b = {
+          E.name = Some fn_id;
+          kind = A.Recursive;
+          value = fn;
+          scheme = Solver.mono_at mode fn_ty;
+          binding_span = span;
+        } in
+        let call = ref_ (E.Apply (ref_ (E.Var fn_id) fn_ty mode, expr)) ty mode in
+        ref_ (E.Let (b, call)) ty mode
+  in
+  let coerce active positive ty mode expr =
+    match classify positive ty with
+    | None_ -> expr
+    | Reject ->
+      Solver.fail
+        span
+        "sealed-code"
+        "Mutable cells and containers holding code cannot be sealed"
+    | Coerce ->
+      let node = expand solver lookup_decl ty in
+      match T.view node with
+      | T.Code fn ->
+        let code_ty = Solver.make solver (T.Code fn) in
+        wrap_code fn code_ty mode expr
+      | T.Arrow (pair, arrow_modes) ->
+        (match pair.* with
+         | dom, res ->
+           bind_var expr ty mode (fun fn_ref ->
+             let x = Scope.symbol scope "" in
+             let x_ref = ref_ (E.Var x) dom arrow_modes.domain in
+             let arg =
+               coerce active (Core.Bool.not positive) dom arrow_modes.domain x_ref
+             in
+             let applied =
+               ref_ (E.Apply (fn_ref, arg)) res arrow_modes.result
+             in
+             let body =
+               match T.view (expand solver lookup_decl res) with
+               | T.Arrow (_, _) ->
+                 bind_var applied res arrow_modes.result (fun r ->
+                   coerce active positive res arrow_modes.result r)
+               | _ -> coerce active positive res arrow_modes.result applied
+             in
+             ref_ (E.Fun ([Some x], body)) ty mode))
+      | T.Tuple xs ->
+        let vars = List.map (fun t -> (Scope.symbol scope "", t)) xs in
+        let pats =
+          List.map
+            (fun pair -> match pair with id, t -> pat (P.Variable (id, mode)) t)
+            vars
+        in
+        let items =
+          List.map
+            (fun pair ->
+               match pair with
+               | id, t -> coerce active positive t mode (ref_ (E.Var id) t mode))
+            vars
+        in
+        let arm = {
+          E.pattern = pat (P.Tuple pats) ty;
+          body = ref_ (E.Tuple items) ty mode;
+          arm_span = span;
+        } in
+        ref_ (E.Match (expr, [arm])) ty mode
+      | T.Box elem ->
+        let inner = coerce active positive elem mode (ref_ (E.Deref expr) elem mode) in
+        let make_ty = Solver.arrow solver elem ty in
+        let make_box =
+          ref_ (E.Primitive Types.Primitive.Box_make) make_ty mode
+        in
+        ref_ (E.Apply (make_box, inner)) ty mode
+      | T.List elem ->
+        let go_id = Scope.symbol scope "" in
+        let xs_id = Scope.symbol scope "" in
+        let go_ty = Solver.arrow solver ty ty in
+        let go_ref = ref_ (E.Var go_id) go_ty mode in
+        let xs_ref = ref_ (E.Var xs_id) ty mode in
+        let h_id = Scope.symbol scope "" in
+        let t_id = Scope.symbol scope "" in
+        let pair_ty = Solver.make solver (T.Tuple [elem; ty]) in
+        let box_ty = Solver.make solver (T.Box pair_ty) in
+        let nil_arm = {
+          E.pattern = pat (P.Construct (P.Static B.nil, [])) ty;
+          body = ref_ (E.Construct (P.Static B.nil, [])) ty mode;
+          arm_span = span;
+        } in
+        let cons_pat =
+          pat
+            (P.Construct
+               (P.Static B.cons,
+                [
+                  pat
+                    (P.Deref
+                       (pat
+                          (P.Tuple
+                             [
+                               pat (P.Variable (h_id, mode)) elem;
+                               pat (P.Variable (t_id, mode)) ty;
+                             ])
+                          pair_ty))
+                    box_ty;
+                ]))
+            ty
+        in
+        let new_h =
+          coerce active positive elem mode (ref_ (E.Var h_id) elem mode)
+        in
+        let new_t = ref_ (E.Apply (go_ref, ref_ (E.Var t_id) ty mode)) ty mode in
+        let new_pair = ref_ (E.Tuple [new_h; new_t]) pair_ty mode in
+        let make_box =
+          ref_
+            (E.Primitive Types.Primitive.Box_make)
+            (Solver.arrow solver pair_ty box_ty)
+            mode
+        in
+        let boxed = ref_ (E.Apply (make_box, new_pair)) box_ty mode in
+        let cons_arm = {
+          E.pattern = cons_pat;
+          body = ref_ (E.Construct (P.Static B.cons, [boxed])) ty mode;
+          arm_span = span;
+        } in
+        let body = ref_ (E.Match (xs_ref, [nil_arm; cons_arm])) ty mode in
+        let fn = ref_ (E.Fun ([Some xs_id], body)) go_ty mode in
+        let b = {
+          E.name = Some go_id;
+          kind = A.Recursive;
+          value = fn;
+          scheme = Solver.mono_at mode go_ty;
+          binding_span = span;
+        } in
+        ref_ (E.Let (b, ref_ (E.Apply (go_ref, expr)) ty mode)) ty mode
+      | T.Maybe_present (_, elem) -> coerce active positive elem mode expr
+      | T.Poly_record (fields, None) ->
+        bind_var expr ty mode (fun rec_ref ->
+          let items =
+            List.map
+              (fun pair ->
+                 match pair with
+                 | label, ft ->
+                   let projected =
+                     ref_ (E.Field (rec_ref, Types.Step.Label label)) ft mode
+                   in
+                   (Types.Step.Label label,
+                    coerce active positive ft mode projected))
+              fields
+          in
+          ref_ (E.Record (None, E.Structural [], items)) ty mode)
+      | T.Variant (arms, None) ->
+        let arm pair =
+          match pair with
+          | label, pt ->
+            let x = Scope.symbol scope "" in
+            let body =
+              ref_
+                (E.Poly_variant
+                   (label,
+                    coerce active positive pt mode (ref_ (E.Var x) pt mode)))
+                ty
+                mode
+            in
+            {
+              E.pattern =
+                pat (P.Poly_variant (label, pat (P.Variable (x, mode)) pt)) ty;
+              body = body;
+              arm_span = span;
+            }
+        in
+        ref_ (E.Match (expr, List.map arm arms)) ty mode
+      | T.Package (pkg_id, fields) ->
+        let build next pkg_ref =
+          let template = package pkg_id fields in
+          let ordered = Frame_seal.package_fields span template in
+          let bindings = Ptr.make [] in
+          let slot i (v : S.value) =
+            match Solver.instance solver v.scheme with
+            | item_ty, held ->
+              let ptr_ty = Frame_seal.cell_pointer solver item_ty held in
+              let field =
+                ref_ (E.Field (pkg_ref, Types.Step.Index i)) ptr_ty mode
+              in
+              match (v.access, classify positive item_ty) with
+              | S.Immutable, Coerce ->
+                let loaded = ref_ (E.Load field) item_ty held in
+                let wrapped = coerce next positive item_ty held loaded in
+                let id = Scope.symbol scope "" in
+                let b = {
+                  E.name = Some id;
+                  kind = A.Nonrecursive;
+                  value = wrapped;
+                  scheme = Solver.mono_at held item_ty;
+                  binding_span = span;
+                } in
+                bindings.* <- Cons (Box.make (b, bindings.*));
+                ref_ (E.Readonly_cell id) ptr_ty mode
+              | _, None_ -> field
+              | _ ->
+                Solver.fail
+                  span
+                  "sealed-code"
+                  "Mutable cells and containers holding code cannot be sealed"
+          in
+          let slots = List.mapi slot ordered in
+          let helpers = Frame_seal.helper_slots scope span ordered in
+          let offset = List.length ordered in
+          let helper_slot j (h : S.value) =
+            match Solver.instance solver h.scheme with
+            | item_ty, held ->
+              let ptr_ty = Frame_seal.cell_pointer solver item_ty held in
+              ref_
+                (E.Field (pkg_ref, Types.Step.Index (Int.add offset j)))
+                ptr_ty
+                mode
+          in
+          let all_slots = List.append slots (List.mapi helper_slot helpers) in
+          let tuple = ref_ (E.Tuple all_slots) ty mode in
+          List.fold_left
+            (fun inner b -> ref_ (E.Let (b, inner)) ty mode)
+            tuple
+            bindings.*
+        in
+        recursive_view active (Package_head (pkg_id, fields), positive) ty mode expr build
+      | T.Named (id, args) ->
+        (match lookup_decl id with
+           | None -> expr
+           | Some d ->
+             let build_body next_active target =
+               match d.definition with
+               | S.Record fields ->
+                 bind_var target ty mode (fun rec_ref ->
+                   let items =
+                     List.mapi
+                       (fun i (f : S.field) ->
+                          let ft =
+                            Solver.specialise_type solver d args f.field_ty
+                          in
+                          let projected =
+                            ref_ (E.Field (rec_ref, Types.Step.Index i)) ft mode
+                          in
+                          (Types.Step.Index i,
+                           coerce next_active positive ft mode projected))
+                       fields
+                   in
+                   ref_
+                     (E.Record (None, E.Nominal (List.length fields), items))
+                     ty
+                     mode)
+               | S.Variant ctors ->
+                 let arm (c : S.constructor) =
+                   let arg_vars =
+                     List.map
+                       (fun (a : S.argument) ->
+                          let at =
+                            Solver.specialise_type solver d args a.argument_ty
+                          in
+                          (Scope.symbol scope "", at))
+                       c.fields
+                   in
+                   let pats =
+                     List.map
+                       (fun pair ->
+                          match pair with
+                          | vid, at -> pat (P.Variable (vid, mode)) at)
+                       arg_vars
+                   in
+                   let coerced =
+                     List.map
+                       (fun pair ->
+                          match pair with
+                          | vid, at ->
+                            coerce
+                              next_active
+                              positive
+                              at
+                              mode
+                              (ref_ (E.Var vid) at mode))
+                       arg_vars
+                   in
+                   {
+                     E.pattern = pat (P.Construct (P.Static c.tag, pats)) ty;
+                     body = ref_ (E.Construct (P.Static c.tag, coerced)) ty mode;
+                     arm_span = span;
+                   }
+                 in
+                 ref_ (E.Match (target, List.map arm ctors)) ty mode
+               | S.Abstract | S.Unsized | S.Alias _ -> target
+             in
+             recursive_view active (Nominal (id, args), positive) ty mode expr build_body)
+      | T.Fix (_, _) ->
+        let build next target =
+          coerce next positive (Solver.unfold solver node) mode target
+        in
+        recursive_view active (Structural node, positive) ty mode expr build
+      | _ ->
+        Solver.fail
+          span
+          "sealed-code"
+          "Mutable cells and containers holding code cannot be sealed"
+  in
+  match Solver.instance solver wanted.scheme with
+  | body_ty, body_mode ->
+    match access with
+    | S.Mutable | S.Read_only | S.Read_only_mut ->
+      (match join (classify true body_ty) (classify false body_ty) with
+       | None_ -> None
+       | Coerce | Reject ->
+         Solver.fail
+           span
+           "sealed-code"
+           "Mutable cells and containers holding code cannot be sealed")
+    | S.Immutable ->
+      match classify true body_ty with
+      | None_ -> None
+      | Reject ->
+        Solver.fail
+          span
+          "sealed-code"
+          "Mutable cells and containers holding code cannot be sealed"
+      | Coerce ->
+        let orig_ref = ref_ (E.Var offered.binder) body_ty body_mode in
+        let wrapped = coerce [] true body_ty body_mode orig_ref in
+        let scheme =
+          match
+            (T.view wanted.scheme.body, T.view (expand solver lookup_decl body_ty))
+          with
+          | T.Code _, _ -> wanted.scheme
+          | _, T.Code fn ->
+            Solver.mono_at body_mode (Solver.make solver (T.Code fn))
+          | _ -> wanted.scheme
+        in
+        Some
+          {
+            E.name = Some wanted.binder;
+            kind = A.Nonrecursive;
+            value = wrapped;
+            scheme = scheme;
+            binding_span = span;
+          }

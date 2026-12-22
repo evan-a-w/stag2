@@ -1,0 +1,282 @@
+module D = Syntax.Ast.Declaration
+
+module E = Typed.Expr
+
+module S = Types.Signature
+
+type t = {scope : Scope.t; bindings : list[E.binding]; owned : list[S.t]}
+
+let record (current : ptr[Scope.t]) bindings helper (b : E.binding) =
+  bindings.* <- Cons (Box.make (b, bindings.*));
+  match b.name with
+  | None -> ()
+  | Some id ->
+    let entry = {
+      S.access = S.Immutable;
+      binder = id;
+      scheme = b.scheme;
+      sealed_frames = [];
+    } in
+    current.* <- Scope.with_lexical current.* (fun l ->
+      let frames = l.frame_locals in
+      let locals =
+        match helper with
+        | false -> frames
+        | true ->
+          Layout.mark_local_helper current.*.modules.layouts id;
+          {frames with instances = Cons (Box.make (id, frames.instances))}
+      in
+      {l with
+        module_locals = Cons (Box.make (entry, l.module_locals));
+        frame_locals = locals;
+      })
+
+let pack (local : t) span ty implementation required =
+  let current = Ptr.make local.scope in
+  let bindings = Ptr.make local.bindings in
+  let emit = record current bindings in
+  let defer _ check = check (fun s -> s) (Argument.resolve local.scope span) in
+  let public =
+    Seal.prepare_package
+      local.scope
+      (emit true)
+      (emit false)
+      span
+      defer
+      implementation
+      required
+  in
+  (Package.pack current.* span ty public, bindings.*)
+
+type application = {
+  current : ptr[Scope.t];
+  bindings : ptr[list[E.binding]];
+  owned : ptr[list[S.t]];
+  evidence : list[Evidence.t];
+}
+
+let emission (app : application) =
+  let emit = record app.current app.bindings in
+  Seal.generative (emit true) (emit false)
+
+let defer (app : application) span _ obligation =
+  obligation (fun s -> s) (Argument.resolve app.current.* span)
+
+let carry (target : Scope.t) (inner : Scope.t) =
+  Scope.with_lexical target (fun l -> {l with
+    components = inner.lexical.components;
+    module_locals = inner.lexical.module_locals;
+    local_exceptions = inner.lexical.local_exceptions;
+    frame_locals = inner.lexical.frame_locals;
+    package_cells = inner.lexical.package_cells;
+  })
+
+let member evidence bindings owned (scope : Scope.t) (d : D.t) =
+  match d.desc with
+  | D.Let b ->
+    (match Infer_binding.bind_member evidence scope b with
+     | item, next, entry ->
+       bindings.* <- Cons (Box.make (Evidence.provide evidence item, bindings.*));
+       match entry with
+       | None -> next
+       | Some v ->
+         let other (entry : S.value) =
+           Core.Bool.not (String.equal entry.binder.name v.binder.name)
+         in
+         let values =
+           Cons (Box.make (v, Core.List.filter other scope.modules.globals.values))
+         in
+         {next with
+           modules = {next.modules with
+             globals = {scope.modules.globals with values = values};
+           };
+           lexical = {next.lexical with
+             module_locals = Cons (Box.make (v, next.lexical.module_locals));
+           };
+         })
+  | D.Module_type (n, spec) ->
+    Scope.define_type
+      scope
+      n
+      (Template.elaborate (Scope.child scope n) spec)
+  | D.Module (n, annot, expr) ->
+    (match S.parameterised scope.modules.globals with
+     | true ->
+       let defer _ check = check (fun s -> s) (Argument.resolve scope d.span) in
+       Argument.bind scope defer n expr
+     | false -> define bindings owned scope [] [] scope S.Ordinary n annot expr)
+  | D.Implicit_module (h, annot, expr, fallback) ->
+    (match Template.provider_context scope h.module_name h.type_params h.implicit_params annot expr with
+     | outer, parameters, inputs ->
+       define bindings owned scope parameters inputs outer
+         (Template.priority fallback) h.module_name annot expr)
+  | D.Exception c ->
+    (match Type_elaboration.declare_exception scope c with
+     | next, item ->
+       let s = next.services.solver in
+       let id = item.tag in
+       let tag_ty = Solver.make s Types.Ty.Int in
+       let tag_expr = Flow.expr s d.span (E.Fresh_tag id) tag_ty in
+       let scheme = Solver.mono_at tag_expr.mode tag_ty in
+       let binding = {
+         E.name = Some id;
+         kind = Syntax.Ast.Expr.Nonrecursive;
+         value = tag_expr;
+         scheme = scheme;
+         binding_span = d.span;
+       } in
+       bindings.* <- Cons (Box.make (binding, bindings.*));
+       let entry = {
+         S.access = S.Immutable;
+         binder = id;
+         scheme = scheme;
+         sealed_frames = [];
+       } in
+       Scope.with_lexical next (fun l -> {l with
+         module_locals = Cons (Box.make (entry, l.module_locals));
+         local_exceptions = Cons (Box.make (entry, l.local_exceptions));
+       }))
+  | _ ->
+    Solver.fail
+      d.span
+      "invalid-declaration"
+      "Invalid local module declaration"
+
+let elaborate evidence bindings owned (scope : Scope.t) items =
+  Template.validate_body scope items;
+  let inner = Type_elaboration.fold_items false (member evidence bindings owned) scope items in
+  Exception_views.check
+    inner.modules.imports
+    inner.modules.parents
+    inner.modules.globals;
+  inner
+
+let application_body (app : application) real scope items =
+  match real with
+  | false ->
+    let inner = elaborate app.evidence (Ptr.make []) (Ptr.make []) scope items in
+    inner.modules.globals
+  | true ->
+    let local = carry scope app.current.* in
+    let inner = elaborate app.evidence app.bindings app.owned local items in
+    let api = inner.modules.globals in
+    app.owned.* <- Cons (Box.make (api, app.owned.*));
+    app.current.* <- carry app.current.* inner;
+    api
+
+let define bindings owned target ids evidence
+    (env : Scope.t)
+    priority
+    (name : Syntax.Name.t)
+    annotation
+    (source : D.module_expr) =
+  let own api = owned.* <- Cons (Box.make (api, owned.*)) in
+  let current = Ptr.make env in
+  let emit = record current bindings in
+  let seal (seal_env : Scope.t) api (spec : D.module_type) =
+    let required =
+      match (ids, evidence) with
+      | [], [] ->
+        Template.elaborate_parameter
+          (Scope.member seal_env name)
+          (Annotation.for_binding (Annotation.child seal_env.lexical.annotations))
+          spec
+      | _ -> Template.provider seal_env name ids evidence spec
+    in
+    (match priority with
+     | S.Ordinary -> ()
+     | S.Implicit | S.Fallback ->
+       Evidence.reject_sealed spec.type_span required);
+    current.* <- seal_env;
+    let defer _ obligation =
+      obligation (fun s -> s) (Argument.resolve seal_env spec.type_span)
+    in
+    let view =
+      Seal.prepare_local
+        seal_env
+        (emit true)
+        (emit false)
+        spec.type_span
+        defer
+        api
+        required
+    in
+    own view;
+    (current.*, {S.sharing = S.View; priority = priority; api = view})
+  in
+  let app = {current = current; bindings = bindings; owned = owned; evidence = evidence} in
+  let build (expr : D.module_expr) : Scope.t * S.child =
+    match expr.expr_desc.* with
+    | D.Structure items ->
+      let scope =
+        match (annotation, source.expr_desc.*) with
+        | None, D.Structure _ -> Scope.member env name
+        | _ ->
+          let base = Scope.sealed (Scope.with_modules env (fun m -> {m with reservation = None})) in
+          let local = Scope.provider base name ids in
+          Scope.with_globals local (Template.require local.modules.globals evidence)
+      in
+      let api = application_body app true scope items in
+      (current.*, {S.sharing = S.View; priority = priority; api = api})
+    | D.Apply (_, _) | D.Select (_, _) | D.Functor (_, _, _) ->
+      (match Applications.build (Applications.Local (app, expr.expr_span)) env name expr with
+       | sharing, api, _, _ ->
+         (match expr.expr_desc.* with
+          | D.Functor (_, _, _) -> own api
+          | _ -> ());
+         (current.*, {S.sharing = sharing; priority = priority; api = api}))
+    | D.Unpack (value, written) ->
+      (let ty =
+         match (written, annotation) with
+         | Some t, _ | None, Some t -> Some (Package.annotation env t)
+         | None, None -> None
+       in
+       let source = Infer.infer env ty value in
+       Argument.settle_for_var env source.ty;
+       let api = Package.signature env name source.ty in
+       own api;
+       let add b = bindings.* <- Cons (Box.make (b, bindings.*)) in
+       match Package.unpack env name api source add with
+       | scope, view ->
+         (scope, {S.sharing = S.View; priority = priority; api = view}))
+    | D.Constrained (base, spec) ->
+      (match build base with scope, child -> seal scope child.api spec)
+    | _ ->
+      (env,
+       {
+         S.sharing = S.Alias_of;
+         priority = priority;
+         api = Template.alias env expr;
+       })
+  in
+  match build source with
+  | scope, child ->
+    match
+      match annotation with
+      | None -> (scope, child)
+      | Some spec -> seal scope child.api spec
+    with
+    | scope, public ->
+      let next = Scope.define (carry target scope) name public in
+      Exception_views.check
+        next.modules.imports
+        next.modules.parents
+        next.modules.globals;
+      next
+
+(* A local structure is a sequence of lexical bindings. Shadowed definitions
+   still run and can be captured by earlier members. *)
+let enter
+    (outer : Scope.t)
+    priority
+    name
+    annotation
+    source =
+  let bindings = Ptr.make [] in
+  let owned = Ptr.make [] in
+  let local = {outer with services = {outer.services with
+    applications = Application_cache.fork outer.services.applications;
+  }} in
+  let initial = Scope.included local in
+  let scope = define bindings owned initial [] [] initial priority name annotation source in
+  {scope = scope; bindings = bindings.*; owned = owned.*}

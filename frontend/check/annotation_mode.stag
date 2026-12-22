@@ -1,0 +1,580 @@
+module A = Mode.Axis
+
+module V = Mode.Value
+
+module G = Mode.Graph
+
+module M = Syntax.Mode
+
+module List = Core.List
+
+type position = Declaration | Signature | Binding
+type t = ptr[list[string * V.t]]
+
+type bindings = {
+  modes : t;
+  types : ptr[list[string * Types.Ty.t]];
+  rows : ptr[list[string * Types.Ty.t]];
+  presences : ptr[list[string * Types.Ty.t]];
+  own : list[string * Types.Ty.t];
+  providers : list[string * Types.Ty.t];
+}
+
+type context = {
+  solver : Solver.t;
+  position : position;
+  bindings : bindings;
+}
+
+let create _ = Ptr.make []
+let child (vars : t) = Ptr.make vars.*
+
+let context solver position bindings = {
+  solver = solver;
+  position = position;
+  bindings = bindings;
+}
+
+let invalid span = Solver.fail span "invalid-mode"
+
+let kind (n : Syntax.Name.t) =
+  invalid n.span "A variable cannot stand for both a type and a mode"
+
+let check_name modes (n : Syntax.Name.t) =
+  match List.assoc String.equal n.text modes.* with
+  | None -> ()
+  | Some _ -> kind n
+
+let is_formal_name c var =
+  match var with
+  | M.Anonymous -> false
+  | M.Named n ->
+    match List.assoc String.equal n.text c.bindings.own with
+    | Some ty ->
+      (match Types.Ty.view ty with
+       | Types.Ty.Mode_argument _ -> true
+       | _ -> false)
+    | None -> false
+
+let is_formal_node c node =
+  let matches pair =
+    match pair with
+    | _, ty ->
+      match Types.Ty.view ty with
+      | Types.Ty.Mode_argument held ->
+        (match G.same node held.stage with
+         | true -> true
+         | false -> G.same node held.provenance)
+      | _ -> false
+  in
+  List.exists matches c.bindings.own
+
+let has_formal_mode c mode =
+  List.exists (is_formal_node c) (V.nodes mode)
+
+let declared_mode c span (held : Types.Ty.cell) =
+  let graph = Solver.graph c.solver in
+  let local = G.fresh graph A.Locality in
+  let access = G.fresh graph A.Access in
+  Flow.require
+    c.solver
+    span
+    "A declared mode supplies stage and provenance"
+    [G.Upper (local, A.Global); G.Upper (access, A.Writable)];
+  V.of_nodes graph [held.stage; held.provenance; local; access]
+
+let variable c span var =
+  let b = c.bindings in
+  match var with
+  | M.Anonymous ->
+    (match c.position with
+     | Declaration -> invalid span "A declaration requires a fixed mode"
+     | _ -> V.fresh (Solver.graph c.solver))
+  | M.Named n ->
+    match List.assoc String.equal n.text b.own with
+    | Some ty ->
+      (match Types.Ty.view ty with
+       | Types.Ty.Mode_argument held -> declared_mode c span held
+       | _ -> kind n)
+    | None ->
+      match c.position with
+      | Declaration ->
+        (match List.assoc String.equal n.text b.providers with
+         | Some _ -> kind n
+         | None -> invalid span "A declaration requires a fixed mode")
+      | _ ->
+        match List.assoc String.equal n.text b.modes.* with
+        | Some v -> v
+        | None ->
+          match
+            (List.assoc String.equal n.text b.types.*,
+             List.assoc String.equal n.text b.rows.*,
+             List.assoc String.equal n.text b.presences.*,
+             List.assoc String.equal n.text b.providers)
+          with
+          | Some _, _, _, _ | _, Some _, _, _ | _, _, Some _, _ | _, _, _, Some _ ->
+            kind n
+          | None, None, None, None ->
+            let v = V.fresh (Solver.graph c.solver) in
+            b.modes.* <- Cons (Box.make ((n.text, v), b.modes.*));
+            v
+
+let add c = Flow.require c.solver
+
+let axes = [A.Stage; A.Provenance; A.Locality; A.Access]
+let default = [A.Nonportable; A.Gc; A.Global; A.Writable]
+
+let axis a =
+  match a with
+  | M.Stage -> A.Stage
+  | M.Provenance -> A.Provenance
+  | M.Locality -> A.Locality
+  | M.Access -> A.Access
+
+let point atom =
+  match atom with
+  | M.Const -> A.Const
+  | M.Portable -> A.Portable
+  | M.Nonportable -> A.Nonportable
+  | M.Static -> A.Static
+  | M.Gc -> A.Gc
+  | M.External -> A.External
+  | M.Global -> A.Global
+  | M.Regional -> A.Regional
+  | M.Local -> A.Local
+  | M.Writable -> A.Writable
+  | M.Read_only -> A.Read_only
+
+let points span atoms =
+  let ps = List.map point atoms in
+  match
+    (List.mem A.same A.Const ps,
+     List.exists
+       (fun p ->
+          match p with
+          | A.Gc | A.External -> true
+          | _ -> false)
+       ps)
+  with
+  | true, true -> invalid span "A constant must be static"
+  | _ -> ps
+
+let override ps p =
+  List.map
+    (fun q ->
+       match A.equal (A.axis q) (A.axis p) with
+       | true -> p
+       | false -> q)
+    ps
+
+let declared span defaults atoms =
+  let ps = List.fold_left override defaults (points span atoms) in
+  match List.mem A.same A.Const ps with
+  | true -> override ps A.Static
+  | false -> ps
+
+let exact node p = [G.Lower (node, p); G.Upper (node, p)]
+
+let fixed c span ps =
+  let mode = V.fresh (Solver.graph c.solver) in
+  let fix p = exact (V.component mode (A.axis p)) p in
+  add c span "Incompatible mode annotation" (List.concat_map fix ps);
+  mode
+
+let bound c span v held item =
+  let restrict a =
+    match (held, a) with
+    | true, (A.Access | A.Locality) ->
+      invalid span "A pointer holds only stage and provenance"
+    | _ -> ()
+  in
+  let constrain upper target =
+    let relate a name =
+      (match is_formal_name c (M.Named name) with
+       | true ->
+         invalid span "A declaration cannot bound a mode parameter inline"
+       | false -> ());
+      let x = V.component v a in
+      let y = V.component (variable c span (M.Named name)) a in
+      match upper with
+      | true -> G.Le (x, A.Identity, y)
+      | false -> G.Le (y, A.Identity, x)
+    in
+    match target with
+    | M.Constants atoms ->
+      let rule p =
+        let a = A.axis p in
+        restrict a;
+        let x = V.component v a in
+        match upper with
+        | true -> G.Upper (x, p)
+        | false -> G.Lower (x, p)
+      in
+      List.map rule (points span atoms)
+    | M.Variable name -> List.map (fun a -> relate a name) axes
+    | M.Projection (a, names) ->
+      restrict (axis a);
+      List.map (relate (axis a)) names
+  in
+  let rules =
+    match item with
+    | M.At_most target -> constrain true target
+    | M.At_least target -> constrain false target
+  in
+  add c span "Incompatible mode variable bounds" rules
+
+module Type_expr = Syntax.Ast.Type_expr
+
+let relation c item =
+  let find (n : Syntax.Name.t) =
+    match List.assoc String.equal n.text c.bindings.modes.* with
+    | Some v -> v
+    | None -> invalid n.span "Unbound mode in signature constraint"
+  in
+  let connect axis transform (srcs : list[Syntax.Name.t]) dst =
+    let get n = V.component (find n) axis in
+    let target = get dst in
+    let edge (src : Syntax.Name.t) =
+      add
+        c
+        src.span
+        "Incompatible mode relation"
+        [G.Le (get src, transform, target)]
+    in
+    List.iter edge srcs
+  in
+  match item with
+  | Type_expr.Whole (n, constraint_) ->
+    (match constraint_ with
+     | M.At_most (M.Variable target) | M.At_least (M.Variable target) ->
+       let _ = find target in
+       ()
+     | _ -> ());
+    bound c n.span (find n) false constraint_
+  | Type_expr.Component (a, srcs, dst) -> connect (axis a) A.Identity srcs dst
+  | Type_expr.Release (srcs, dst) -> connect A.Locality A.Release srcs dst
+  | Type_expr.Meet (a, srcs, atom, dst) ->
+    connect (axis a) (A.Meet_with (point atom)) srcs dst
+  | Type_expr.Kind (n, _) ->
+    Solver.fail
+      n.span
+      "unsupported-constraint"
+      "Kind constraints in 'with' clauses are not supported yet"
+
+let named c span held name bounds =
+  (match (c.position, is_formal_name c name, bounds) with
+   | Declaration, _, Cons _ | _, true, Cons _ ->
+     invalid span "A declaration cannot bound a mode parameter inline"
+   | _ -> ());
+  let v = variable c span name in
+  let only_held =
+    match name with
+    | M.Anonymous -> held
+    | M.Named _ -> false
+  in
+  List.iter (bound c span v only_held) bounds;
+  v
+
+let at c span atom name =
+  let mode = variable c span name in
+  let local = fixed c span [point atom] in
+  V.of_nodes
+    (Solver.graph c.solver)
+    [
+      V.component mode A.Stage;
+      V.component mode A.Provenance;
+      V.component local A.Locality;
+      V.component mode A.Access;
+    ]
+
+let binding c (m : M.t) =
+  match m.desc.* with
+  | M.Atoms atoms -> fixed c m.span (points m.span atoms)
+  | M.Var (name, bounds) -> named c m.span false name bounds
+  | M.Var_at (atom, name) -> at c m.span atom name
+  | _ -> invalid m.span "Expected atoms or a mode variable on a binding"
+
+let signature c span (written : option[M.t]) =
+  let ps =
+    match written with
+    | None -> default
+    | Some m ->
+      match m.desc.* with
+      | M.Atoms atoms -> override (declared m.span default atoms) A.Global
+      | _ -> invalid m.span "A signature value modality must be constant"
+  in
+  fixed c span ps
+
+let member parameters (item : Syntax.Ast.Type_expr.t) =
+  match item.desc.* with
+  | Syntax.Ast.Type_expr.Modality (ty, m) ->
+    (match m.desc.* with
+     | M.Atoms atoms ->
+       let check atom =
+         match atom with
+         | M.Local | M.Regional ->
+           invalid m.span "A field cannot have a relative locality"
+         | M.Writable -> invalid m.span "A field cannot grant writable access"
+         | _ -> ()
+       in
+       List.iter check atoms;
+       let maximum = [A.Nonportable; A.External; A.Local; A.Read_only] in
+       let changes p = Core.Bool.not (List.mem A.same p maximum) in
+       (ty,
+        Types.Signature.Fixed
+          (List.filter changes (declared m.span maximum atoms)))
+     | M.Var (M.Named n, []) ->
+       let find i (ps : list[Syntax.Ast.Declaration.type_parameter]) =
+         match ps with
+         | [] -> invalid n.span "Unknown mode parameter"
+         | Cons *(p, rest) ->
+           match (String.equal n.text p.parameter.text, p.kind) with
+           | true, Syntax.Ast.Declaration.Mode ->
+             (ty, Types.Signature.Parameter i)
+           | true, (Syntax.Ast.Declaration.Sized | Syntax.Ast.Declaration.Unsized) ->
+             kind n
+           | false, _ -> find (Core.Int.succ i) rest
+       in
+       find 0 parameters
+     | _ -> invalid m.span "A field requires a fixed modality")
+  | _ -> (item, Types.Signature.Fixed [])
+
+let content implicit_mode c span (written : option[M.t]) =
+  let mode =
+    match written with
+    | None -> fixed c span implicit_mode
+    | Some m ->
+      match m.desc.* with
+      | M.Atoms atoms ->
+        (match
+           List.exists
+             (fun a ->
+                match M.axis a with
+                | M.Locality | M.Access -> true
+                | _ -> false)
+             atoms
+         with
+         | true -> invalid m.span "A pointer holds only stage and provenance"
+         | false -> fixed c m.span (declared m.span default atoms))
+      | M.Var (name, bounds) -> named c m.span true name bounds
+      | M.Meet (a, b) ->
+        (match (c.position, is_formal_name c a, is_formal_name c b) with
+         | Declaration, _, _ | _, true, _ | _, _, true ->
+           invalid m.span "A declaration cannot use a computed mode argument"
+         | _ -> ());
+        let x = variable c m.span a in
+        let y = variable c m.span b in
+        let z = V.fresh (Solver.graph c.solver) in
+        let meet axis =
+          let u = V.component x axis in
+          let v = V.component y axis in
+          let w = V.component z axis in
+          Modes.meet u v w
+        in
+        add
+          c
+          m.span
+          "Inconsistent pointer content mode"
+          (List.concat_map meet [A.Stage; A.Provenance]);
+        z
+      | _ -> invalid m.span "Expected a pointer content mode"
+  in
+  {
+    Types.Ty.stage = V.component mode A.Stage;
+    provenance = V.component mode A.Provenance;
+  }
+
+let cell c = content default c
+let offset c = content (override default A.External) c
+
+(* A clamped variable has a graph definition on each axis. Keep intermediate
+   points separate so Const implies Static only on the resulting mode. *)
+let inline c defaults (m : M.t) =
+  let relation rules = add c m.span "Inconsistent inline mode" rules in
+  let transform f v =
+    (match has_formal_mode c v with
+     | true ->
+       invalid m.span "A declaration cannot transform a mode parameter"
+     | false -> ());
+    let out = V.fresh (Solver.graph c.solver) in
+    let link a = f a (V.component v a) (V.component out a) in
+    relation (List.concat_map link axes);
+    out
+  in
+  let clamp a x y item =
+    let apply upper target =
+      match target with
+      | M.Constants atoms ->
+        (match
+           List.find (fun p -> A.equal (A.axis p) a) (points m.span atoms)
+         with
+         | None -> [G.Equal (x, y)]
+         | Some p ->
+           match upper with
+           | true ->
+             [
+               G.Upper (y, p);
+               G.Le (y, A.Identity, x);
+               G.Le (x, A.Meet_with p, y);
+             ]
+           | false ->
+             [G.Lower (y, p); G.Le (x, A.Identity, y); G.Le (y, A.Above p, x)])
+      | _ -> invalid m.span "An inline bound requires constants"
+    in
+    match item with
+    | M.At_most target -> apply true target
+    | M.At_least target -> apply false target
+  in
+  let go (item : M.t) =
+    match item.desc.* with
+    | M.Var (var, []) -> variable c item.span var
+    | M.Var_at (atom, var) -> at c item.span atom var
+    | M.Atoms atoms -> fixed c item.span (declared item.span defaults atoms)
+    | M.Exclave inner ->
+      let release a x y =
+        match a with
+        | A.Locality ->
+          [
+            G.Le (x, A.Release, y);
+            G.Le (y, A.Release, y);
+            G.Le (y, A.Borrow, x);
+          ]
+        | _ -> [G.Equal (x, y)]
+      in
+      transform release (go inner)
+    | M.Bounded (base, bounds) ->
+      let start =
+        match (base, bounds) with
+        | Some b, _ -> go b
+        | None, Cons *(M.At_most _, _) ->
+          fixed c item.span [A.Nonportable; A.External; A.Local; A.Read_only]
+        | _ -> fixed c item.span (List.map A.bottom axes)
+      in
+      let chain a x y =
+        let loop src rest =
+          match rest with
+          | [] -> [G.Equal (src, y)]
+          | Cons *(bound, tail) ->
+            let dst = G.fresh (Solver.graph c.solver) a in
+            List.append (clamp a src dst bound) (loop dst tail)
+        in
+        loop x bounds
+      in
+      transform chain start
+    | _ -> invalid item.span "Expected a variable or constant in an inline mode"
+  in
+  go m
+
+let side_with c defaults span (written : option[M.t]) =
+  match written with
+  | None -> fixed c span defaults
+  | Some m ->
+    match m.desc.* with
+    | M.Atoms atoms -> fixed c m.span (declared m.span defaults atoms)
+    | M.Exclave _ | M.Bounded (_, _) ->
+      (match c.position with
+       | Declaration -> invalid m.span "A declaration requires a fixed mode"
+       | _ -> inline c defaults m)
+    | _ -> binding c m
+
+let side c = side_with c default
+
+type spine = {known : list[A.point]; held : list[V.t]}
+
+let empty = {known = default; held = []}
+
+let known c mode a =
+  let n = V.component mode a in
+  let p = G.lower (Solver.graph c.solver) n in
+  match A.same p (G.upper (Solver.graph c.solver) n) with
+  | true -> Some p
+  | false -> None
+
+let join p q =
+  match A.le p q with
+  | true -> q
+  | false -> p
+
+let capture c spine mode =
+  let combine p =
+    match known c mode (A.axis p) with
+    | None -> p
+    | Some q -> join p q
+  in
+  {
+    known = List.map combine spine.known;
+    held = Cons (Box.make (mode, spine.held));
+  }
+
+let explicit c spine (written : M.t) =
+  let mode = side_with c spine.known written.span (Some written) in
+  let replace p =
+    match known c mode (A.axis p) with
+    | None -> p
+    | Some q -> q
+  in
+  (mode, {spine with known = List.map replace spine.known})
+
+let partial c spine span =
+  match (c.position, List.exists (has_formal_mode c) spine.held) with
+  | Declaration, _ | _, true -> fixed c span spine.known
+  | _ ->
+    let result = V.fresh (Solver.graph c.solver) in
+    let hold p =
+      let a = A.axis p in
+      let target = V.component result a in
+      let map =
+        match a with
+        | A.Locality -> A.Release
+        | _ -> A.Identity
+      in
+      let edge v = G.Le (V.component v a, map, target) in
+      let upper acc v =
+        match (acc, known c v a) with
+        | Some x, Some q -> Some (join x (A.apply map q))
+        | _ -> None
+      in
+      let edges = List.map edge spine.held in
+      match List.fold_left upper (Some p) spine.held with
+      | None -> edges
+      | Some q -> Cons (Box.make (G.Upper (target, q), edges))
+    in
+    let floor = [
+      G.Lower (V.component result A.Stage, A.Portable);
+      G.Lower (V.component result A.Provenance, A.Gc);
+    ] in
+    add
+      c
+      span
+      "A partial application holds the arguments so far"
+      (List.append
+         floor
+         (List.concat_map hold [A.Nonportable; A.Gc; A.Global]));
+    result
+
+let arrow c span partial domain result =
+  add
+    c
+    span
+    "The result of a function is never const"
+    [G.Lower (V.component result A.Stage, A.Portable)];
+  let curry =
+    match (c.position, partial) with
+    | Binding, _ -> V.fresh (Solver.graph c.solver)
+    | Signature, true ->
+      let v = fixed c span [A.Nonportable; A.Gc; A.Writable] in
+      let x = V.component result A.Locality in
+      let y = V.component v A.Locality in
+      add
+        c
+        span
+        "The curry locality includes the partial application's locality"
+        [
+          G.Lower (y, A.Regional);
+          G.Le (x, A.Identity, y);
+          G.Le (y, A.Above A.Regional, x);
+        ];
+      v
+    | _ -> fixed c span (override default A.Regional)
+  in
+  {Types.Ty.domain = domain; result = result; curry = curry}

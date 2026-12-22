@@ -1,0 +1,472 @@
+module List = Core.List
+
+module S = Types.Signature
+
+type obligation = (Scope.t -> Scope.t) -> (S.value -> S.value) -> unit
+type defer = list[Names.Binder.t] -> obligation -> unit
+type synth = Scope.t -> Source.Span.t -> S.sealed_frame -> S.frame_witness -> unit
+
+type mode =
+  | Generative of synth * (Typed.Expr.binding -> unit)
+  | Package of synth * (Typed.Expr.binding -> unit)
+  | Prototype of synth
+  | Non_generative
+
+let check_only mode =
+  match mode with
+  | Generative (synth, _) | Package (synth, _) | Prototype synth ->
+    Prototype synth
+  | Non_generative -> Non_generative
+
+let rewrite resolve reveal api =
+  let value v =
+    let nonrec v : S.value = resolve v in
+    {v with scheme = {v.scheme with body = reveal v.scheme.body}}
+  in
+  Signature_map.apply reveal (fun d -> d) value api
+
+let rewrite_with solver (link : Correspondence.t) api =
+  let declare = Correspondence.project_declaration solver link in
+  let value (v : S.value) =
+    {v with scheme = {v.scheme with body = link.project v.scheme.body}}
+  in
+  Signature_map.project link declare value api
+
+(* Match each parameter in the opposite direction to results, substituting
+   earlier arguments into the remaining parameter and result signatures. *)
+let specialise mode (scope : Scope.t) span (defer : defer) (arrow : S.arrow) args =
+  let check_mode = check_only mode in
+  let loop domains actuals result =
+    match (domains, actuals) with
+    | [], [] -> result
+    | Cons *(formal, rest), Cons *(actual, more) ->
+      let update =
+        match align_under [] check_mode scope span defer actual formal with
+        | _, link -> rewrite_with scope.services.solver link
+      in
+      loop (List.map update rest) more (update result)
+    | _ -> Solver.fail span "functor-arity" "Wrong number of functor arguments"
+  in
+  loop arrow.domains args arrow.result.*
+
+(* A seal has two views. For comparison, interpret each required identity
+   using the implementation's public definition. For clients, keep the
+   signature's own identities and only reuse executable binders and tags. *)
+let align_under_with_spans
+    prior
+    mode
+    (scope : Scope.t)
+    span
+    type_span
+    value_span
+    (defer : defer)
+    actual
+    required =
+  let solver = scope.services.solver in
+  let purpose =
+    match mode with
+    | Generative (_, _) -> Correspondence.Seal
+    | Package (_, _) | Prototype _ | Non_generative -> Correspondence.Check
+  in
+  let require_sized =
+    match mode with
+    | Package (_, _) -> false
+    | Generative (_, _) | Prototype _ | Non_generative -> true
+  in
+  let link =
+    Correspondence.align_under
+      (Some scope)
+      prior
+      solver
+      span
+      purpose
+      actual
+      required
+  in
+  let views = Ptr.make [] in
+  let child = link.child in
+  let module_type = link.module_type in
+  let declaration_at = link.declaration_at in
+  let reveal = link.reveal in
+  let reveal_self = link.reveal_self in
+  let enter_scope (outer : Scope.t) (impl : S.t) =
+    Scope.with_modules outer (fun m -> {m with
+      globals = impl;
+      parents = Cons (Box.make (m.globals, m.parents));
+      layouts = Layout.expose m.layouts impl;
+    })
+  in
+  (* Check public declarations once, before visiting any values. Sibling
+     modules can mention one another's types, including variant tags that
+     must come from the implementation. Aliases do not own declarations. *)
+  let index exact map (spec : S.t) =
+    let add acc (d : S.declaration) =
+      let item_span =
+        match S.same spec.identity required.identity with
+        | true -> type_span d.id.name
+        | false -> span
+      in
+      let checked = declaration_at item_span exact d in
+      Core.Map.add Names.Binder.compare acc d.id checked
+    in
+    let nested acc pair =
+      match pair with
+      | _, {S.sharing = S.View; api = api} -> index exact acc api
+      | _, {S.sharing = S.Alias_of} -> acc
+    in
+    let local = List.fold_left add map spec.declarations in
+    let children = List.fold_left nested local spec.modules in
+    List.fold_left
+      (fun acc pair -> match pair with _, api -> index true acc api)
+      children
+      spec.module_types
+  in
+  let public_decls = index false Core.Map.empty required in
+  let lookup_decl id =
+    match Core.Map.find Names.Binder.compare public_decls id with
+    | Some d -> Some d
+    | None -> Scope.declaration scope id
+  in
+  let seal parents exact (impl_scope : Scope.t) (impl : S.t) (spec : S.t) =
+    let visible = Cons (Box.make (spec, parents)) in
+    let code_scope =
+      Scope.with_modules scope (fun m -> {m with parents = visible})
+    in
+    let size xs ys =
+      match (exact, Int.equal (List.length xs) (List.length ys)) with
+      | true, false ->
+        Solver.fail
+          span
+          "signature-module-type"
+          "Module type does not match signature"
+      | _ -> ()
+    in
+    let requirement offered wanted =
+      Solver.unify solver span (reveal_self offered) (reveal wanted)
+    in
+    (match List.iter2 requirement impl.prerequisites spec.prerequisites with
+     | Some () -> ()
+     | None ->
+       Solver.fail
+         span
+         "signature-implicit"
+         "Provider prerequisites differ from signature");
+    size impl.declarations spec.declarations;
+    size impl.exceptions spec.exceptions;
+    size impl.values spec.values;
+    size impl.modules spec.modules;
+    size impl.module_types spec.module_types;
+    let exception_tag (wanted : S.constructor) =
+      let same (c : S.constructor) = String.equal c.tag.name wanted.tag.name in
+      match List.find same impl.exceptions with
+      | None ->
+        Solver.fail span "missing-exception" "Missing signature exception"
+      | Some c ->
+        let check field expected =
+          Solver.unify solver span (reveal_self field) (reveal expected)
+        in
+        match
+          List.iter2 check (S.argument_types c) (S.argument_types wanted)
+        with
+        | None ->
+          Solver.fail
+            span
+            "exception-arity"
+            "Exception arity differs from signature"
+        | Some () -> {wanted with tag = c.tag}
+    in
+    let decl (d : S.declaration) =
+      match Core.Map.find Names.Binder.compare public_decls d.id with
+      | Some checked -> checked
+      | None -> raise (Failure "Missing checked signature declaration")
+    in
+    let declarations = List.map decl spec.declarations in
+    let nested pair =
+      match pair with
+      | label, wanted ->
+        let offered = child impl label wanted in
+        let public = S.view offered in
+        let t = S.view wanted in
+        (match (exact, offered.sharing, wanted.sharing) with
+         | true, S.View, S.Alias_of | true, S.Alias_of, S.View ->
+           Solver.fail
+             span
+             "signature-alias"
+             "Module alias differs in module type"
+         | _ -> ());
+        (match (exact, offered.priority, wanted.priority) with
+         | _, S.Ordinary, (S.Implicit | S.Fallback)
+         | true, (S.Implicit | S.Fallback), S.Ordinary
+         | true, S.Implicit, S.Fallback
+         | true, S.Fallback, S.Implicit ->
+           Solver.fail
+             span
+             "signature-implicit"
+             "Implicit module registration differs from signature"
+         | _ -> ());
+        let expose api = (label, {wanted with api = api}) in
+        match wanted.sharing with
+        | S.View -> expose (seal visible exact (enter_scope impl_scope public) public t)
+        | S.Alias_of ->
+          match (t.application, public.application) with
+          | (S.Projected wanted_key | S.Instance (wanted_key, _)),
+            S.Instance (actual_key, _) ->
+            (let expected = List.map link.source wanted_key in
+             match List.equal S.same expected actual_key with
+             | true ->
+               let checked =
+                 prepare mode impl_scope span defer public t
+               in
+               expose checked
+             | false ->
+               Solver.fail
+                 span
+                 "signature-alias"
+                 "Functor application differs from signature")
+          | _ ->
+            let source = link.source t.identity in
+            match S.same source public.identity with
+            | false ->
+              Solver.fail
+                span
+                "signature-alias"
+                "Module does not match signature alias"
+            | true ->
+              match List.assoc S.same t.identity views.* with
+              | None -> expose t
+              | Some fresh -> expose fresh
+    in
+    let modules = List.rev (List.map nested (List.rev spec.modules)) in
+    let verify_type pair =
+      match pair with
+      | label, t -> (label, seal visible true impl_scope (module_type impl label) t)
+    in
+    let module_types = List.map verify_type spec.module_types in
+    let exceptions = List.map exception_tag spec.exceptions in
+    List.iter (Code_seal.check_exception code_scope lookup_decl span) exceptions;
+    let seal_key = Scope.symbol scope "" in
+    let value (wanted : S.value) =
+      let item_span =
+        match S.same spec.identity required.identity with
+        | true -> value_span wanted.binder.name
+        | false -> span
+      in
+      let matches (v : S.value) =
+        String.equal v.binder.name wanted.binder.name
+      in
+      match List.find matches impl.values with
+      | None -> Solver.fail item_span "missing-value" "Missing signature value"
+      | Some v ->
+        let helpers =
+          match (exact, mode) with
+          | false, (Generative (_, _) | Package (_, _)) ->
+            List.concat_map
+              (fun (sf : S.sealed_frame) ->
+                 List.filter_map (fun id -> id) [sf.free; sf.copy])
+              wanted.sealed_frames
+          | _ -> []
+        in
+        let check (rebase : Scope.t -> Scope.t) (resolve : S.value -> S.value) =
+          let offered = (resolve v).scheme in
+          let offered_for_check =
+            match (exact, v.access) with
+            | false, (S.Mutable | S.Read_only | S.Read_only_mut) ->
+              Solver.nonportable_scheme solver offered
+            | _ -> offered
+          in
+          let opened = Ptr.make [] in
+          let reveal_right ty =
+            Frame_seal.open_wanted
+              solver
+              wanted.sealed_frames
+              opened
+              (reveal ty)
+          in
+          Solver.subsumes_revealed
+            solver
+            item_span
+            offered_for_check
+            wanted.scheme
+            reveal_self
+            reveal_right;
+          let opened_frames = List.rev opened.* in
+          match exact with
+          | true ->
+            let exact_map =
+              Frame_seal.check_exact
+                solver
+                item_span
+                v.sealed_frames
+                opened_frames
+            in
+            let reveal_left ty =
+              let rewrite_sf (sf : Types.Ty.sealed_frame) args =
+                match List.assoc Names.Binder.equal sf.id exact_map with
+                | None -> None
+                | Some actual_sf ->
+                  Some
+                    (Solver.make
+                       solver
+                       (Types.Ty.Sealed_frame
+                          {actual_sf with sealed_args = args}))
+              in
+              Solver.reveal_sealed solver rewrite_sf (reveal ty)
+            in
+            Solver.subsumes_revealed
+              solver
+              item_span
+              wanted.scheme
+              offered
+              reveal_left
+              reveal_self
+          | false ->
+            let eval_scope =
+              Scope.with_resolution
+                (rebase impl_scope)
+                (fun r -> {r with demand = fun item -> Some (resolve item)})
+            in
+            let opened_ids =
+              List.map
+                (fun (o : Frame_seal.opened_frame) -> o.sf.frame_id)
+                opened_frames
+            in
+            let handle_frame (item : Frame_seal.opened_frame) =
+              match
+                Frame_seal.extract_witness
+                  solver
+                  item_span
+                  require_sized
+                  opened_ids
+                  item
+              with
+              | None -> None
+              | Some witness ->
+                (match mode with
+                 | Generative (synth, _) ->
+                   Layout.record_frame eval_scope.modules.layouts witness;
+                   synth eval_scope item_span item.sf witness
+                 | Package (synth, _) | Prototype synth ->
+                   synth eval_scope item_span item.sf witness
+                 | Non_generative -> ());
+                Some witness
+            in
+            let witnesses = List.filter_map handle_frame opened_frames in
+            match wanted.access with
+            | S.Mutable ->
+              let reveal_left ty =
+                Frame_seal.expand_witnesses solver witnesses (reveal ty)
+              in
+              Solver.subsumes_revealed
+                solver
+                item_span
+                wanted.scheme
+                offered
+                reveal_left
+                reveal_self
+            | _ -> ()
+        in
+        let access =
+          match (v.access, wanted.access, exact) with
+          | S.Mutable, S.Mutable, _ -> S.Mutable
+          | S.Read_only_mut, S.Read_only_mut, _ -> S.Read_only_mut
+          | S.Mutable, S.Read_only_mut, false -> S.Read_only_mut
+          | S.Immutable, S.Immutable, _ -> S.Immutable
+          | (S.Mutable | S.Read_only | S.Read_only_mut), S.Immutable, false ->
+            S.Read_only
+          | _ ->
+            Solver.fail
+              item_span
+              "signature-mutability"
+              "Value mutability does not match signature"
+        in
+        (* Only the emitted wrapper and helpers depend on this check.
+           An alias of the private implementation does not. *)
+        let wrapper =
+          match (exact, mode, scope.options.in_prelude) with
+          | false, (Generative (_, emit) | Package (_, emit)), false ->
+            (match Code_seal.wrap code_scope lookup_decl item_span seal_key v access wanted with
+             | Some binding ->
+               emit binding;
+               binding.name
+             | None -> None)
+          | _ -> None
+        in
+        match wrapper with
+        | Some id ->
+          defer (Cons (Box.make (id, helpers))) check;
+          {wanted with binder = id; access = access}
+        | None ->
+          defer helpers check;
+          {wanted with binder = v.binder; access = access}
+    in
+    let arrow =
+      match (impl.arrow, spec.arrow) with
+      | Some offered, Some wanted ->
+        defer
+          []
+          (fun rebase resolve ->
+             let keep x = x in
+             let compare_arrow resolve translate (arrow : S.arrow) = {arrow with
+               domains = List.map (rewrite keep translate) arrow.domains;
+               result = Box.make (rewrite resolve translate arrow.result.*);
+             } in
+             let actual_arrow = compare_arrow resolve reveal_self offered in
+             let expected_arrow = compare_arrow keep reveal wanted in
+             let eval_scope = rebase impl_scope in
+             let check_mode = check_only mode in
+             let now _ obligation = obligation rebase resolve in
+             let accepts provided (expected : S.arrow) =
+               let supplied =
+                 specialise check_mode eval_scope span now provided expected.domains
+               in
+               let result_scope =
+                 List.fold_left enter_scope eval_scope expected.domains
+               in
+               let _ =
+                 align_under [] check_mode result_scope span now supplied expected.result.*
+               in
+               ()
+             in
+             accepts actual_arrow expected_arrow;
+             match exact with
+             | true -> accepts expected_arrow actual_arrow
+             | false -> ());
+        Some {wanted with implementation = offered.implementation}
+      | _ -> None
+    in
+    let result = {spec with
+      arrow = arrow;
+      sealed_at = Some span;
+      exceptions = exceptions;
+      declarations = declarations;
+      modules = modules;
+      module_types = module_types;
+      values = List.map value spec.values;
+    } in
+    views.* <- Cons (Box.make ((spec.identity, result), views.*));
+    result
+  in
+  (seal scope.modules.parents false (enter_scope scope actual) actual required, link)
+
+let align_under prior mode scope span defer actual required =
+  let same _ = span in
+  align_under_with_spans prior mode scope span same same defer actual required
+
+let prepare mode scope span defer actual required =
+  match align_under [] mode scope span defer actual required with
+  | view, _ -> view
+
+let prepare_with_spans mode scope span type_span value_span defer actual required =
+  match
+    align_under_with_spans
+      []
+      mode
+      scope
+      span
+      type_span
+      value_span
+      defer
+      actual
+      required
+  with
+  | view, _ -> view

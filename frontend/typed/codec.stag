@@ -1,0 +1,4321 @@
+module L = Core.List
+module H = Core.Hashtbl
+module M = Core.Map
+module Bin = Source.Binary
+module W = Bin.Writer
+module R = Bin.Reader
+module A = Mode.Axis
+module G = Mode.Graph
+module V = Mode.Value
+module Ty = Types.Ty
+module Sch = Types.Scheme
+module Sig = Types.Signature
+module Mod = Types.Modality
+module Prim = Types.Primitive
+module UI = Types.Unsafe_int
+module Fgn = Types.Foreign
+module Step = Types.Step
+module B = Names.Binder
+module Ref = Names.Reference
+module Ast = Syntax.Ast
+module SMode = Syntax.Mode
+module SPat = Syntax.Pattern
+module SPath = Syntax.Path
+module SName = Syntax.Name
+module SLit = Syntax.Literal
+module SExp = Syntax.Expectation
+module E = Expr
+module P = Pattern
+module Q = Template
+
+type snapshot_resolver = {
+  snap_prelude : unit -> Source.Snapshot.t;
+  snap_core : string -> option[Source.Snapshot.t];
+  snap_workspace : string -> option[Source.Snapshot.t];
+}
+
+type decode_env = {
+  digest : string -> string;
+  prelude : unit -> option[Body.t];
+  core : string -> option[Body.t];
+  deps : list[Body.t];
+  snapshots : snapshot_resolver;
+}
+
+let corrupt msg = Bin.corrupt msg
+
+module Pair_hash : Hash with type t = int * int = struct
+  type t = int * int
+
+  let equal (a : t @ local read_only) (b : t @ local read_only) =
+    match (a, b) with
+    | (x1, y1), (x2, y2) ->
+      match Int.equal x1 x2 with
+      | false -> false
+      | true -> Int.equal y1 y2
+
+  let hash (p : t @ local read_only) =
+    match p with
+    | x, y -> hash_combine (hash_combine 17 x) y
+end
+
+module Snap_key_hash : Hash with type t = string * string = struct
+  type t = string * string
+
+  let equal (a : t @ local read_only) (b : t @ local read_only) =
+    match (a, b) with
+    | (r1, p1), (r2, p2) ->
+      match String.equal r1 r2 with
+      | false -> false
+      | true -> String.equal p1 p2
+
+  let hash (p : t @ local read_only) =
+    match p with
+    | r, s -> hash_combine (String_hash.hash r) (String_hash.hash s)
+end
+
+type unit_ref =
+  | Unit_prelude
+  | Unit_core of string
+  | Unit_external of list[string]
+  | Unit_local of int
+
+type snap_ref =
+  | Snap_prelude
+  | Snap_core of int
+  | Snap_workspace of int * int
+
+type mode_node_entry = {
+  mn_unit : int;
+  mn_slot : int;
+  mn_axis : A.t;
+  mn_source : option[int];
+}
+
+type binder_entry = {
+  b_scope_tag : int;
+  b_args : list[int * list[int]];
+  b_parent : option[int];
+  b_owner : list[int];
+  b_nested : list[int];
+  b_slot : int;
+  b_name : int;
+}
+
+type enc = {
+  strings : array[string];
+  string_map : H.t[string, int];
+  snaps : array[snap_ref];
+  snap_map : H.t[string * string, int];
+  units : array[unit_ref];
+  ty_id_to_unit : H.t[int, int];
+  mode_owner_to_unit : H.t[int, int];
+  binders : array[binder_entry];
+  binder_map : ptr[M.t[B.t, int, gc]];
+  mode_nodes : array[mode_node_entry];
+  mode_node_map : H.t[int * int, int];
+  ty_blobs : array[string];
+  ty_map : H.t[int * int, int];
+}
+
+let create_enc (_ : unit) = {
+  strings = [||];
+  string_map = H.create 256;
+  snaps = [||];
+  snap_map = H.create {Snap_key_hash} 32;
+  units = [||];
+  ty_id_to_unit = H.create 64;
+  mode_owner_to_unit = H.create 64;
+  binders = [||];
+  binder_map = Ptr.make M.empty;
+  mode_nodes = [||];
+  mode_node_map = H.create {Pair_hash} 256;
+  ty_blobs = [||];
+  ty_map = H.create {Pair_hash} 256;
+}
+
+let intern_string (e : enc) (s : string) =
+  match H.find e.string_map s with
+  | Some idx -> idx
+  | None ->
+    let idx = Array.length e.strings in
+    Array.push e.strings s;
+    H.set e.string_map s idx;
+    idx
+
+let intern_strings (e : enc) xs = L.map (intern_string e) xs
+
+let intern_snap (e : enc) (snap : Source.Snapshot.t) =
+  let fid = Source.Snapshot.file snap in
+  let root = Source.File_id.root fid in
+  let path = Source.File_id.path fid in
+  let key = (root, path) in
+  match H.find e.snap_map key with
+  | Some idx -> idx
+  | None ->
+    let entry =
+      match (String.equal root "", String.equal path "<prelude>") with
+      | true, true -> Snap_prelude
+      | true, false -> Snap_core (intern_string e path)
+      | false, _ ->
+        Snap_workspace (intern_string e path, Source.Snapshot.length snap)
+    in
+    let idx = Array.length e.snaps in
+    Array.push e.snaps entry;
+    H.set e.snap_map key idx;
+    idx
+
+let register_unit (e : enc) (body : Body.t) (uref : unit_ref) =
+  let tid = Ty.Codec.identity_key (Body.identity body) in
+  let mid = G.Codec.owner_key (Body.mode_owner body) in
+  match (H.find e.ty_id_to_unit tid, H.find e.mode_owner_to_unit mid) with
+  | Some idx, Some _ -> idx
+  | _ ->
+    let idx = Array.length e.units in
+    Array.push e.units uref;
+    H.set e.ty_id_to_unit tid idx;
+    H.set e.mode_owner_to_unit mid idx;
+    idx
+
+let core_key_of_body (body : Body.t) =
+  match Body.path body with
+  | [""; "Core"; key] -> key
+  | _ -> raise (Failure "Typed.Codec: expected Core library path")
+
+let register_prelude_and_libs (e : enc) (body : Body.t) =
+  (match Body.Codec.prelude body with
+   | None -> ()
+   | Some p -> let _ = register_unit e p Unit_prelude in ());
+  let visit_lib lib =
+    let key = core_key_of_body lib in
+    let tid = Ty.Codec.identity_key (Body.identity lib) in
+    match H.mem e.ty_id_to_unit tid with
+    | true -> ()
+    | false ->
+      let _ = register_unit e lib (Unit_core key) in
+      L.iter visit_lib (Body.Codec.libraries lib)
+  in
+  L.iter visit_lib (Body.Codec.libraries body)
+
+let unit_of_ty_id (e : enc) (id : Ty.identity) =
+  match H.find e.ty_id_to_unit (Ty.Codec.identity_key id) with
+  | Some idx -> idx
+  | None ->
+    raise
+      (Failure
+         (String.concat
+            ""
+            [
+              "Typed.Codec: unregistered Ty.identity ";
+              String.concat "." (Ty.owner id);
+            ]))
+
+let unit_of_mode_owner (e : enc) (o : G.owner) =
+  match H.find e.mode_owner_to_unit (G.Codec.owner_key o) with
+  | Some idx -> idx
+  | None -> raise (Failure "Typed.Codec: unregistered Mode.Graph.owner")
+
+(* Encoding tags *)
+let axis_to_u8 (a : A.t) =
+  match a with
+  | A.Stage -> 0
+  | A.Provenance -> 1
+  | A.Locality -> 2
+  | A.Access -> 3
+  | A.Layout -> 4
+
+let axis_of_u8 tag =
+  match tag with
+  | 0 -> A.Stage
+  | 1 -> A.Provenance
+  | 2 -> A.Locality
+  | 3 -> A.Access
+  | 4 -> A.Layout
+  | _ -> corrupt "invalid Mode.Axis tag"
+
+let point_to_u8 (p : A.point) =
+  match p with
+  | A.Const -> 0
+  | A.Portable -> 1
+  | A.Nonportable -> 2
+  | A.Static -> 3
+  | A.Gc -> 4
+  | A.External -> 5
+  | A.Global -> 6
+  | A.Regional -> 7
+  | A.Local -> 8
+  | A.Writable -> 9
+  | A.Read_only -> 10
+  | A.Pointer_free -> 11
+  | A.Has_pointers -> 12
+
+let point_of_u8 tag =
+  match tag with
+  | 0 -> A.Const
+  | 1 -> A.Portable
+  | 2 -> A.Nonportable
+  | 3 -> A.Static
+  | 4 -> A.Gc
+  | 5 -> A.External
+  | 6 -> A.Global
+  | 7 -> A.Regional
+  | 8 -> A.Local
+  | 9 -> A.Writable
+  | 10 -> A.Read_only
+  | 11 -> A.Pointer_free
+  | 12 -> A.Has_pointers
+  | _ -> corrupt "invalid Mode.Axis.point tag"
+
+let smode_axis_to_u8 (a : SMode.axis) =
+  match a with
+  | SMode.Stage -> 0
+  | SMode.Provenance -> 1
+  | SMode.Locality -> 2
+  | SMode.Access -> 3
+
+let smode_axis_of_u8 tag =
+  match tag with
+  | 0 -> SMode.Stage
+  | 1 -> SMode.Provenance
+  | 2 -> SMode.Locality
+  | 3 -> SMode.Access
+  | _ -> corrupt "invalid Syntax.Mode.axis tag"
+
+let smode_atom_to_u8 (a : SMode.atom) =
+  match a with
+  | SMode.Const -> 0
+  | SMode.Portable -> 1
+  | SMode.Nonportable -> 2
+  | SMode.Static -> 3
+  | SMode.Gc -> 4
+  | SMode.External -> 5
+  | SMode.Global -> 6
+  | SMode.Regional -> 7
+  | SMode.Local -> 8
+  | SMode.Writable -> 9
+  | SMode.Read_only -> 10
+
+let smode_atom_of_u8 tag =
+  match tag with
+  | 0 -> SMode.Const
+  | 1 -> SMode.Portable
+  | 2 -> SMode.Nonportable
+  | 3 -> SMode.Static
+  | 4 -> SMode.Gc
+  | 5 -> SMode.External
+  | 6 -> SMode.Global
+  | 7 -> SMode.Regional
+  | 8 -> SMode.Local
+  | 9 -> SMode.Writable
+  | 10 -> SMode.Read_only
+  | _ -> corrupt "invalid Syntax.Mode.atom tag"
+
+let ability_to_u8 (a : Ty.frame_ability) =
+  match a with
+  | Ty.Opaque -> 0
+  | Ty.Freeable -> 1
+  | Ty.Copyable -> 2
+
+let ability_of_u8 tag =
+  match tag with
+  | 0 -> Ty.Opaque
+  | 1 -> Ty.Freeable
+  | 2 -> Ty.Copyable
+  | _ -> corrupt "invalid frame_ability tag"
+
+let unsafe_int_to_u8 (u : UI.t) =
+  match u with
+  | UI.Lsl -> 0
+  | UI.Lsr -> 1
+  | UI.Asr -> 2
+  | UI.Udiv -> 3
+  | UI.Urem -> 4
+  | UI.Sdiv -> 5
+  | UI.Srem -> 6
+
+let unsafe_int_of_u8 tag =
+  match tag with
+  | 0 -> UI.Lsl
+  | 1 -> UI.Lsr
+  | 2 -> UI.Asr
+  | 3 -> UI.Udiv
+  | 4 -> UI.Urem
+  | 5 -> UI.Sdiv
+  | 6 -> UI.Srem
+  | _ -> corrupt "invalid Unsafe_int tag"
+
+let write_prim w (p : Prim.t) =
+  match p with
+  | Prim.Print_endline -> W.u8 w 0
+  | Prim.Prerr_endline -> W.u8 w 1
+  | Prim.Exit -> W.u8 w 2
+  | Prim.Read_file -> W.u8 w 3
+  | Prim.Write_file -> W.u8 w 4
+  | Prim.Argv -> W.u8 w 5
+  | Prim.Raise -> W.u8 w 6
+  | Prim.Print_int -> W.u8 w 7
+  | Prim.Int_unary Prim.Neg -> W.u8 w 8
+  | Prim.Int_unary Prim.Bnot -> W.u8 w 9
+  | Prim.Int_binary Prim.Add -> W.u8 w 10
+  | Prim.Int_binary Prim.Sub -> W.u8 w 11
+  | Prim.Int_binary Prim.Mul -> W.u8 w 12
+  | Prim.Int_binary Prim.Div -> W.u8 w 13
+  | Prim.Int_binary Prim.Rem -> W.u8 w 14
+  | Prim.Int_binary Prim.Compare -> W.u8 w 15
+  | Prim.Int_binary Prim.Band -> W.u8 w 16
+  | Prim.Int_binary Prim.Bor -> W.u8 w 17
+  | Prim.Int_binary Prim.Bxor -> W.u8 w 18
+  | Prim.Int_binary (Prim.Unsafe u) ->
+    W.u8 w 19;
+    W.u8 w (unsafe_int_to_u8 u)
+  | Prim.Int_predicate Prim.Equal -> W.u8 w 20
+  | Prim.Int_predicate Prim.Lt -> W.u8 w 21
+  | Prim.Int_predicate Prim.Le -> W.u8 w 22
+  | Prim.Int_predicate Prim.Gt -> W.u8 w 23
+  | Prim.Int_predicate Prim.Ge -> W.u8 w 24
+  | Prim.Int_predicate Prim.Ult -> W.u8 w 25
+  | Prim.Int_predicate Prim.Ule -> W.u8 w 26
+  | Prim.Int_predicate Prim.Ugt -> W.u8 w 27
+  | Prim.Int_predicate Prim.Uge -> W.u8 w 28
+  | Prim.Int_to_string -> W.u8 w 29
+  | Prim.Print_string -> W.u8 w 30
+  | Prim.Print_char -> W.u8 w 31
+  | Prim.Scalar_equal Prim.Bool -> W.u8 w 32
+  | Prim.Scalar_equal Prim.Char -> W.u8 w 33
+  | Prim.Scalar_equal Prim.String -> W.u8 w 34
+  | Prim.Bool_not -> W.u8 w 35
+  | Prim.Char_code -> W.u8 w 36
+  | Prim.Char_of_code -> W.u8 w 37
+  | Prim.Char_to_string -> W.u8 w 38
+  | Prim.String_length -> W.u8 w 39
+  | Prim.String_get -> W.u8 w 40
+  | Prim.String_sub -> W.u8 w 41
+  | Prim.String_compare -> W.u8 w 42
+  | Prim.String_concat -> W.u8 w 43
+  | Prim.String_append -> W.u8 w 44
+  | Prim.Offset Prim.Ptr_at -> W.u8 w 45
+  | Prim.Offset Prim.Box_at -> W.u8 w 46
+  | Prim.Offset Prim.Compose -> W.u8 w 47
+  | Prim.Ptr_make -> W.u8 w 48
+  | Prim.Box_make -> W.u8 w 49
+  | Prim.Code_run -> W.u8 w 50
+  | Prim.Coroutine_resume -> W.u8 w 51
+  | Prim.Array_capacity -> W.u8 w 52
+  | Prim.Array_make -> W.u8 w 53
+  | Prim.Array_get -> W.u8 w 54
+  | Prim.Array_set -> W.u8 w 55
+  | Prim.Array_clear -> W.u8 w 56
+  | Prim.Array_drop -> W.u8 w 57
+  | Prim.Array_length -> W.u8 w 58
+  | Prim.Array_push -> W.u8 w 59
+  | Prim.Read_line -> W.u8 w 60
+  | Prim.Flush -> W.u8 w 61
+
+let read_prim r =
+  match R.u8 r with
+  | 0 -> Prim.Print_endline
+  | 1 -> Prim.Prerr_endline
+  | 2 -> Prim.Exit
+  | 3 -> Prim.Read_file
+  | 4 -> Prim.Write_file
+  | 5 -> Prim.Argv
+  | 6 -> Prim.Raise
+  | 7 -> Prim.Print_int
+  | 8 -> Prim.Int_unary Prim.Neg
+  | 9 -> Prim.Int_unary Prim.Bnot
+  | 10 -> Prim.Int_binary Prim.Add
+  | 11 -> Prim.Int_binary Prim.Sub
+  | 12 -> Prim.Int_binary Prim.Mul
+  | 13 -> Prim.Int_binary Prim.Div
+  | 14 -> Prim.Int_binary Prim.Rem
+  | 15 -> Prim.Int_binary Prim.Compare
+  | 16 -> Prim.Int_binary Prim.Band
+  | 17 -> Prim.Int_binary Prim.Bor
+  | 18 -> Prim.Int_binary Prim.Bxor
+  | 19 -> Prim.Int_binary (Prim.Unsafe (unsafe_int_of_u8 (R.u8 r)))
+  | 20 -> Prim.Int_predicate Prim.Equal
+  | 21 -> Prim.Int_predicate Prim.Lt
+  | 22 -> Prim.Int_predicate Prim.Le
+  | 23 -> Prim.Int_predicate Prim.Gt
+  | 24 -> Prim.Int_predicate Prim.Ge
+  | 25 -> Prim.Int_predicate Prim.Ult
+  | 26 -> Prim.Int_predicate Prim.Ule
+  | 27 -> Prim.Int_predicate Prim.Ugt
+  | 28 -> Prim.Int_predicate Prim.Uge
+  | 29 -> Prim.Int_to_string
+  | 30 -> Prim.Print_string
+  | 31 -> Prim.Print_char
+  | 32 -> Prim.Scalar_equal Prim.Bool
+  | 33 -> Prim.Scalar_equal Prim.Char
+  | 34 -> Prim.Scalar_equal Prim.String
+  | 35 -> Prim.Bool_not
+  | 36 -> Prim.Char_code
+  | 37 -> Prim.Char_of_code
+  | 38 -> Prim.Char_to_string
+  | 39 -> Prim.String_length
+  | 40 -> Prim.String_get
+  | 41 -> Prim.String_sub
+  | 42 -> Prim.String_compare
+  | 43 -> Prim.String_concat
+  | 44 -> Prim.String_append
+  | 45 -> Prim.Offset Prim.Ptr_at
+  | 46 -> Prim.Offset Prim.Box_at
+  | 47 -> Prim.Offset Prim.Compose
+  | 48 -> Prim.Ptr_make
+  | 49 -> Prim.Box_make
+  | 50 -> Prim.Code_run
+  | 51 -> Prim.Coroutine_resume
+  | 52 -> Prim.Array_capacity
+  | 53 -> Prim.Array_make
+  | 54 -> Prim.Array_get
+  | 55 -> Prim.Array_set
+  | 56 -> Prim.Array_clear
+  | 57 -> Prim.Array_drop
+  | 58 -> Prim.Array_length
+  | 59 -> Prim.Array_push
+  | 60 -> Prim.Read_line
+  | 61 -> Prim.Flush
+  | _ -> corrupt "invalid Primitive tag"
+
+(* Interning: binders, mode_nodes, tys *)
+
+let intern_binder (e : enc) (b : B.t) =
+  match M.find B.compare e.binder_map.* b with
+  | Some idx -> idx
+  | None ->
+    let enc_arg (arg : B.argument) =
+      match arg with
+      | B.File xs -> (0, intern_strings e xs)
+      | B.Module m -> (1, [intern_binder e m])
+    in
+    match
+      (match b.scope with
+       | B.Ordinary -> (0, [], None)
+       | B.Application xs -> (1, L.map enc_arg xs, None)
+       | B.Projection xs -> (2, L.map enc_arg xs, None)
+       | B.Member (xs, p) -> (3, L.map enc_arg xs, Some (intern_binder e p.*)))
+    with
+    | scope_tag, args, parent ->
+      let owner = intern_strings e b.owner in
+      let nested = intern_strings e b.nested in
+      let name = intern_string e b.name in
+      let entry = {
+        b_scope_tag = scope_tag;
+        b_args = args;
+        b_parent = parent;
+        b_owner = owner;
+        b_nested = nested;
+        b_slot = b.slot;
+        b_name = name;
+      } in
+      let idx = Array.length e.binders in
+      Array.push e.binders entry;
+      e.binder_map.* <- M.add B.compare e.binder_map.* b idx;
+      idx
+
+let intern_mode_node (e : enc) (n : G.node) =
+  let u = unit_of_mode_owner e (G.Codec.node_owner n) in
+  let slot = G.Codec.node_slot n in
+  let key = (u, slot) in
+  match H.find e.mode_node_map key with
+  | Some idx -> idx
+  | None ->
+    let src =
+      match G.Codec.node_source n with
+      | None -> None
+      | Some parent -> Some (intern_mode_node e parent)
+    in
+    let entry = {
+      mn_unit = u;
+      mn_slot = slot;
+      mn_axis = G.Codec.node_axis n;
+      mn_source = src;
+    } in
+    let idx = Array.length e.mode_nodes in
+    Array.push e.mode_nodes entry;
+    H.set e.mode_node_map key idx;
+    idx
+
+let write_mode_value (e : enc) w (v : V.t) =
+  W.uvarint w (intern_mode_node e (V.component v A.Stage));
+  W.uvarint w (intern_mode_node e (V.component v A.Provenance));
+  W.uvarint w (intern_mode_node e (V.component v A.Locality));
+  W.uvarint w (intern_mode_node e (V.component v A.Access))
+
+let write_cell (e : enc) w (c : Ty.cell) =
+  W.uvarint w (intern_mode_node e c.stage);
+  W.uvarint w (intern_mode_node e c.provenance)
+
+let intern_ty (e : enc) (ty : Ty.t) =
+  let u = unit_of_ty_id e (Ty.Codec.node_identity ty) in
+  let index = Ty.Codec.node_index ty in
+  let key = (u, index) in
+  match H.find e.ty_map key with
+  | Some idx -> idx
+  | None ->
+    let w = W.create () in
+    W.uvarint w u;
+    W.uvarint w index;
+    (match Ty.view ty with
+     | Ty.Int -> W.u8 w 0
+     | Ty.String -> W.u8 w 1
+     | Ty.Char -> W.u8 w 2
+     | Ty.Unit -> W.u8 w 3
+     | Ty.Bool -> W.u8 w 4
+     | Ty.Exn -> W.u8 w 5
+     | Ty.Var i ->
+       W.u8 w 6;
+       W.svarint w i
+     | Ty.Mode_argument c ->
+       W.u8 w 7;
+       write_cell e w c
+     | Ty.Self -> W.u8 w 8
+     | Ty.Fix (binder, body) ->
+       let bi = intern_ty e binder in
+       let bd = intern_ty e body in
+       W.u8 w 9;
+       W.uvarint w bi;
+       W.uvarint w bd
+     | Ty.Named (id, args) ->
+       let id_i = intern_binder e id in
+       let arg_is = L.map (intern_ty e) args in
+       W.u8 w 10;
+       W.uvarint w id_i;
+       W.list w W.uvarint arg_is
+     | Ty.Evidence (id, args) ->
+       let id_i = intern_binder e id in
+       let arg_is = L.map (intern_ty e) args in
+       W.u8 w 11;
+       W.uvarint w id_i;
+       W.list w W.uvarint arg_is
+     | Ty.Package (id, fields) ->
+       let id_i = intern_binder e id in
+       let fs =
+         L.map
+           (fun pair ->
+              match pair with k, t -> (intern_string e k, intern_ty e t))
+           fields
+       in
+       W.u8 w 12;
+       W.uvarint w id_i;
+       W.list
+         w
+         (fun w pair ->
+            match pair with k, t -> W.uvarint w k; W.uvarint w t)
+         fs
+     | Ty.List t ->
+       let ti = intern_ty e t in
+       W.u8 w 13;
+       W.uvarint w ti
+     | Ty.Array t ->
+       let ti = intern_ty e t in
+       W.u8 w 14;
+       W.uvarint w ti
+     | Ty.Ptr (t, c) ->
+       let ti = intern_ty e t in
+       W.u8 w 15;
+       W.uvarint w ti;
+       write_cell e w c
+     | Ty.Offset (a, b, c) ->
+       let ai = intern_ty e a in
+       let bi = intern_ty e b in
+       W.u8 w 16;
+       W.uvarint w ai;
+       W.uvarint w bi;
+       write_cell e w c
+     | Ty.Coroutine c ->
+       let a = intern_ty e c.arg_ty in
+       let y = intern_ty e c.yield_ty in
+       let r = intern_ty e c.ret_ty in
+       let f = intern_ty e c.frame in
+       W.u8 w 17;
+       W.uvarint w a;
+       W.uvarint w y;
+       W.uvarint w r;
+       W.uvarint w f;
+       write_mode_value e w c.arg_mode;
+       write_mode_value e w c.yield_mode;
+       write_mode_value e w c.ret_mode
+     | Ty.Frame (id, f) ->
+       let id_i = intern_binder e id in
+       let arg_is = L.map (intern_ty e) f.args in
+       let held =
+         L.map
+           (fun (s : Ty.slot) ->
+              let bi = intern_binder e s.binder in
+              let st =
+                match s.storage with
+                | Ty.Value t -> (0, intern_ty e t)
+                | Ty.Cell t -> (1, intern_ty e t)
+                | Ty.Shared_cell -> (2, 0)
+                | Ty.Instance -> (3, 0)
+              in
+              (bi, st))
+           f.held
+       in
+       let live =
+         L.map
+           (fun pair ->
+              match pair with b, xs -> (intern_binder e b, xs))
+           f.live
+       in
+       W.u8 w 18;
+       W.uvarint w id_i;
+       W.list w W.uvarint arg_is;
+       W.list
+         w
+         (fun w item ->
+            match item with
+            | bi, (stag, tid) ->
+              W.uvarint w bi;
+              W.u8 w stag;
+              match stag with
+              | 0 | 1 -> W.uvarint w tid
+              | _ -> ())
+         held;
+       W.list w W.svarint f.captures;
+       W.list
+         w
+         (fun w item ->
+            match item with
+            | bi, xs ->
+              W.uvarint w bi;
+              W.list w W.svarint xs)
+         live
+     | Ty.Sealed_frame sf ->
+       let id_i = intern_binder e sf.id in
+       let arg_is = L.map (intern_ty e) sf.sealed_args in
+       let free_i = Core.Option.map (intern_binder e) sf.free in
+       let copy_i = Core.Option.map (intern_binder e) sf.copy in
+       W.u8 w 19;
+       W.uvarint w id_i;
+       W.u8 w (ability_to_u8 sf.ability);
+       W.list w W.uvarint arg_is;
+       W.option w W.uvarint free_i;
+       W.option w W.uvarint copy_i
+     | Ty.Code t ->
+       let ti = intern_ty e t in
+       W.u8 w 20;
+       W.uvarint w ti
+     | Ty.Box t ->
+       let ti = intern_ty e t in
+       W.u8 w 21;
+       W.uvarint w ti
+     | Ty.Presence b ->
+       W.u8 w 22;
+       W.bool w b
+     | Ty.Presence_join xs ->
+       let is = L.map (intern_ty e) xs in
+       W.u8 w 23;
+       W.list w W.uvarint is
+     | Ty.Context_join xs ->
+       let is = L.map (intern_ty e) xs in
+       W.u8 w 24;
+       W.list w W.uvarint is
+     | Ty.Maybe_present (a, b) ->
+       let ai = intern_ty e a in
+       let bi = intern_ty e b in
+       W.u8 w 25;
+       W.uvarint w ai;
+       W.uvarint w bi
+     | Ty.Row (fields, tail) ->
+       let fs =
+         L.map
+           (fun pair ->
+              match pair with k, t -> (intern_string e k, intern_ty e t))
+           fields
+       in
+       let tl = Core.Option.map (intern_ty e) tail in
+       W.u8 w 26;
+       W.list
+         w
+         (fun w pair ->
+            match pair with k, t -> W.uvarint w k; W.uvarint w t)
+         fs;
+       W.option w W.uvarint tl
+     | Ty.Poly_record (fields, tail) ->
+       let fs =
+         L.map
+           (fun pair ->
+              match pair with k, t -> (intern_string e k, intern_ty e t))
+           fields
+       in
+       let tl = Core.Option.map (intern_ty e) tail in
+       W.u8 w 27;
+       W.list
+         w
+         (fun w pair ->
+            match pair with k, t -> W.uvarint w k; W.uvarint w t)
+         fs;
+       W.option w W.uvarint tl
+     | Ty.Variant (fields, tail) ->
+       let fs =
+         L.map
+           (fun pair ->
+              match pair with k, t -> (intern_string e k, intern_ty e t))
+           fields
+       in
+       let tl = Core.Option.map (intern_ty e) tail in
+       W.u8 w 28;
+       W.list
+         w
+         (fun w pair ->
+            match pair with k, t -> W.uvarint w k; W.uvarint w t)
+         fs;
+       W.option w W.uvarint tl
+     | Ty.Tuple xs ->
+       let is = L.map (intern_ty e) xs in
+       W.u8 w 29;
+       W.list w W.uvarint is
+     | Ty.Arrow (pair, arr) ->
+       match pair.* with
+       | a, b ->
+         let ai = intern_ty e a in
+         let bi = intern_ty e b in
+         W.u8 w 30;
+         W.uvarint w ai;
+         W.uvarint w bi;
+         write_mode_value e w arr.domain;
+         write_mode_value e w arr.result;
+         write_mode_value e w arr.curry);
+    let order =
+      L.map
+        (fun pair ->
+           match pair with k, t -> (intern_string e k, intern_ty e t))
+        (Ty.Codec.declared_order ty)
+    in
+    W.list
+      w
+      (fun w pair -> match pair with k, t -> W.uvarint w k; W.uvarint w t)
+      order;
+    let idx = Array.length e.ty_blobs in
+    Array.push e.ty_blobs (W.finish w);
+    H.set e.ty_map key idx;
+    idx
+
+(* Common encoders *)
+
+let write_str (e : enc) w s = W.uvarint w (intern_string e s)
+let write_strs (e : enc) w xs = W.list w (write_str e) xs
+let write_binder (e : enc) w b = W.uvarint w (intern_binder e b)
+let write_mode_node (e : enc) w n = W.uvarint w (intern_mode_node e n)
+let write_ty (e : enc) w t = W.uvarint w (intern_ty e t)
+
+let write_span (e : enc) w (span : Source.Span.t) =
+  W.uvarint w (intern_snap e (Source.Span.snapshot span));
+  W.uvarint w (Source.Span.start span);
+  W.uvarint w (Source.Span.stop span)
+
+let write_name (e : enc) w (n : SName.t) =
+  write_str e w n.text;
+  write_span e w n.span
+
+let write_literal (e : enc) w (lit : SLit.t) =
+  match lit with
+  | SLit.Int i ->
+    W.u8 w 0;
+    W.svarint w i
+  | SLit.String s ->
+    W.u8 w 1;
+    write_str e w s
+  | SLit.Char c ->
+    W.u8 w 2;
+    W.char w c
+  | SLit.Bool b ->
+    W.u8 w 3;
+    W.bool w b
+  | SLit.Unit -> W.u8 w 4
+
+let write_expectation (e : enc) w (ex : SExp.t) =
+  write_str e w ex.text;
+  write_span e w ex.payload;
+  write_span e w ex.span
+
+let write_reference (e : enc) w (r : Ref.t) =
+  match r with
+  | Ref.Value b ->
+    W.u8 w 0;
+    write_binder e w b
+  | Ref.Primitive (ms, name) ->
+    W.u8 w 1;
+    write_strs e w ms;
+    write_str e w name
+  | Ref.Builtin name ->
+    W.u8 w 2;
+    write_str e w name
+  | Ref.Declared b ->
+    W.u8 w 3;
+    write_binder e w b
+  | Ref.Constructor (a, b) ->
+    W.u8 w 4;
+    write_binder e w a;
+    write_binder e w b
+  | Ref.Builtin_constructor b ->
+    W.u8 w 5;
+    write_binder e w b
+  | Ref.Field (b, name) ->
+    W.u8 w 6;
+    write_binder e w b;
+    write_str e w name
+
+let write_path (e : enc) w (p : SPath.t) =
+  W.option w (write_reference e) p.reference;
+  W.bool w p.root;
+  W.list w (write_name e) p.modules;
+  write_name e w p.name;
+  write_span e w p.span
+
+let write_step (e : enc) w (s : Step.t) =
+  match s with
+  | Step.Index i ->
+    W.u8 w 0;
+    W.svarint w i
+  | Step.Label l ->
+    W.u8 w 1;
+    write_str e w l
+
+let write_modality (e : enc) w (m : Mod.t) =
+  match m with
+  | Mod.Fixed p ->
+    W.u8 w 0;
+    W.u8 w (point_to_u8 p)
+  | Mod.Dynamic n ->
+    W.u8 w 1;
+    write_mode_node e w n
+
+let write_foreign (e : enc) w (f : Fgn.t[B.t]) =
+  let write_shape w (s : Fgn.shape[B.t]) =
+    match s with
+    | Fgn.Scalar -> W.u8 w 0
+    | Fgn.Dynamic -> W.u8 w 1
+    | Fgn.Array -> W.u8 w 2
+    | Fgn.Unit -> W.u8 w 3
+    | Fgn.Function (args, res) ->
+      W.u8 w 4;
+      W.list w write_shape args;
+      write_shape w res.*
+    | Fgn.Product xs ->
+      W.u8 w 5;
+      W.list w write_shape xs
+    | Fgn.Record fs ->
+      W.u8 w 6;
+      W.list
+        w
+        (fun w pair ->
+           match pair with k, sh -> write_str e w k; write_shape w sh)
+        fs
+    | Fgn.Variant cs ->
+      W.u8 w 7;
+      W.list
+        w
+        (fun w item ->
+           match item with
+           | k, tag, xs ->
+             write_str e w k;
+             write_binder e w tag;
+             W.list w write_shape xs)
+        cs
+    | Fgn.List_of (nil, cons, elem) ->
+      W.u8 w 8;
+      write_binder e w nil;
+      write_binder e w cons;
+      write_shape w elem.*
+    | Fgn.Boxed sh ->
+      W.u8 w 9;
+      write_shape w sh.*
+  in
+  write_str e w f.symbol;
+  write_shape w f.shape
+
+let write_binder_scope (e : enc) w (sc : B.scope) =
+  let write_arg w (arg : B.argument) =
+    match arg with
+    | B.File xs ->
+      W.u8 w 0;
+      write_strs e w xs
+    | B.Module b ->
+      W.u8 w 1;
+      write_binder e w b
+  in
+  match sc with
+  | B.Ordinary -> W.u8 w 0
+  | B.Application xs ->
+    W.u8 w 1;
+    W.list w write_arg xs
+  | B.Projection xs ->
+    W.u8 w 2;
+    W.list w write_arg xs
+  | B.Member (xs, p) ->
+    W.u8 w 3;
+    W.list w write_arg xs;
+    write_binder e w p.*
+
+(* Mode.Graph scheme & unit_snapshot *)
+
+let write_fact (e : enc) w (f : G.fact) =
+  write_mode_node e w f.node;
+  W.u8 w (point_to_u8 f.point)
+
+let write_reason (e : enc) w (r : G.reason) =
+  W.option w (write_span e) r.span;
+  write_str e w r.message
+
+let write_clause (e : enc) w (c : G.clause) =
+  W.list w (write_fact e) c.needs;
+  W.option w (write_fact e) c.gives;
+  write_reason e w c.why
+
+let write_mode_scheme (e : enc) w (s : G.scheme) =
+  (match G.Codec.scheme_has_capture s with
+   | true -> raise (Failure "Typed.Codec: mode scheme still holds capture")
+   | false -> ());
+  W.list w (write_mode_node e) (G.Codec.scheme_roots s);
+  W.list w (write_mode_node e) (G.Codec.scheme_shared s);
+  W.list w (write_mode_node e) (G.Codec.scheme_locals s);
+  W.list w (write_clause e) (G.Codec.scheme_body s);
+  W.option w (write_mode_scheme e) (G.Codec.scheme_context s)
+
+let write_scheme (e : enc) w (s : Sch.t) =
+  let write_param w (p : Sch.parameter) =
+    W.svarint w p.id;
+    W.bool w p.pointer_free;
+    W.option
+      w
+      (fun w (g : Sch.guards) ->
+         write_mode_node e w g.physical;
+         write_mode_node e w g.permission)
+      p.guards
+  in
+  W.list w write_param s.quantified;
+  write_ty e w s.body;
+  write_mode_value e w s.value;
+  W.option w (write_mode_scheme e) s.modes
+
+(* Types.Signature *)
+
+let write_sig_identity (e : enc) w (id : Sig.identity) =
+  match id with
+  | Sig.File xs ->
+    W.u8 w 0;
+    write_strs e w xs
+  | Sig.Module b ->
+    W.u8 w 1;
+    write_binder e w b
+
+let write_sig_modality w (m : Sig.modality) =
+  match m with
+  | Sig.Fixed ps ->
+    W.u8 w 0;
+    W.list w (fun w p -> W.u8 w (point_to_u8 p)) ps
+  | Sig.Parameter i ->
+    W.u8 w 1;
+    W.svarint w i
+
+let write_sig_arg (e : enc) w (a : Sig.argument) =
+  write_ty e w a.argument_ty;
+  write_sig_modality w a.argument_mode
+
+let write_sig_ctor (e : enc) w (c : Sig.constructor) =
+  write_binder e w c.tag;
+  W.list w (write_sig_arg e) c.fields
+
+let write_sig_field (e : enc) w (f : Sig.field) =
+  write_str e w f.label;
+  write_ty e w f.field_ty;
+  write_sig_modality w f.modality
+
+let write_sig_def (e : enc) w (d : Sig.definition) =
+  match d with
+  | Sig.Record fs ->
+    W.u8 w 0;
+    W.list w (write_sig_field e) fs
+  | Sig.Abstract -> W.u8 w 1
+  | Sig.Unsized -> W.u8 w 2
+  | Sig.Alias t ->
+    W.u8 w 3;
+    write_ty e w t
+  | Sig.Variant cs ->
+    W.u8 w 4;
+    W.list w (write_sig_ctor e) cs
+
+let write_sig_decl (e : enc) w (d : Sig.declaration) =
+  write_binder e w d.id;
+  W.list w W.svarint d.parameters;
+  write_strs e w d.parameter_names;
+  W.list
+    w
+    (fun w pair -> match pair with i, t -> W.svarint w i; write_ty e w t)
+    d.mode_parameters;
+  W.list w W.bool d.by_value;
+  W.bool w d.has_pointers;
+  write_sig_def e w d.definition;
+  W.option w (write_sig_def e) d.written
+
+let write_frame_witness (e : enc) w (fw : Sig.frame_witness) =
+  write_binder e w fw.witness_id;
+  W.list w W.svarint fw.witness_params;
+  write_ty e w fw.witness_body
+
+let write_layout_table (e : enc) w (lt : Sig.layout_table) =
+  W.list
+    w
+    (fun w pair ->
+       match pair with b, d -> write_binder e w b; write_sig_decl e w d)
+    (M.to_list lt.layout_declarations);
+  W.list
+    w
+    (fun w pair ->
+       match pair with b, fw -> write_binder e w b; write_frame_witness e w fw)
+    (M.to_list lt.layout_frames)
+
+let write_sig_value (e : enc) w (v : Sig.value) =
+  W.u8
+    w
+    (match v.access with
+     | Sig.Immutable -> 0
+     | Sig.Mutable -> 1
+     | Sig.Read_only -> 2
+     | Sig.Read_only_mut -> 3);
+  write_binder e w v.binder;
+  write_scheme e w v.scheme;
+  W.list
+    w
+    (fun w (sf : Sig.sealed_frame) ->
+       write_binder e w sf.frame_id;
+       W.u8 w (ability_to_u8 sf.ability);
+       W.option w (write_binder e) sf.free;
+       W.option w (write_binder e) sf.copy)
+    v.sealed_frames
+
+let write_signature (e : enc) w (s : Sig.t) =
+  write_sig_identity e w s.identity;
+  W.option
+    w
+    (fun w (a : Sig.arrow) ->
+       W.list w (write_signature e) a.domains;
+       write_signature e w a.result.*;
+       W.option w (write_sig_identity e) a.implementation)
+    s.arrow;
+  (match s.application with
+   | Sig.Ordinary_module -> W.u8 w 0
+   | Sig.Projected xs ->
+     W.u8 w 1;
+     W.list w (write_sig_identity e) xs
+   | Sig.Instance (xs, sp) ->
+     W.u8 w 2;
+     W.list w (write_sig_identity e) xs;
+     write_span e w sp
+   | Sig.Deferred xs ->
+     W.u8 w 3;
+     W.list w (write_sig_identity e) xs);
+  W.list w (write_binder e) s.provider_params;
+  W.list w (write_binder e) s.provider_witnesses;
+  W.list w (write_ty e) s.prerequisites;
+  W.option w (write_sig_identity e) s.direct;
+  W.option w (write_sig_identity e) s.contract_origin;
+  W.option w (write_sig_identity e) s.package_origin;
+  W.list w (write_sig_identity e) s.inherited;
+  W.option w (write_span e) s.sealed_at;
+  W.list w (write_sig_value e) s.values;
+  W.list w (write_sig_decl e) s.declarations;
+  W.list w (write_sig_ctor e) s.exceptions;
+  W.list
+    w
+    (fun w (pair : string * Sig.child) ->
+       match pair with
+       | name, ch ->
+         write_str e w name;
+         W.u8
+           w
+           (match ch.sharing with
+            | Sig.View -> 0
+            | Sig.Alias_of -> 1);
+         W.u8
+           w
+           (match ch.priority with
+            | Sig.Ordinary -> 0
+            | Sig.Implicit -> 1
+            | Sig.Fallback -> 2);
+         write_signature e w ch.api)
+    s.modules;
+  W.list
+    w
+    (fun w pair ->
+       match pair with name, m -> write_str e w name; write_signature e w m)
+    s.module_types
+
+(* Syntax.Ast *)
+
+let write_smode_var (e : enc) w (v : SMode.variable) =
+  match v with
+  | SMode.Anonymous -> W.u8 w 0
+  | SMode.Named n ->
+    W.u8 w 1;
+    write_name e w n
+
+let write_smode_target (e : enc) w (t : SMode.target) =
+  match t with
+  | SMode.Constants xs ->
+    W.u8 w 0;
+    W.list w (fun w a -> W.u8 w (smode_atom_to_u8 a)) xs
+  | SMode.Variable n ->
+    W.u8 w 1;
+    write_name e w n
+  | SMode.Projection (ax, ns) ->
+    W.u8 w 2;
+    W.u8 w (smode_axis_to_u8 ax);
+    W.list w (write_name e) ns
+
+let write_smode_bound (e : enc) w (b : SMode.bound) =
+  match b with
+  | SMode.At_most t ->
+    W.u8 w 0;
+    write_smode_target e w t
+  | SMode.At_least t ->
+    W.u8 w 1;
+    write_smode_target e w t
+
+let write_smode (e : enc) w (m : SMode.t) =
+  write_span e w m.span;
+  match m.desc.* with
+  | SMode.Atoms xs ->
+    W.u8 w 0;
+    W.list w (fun w a -> W.u8 w (smode_atom_to_u8 a)) xs
+  | SMode.Var (v, bs) ->
+    W.u8 w 1;
+    write_smode_var e w v;
+    W.list w (write_smode_bound e) bs
+  | SMode.Var_at (a, v) ->
+    W.u8 w 2;
+    W.u8 w (smode_atom_to_u8 a);
+    write_smode_var e w v
+  | SMode.Meet (a, b) ->
+    W.u8 w 3;
+    write_smode_var e w a;
+    write_smode_var e w b
+  | SMode.Exclave x ->
+    W.u8 w 4;
+    write_smode e w x
+  | SMode.Bounded (opt, bs) ->
+    W.u8 w 5;
+    W.option w (write_smode e) opt;
+    W.list w (write_smode_bound e) bs
+
+let write_spat (e : enc) w (p : SPat.t) =
+  write_span e w p.span;
+  match p.desc.* with
+  | SPat.Exception x ->
+    W.u8 w 0;
+    write_spat e w x
+  | SPat.Wildcard -> W.u8 w 1
+  | SPat.Variable n ->
+    W.u8 w 2;
+    write_name e w n
+  | SPat.Literal l ->
+    W.u8 w 3;
+    write_literal e w l
+  | SPat.Poly_variant (n, opt) ->
+    W.u8 w 4;
+    write_name e w n;
+    W.option w (write_spat e) opt
+  | SPat.Construct (path, xs) ->
+    W.u8 w 5;
+    write_path e w path;
+    W.list w (write_spat e) xs
+  | SPat.Poly_record (fs, rest) ->
+    W.u8 w 6;
+    W.list
+      w
+      (fun w pair -> match pair with n, x -> write_name e w n; write_spat e w x)
+      fs;
+    (match rest with
+     | SPat.Closed -> W.u8 w 0
+     | SPat.Open -> W.u8 w 1
+     | SPat.Bind n ->
+       W.u8 w 2;
+       write_name e w n)
+  | SPat.Record fs ->
+    W.u8 w 7;
+    W.list
+      w
+      (fun w pair -> match pair with k, x -> write_path e w k; write_spat e w x)
+      fs
+  | SPat.List xs ->
+    W.u8 w 8;
+    W.list w (write_spat e) xs
+  | SPat.Array (xs, b) ->
+    W.u8 w 9;
+    W.list w (write_spat e) xs;
+    W.bool w b
+  | SPat.Deref x ->
+    W.u8 w 10;
+    write_spat e w x
+  | SPat.Tuple xs ->
+    W.u8 w 11;
+    W.list w (write_spat e) xs
+  | SPat.Or (a, b) ->
+    W.u8 w 12;
+    write_spat e w a;
+    write_spat e w b
+
+let write_binding_kind w (k : Ast.Expr.binding_kind) =
+  match k with
+  | Ast.Expr.Recursive -> W.u8 w 0
+  | Ast.Expr.Nonrecursive -> W.u8 w 1
+  | Ast.Expr.Mutable -> W.u8 w 2
+
+let read_binding_kind r =
+  match R.u8 r with
+  | 0 -> Ast.Expr.Recursive
+  | 1 -> Ast.Expr.Nonrecursive
+  | 2 -> Ast.Expr.Mutable
+  | _ -> corrupt "invalid binding_kind tag"
+
+let write_ast_row (e : enc) w (row : Ast.Type_expr.row) =
+  W.list
+    w
+    (fun w pair ->
+       match pair with n, t -> write_name e w n; write_ast_ty e w t)
+    row.fields;
+  W.option w (write_name e) row.tail
+
+let write_ast_frame (e : enc) w (f : Ast.Type_expr.frame) =
+  write_span e w f.frame_span;
+  match f.frame_desc with
+  | Ast.Type_expr.Wildcard a ->
+    W.u8 w 0;
+    W.u8
+      w
+      (match a with
+       | Ast.Type_expr.Opaque -> 0
+       | Ast.Type_expr.Copyable -> 1
+       | Ast.Type_expr.Freeable -> 2)
+  | Ast.Type_expr.Concrete t ->
+    W.u8 w 1;
+    write_ast_ty e w t
+
+let write_ast_ty (e : enc) w (t : Ast.Type_expr.t) =
+  write_span e w t.span;
+  match t.desc.* with
+  | Ast.Type_expr.Relations (inner, rels) ->
+    W.u8 w 0;
+    write_ast_ty e w inner;
+    W.list
+      w
+      (fun w rel ->
+         match rel with
+         | Ast.Type_expr.Whole (n, b) ->
+           W.u8 w 0;
+           write_name e w n;
+           write_smode_bound e w b
+         | Ast.Type_expr.Component (ax, xs, b) ->
+           W.u8 w 1;
+           W.u8 w (smode_axis_to_u8 ax);
+           W.list w (write_name e) xs;
+           write_name e w b
+         | Ast.Type_expr.Release (xs, b) ->
+           W.u8 w 2;
+           W.list w (write_name e) xs;
+           write_name e w b
+         | Ast.Type_expr.Meet (ax, xs, a, b) ->
+           W.u8 w 3;
+           W.u8 w (smode_axis_to_u8 ax);
+           W.list w (write_name e) xs;
+           W.u8 w (smode_atom_to_u8 a);
+           write_name e w b
+         | Ast.Type_expr.Kind (n, k) ->
+           W.u8 w 4;
+           write_name e w n;
+           W.u8
+             w
+             (match k with
+              | Ast.Type_expr.Unsized -> 0
+              | Ast.Type_expr.Pointer_free -> 1))
+      rels
+  | Ast.Type_expr.Coroutine (a, y, r, f) ->
+    W.u8 w 1;
+    write_ast_ty e w a;
+    write_ast_ty e w y;
+    write_ast_ty e w r;
+    W.option w (write_ast_frame e) f
+  | Ast.Type_expr.Unboxed_arrow (a, b, f) ->
+    W.u8 w 2;
+    write_ast_ty e w a;
+    write_ast_ty e w b;
+    W.option w (write_ast_frame e) f
+  | Ast.Type_expr.Poly_record row ->
+    W.u8 w 3;
+    write_ast_row e w row
+  | Ast.Type_expr.Code (inner, row) ->
+    W.u8 w 4;
+    write_ast_ty e w inner;
+    write_ast_row e w row
+  | Ast.Type_expr.Maybe_present (n, inner) ->
+    W.u8 w 5;
+    write_name e w n;
+    write_ast_ty e w inner
+  | Ast.Type_expr.Splice ex ->
+    W.u8 w 6;
+    write_ast_expr e w ex
+  | Ast.Type_expr.Mode_argument m ->
+    W.u8 w 7;
+    write_smode e w m
+  | Ast.Type_expr.Poly_variant (cs, tail) ->
+    W.u8 w 8;
+    W.list
+      w
+      (fun w pair ->
+         match pair with
+         | n, opt ->
+           write_name e w n;
+           W.option w (write_ast_ty e) opt)
+      cs;
+    W.option w (write_name e) tail
+  | Ast.Type_expr.Package mt ->
+    W.u8 w 9;
+    write_ast_mty e w mt
+  | Ast.Type_expr.Infer -> W.u8 w 10
+  | Ast.Type_expr.Variable n ->
+    W.u8 w 11;
+    write_name e w n
+  | Ast.Type_expr.Named (path, xs) ->
+    W.u8 w 12;
+    write_path e w path;
+    W.list w (write_ast_ty e) xs
+  | Ast.Type_expr.Applied (me, n, xs) ->
+    W.u8 w 13;
+    write_ast_mexpr e w me;
+    write_name e w n;
+    W.list w (write_ast_ty e) xs
+  | Ast.Type_expr.Tuple xs ->
+    W.u8 w 14;
+    W.list w (write_ast_ty e) xs
+  | Ast.Type_expr.Implicit_arrow (p, r) ->
+    W.u8 w 15;
+    write_ast_decl_param e w p;
+    write_ast_ty e w r
+  | Ast.Type_expr.Arrow (a, b) ->
+    W.u8 w 16;
+    write_ast_ty e w a;
+    write_ast_ty e w b
+  | Ast.Type_expr.Moded (opt, m) ->
+    W.u8 w 17;
+    W.option w (write_ast_ty e) opt;
+    write_smode e w m
+  | Ast.Type_expr.Modality (inner, m) ->
+    W.u8 w 18;
+    write_ast_ty e w inner;
+    write_smode e w m
+  | Ast.Type_expr.Curried_arrow (a, m, b) ->
+    W.u8 w 19;
+    write_ast_ty e w a;
+    write_smode e w m;
+    write_ast_ty e w b
+
+let write_ast_param (e : enc) w (p : Ast.Parameter.t) =
+  W.option w (write_name e) p.name;
+  W.option w (write_ast_ty e) p.annotation;
+  write_span e w p.span
+
+let write_ast_macro (e : enc) w (m : Ast.Macro.t) =
+  write_span e w m.span;
+  match m.target with
+  | Ast.Macro.Path p ->
+    W.u8 w 0;
+    write_path e w p
+  | Ast.Macro.Expr ex ->
+    W.u8 w 1;
+    write_ast_expr e w ex
+
+let write_ast_binding (e : enc) w (b : Ast.Expr.binding) =
+  W.option w (write_name e) b.name;
+  write_binding_kind w b.kind;
+  W.list w (write_ast_decl_param e) b.implicit_params;
+  W.list w (write_ast_param e) b.parameters;
+  W.option w (write_ast_ty e) b.annotation;
+  write_ast_expr e w b.value;
+  write_span e w b.binding_span
+
+let write_ast_expr (e : enc) w (ex : Ast.Expr.t) =
+  write_span e w ex.span;
+  match ex.desc.* with
+  | Ast.Expr.Poly_variant (n, opt) ->
+    W.u8 w 0;
+    write_name e w n;
+    W.option w (write_ast_expr e) opt
+  | Ast.Expr.Type_witness t ->
+    W.u8 w 1;
+    write_ast_ty e w t
+  | Ast.Expr.Yield x ->
+    W.u8 w 2;
+    write_ast_expr e w x
+  | Ast.Expr.Yield_from (a, b) ->
+    W.u8 w 3;
+    write_ast_expr e w a;
+    write_ast_expr e w b
+  | Ast.Expr.Coroutine c ->
+    W.u8 w 4;
+    write_spat e w c.arg;
+    W.option w (write_ast_ty e) c.arg_annotation;
+    W.option w (write_ast_ty e) c.return_annotation;
+    W.bool w c.unboxed_closure;
+    write_ast_expr e w c.coroutine_body
+  | Ast.Expr.Pack (me, opt) ->
+    W.u8 w 5;
+    write_ast_mexpr e w me;
+    W.option w (write_ast_mty e) opt
+  | Ast.Expr.Apply_macro (m, x) ->
+    W.u8 w 6;
+    write_ast_macro e w m;
+    write_ast_expr e w x
+  | Ast.Expr.Quote x ->
+    W.u8 w 7;
+    write_ast_expr e w x
+  | Ast.Expr.Quote_structure ds ->
+    W.u8 w 8;
+    W.list w (write_ast_decl e) ds
+  | Ast.Expr.Implicit_fallback x ->
+    W.u8 w 9;
+    write_ast_expr e w x
+  | Ast.Expr.Splice (x, opt) ->
+    W.u8 w 10;
+    write_ast_expr e w x;
+    W.option
+      w
+      (fun w xs ->
+         W.list
+           w
+           (fun w pair ->
+              match pair with
+              | n, v ->
+                write_name e w n;
+                W.option w (write_ast_expr e) v)
+           xs)
+      opt
+  | Ast.Expr.Forget (ns, x) ->
+    W.u8 w 11;
+    W.list w (write_name e) ns;
+    write_ast_expr e w x
+  | Ast.Expr.Stack x ->
+    W.u8 w 12;
+    write_ast_expr e w x
+  | Ast.Expr.Exclave x ->
+    W.u8 w 13;
+    write_ast_expr e w x
+  | Ast.Expr.Region x ->
+    W.u8 w 14;
+    write_ast_expr e w x
+  | Ast.Expr.Nontail x ->
+    W.u8 w 15;
+    write_ast_expr e w x
+  | Ast.Expr.Expect ex ->
+    W.u8 w 16;
+    write_expectation e w ex
+  | Ast.Expr.Literal lit ->
+    W.u8 w 17;
+    write_literal e w lit
+  | Ast.Expr.Var path ->
+    W.u8 w 18;
+    write_path e w path
+  | Ast.Expr.Construct (path, xs) ->
+    W.u8 w 19;
+    write_path e w path;
+    W.list w (write_ast_expr e) xs
+  | Ast.Expr.Record (base, fs) ->
+    W.u8 w 20;
+    W.option w (write_ast_expr e) base;
+    W.list
+      w
+      (fun w pair ->
+         match pair with p, x -> write_path e w p; write_ast_expr e w x)
+      fs
+  | Ast.Expr.Field (x, p) ->
+    W.u8 w 21;
+    write_ast_expr e w x;
+    write_path e w p
+  | Ast.Expr.Poly_record fs ->
+    W.u8 w 22;
+    W.list
+      w
+      (fun w pair ->
+         match pair with n, x -> write_name e w n; write_ast_expr e w x)
+      fs
+  | Ast.Expr.Poly_update (x, fs) ->
+    W.u8 w 23;
+    write_ast_expr e w x;
+    W.list
+      w
+      (fun w pair ->
+         match pair with n, v -> write_name e w n; write_ast_expr e w v)
+      fs
+  | Ast.Expr.Poly_extend (fs, x) ->
+    W.u8 w 24;
+    W.list
+      w
+      (fun w pair ->
+         match pair with n, v -> write_name e w n; write_ast_expr e w v)
+      fs;
+    write_ast_expr e w x
+  | Ast.Expr.Poly_restrict (x, n) ->
+    W.u8 w 25;
+    write_ast_expr e w x;
+    write_name e w n
+  | Ast.Expr.Poly_field (x, n) ->
+    W.u8 w 26;
+    write_ast_expr e w x;
+    write_name e w n
+  | Ast.Expr.List xs ->
+    W.u8 w 27;
+    W.list w (write_ast_expr e) xs
+  | Ast.Expr.Array xs ->
+    W.u8 w 28;
+    W.list w (write_ast_expr e) xs
+  | Ast.Expr.Index (a, b) ->
+    W.u8 w 29;
+    write_ast_expr e w a;
+    write_ast_expr e w b
+  | Ast.Expr.Assign (p, x) ->
+    W.u8 w 30;
+    write_path e w p;
+    write_ast_expr e w x
+  | Ast.Expr.Index_set (a, b, c) ->
+    W.u8 w 31;
+    write_ast_expr e w a;
+    write_ast_expr e w b;
+    write_ast_expr e w c
+  | Ast.Expr.Store (a, b) ->
+    W.u8 w 32;
+    write_ast_expr e w a;
+    write_ast_expr e w b
+  | Ast.Expr.At_offset (a, b) ->
+    W.u8 w 33;
+    write_ast_expr e w a;
+    write_ast_expr e w b
+  | Ast.Expr.Offset steps ->
+    W.u8 w 34;
+    W.list
+      w
+      (fun w st ->
+         match st with
+         | Ast.Offset_step.Field p ->
+           W.u8 w 0;
+           write_path e w p
+         | Ast.Offset_step.Poly_field n ->
+           W.u8 w 1;
+           write_name e w n)
+      steps
+  | Ast.Expr.Addr x ->
+    W.u8 w 35;
+    write_ast_expr e w x
+  | Ast.Expr.Deref x ->
+    W.u8 w 36;
+    write_ast_expr e w x
+  | Ast.Expr.Tuple xs ->
+    W.u8 w 37;
+    W.list w (write_ast_expr e) xs
+  | Ast.Expr.Apply (a, b) ->
+    W.u8 w 38;
+    write_ast_expr e w a;
+    write_ast_expr e w b
+  | Ast.Expr.Fun (ips, ps, body) ->
+    W.u8 w 39;
+    W.list w (write_ast_decl_param e) ips;
+    W.list w (write_ast_param e) ps;
+    write_ast_expr e w body
+  | Ast.Expr.Implicit_apply (x, me) ->
+    W.u8 w 40;
+    write_ast_expr e w x;
+    write_ast_mexpr e w me
+  | Ast.Expr.Let_module (imp, n, opt, me, body) ->
+    W.u8 w 41;
+    W.bool w imp;
+    write_name e w n;
+    W.option w (write_ast_mty e) opt;
+    write_ast_mexpr e w me;
+    write_ast_expr e w body
+  | Ast.Expr.Let (b, body) ->
+    W.u8 w 42;
+    write_ast_binding e w b;
+    write_ast_expr e w body
+  | Ast.Expr.Match (x, arms) ->
+    W.u8 w 43;
+    write_ast_expr e w x;
+    W.list
+      w
+      (fun w (a : Ast.Expr.arm) ->
+         write_spat e w a.pattern;
+         write_ast_expr e w a.body;
+         write_span e w a.arm_span)
+      arms
+  | Ast.Expr.Seq (a, b) ->
+    W.u8 w 44;
+    write_ast_expr e w a;
+    write_ast_expr e w b
+  | Ast.Expr.Annotated (x, ty) ->
+    W.u8 w 45;
+    write_ast_expr e w x;
+    write_ast_ty e w ty
+
+let write_ast_mexpr (e : enc) w (me : Ast.Declaration.module_expr) =
+  write_span e w me.expr_span;
+  match me.expr_desc.* with
+  | Ast.Declaration.Unpack (ex, opt) ->
+    W.u8 w 0;
+    write_ast_expr e w ex;
+    W.option w (write_ast_mty e) opt
+  | Ast.Declaration.Constrained (m, mt) ->
+    W.u8 w 1;
+    write_ast_mexpr e w m;
+    write_ast_mty e w mt
+  | Ast.Declaration.Module_path p ->
+    W.u8 w 2;
+    write_path e w p
+  | Ast.Declaration.Apply (m, args) ->
+    W.u8 w 3;
+    write_ast_mexpr e w m;
+    W.list w (write_ast_mexpr e) args
+  | Ast.Declaration.Select (m, n) ->
+    W.u8 w 4;
+    write_ast_mexpr e w m;
+    write_name e w n
+  | Ast.Declaration.Structure ds ->
+    W.u8 w 5;
+    W.list w (write_ast_decl e) ds
+  | Ast.Declaration.Functor (ps, opt, ds) ->
+    W.u8 w 6;
+    W.list w (write_ast_decl_param e) ps;
+    W.option w (write_ast_mty e) opt;
+    W.list w (write_ast_decl e) ds
+
+let write_ast_mty (e : enc) w (mt : Ast.Declaration.module_type) =
+  write_span e w mt.type_span;
+  match mt.type_desc.* with
+  | Ast.Declaration.Named me ->
+    W.u8 w 0;
+    write_ast_mexpr e w me
+  | Ast.Declaration.Signature ds ->
+    W.u8 w 1;
+    W.list w (write_ast_decl e) ds
+  | Ast.Declaration.Functor_type (ps, res) ->
+    W.u8 w 2;
+    W.list w (write_ast_decl_param e) ps;
+    write_ast_mty e w res
+  | Ast.Declaration.With_type (base, p, ns, ty) ->
+    W.u8 w 3;
+    write_ast_mty e w base;
+    write_path e w p;
+    W.list w (write_name e) ns;
+    write_ast_ty e w ty
+  | Ast.Declaration.With_module (base, n, me) ->
+    W.u8 w 4;
+    write_ast_mty e w base;
+    write_name e w n;
+    write_ast_mexpr e w me
+
+let write_ast_decl_param (e : enc) w (p : Ast.Declaration.parameter) =
+  write_name e w p.parameter_name;
+  write_ast_mty e w p.parameter_type;
+  write_span e w p.parameter_span
+
+let write_ast_type_param (e : enc) w (tp : Ast.Declaration.type_parameter) =
+  write_name e w tp.parameter;
+  W.u8
+    w
+    (match tp.kind with
+     | Ast.Declaration.Sized -> 0
+     | Ast.Declaration.Unsized -> 1
+     | Ast.Declaration.Mode -> 2)
+
+let write_ast_impl_hdr (e : enc) w (h : Ast.Declaration.implicit_header) =
+  write_name e w h.module_name;
+  W.list w (write_ast_type_param e) h.type_params;
+  W.list w (write_ast_decl_param e) h.implicit_params
+
+let write_ast_ctor (e : enc) w (c : Ast.Declaration.constructor) =
+  write_name e w c.name;
+  W.list w (write_ast_ty e) c.arguments;
+  write_span e w c.constructor_span
+
+let write_ast_decl (e : enc) w (d : Ast.Declaration.t) =
+  write_span e w d.span;
+  match d.desc with
+  | Ast.Declaration.Implicit_module (hdr, opt, me, fb) ->
+    W.u8 w 0;
+    write_ast_impl_hdr e w hdr;
+    W.option w (write_ast_mty e) opt;
+    write_ast_mexpr e w me;
+    W.bool w fb
+  | Ast.Declaration.Apply_macro (m, inner) ->
+    W.u8 w 1;
+    write_ast_macro e w m;
+    write_ast_decl e w inner.*
+  | Ast.Declaration.Include_apply (m, ds) ->
+    W.u8 w 2;
+    write_ast_macro e w m;
+    W.list w (write_ast_decl e) ds
+  | Ast.Declaration.Default_apply m ->
+    W.u8 w 3;
+    write_ast_macro e w m
+  | Ast.Declaration.Apply_rest m ->
+    W.u8 w 4;
+    write_ast_macro e w m
+  | Ast.Declaration.Include_inline (ex, ds) ->
+    W.u8 w 5;
+    write_ast_expr e w ex;
+    W.list w (write_ast_decl e) ds
+  | Ast.Declaration.Generated (opt, ds) ->
+    W.u8 w 6;
+    W.option w (write_name e) opt;
+    W.list w (write_ast_decl e) ds
+  | Ast.Declaration.Include_splice ex ->
+    W.u8 w 7;
+    write_ast_expr e w ex
+  | Ast.Declaration.Include mt ->
+    W.u8 w 8;
+    write_ast_mty e w mt
+  | Ast.Declaration.Implicit_spec (hdr, mt, fb) ->
+    W.u8 w 9;
+    write_ast_impl_hdr e w hdr;
+    write_ast_mty e w mt;
+    W.bool w fb
+  | Ast.Declaration.Module (n, opt, me) ->
+    W.u8 w 10;
+    write_name e w n;
+    W.option w (write_ast_mty e) opt;
+    write_ast_mexpr e w me
+  | Ast.Declaration.Module_spec (n, mt) ->
+    W.u8 w 11;
+    write_name e w n;
+    write_ast_mty e w mt
+  | Ast.Declaration.Module_type (n, mt) ->
+    W.u8 w 12;
+    write_name e w n;
+    write_ast_mty e w mt
+  | Ast.Declaration.External f ->
+    W.u8 w 13;
+    write_name e w f.external_name;
+    write_ast_ty e w f.external_type;
+    write_name e w f.symbol;
+    W.list
+      w
+      (fun w attr ->
+         match attr with
+         | Ast.Declaration.Js sp ->
+           W.u8 w 0;
+           write_span e w sp)
+      f.attributes
+  | Ast.Declaration.Exception c ->
+    W.u8 w 14;
+    write_ast_ctor e w c
+  | Ast.Declaration.Expect_test (n, ex) ->
+    W.u8 w 15;
+    write_name e w n;
+    write_ast_expr e w ex
+  | Ast.Declaration.Bench (n, opt, ex) ->
+    W.u8 w 16;
+    write_name e w n;
+    W.option
+      w
+      (fun w pair ->
+         match pair with
+         | pname, args ->
+           write_name e w pname;
+           W.list w (write_ast_expr e) args)
+      opt;
+    write_ast_expr e w ex
+  | Ast.Declaration.Let b ->
+    W.u8 w 17;
+    write_ast_binding e w b
+  | Ast.Declaration.Val_mut (n, ty) ->
+    W.u8 w 18;
+    write_name e w n;
+    write_ast_ty e w ty
+  | Ast.Declaration.Val (n, ty) ->
+    W.u8 w 19;
+    write_name e w n;
+    write_ast_ty e w ty
+  | Ast.Declaration.Type (rc, n, ps, def) ->
+    W.u8 w 20;
+    W.u8
+      w
+      (match rc with
+       | Ast.Declaration.Recursive -> 0
+       | Ast.Declaration.Nonrecursive -> 1);
+    write_name e w n;
+    W.list w (write_ast_type_param e) ps;
+    (match def with
+     | Ast.Declaration.Record fs ->
+       W.u8 w 0;
+       W.list
+         w
+         (fun w (f : Ast.Declaration.field) ->
+            write_name e w f.field_name;
+            write_ast_ty e w f.field_type;
+            write_span e w f.field_span)
+         fs
+     | Ast.Declaration.Abstract -> W.u8 w 1
+     | Ast.Declaration.Abstract_unsized -> W.u8 w 2
+     | Ast.Declaration.Alias t ->
+       W.u8 w 3;
+       write_ast_ty e w t
+     | Ast.Declaration.Variant cs ->
+       W.u8 w 4;
+       W.list w (write_ast_ctor e) cs)
+  | Ast.Declaration.Error -> W.u8 w 21
+
+(* Typed.Pattern, Typed.Template, Typed.Expr *)
+
+let write_pat_tag (e : enc) w (tag : P.tag) =
+  match tag with
+  | P.Static b ->
+    W.u8 w 0;
+    write_binder e w b
+  | P.Dynamic b ->
+    W.u8 w 1;
+    write_binder e w b
+
+let write_tpat (e : enc) w (p : P.t) =
+  write_ty e w p.ty;
+  write_span e w p.span;
+  match p.desc.* with
+  | P.Wildcard -> W.u8 w 0
+  | P.Variable (b, mv) ->
+    W.u8 w 1;
+    write_binder e w b;
+    write_mode_value e w mv
+  | P.Literal l ->
+    W.u8 w 2;
+    write_literal e w l
+  | P.Poly_record (fs, rest) ->
+    W.u8 w 3;
+    W.list
+      w
+      (fun w pair ->
+         match pair with k, x -> write_str e w k; write_tpat e w x)
+      fs;
+    W.option w (write_tpat e) rest
+  | P.Poly_variant (l, x) ->
+    W.u8 w 4;
+    write_str e w l;
+    write_tpat e w x
+  | P.Construct (tag, xs) ->
+    W.u8 w 5;
+    write_pat_tag e w tag;
+    W.list w (write_tpat e) xs
+  | P.Array (xs, b) ->
+    W.u8 w 6;
+    W.list w (write_tpat e) xs;
+    W.bool w b
+  | P.Member (ms, x) ->
+    W.u8 w 7;
+    W.list w (write_modality e) ms;
+    write_tpat e w x
+  | P.Deref x ->
+    W.u8 w 8;
+    write_tpat e w x
+  | P.Tuple xs ->
+    W.u8 w 9;
+    W.list w (write_tpat e) xs
+  | P.Or (a, b) ->
+    W.u8 w 10;
+    write_tpat e w a;
+    write_tpat e w b
+
+let write_template (e : enc) w (q : Q.t[E.t]) =
+  (match q.slot with
+   | Q.Local i ->
+     W.u8 w 0;
+     W.svarint w i
+   | Q.Published pub ->
+     W.u8 w 1;
+     write_ast_expr e w pub.source;
+     write_binder e w pub.viewpoint;
+     W.option w (write_binder e) pub.executable;
+     W.option w (write_binder e) pub.exported;
+     W.list w (write_binder e) pub.lexical;
+     W.list w (write_binder e) pub.symbols;
+     W.list w (write_binder e) pub.captured);
+  W.list w (write_texpr e) q.children;
+  W.list w (write_texpr e) q.captures;
+  W.option w (write_texpr e) q.thunk
+
+let write_tbinding (e : enc) w (b : E.binding) =
+  W.option w (write_binder e) b.name;
+  write_binding_kind w b.kind;
+  write_texpr e w b.value;
+  write_scheme e w b.scheme;
+  write_span e w b.binding_span
+
+let write_tarm (e : enc) w (a : E.arm) =
+  write_tpat e w a.pattern;
+  write_texpr e w a.body;
+  write_span e w a.arm_span
+
+let write_texpr (e : enc) w (ex : E.t) =
+  W.u8
+    w
+    (match ex.projection with
+     | E.Components -> 0
+     | E.Whole -> 1);
+  write_ty e w ex.ty;
+  write_mode_value e w ex.mode;
+  write_span e w ex.span;
+  match ex.desc.* with
+  | E.Reference (r, x) ->
+    W.u8 w 0;
+    write_reference e w r;
+    write_texpr e w x
+  | E.Describe -> W.u8 w 1
+  | E.Size_of -> W.u8 w 2
+  | E.Residual x ->
+    W.u8 w 3;
+    write_texpr e w x
+  | E.Code (id, q, syn) ->
+    W.u8 w 4;
+    write_binder e w id;
+    write_template e w q;
+    write_texpr e w syn
+  | E.Coroutine (id, pat, body) ->
+    W.u8 w 5;
+    write_binder e w id;
+    write_tpat e w pat;
+    write_texpr e w body
+  | E.Suspension (id, s) ->
+    W.u8 w 6;
+    write_binder e w id;
+    (match s with
+     | E.Suspend_yield x ->
+       W.u8 w 0;
+       write_texpr e w x
+     | E.Suspend_forward (ch, arg, res) ->
+       W.u8 w 1;
+       write_binder e w ch;
+       write_texpr e w arg;
+       W.option w (write_binder e) res)
+  | E.Suspend_loop (id, params, body, args) ->
+    W.u8 w 7;
+    write_binder e w id;
+    W.list
+      w
+      (fun w (lp : E.loop_param) ->
+         W.option w (write_binder e) lp.param_name;
+         write_ty e w lp.param_ty;
+         write_mode_value e w lp.param_mode)
+      params;
+    write_texpr e w body;
+    W.list w (write_texpr e) args
+  | E.Suspend_jump (id, args) ->
+    W.u8 w 8;
+    write_binder e w id;
+    W.list w (write_texpr e) args
+  | E.Yield x ->
+    W.u8 w 9;
+    write_texpr e w x
+  | E.Yield_from (ch, is_ptr, arg, res) ->
+    W.u8 w 10;
+    write_texpr e w ch;
+    W.bool w is_ptr;
+    write_texpr e w arg;
+    write_texpr e w res
+  | E.Hole _ -> raise (Failure "Typed.Codec: unexpected E.Hole in frozen body")
+  | E.Deferred _ ->
+    raise (Failure "Typed.Codec: unexpected E.Deferred in frozen body")
+  | E.Expect ex ->
+    W.u8 w 11;
+    write_expectation e w ex
+  | E.Literal lit ->
+    W.u8 w 12;
+    write_literal e w lit
+  | E.Offset steps ->
+    W.u8 w 13;
+    W.list w (write_step e) steps
+  | E.Readonly_cell b ->
+    W.u8 w 14;
+    write_binder e w b
+  | E.Var b ->
+    W.u8 w 15;
+    write_binder e w b
+  | E.Foreign f ->
+    W.u8 w 16;
+    write_foreign e w f
+  | E.Primitive p ->
+    W.u8 w 17;
+    write_prim w p
+  | E.Poly_variant (l, x) ->
+    W.u8 w 18;
+    write_str e w l;
+    write_texpr e w x
+  | E.Fresh_tag b ->
+    W.u8 w 19;
+    write_binder e w b
+  | E.Construct (tag, xs) ->
+    W.u8 w 20;
+    write_pat_tag e w tag;
+    W.list w (write_texpr e) xs
+  | E.Record (base, shape, fs) ->
+    W.u8 w 21;
+    W.option w (write_texpr e) base;
+    (match shape with
+     | E.Nominal n ->
+       W.u8 w 0;
+       W.svarint w n
+     | E.Structural ls ->
+       W.u8 w 1;
+       write_strs e w ls);
+    W.list
+      w
+      (fun w pair ->
+         match pair with st, x -> write_step e w st; write_texpr e w x)
+      fs
+  | E.Field (x, st) ->
+    W.u8 w 22;
+    write_texpr e w x;
+    write_step e w st
+  | E.Array xs ->
+    W.u8 w 23;
+    W.list w (write_texpr e) xs
+  | E.Index (a, b) ->
+    W.u8 w 24;
+    write_texpr e w a;
+    write_texpr e w b
+  | E.Index_set (a, b, c) ->
+    W.u8 w 25;
+    write_texpr e w a;
+    write_texpr e w b;
+    write_texpr e w c
+  | E.Array_cell (a, b) ->
+    W.u8 w 26;
+    write_texpr e w a;
+    write_texpr e w b
+  | E.Field_cell (x, st) ->
+    W.u8 w 27;
+    write_texpr e w x;
+    write_step e w st
+  | E.Load x ->
+    W.u8 w 28;
+    write_texpr e w x
+  | E.Store (a, b) ->
+    W.u8 w 29;
+    write_texpr e w a;
+    write_texpr e w b
+  | E.Deref x ->
+    W.u8 w 30;
+    write_texpr e w x
+  | E.Tuple xs ->
+    W.u8 w 31;
+    W.list w (write_texpr e) xs
+  | E.Apply (a, b) ->
+    W.u8 w 32;
+    write_texpr e w a;
+    write_texpr e w b
+  | E.Fun (ids, body) ->
+    W.u8 w 33;
+    W.list w (fun w opt -> W.option w (write_binder e) opt) ids;
+    write_texpr e w body
+  | E.Let (b, body) ->
+    W.u8 w 34;
+    write_tbinding e w b;
+    write_texpr e w body
+  | E.Match (x, arms) ->
+    W.u8 w 35;
+    write_texpr e w x;
+    W.list w (write_tarm e) arms
+  | E.Handle (x, arms, handlers) ->
+    W.u8 w 36;
+    write_texpr e w x;
+    W.list w (write_tarm e) arms;
+    W.list w (write_tarm e) handlers
+  | E.Seq (a, b) ->
+    W.u8 w 37;
+    write_texpr e w a;
+    write_texpr e w b
+
+let write_expect_test (e : enc) w (t : Expect_test.t) =
+  write_strs e w t.nested;
+  write_name e w t.name;
+  write_texpr e w t.body;
+  write_span e w t.span
+
+let write_benchmark (e : enc) w (b : Benchmark.t) =
+  write_name e w b.name;
+  W.option
+    w
+    (fun w pair ->
+       match pair with
+       | id, args ->
+         write_binder e w id;
+         W.list w (write_texpr e) args)
+    b.parameter;
+  write_texpr e w b.body;
+  write_span e w b.span
+
+let write_functor_def (e : enc) w (f : Body.functor_definition) =
+  write_sig_identity e w f.key;
+  W.list w (write_signature e) f.captured;
+  W.list
+    w
+    (fun w pair ->
+       match pair with
+       | a, b ->
+         write_signature e w a;
+         write_signature e w b)
+    f.arguments_in_scope;
+  write_signature e w f.captured_file;
+  W.list w
+    (fun w entry ->
+       match entry with
+       | public, (span, private_id) ->
+         write_binder e w public;
+         write_span e w span;
+         write_binder e w private_id)
+    (M.to_list (Body.file_bindings f.file_types));
+  W.list w (write_binder e) f.viewpoints;
+  W.list w (write_strs e) f.dependencies_in_scope;
+  W.list w (write_ast_decl_param e) f.parameters;
+  W.option w (write_ast_mty e) f.result;
+  W.list w (write_ast_decl e) f.body
+
+let write_body (e : enc) w (body : Body.t) =
+  W.bool w (Core.Option.is_some (Body.Codec.prelude body));
+  let lib_keys = L.map core_key_of_body (Body.Codec.libraries body) in
+  write_strs e w lib_keys;
+  let dep_units = L.map (unit_of_ty_id e) (Body.Codec.dependencies body) in
+  W.list w W.uvarint dep_units;
+  write_layout_table e w (Body.Codec.layouts body);
+  W.list
+    w
+    (fun w pair ->
+       match pair with
+       | sc, b ->
+         write_binder_scope e w sc;
+         write_tbinding e w b)
+    (Body.Codec.scoped_bindings body);
+  W.list w (write_expect_test e) (Body.tests body);
+  W.list w (write_benchmark e) (Body.benchmarks body);
+  write_signature e w (Body.exports body);
+  let fs = Body.functors body in
+  W.list w (write_functor_def e) fs.definitions;
+  W.list w (write_signature e) fs.instances;
+  write_mode_scheme e w (G.Codec.snapshot_scheme (Body.declaration_modes body))
+
+let finish_tables (e : enc) (local_paths : list[list[string]]) (body_bytes : string) w =
+  (* 0. Local unit paths *)
+  let local_path_ids = L.map (intern_strings e) local_paths in
+  (* Note: unit_table may reference strings, so intern all unit_table strings first! *)
+  let encoded_units =
+    L.map
+      (fun u ->
+         match u with
+         | Unit_prelude -> (0, [], 0)
+         | Unit_core k -> (1, [intern_string e k], 0)
+         | Unit_external path -> (2, intern_strings e path, 0)
+         | Unit_local i -> (3, [], i))
+      (Array.to_list e.units)
+  in
+  (* 1. string_table *)
+  W.uvarint w (Array.length e.strings);
+  let write_str_loop i =
+    match Int.lt i (Array.length e.strings) with
+    | false -> ()
+    | true ->
+      W.string w e.strings.[i];
+      write_str_loop (Int.add i 1)
+  in
+  write_str_loop 0;
+  (* 2. local_paths *)
+  W.list w (fun w xs -> W.list w W.uvarint xs) local_path_ids;
+  (* 3. snapshot_table *)
+  W.uvarint w (Array.length e.snaps);
+  let write_snap_loop i =
+    match Int.lt i (Array.length e.snaps) with
+    | false -> ()
+    | true ->
+      (match e.snaps.[i] with
+       | Snap_prelude -> W.u8 w 0
+       | Snap_core name_idx ->
+         W.u8 w 1;
+         W.uvarint w name_idx
+       | Snap_workspace (path_idx, len) ->
+         W.u8 w 2;
+         W.uvarint w path_idx;
+         W.uvarint w len);
+      write_snap_loop (Int.add i 1)
+  in
+  write_snap_loop 0;
+  (* 4. unit_table *)
+  W.list
+    w
+    (fun w item ->
+       match item with
+       | 0, _, _ -> W.u8 w 0
+       | 1, [k], _ ->
+         W.u8 w 1;
+         W.uvarint w k
+       | 2, xs, _ ->
+         W.u8 w 2;
+         W.list w W.uvarint xs
+       | 3, _, idx ->
+         W.u8 w 3;
+         W.uvarint w idx
+       | _ -> raise (Failure "Typed.Codec: bad unit_table entry"))
+    encoded_units;
+  (* 5. binder_table *)
+  W.uvarint w (Array.length e.binders);
+  let write_binder_loop i =
+    match Int.lt i (Array.length e.binders) with
+    | false -> ()
+    | true ->
+      let b = e.binders.[i] in
+      W.u8 w b.b_scope_tag;
+      (match b.b_scope_tag with
+       | 0 -> ()
+       | _ ->
+         W.list
+           w
+           (fun w pair ->
+              match pair with
+              | 0, xs ->
+                W.u8 w 0;
+                W.list w W.uvarint xs
+              | 1, [bi] ->
+                W.u8 w 1;
+                W.uvarint w bi
+              | _ -> raise (Failure "Typed.Codec: bad binder arg"))
+           b.b_args);
+      (match b.b_parent with
+       | None -> ()
+       | Some p -> W.uvarint w p);
+      W.list w W.uvarint b.b_owner;
+      W.list w W.uvarint b.b_nested;
+      W.svarint w b.b_slot;
+      W.uvarint w b.b_name;
+      write_binder_loop (Int.add i 1)
+  in
+  write_binder_loop 0;
+  (* 6. mode_node_table *)
+  W.uvarint w (Array.length e.mode_nodes);
+  let write_mn_loop i =
+    match Int.lt i (Array.length e.mode_nodes) with
+    | false -> ()
+    | true ->
+      let m = e.mode_nodes.[i] in
+      W.uvarint w m.mn_unit;
+      W.uvarint w m.mn_slot;
+      W.u8 w (axis_to_u8 m.mn_axis);
+      W.option w W.uvarint m.mn_source;
+      write_mn_loop (Int.add i 1)
+  in
+  write_mn_loop 0;
+  (* 7. ty_table *)
+  W.uvarint w (Array.length e.ty_blobs);
+  let write_ty_loop i =
+    match Int.lt i (Array.length e.ty_blobs) with
+    | false -> ()
+    | true ->
+      W.raw w e.ty_blobs.[i];
+      write_ty_loop (Int.add i 1)
+  in
+  write_ty_loop 0;
+  (* 8. body payload *)
+  W.raw w body_bytes
+
+let encode_bodies
+    (digest : string -> string)
+    (tier : Bin.tier)
+    (extra_names : option[list[string]])
+    (dep_bodies : list[Body.t])
+    (bodies : list[Body.t]) =
+  let e = create_enc () in
+  let reg_local i body =
+    let _ = register_unit e body (Unit_local i) in
+    Int.add i 1
+  in
+  let _ = L.fold_left reg_local 0 bodies in
+  L.iter (fun d -> let _ = register_unit e d (Unit_external (Body.path d)) in ()) dep_bodies;
+  L.iter (register_prelude_and_libs e) bodies;
+  L.iter (register_prelude_and_libs e) dep_bodies;
+  let body_w = W.create () in
+  (match extra_names with
+   | None -> ()
+   | Some ns -> write_strs e body_w ns);
+  W.list body_w (write_body e) bodies;
+  let body_bytes = W.finish body_w in
+  let local_paths = L.map Body.path bodies in
+  Bin.encode digest tier (finish_tables e local_paths body_bytes)
+
+let encode_prelude_unit digest names body =
+  encode_bodies digest Bin.Prelude (Some names) [] [body]
+
+let encode_group digest dep_bodies bodies =
+  encode_bodies digest Bin.Group None dep_bodies bodies
+
+(* ======================== DECODER ======================== *)
+
+type unit_info = {
+  ty_identity : Ty.identity;
+  mode_owner : G.owner;
+}
+
+type dec = {
+  d_strings : array[string];
+  d_snaps : array[Source.Snapshot.t];
+  d_units : array[unit_info];
+  d_binders : array[B.t];
+  d_mode_nodes : array[G.node];
+  d_tys : array[Ty.t];
+}
+
+let get_arr (arr : array['a]) (idx : int) (what : string) =
+  match (Int.lt idx 0, Int.lt idx (Array.length arr)) with
+  | false, true -> arr.[idx]
+  | _ -> corrupt what
+
+let read_str (d : dec) r = get_arr d.d_strings (R.nat r) "string index out of bounds"
+let read_strs (d : dec) r = R.list r (read_str d)
+let read_binder (d : dec) r = get_arr d.d_binders (R.nat r) "binder index out of bounds"
+let read_mode_node (d : dec) r = get_arr d.d_mode_nodes (R.nat r) "mode_node index out of bounds"
+let read_ty (d : dec) r = get_arr d.d_tys (R.nat r) "ty index out of bounds"
+
+let read_mode_value (d : dec) r =
+  let s = read_mode_node d r in
+  let p = read_mode_node d r in
+  let l = read_mode_node d r in
+  let a = read_mode_node d r in
+  match (G.axis s, G.axis p, G.axis l, G.axis a) with
+  | A.Stage, A.Provenance, A.Locality, A.Access -> V.restore s p l a
+  | _ -> corrupt "invalid axes in Mode.Value"
+
+let read_cell (d : dec) r =
+  let s = read_mode_node d r in
+  let p = read_mode_node d r in
+  match (G.axis s, G.axis p) with
+  | A.Stage, A.Provenance -> {Ty.stage = s; provenance = p}
+  | _ -> corrupt "invalid axes in Ty.cell"
+
+let read_span (d : dec) r =
+  let snap = get_arr d.d_snaps (R.nat r) "snapshot index out of bounds" in
+  let start = R.nat r in
+  let stop = R.nat r in
+  let len = Source.Snapshot.length snap in
+  match (Int.le start stop, Int.le stop len) with
+  | true, true -> Source.Span.create snap start stop
+  | _ -> corrupt "span offset out of bounds"
+
+let read_name (d : dec) r =
+  let text = read_str d r in
+  let span = read_span d r in
+  {SName.text = text; span = span}
+
+let read_literal (d : dec) r =
+  match R.u8 r with
+  | 0 -> SLit.Int (R.svarint r)
+  | 1 -> SLit.String (read_str d r)
+  | 2 -> SLit.Char (R.char r)
+  | 3 -> SLit.Bool (R.bool r)
+  | 4 -> SLit.Unit
+  | _ -> corrupt "invalid literal tag"
+
+let read_expectation (d : dec) r =
+  let text = read_str d r in
+  let payload = read_span d r in
+  let span = read_span d r in
+  {SExp.text = text; payload = payload; span = span}
+
+let read_reference (d : dec) r =
+  match R.u8 r with
+  | 0 -> Ref.Value (read_binder d r)
+  | 1 ->
+    let ms = read_strs d r in
+    let name = read_str d r in
+    Ref.Primitive (ms, name)
+  | 2 -> Ref.Builtin (read_str d r)
+  | 3 -> Ref.Declared (read_binder d r)
+  | 4 ->
+    let a = read_binder d r in
+    let b = read_binder d r in
+    Ref.Constructor (a, b)
+  | 5 -> Ref.Builtin_constructor (read_binder d r)
+  | 6 ->
+    let b = read_binder d r in
+    let name = read_str d r in
+    Ref.Field (b, name)
+  | _ -> corrupt "invalid reference tag"
+
+let read_path (d : dec) r =
+  let reference = R.option r (read_reference d) in
+  let root = R.bool r in
+  let modules = R.list r (read_name d) in
+  let name = read_name d r in
+  let span = read_span d r in
+  {SPath.reference = reference; root = root; modules = modules; name = name; span = span}
+
+let read_step (d : dec) r =
+  match R.u8 r with
+  | 0 -> Step.Index (R.svarint r)
+  | 1 -> Step.Label (read_str d r)
+  | _ -> corrupt "invalid Step tag"
+
+let read_modality (d : dec) r =
+  match R.u8 r with
+  | 0 ->
+    let p = point_of_u8 (R.u8 r) in
+    (match A.equal (A.axis p) A.Layout with
+     | true -> corrupt "Layout point not allowed in modality"
+     | false -> Mod.Fixed p)
+  | 1 ->
+    let n = read_mode_node d r in
+    (match A.equal (G.axis n) A.Layout with
+     | true -> corrupt "Layout node not allowed in modality"
+     | false -> Mod.Dynamic n)
+  | _ -> corrupt "invalid Modality tag"
+
+let read_foreign (d : dec) r : Fgn.t[B.t] =
+  let read_shape r : Fgn.shape[B.t] =
+    match R.u8 r with
+    | 0 -> Fgn.Scalar
+    | 1 -> Fgn.Dynamic
+    | 2 -> Fgn.Array
+    | 3 -> Fgn.Unit
+    | 4 ->
+      let args = R.list r read_shape in
+      let res = read_shape r in
+      Fgn.Function (args, Box.make res)
+    | 5 -> Fgn.Product (R.list r read_shape)
+    | 6 ->
+      Fgn.Record
+        (R.list
+           r
+           (fun r ->
+              let k = read_str d r in
+              let sh = read_shape r in
+              (k, sh)))
+    | 7 ->
+      Fgn.Variant
+        (R.list
+           r
+           (fun r ->
+              let k = read_str d r in
+              let tag = read_binder d r in
+              let xs = R.list r read_shape in
+              (k, tag, xs)))
+    | 8 ->
+      let nil = read_binder d r in
+      let cons = read_binder d r in
+      let elem = read_shape r in
+      Fgn.List_of (nil, cons, Box.make elem)
+    | 9 -> Fgn.Boxed (Box.make (read_shape r))
+    | _ -> corrupt "invalid Foreign.shape tag"
+  in
+  let symbol = read_str d r in
+  let shape = read_shape r in
+  {Fgn.symbol = symbol; shape = shape}
+
+let read_binder_scope (d : dec) r =
+  let read_arg r =
+    match R.u8 r with
+    | 0 -> B.File (read_strs d r)
+    | 1 -> B.Module (read_binder d r)
+    | _ -> corrupt "invalid binder argument tag"
+  in
+  match R.u8 r with
+  | 0 -> B.Ordinary
+  | 1 -> B.Application (R.list r read_arg)
+  | 2 -> B.Projection (R.list r read_arg)
+  | 3 ->
+    let xs = R.list r read_arg in
+    let p = read_binder d r in
+    B.Member (xs, Box.make p)
+  | _ -> corrupt "invalid binder scope tag"
+
+let read_fact (d : dec) r =
+  let node = read_mode_node d r in
+  let point = point_of_u8 (R.u8 r) in
+  match A.equal (A.axis point) (G.axis node) with
+  | true -> {Mode.Clause.node = node; point = point}
+  | false -> corrupt "mode fact axis mismatch"
+
+let read_reason (d : dec) r =
+  let span = R.option r (read_span d) in
+  let message = read_str d r in
+  {Mode.Clause.span = span; message = message}
+
+let read_clause (d : dec) r =
+  let needs = R.list r (read_fact d) in
+  let gives = R.option r (read_fact d) in
+  let why = read_reason d r in
+  {Mode.Clause.needs = needs; gives = gives; why = why}
+
+let read_mode_scheme (d : dec) r =
+  let roots = R.list r (read_mode_node d) in
+  let shared = R.list r (read_mode_node d) in
+  let locals = R.list r (read_mode_node d) in
+  let body = R.list r (read_clause d) in
+  let context = R.option r (read_mode_scheme d) in
+  G.Codec.restore_scheme roots shared locals body context
+
+let read_scheme (d : dec) r =
+  let read_param r =
+    let id = R.svarint r in
+    let pointer_free = R.bool r in
+    let guards =
+      R.option
+        r
+        (fun r ->
+           let physical = read_mode_node d r in
+           let permission = read_mode_node d r in
+           match (G.axis physical, G.axis permission) with
+           | A.Layout, A.Layout ->
+             {Sch.physical = physical; permission = permission}
+           | _ -> corrupt "scheme guard must have Layout axis")
+    in
+    {Sch.id = id; pointer_free = pointer_free; guards = guards}
+  in
+  let quantified = R.list r read_param in
+  let body = read_ty d r in
+  let value = read_mode_value d r in
+  let modes = R.option r (read_mode_scheme d) in
+  {Sch.quantified = quantified; body = body; value = value; modes = modes}
+
+let read_sig_identity (d : dec) r =
+  match R.u8 r with
+  | 0 -> Sig.File (read_strs d r)
+  | 1 -> Sig.Module (read_binder d r)
+  | _ -> corrupt "invalid Signature.identity tag"
+
+let read_sig_modality r =
+  match R.u8 r with
+  | 0 ->
+    Sig.Fixed
+      (R.list
+         r
+         (fun r ->
+            let p = point_of_u8 (R.u8 r) in
+            match A.equal (A.axis p) A.Layout with
+            | true -> corrupt "Layout point not allowed in signature modality"
+            | false -> p))
+  | 1 -> Sig.Parameter (R.svarint r)
+  | _ -> corrupt "invalid Signature.modality tag"
+
+let read_sig_arg (d : dec) r =
+  let argument_ty = read_ty d r in
+  let argument_mode = read_sig_modality r in
+  {Sig.argument_ty = argument_ty; argument_mode = argument_mode}
+
+let read_sig_ctor (d : dec) r =
+  let tag = read_binder d r in
+  let fields = R.list r (read_sig_arg d) in
+  {Sig.tag = tag; fields = fields}
+
+let read_sig_field (d : dec) r =
+  let label = read_str d r in
+  let field_ty = read_ty d r in
+  let modality = read_sig_modality r in
+  {Sig.label = label; field_ty = field_ty; modality = modality}
+
+let read_sig_def (d : dec) r =
+  match R.u8 r with
+  | 0 -> Sig.Record (R.list r (read_sig_field d))
+  | 1 -> Sig.Abstract
+  | 2 -> Sig.Unsized
+  | 3 -> Sig.Alias (read_ty d r)
+  | 4 -> Sig.Variant (R.list r (read_sig_ctor d))
+  | _ -> corrupt "invalid Signature.definition tag"
+
+let read_sig_decl (d : dec) r =
+  let id = read_binder d r in
+  let parameters = R.list r R.svarint in
+  let parameter_names = read_strs d r in
+  let mode_parameters =
+    R.list
+      r
+      (fun r ->
+         let i = R.svarint r in
+         let t = read_ty d r in
+         (i, t))
+  in
+  let by_value = R.list r R.bool in
+  let has_pointers = R.bool r in
+  let definition = read_sig_def d r in
+  let written = R.option r (read_sig_def d) in
+  {
+    Sig.id = id;
+    parameters = parameters;
+    parameter_names = parameter_names;
+    mode_parameters = mode_parameters;
+    by_value = by_value;
+    has_pointers = has_pointers;
+    definition = definition;
+    written = written;
+  }
+
+let read_frame_witness (d : dec) r =
+  let witness_id = read_binder d r in
+  let witness_params = R.list r R.svarint in
+  let witness_body = read_ty d r in
+  {
+    Sig.witness_id = witness_id;
+    witness_params = witness_params;
+    witness_body = witness_body;
+  }
+
+let read_layout_table (d : dec) r =
+  let decls =
+    R.list
+      r
+      (fun r ->
+         let b = read_binder d r in
+         let decl = read_sig_decl d r in
+         (b, decl))
+  in
+  let frames =
+    R.list
+      r
+      (fun r ->
+         let b = read_binder d r in
+         let fw = read_frame_witness d r in
+         (b, fw))
+  in
+  let layout_declarations =
+    L.fold_left
+      (fun acc pair -> match pair with b, decl -> M.add B.compare acc b decl)
+      M.empty
+      decls
+  in
+  let layout_frames =
+    L.fold_left
+      (fun acc pair -> match pair with b, fw -> M.add B.compare acc b fw)
+      M.empty
+      frames
+  in
+  {Sig.layout_declarations = layout_declarations; layout_frames = layout_frames}
+
+let read_sig_value (d : dec) r =
+  let access =
+    match R.u8 r with
+    | 0 -> Sig.Immutable
+    | 1 -> Sig.Mutable
+    | 2 -> Sig.Read_only
+    | 3 -> Sig.Read_only_mut
+    | _ -> corrupt "invalid Signature.access tag"
+  in
+  let binder = read_binder d r in
+  let scheme = read_scheme d r in
+  let sealed_frames =
+    R.list
+      r
+      (fun r ->
+         let frame_id = read_binder d r in
+         let ability = ability_of_u8 (R.u8 r) in
+         let free = R.option r (read_binder d) in
+         let copy = R.option r (read_binder d) in
+         {Sig.frame_id = frame_id; ability = ability; free = free; copy = copy})
+  in
+  {Sig.access = access; binder = binder; scheme = scheme; sealed_frames = sealed_frames}
+
+let read_signature (d : dec) r : Sig.t =
+  let identity = read_sig_identity d r in
+  let arrow =
+    R.option
+      r
+      (fun r ->
+         let domains = R.list r (read_signature d) in
+         let result = Box.make (read_signature d r) in
+         let implementation = R.option r (read_sig_identity d) in
+         {Sig.domains = domains; result = result; implementation = implementation})
+  in
+  let application =
+    match R.u8 r with
+    | 0 -> Sig.Ordinary_module
+    | 1 -> Sig.Projected (R.list r (read_sig_identity d))
+    | 2 ->
+      let xs = R.list r (read_sig_identity d) in
+      let sp = read_span d r in
+      Sig.Instance (xs, sp)
+    | 3 -> Sig.Deferred (R.list r (read_sig_identity d))
+    | _ -> corrupt "invalid Signature.application tag"
+  in
+  let provider_params = R.list r (read_binder d) in
+  let provider_witnesses = R.list r (read_binder d) in
+  let prerequisites = R.list r (read_ty d) in
+  let direct = R.option r (read_sig_identity d) in
+  let contract_origin = R.option r (read_sig_identity d) in
+  let package_origin = R.option r (read_sig_identity d) in
+  let inherited = R.list r (read_sig_identity d) in
+  let sealed_at = R.option r (read_span d) in
+  let values = R.list r (read_sig_value d) in
+  let declarations = R.list r (read_sig_decl d) in
+  let exceptions = R.list r (read_sig_ctor d) in
+  let modules =
+    R.list
+      r
+      (fun r ->
+         let name = read_str d r in
+         let sharing =
+           match R.u8 r with
+           | 0 -> Sig.View
+           | 1 -> Sig.Alias_of
+           | _ -> corrupt "invalid Signature.sharing tag"
+         in
+         let priority =
+           match R.u8 r with
+           | 0 -> Sig.Ordinary
+           | 1 -> Sig.Implicit
+           | 2 -> Sig.Fallback
+           | _ -> corrupt "invalid Signature.priority tag"
+         in
+         let api = read_signature d r in
+         (name, {Sig.sharing = sharing; priority = priority; api = api}))
+  in
+  let module_types =
+    R.list
+      r
+      (fun r ->
+         let name = read_str d r in
+         let m = read_signature d r in
+         (name, m))
+  in
+  {
+    Sig.identity = identity;
+    arrow = arrow;
+    application = application;
+    provider_params = provider_params;
+    provider_witnesses = provider_witnesses;
+    prerequisites = prerequisites;
+    direct = direct;
+    contract_origin = contract_origin;
+    package_origin = package_origin;
+    inherited = inherited;
+    sealed_at = sealed_at;
+    values = values;
+    declarations = declarations;
+    exceptions = exceptions;
+    modules = modules;
+    module_types = module_types;
+  }
+
+(* Syntax.Ast readers *)
+
+let read_smode_var (d : dec) r =
+  match R.u8 r with
+  | 0 -> SMode.Anonymous
+  | 1 -> SMode.Named (read_name d r)
+  | _ -> corrupt "invalid Syntax.Mode.variable tag"
+
+let read_smode_target (d : dec) r =
+  match R.u8 r with
+  | 0 -> SMode.Constants (R.list r (fun r -> smode_atom_of_u8 (R.u8 r)))
+  | 1 -> SMode.Variable (read_name d r)
+  | 2 ->
+    let ax = smode_axis_of_u8 (R.u8 r) in
+    let ns = R.list r (read_name d) in
+    SMode.Projection (ax, ns)
+  | _ -> corrupt "invalid Syntax.Mode.target tag"
+
+let read_smode_bound (d : dec) r =
+  match R.u8 r with
+  | 0 -> SMode.At_most (read_smode_target d r)
+  | 1 -> SMode.At_least (read_smode_target d r)
+  | _ -> corrupt "invalid Syntax.Mode.bound tag"
+
+let read_smode (d : dec) r : SMode.t =
+  let span = read_span d r in
+  let desc =
+    match R.u8 r with
+    | 0 -> SMode.Atoms (R.list r (fun r -> smode_atom_of_u8 (R.u8 r)))
+    | 1 ->
+      let v = read_smode_var d r in
+      let bs = R.list r (read_smode_bound d) in
+      SMode.Var (v, bs)
+    | 2 ->
+      let a = smode_atom_of_u8 (R.u8 r) in
+      let v = read_smode_var d r in
+      SMode.Var_at (a, v)
+    | 3 ->
+      let a = read_smode_var d r in
+      let b = read_smode_var d r in
+      SMode.Meet (a, b)
+    | 4 -> SMode.Exclave (read_smode d r)
+    | 5 ->
+      let opt = R.option r (read_smode d) in
+      let bs = R.list r (read_smode_bound d) in
+      SMode.Bounded (opt, bs)
+    | _ -> corrupt "invalid Syntax.Mode.desc tag"
+  in
+  {SMode.desc = Box.make desc; span = span}
+
+let read_spat (d : dec) r : SPat.t =
+  let span = read_span d r in
+  let desc =
+    match R.u8 r with
+    | 0 -> SPat.Exception (read_spat d r)
+    | 1 -> SPat.Wildcard
+    | 2 -> SPat.Variable (read_name d r)
+    | 3 -> SPat.Literal (read_literal d r)
+    | 4 ->
+      let n = read_name d r in
+      let opt = R.option r (read_spat d) in
+      SPat.Poly_variant (n, opt)
+    | 5 ->
+      let path = read_path d r in
+      let xs = R.list r (read_spat d) in
+      SPat.Construct (path, xs)
+    | 6 ->
+      let fs =
+        R.list
+          r
+          (fun r ->
+             let n = read_name d r in
+             let p = read_spat d r in
+             (n, p))
+      in
+      let rest =
+        match R.u8 r with
+        | 0 -> SPat.Closed
+        | 1 -> SPat.Open
+        | 2 -> SPat.Bind (read_name d r)
+        | _ -> corrupt "invalid Syntax.Pattern.rest tag"
+      in
+      SPat.Poly_record (fs, rest)
+    | 7 ->
+      SPat.Record
+        (R.list
+           r
+           (fun r ->
+              let k = read_path d r in
+              let p = read_spat d r in
+              (k, p)))
+    | 8 -> SPat.List (R.list r (read_spat d))
+    | 9 ->
+      let xs = R.list r (read_spat d) in
+      let b = R.bool r in
+      SPat.Array (xs, b)
+    | 10 -> SPat.Deref (read_spat d r)
+    | 11 -> SPat.Tuple (R.list r (read_spat d))
+    | 12 ->
+      let a = read_spat d r in
+      let b = read_spat d r in
+      SPat.Or (a, b)
+    | _ -> corrupt "invalid Syntax.Pattern.desc tag"
+  in
+  {SPat.desc = Box.make desc; span = span}
+
+let read_ast_row (d : dec) r : Ast.Type_expr.row =
+  let fields =
+    R.list
+      r
+      (fun r ->
+         let n = read_name d r in
+         let t = read_ast_ty d r in
+         (n, t))
+  in
+  let tail = R.option r (read_name d) in
+  {Ast.Type_expr.fields = fields; tail = tail}
+
+let read_ast_frame (d : dec) r : Ast.Type_expr.frame =
+  let frame_span = read_span d r in
+  let frame_desc =
+    match R.u8 r with
+    | 0 ->
+      let a =
+        match R.u8 r with
+        | 0 -> Ast.Type_expr.Opaque
+        | 1 -> Ast.Type_expr.Copyable
+        | 2 -> Ast.Type_expr.Freeable
+        | _ -> corrupt "invalid Ast.Type_expr.ability tag"
+      in
+      Ast.Type_expr.Wildcard a
+    | 1 -> Ast.Type_expr.Concrete (read_ast_ty d r)
+    | _ -> corrupt "invalid Ast.Type_expr.frame_desc tag"
+  in
+  {Ast.Type_expr.frame_desc = frame_desc; frame_span = frame_span}
+
+let read_ast_ty (d : dec) r : Ast.Type_expr.t =
+  let span = read_span d r in
+  let desc =
+    match R.u8 r with
+    | 0 ->
+      let inner = read_ast_ty d r in
+      let rels =
+        R.list
+          r
+          (fun r ->
+             match R.u8 r with
+             | 0 ->
+               let n = read_name d r in
+               let b = read_smode_bound d r in
+               Ast.Type_expr.Whole (n, b)
+             | 1 ->
+               let ax = smode_axis_of_u8 (R.u8 r) in
+               let xs = R.list r (read_name d) in
+               let b = read_name d r in
+               Ast.Type_expr.Component (ax, xs, b)
+             | 2 ->
+               let xs = R.list r (read_name d) in
+               let b = read_name d r in
+               Ast.Type_expr.Release (xs, b)
+             | 3 ->
+               let ax = smode_axis_of_u8 (R.u8 r) in
+               let xs = R.list r (read_name d) in
+               let a = smode_atom_of_u8 (R.u8 r) in
+               let b = read_name d r in
+               Ast.Type_expr.Meet (ax, xs, a, b)
+             | 4 ->
+               let n = read_name d r in
+               let k =
+                 match R.u8 r with
+                 | 0 -> Ast.Type_expr.Unsized
+                 | 1 -> Ast.Type_expr.Pointer_free
+                 | _ -> corrupt "invalid Ast.Type_expr.kind tag"
+               in
+               Ast.Type_expr.Kind (n, k)
+             | _ -> corrupt "invalid Ast.Type_expr.relation tag")
+      in
+      Ast.Type_expr.Relations (inner, rels)
+    | 1 ->
+      let a = read_ast_ty d r in
+      let y = read_ast_ty d r in
+      let ret = read_ast_ty d r in
+      let f = R.option r (read_ast_frame d) in
+      Ast.Type_expr.Coroutine (a, y, ret, f)
+    | 2 ->
+      let a = read_ast_ty d r in
+      let b = read_ast_ty d r in
+      let f = R.option r (read_ast_frame d) in
+      Ast.Type_expr.Unboxed_arrow (a, b, f)
+    | 3 -> Ast.Type_expr.Poly_record (read_ast_row d r)
+    | 4 ->
+      let inner = read_ast_ty d r in
+      let row = read_ast_row d r in
+      Ast.Type_expr.Code (inner, row)
+    | 5 ->
+      let n = read_name d r in
+      let inner = read_ast_ty d r in
+      Ast.Type_expr.Maybe_present (n, inner)
+    | 6 -> Ast.Type_expr.Splice (read_ast_expr d r)
+    | 7 -> Ast.Type_expr.Mode_argument (read_smode d r)
+    | 8 ->
+      let cs =
+        R.list
+          r
+          (fun r ->
+             let n = read_name d r in
+             let opt = R.option r (read_ast_ty d) in
+             (n, opt))
+      in
+      let tail = R.option r (read_name d) in
+      Ast.Type_expr.Poly_variant (cs, tail)
+    | 9 -> Ast.Type_expr.Package (read_ast_mty d r)
+    | 10 -> Ast.Type_expr.Infer
+    | 11 -> Ast.Type_expr.Variable (read_name d r)
+    | 12 ->
+      let path = read_path d r in
+      let xs = R.list r (read_ast_ty d) in
+      Ast.Type_expr.Named (path, xs)
+    | 13 ->
+      let me = read_ast_mexpr d r in
+      let n = read_name d r in
+      let xs = R.list r (read_ast_ty d) in
+      Ast.Type_expr.Applied (me, n, xs)
+    | 14 -> Ast.Type_expr.Tuple (R.list r (read_ast_ty d))
+    | 15 ->
+      let p = read_ast_decl_param d r in
+      let ret = read_ast_ty d r in
+      Ast.Type_expr.Implicit_arrow (p, ret)
+    | 16 ->
+      let a = read_ast_ty d r in
+      let b = read_ast_ty d r in
+      Ast.Type_expr.Arrow (a, b)
+    | 17 ->
+      let opt = R.option r (read_ast_ty d) in
+      let m = read_smode d r in
+      Ast.Type_expr.Moded (opt, m)
+    | 18 ->
+      let inner = read_ast_ty d r in
+      let m = read_smode d r in
+      Ast.Type_expr.Modality (inner, m)
+    | 19 ->
+      let a = read_ast_ty d r in
+      let m = read_smode d r in
+      let b = read_ast_ty d r in
+      Ast.Type_expr.Curried_arrow (a, m, b)
+    | _ -> corrupt "invalid Ast.Type_expr.desc tag"
+  in
+  {Ast.Type_expr.desc = Box.make desc; span = span}
+
+let read_ast_param (d : dec) r : Ast.Parameter.t =
+  let name = R.option r (read_name d) in
+  let annotation = R.option r (read_ast_ty d) in
+  let span = read_span d r in
+  {Ast.Parameter.name = name; annotation = annotation; span = span}
+
+let read_ast_macro (d : dec) r : Ast.Macro.t =
+  let span = read_span d r in
+  let target =
+    match R.u8 r with
+    | 0 -> Ast.Macro.Path (read_path d r)
+    | 1 -> Ast.Macro.Expr (read_ast_expr d r)
+    | _ -> corrupt "invalid Ast.Macro.target tag"
+  in
+  {Ast.Macro.target = target; span = span}
+
+let read_ast_binding (d : dec) r : Ast.Expr.binding =
+  let name = R.option r (read_name d) in
+  let kind = read_binding_kind r in
+  let implicit_params = R.list r (read_ast_decl_param d) in
+  let parameters = R.list r (read_ast_param d) in
+  let annotation = R.option r (read_ast_ty d) in
+  let value = read_ast_expr d r in
+  let binding_span = read_span d r in
+  {
+    Ast.Expr.name = name;
+    kind = kind;
+    implicit_params = implicit_params;
+    parameters = parameters;
+    annotation = annotation;
+    value = value;
+    binding_span = binding_span;
+  }
+
+let read_ast_expr (d : dec) r : Ast.Expr.t =
+  let span = read_span d r in
+  let desc =
+    match R.u8 r with
+    | 0 ->
+      let n = read_name d r in
+      let opt = R.option r (read_ast_expr d) in
+      Ast.Expr.Poly_variant (n, opt)
+    | 1 -> Ast.Expr.Type_witness (read_ast_ty d r)
+    | 2 -> Ast.Expr.Yield (read_ast_expr d r)
+    | 3 ->
+      let a = read_ast_expr d r in
+      let b = read_ast_expr d r in
+      Ast.Expr.Yield_from (a, b)
+    | 4 ->
+      let arg = read_spat d r in
+      let arg_annotation = R.option r (read_ast_ty d) in
+      let return_annotation = R.option r (read_ast_ty d) in
+      let unboxed_closure = R.bool r in
+      let coroutine_body = read_ast_expr d r in
+      Ast.Expr.Coroutine
+        {
+          Ast.Expr.arg = arg;
+          arg_annotation = arg_annotation;
+          return_annotation = return_annotation;
+          unboxed_closure = unboxed_closure;
+          coroutine_body = coroutine_body;
+        }
+    | 5 ->
+      let me = read_ast_mexpr d r in
+      let opt = R.option r (read_ast_mty d) in
+      Ast.Expr.Pack (me, opt)
+    | 6 ->
+      let m = read_ast_macro d r in
+      let x = read_ast_expr d r in
+      Ast.Expr.Apply_macro (m, x)
+    | 7 -> Ast.Expr.Quote (read_ast_expr d r)
+    | 8 -> Ast.Expr.Quote_structure (R.list r (read_ast_decl d))
+    | 9 -> Ast.Expr.Implicit_fallback (read_ast_expr d r)
+    | 10 ->
+      let x = read_ast_expr d r in
+      let opt =
+        R.option
+          r
+          (fun r ->
+             R.list
+               r
+               (fun r ->
+                  let n = read_name d r in
+                  let v = R.option r (read_ast_expr d) in
+                  (n, v)))
+      in
+      Ast.Expr.Splice (x, opt)
+    | 11 ->
+      let ns = R.list r (read_name d) in
+      let x = read_ast_expr d r in
+      Ast.Expr.Forget (ns, x)
+    | 12 -> Ast.Expr.Stack (read_ast_expr d r)
+    | 13 -> Ast.Expr.Exclave (read_ast_expr d r)
+    | 14 -> Ast.Expr.Region (read_ast_expr d r)
+    | 15 -> Ast.Expr.Nontail (read_ast_expr d r)
+    | 16 -> Ast.Expr.Expect (read_expectation d r)
+    | 17 -> Ast.Expr.Literal (read_literal d r)
+    | 18 -> Ast.Expr.Var (read_path d r)
+    | 19 ->
+      let p = read_path d r in
+      let xs = R.list r (read_ast_expr d) in
+      Ast.Expr.Construct (p, xs)
+    | 20 ->
+      let base = R.option r (read_ast_expr d) in
+      let fs =
+        R.list
+          r
+          (fun r ->
+             let p = read_path d r in
+             let x = read_ast_expr d r in
+             (p, x))
+      in
+      Ast.Expr.Record (base, fs)
+    | 21 ->
+      let x = read_ast_expr d r in
+      let p = read_path d r in
+      Ast.Expr.Field (x, p)
+    | 22 ->
+      Ast.Expr.Poly_record
+        (R.list
+           r
+           (fun r ->
+              let n = read_name d r in
+              let x = read_ast_expr d r in
+              (n, x)))
+    | 23 ->
+      let x = read_ast_expr d r in
+      let fs =
+        R.list
+          r
+          (fun r ->
+             let n = read_name d r in
+             let v = read_ast_expr d r in
+             (n, v))
+      in
+      Ast.Expr.Poly_update (x, fs)
+    | 24 ->
+      let fs =
+        R.list
+          r
+          (fun r ->
+             let n = read_name d r in
+             let v = read_ast_expr d r in
+             (n, v))
+      in
+      let x = read_ast_expr d r in
+      Ast.Expr.Poly_extend (fs, x)
+    | 25 ->
+      let x = read_ast_expr d r in
+      let n = read_name d r in
+      Ast.Expr.Poly_restrict (x, n)
+    | 26 ->
+      let x = read_ast_expr d r in
+      let n = read_name d r in
+      Ast.Expr.Poly_field (x, n)
+    | 27 -> Ast.Expr.List (R.list r (read_ast_expr d))
+    | 28 -> Ast.Expr.Array (R.list r (read_ast_expr d))
+    | 29 ->
+      let a = read_ast_expr d r in
+      let b = read_ast_expr d r in
+      Ast.Expr.Index (a, b)
+    | 30 ->
+      let p = read_path d r in
+      let x = read_ast_expr d r in
+      Ast.Expr.Assign (p, x)
+    | 31 ->
+      let a = read_ast_expr d r in
+      let b = read_ast_expr d r in
+      let c = read_ast_expr d r in
+      Ast.Expr.Index_set (a, b, c)
+    | 32 ->
+      let a = read_ast_expr d r in
+      let b = read_ast_expr d r in
+      Ast.Expr.Store (a, b)
+    | 33 ->
+      let a = read_ast_expr d r in
+      let b = read_ast_expr d r in
+      Ast.Expr.At_offset (a, b)
+    | 34 ->
+      Ast.Expr.Offset
+        (R.list
+           r
+           (fun r ->
+              match R.u8 r with
+              | 0 -> Ast.Offset_step.Field (read_path d r)
+              | 1 -> Ast.Offset_step.Poly_field (read_name d r)
+              | _ -> corrupt "invalid Offset_step tag"))
+    | 35 -> Ast.Expr.Addr (read_ast_expr d r)
+    | 36 -> Ast.Expr.Deref (read_ast_expr d r)
+    | 37 -> Ast.Expr.Tuple (R.list r (read_ast_expr d))
+    | 38 ->
+      let a = read_ast_expr d r in
+      let b = read_ast_expr d r in
+      Ast.Expr.Apply (a, b)
+    | 39 ->
+      let ips = R.list r (read_ast_decl_param d) in
+      let ps = R.list r (read_ast_param d) in
+      let body = read_ast_expr d r in
+      Ast.Expr.Fun (ips, ps, body)
+    | 40 ->
+      let x = read_ast_expr d r in
+      let me = read_ast_mexpr d r in
+      Ast.Expr.Implicit_apply (x, me)
+    | 41 ->
+      let imp = R.bool r in
+      let n = read_name d r in
+      let opt = R.option r (read_ast_mty d) in
+      let me = read_ast_mexpr d r in
+      let body = read_ast_expr d r in
+      Ast.Expr.Let_module (imp, n, opt, me, body)
+    | 42 ->
+      let b = read_ast_binding d r in
+      let body = read_ast_expr d r in
+      Ast.Expr.Let (b, body)
+    | 43 ->
+      let x = read_ast_expr d r in
+      let arms =
+        R.list
+          r
+          (fun r ->
+             let pattern = read_spat d r in
+             let body = read_ast_expr d r in
+             let arm_span = read_span d r in
+             {Ast.Expr.pattern = pattern; body = body; arm_span = arm_span})
+      in
+      Ast.Expr.Match (x, arms)
+    | 44 ->
+      let a = read_ast_expr d r in
+      let b = read_ast_expr d r in
+      Ast.Expr.Seq (a, b)
+    | 45 ->
+      let x = read_ast_expr d r in
+      let ty = read_ast_ty d r in
+      Ast.Expr.Annotated (x, ty)
+    | _ -> corrupt "invalid Ast.Expr.desc tag"
+  in
+  {Ast.Expr.desc = Box.make desc; span = span}
+
+let read_ast_mexpr (d : dec) r : Ast.Declaration.module_expr =
+  let expr_span = read_span d r in
+  let desc =
+    match R.u8 r with
+    | 0 ->
+      let ex = read_ast_expr d r in
+      let opt = R.option r (read_ast_mty d) in
+      Ast.Declaration.Unpack (ex, opt)
+    | 1 ->
+      let m = read_ast_mexpr d r in
+      let mt = read_ast_mty d r in
+      Ast.Declaration.Constrained (m, mt)
+    | 2 -> Ast.Declaration.Module_path (read_path d r)
+    | 3 ->
+      let m = read_ast_mexpr d r in
+      let args = R.list r (read_ast_mexpr d) in
+      Ast.Declaration.Apply (m, args)
+    | 4 ->
+      let m = read_ast_mexpr d r in
+      let n = read_name d r in
+      Ast.Declaration.Select (m, n)
+    | 5 -> Ast.Declaration.Structure (R.list r (read_ast_decl d))
+    | 6 ->
+      let ps = R.list r (read_ast_decl_param d) in
+      let opt = R.option r (read_ast_mty d) in
+      let ds = R.list r (read_ast_decl d) in
+      Ast.Declaration.Functor (ps, opt, ds)
+    | _ -> corrupt "invalid Ast.Declaration.module_expr_desc tag"
+  in
+  {Ast.Declaration.expr_desc = Box.make desc; expr_span = expr_span}
+
+let read_ast_mty (d : dec) r : Ast.Declaration.module_type =
+  let type_span = read_span d r in
+  let desc =
+    match R.u8 r with
+    | 0 -> Ast.Declaration.Named (read_ast_mexpr d r)
+    | 1 -> Ast.Declaration.Signature (R.list r (read_ast_decl d))
+    | 2 ->
+      let ps = R.list r (read_ast_decl_param d) in
+      let res = read_ast_mty d r in
+      Ast.Declaration.Functor_type (ps, res)
+    | 3 ->
+      let base = read_ast_mty d r in
+      let p = read_path d r in
+      let ns = R.list r (read_name d) in
+      let ty = read_ast_ty d r in
+      Ast.Declaration.With_type (base, p, ns, ty)
+    | 4 ->
+      let base = read_ast_mty d r in
+      let n = read_name d r in
+      let me = read_ast_mexpr d r in
+      Ast.Declaration.With_module (base, n, me)
+    | _ -> corrupt "invalid Ast.Declaration.module_type_desc tag"
+  in
+  {Ast.Declaration.type_desc = Box.make desc; type_span = type_span}
+
+let read_ast_decl_param (d : dec) r : Ast.Declaration.parameter =
+  let parameter_name = read_name d r in
+  let parameter_type = read_ast_mty d r in
+  let parameter_span = read_span d r in
+  {
+    Ast.Declaration.parameter_name = parameter_name;
+    parameter_type = parameter_type;
+    parameter_span = parameter_span;
+  }
+
+let read_ast_type_param (d : dec) r : Ast.Declaration.type_parameter =
+  let parameter = read_name d r in
+  let kind =
+    match R.u8 r with
+    | 0 -> Ast.Declaration.Sized
+    | 1 -> Ast.Declaration.Unsized
+    | 2 -> Ast.Declaration.Mode
+    | _ -> corrupt "invalid Ast.Declaration.parameter_kind tag"
+  in
+  {Ast.Declaration.parameter = parameter; kind = kind}
+
+let read_ast_impl_hdr (d : dec) r : Ast.Declaration.implicit_header =
+  let module_name = read_name d r in
+  let type_params = R.list r (read_ast_type_param d) in
+  let implicit_params = R.list r (read_ast_decl_param d) in
+  {
+    Ast.Declaration.module_name = module_name;
+    type_params = type_params;
+    implicit_params = implicit_params;
+  }
+
+let read_ast_ctor (d : dec) r : Ast.Declaration.constructor =
+  let name = read_name d r in
+  let arguments = R.list r (read_ast_ty d) in
+  let constructor_span = read_span d r in
+  {
+    Ast.Declaration.name = name;
+    arguments = arguments;
+    constructor_span = constructor_span;
+  }
+
+let read_ast_decl (d : dec) r : Ast.Declaration.t =
+  let span = read_span d r in
+  let desc =
+    match R.u8 r with
+    | 0 ->
+      let hdr = read_ast_impl_hdr d r in
+      let opt = R.option r (read_ast_mty d) in
+      let me = read_ast_mexpr d r in
+      let fb = R.bool r in
+      Ast.Declaration.Implicit_module (hdr, opt, me, fb)
+    | 1 ->
+      let m = read_ast_macro d r in
+      let inner = read_ast_decl d r in
+      Ast.Declaration.Apply_macro (m, Box.make inner)
+    | 2 ->
+      let m = read_ast_macro d r in
+      let ds = R.list r (read_ast_decl d) in
+      Ast.Declaration.Include_apply (m, ds)
+    | 3 -> Ast.Declaration.Default_apply (read_ast_macro d r)
+    | 4 -> Ast.Declaration.Apply_rest (read_ast_macro d r)
+    | 5 ->
+      let ex = read_ast_expr d r in
+      let ds = R.list r (read_ast_decl d) in
+      Ast.Declaration.Include_inline (ex, ds)
+    | 6 ->
+      let opt = R.option r (read_name d) in
+      let ds = R.list r (read_ast_decl d) in
+      Ast.Declaration.Generated (opt, ds)
+    | 7 -> Ast.Declaration.Include_splice (read_ast_expr d r)
+    | 8 -> Ast.Declaration.Include (read_ast_mty d r)
+    | 9 ->
+      let hdr = read_ast_impl_hdr d r in
+      let mt = read_ast_mty d r in
+      let fb = R.bool r in
+      Ast.Declaration.Implicit_spec (hdr, mt, fb)
+    | 10 ->
+      let n = read_name d r in
+      let opt = R.option r (read_ast_mty d) in
+      let me = read_ast_mexpr d r in
+      Ast.Declaration.Module (n, opt, me)
+    | 11 ->
+      let n = read_name d r in
+      let mt = read_ast_mty d r in
+      Ast.Declaration.Module_spec (n, mt)
+    | 12 ->
+      let n = read_name d r in
+      let mt = read_ast_mty d r in
+      Ast.Declaration.Module_type (n, mt)
+    | 13 ->
+      let external_name = read_name d r in
+      let external_type = read_ast_ty d r in
+      let symbol = read_name d r in
+      let attributes =
+        R.list
+          r
+          (fun r ->
+             match R.u8 r with
+             | 0 -> Ast.Declaration.Js (read_span d r)
+             | _ -> corrupt "invalid external_attribute tag")
+      in
+      Ast.Declaration.External
+        {
+          Ast.Declaration.external_name = external_name;
+          external_type = external_type;
+          symbol = symbol;
+          attributes = attributes;
+        }
+    | 14 -> Ast.Declaration.Exception (read_ast_ctor d r)
+    | 15 ->
+      let n = read_name d r in
+      let ex = read_ast_expr d r in
+      Ast.Declaration.Expect_test (n, ex)
+    | 16 ->
+      let n = read_name d r in
+      let opt =
+        R.option
+          r
+          (fun r ->
+             let pname = read_name d r in
+             let args = R.list r (read_ast_expr d) in
+             (pname, args))
+      in
+      let ex = read_ast_expr d r in
+      Ast.Declaration.Bench (n, opt, ex)
+    | 17 -> Ast.Declaration.Let (read_ast_binding d r)
+    | 18 ->
+      let n = read_name d r in
+      let ty = read_ast_ty d r in
+      Ast.Declaration.Val_mut (n, ty)
+    | 19 ->
+      let n = read_name d r in
+      let ty = read_ast_ty d r in
+      Ast.Declaration.Val (n, ty)
+    | 20 ->
+      let rc =
+        match R.u8 r with
+        | 0 -> Ast.Declaration.Recursive
+        | 1 -> Ast.Declaration.Nonrecursive
+        | _ -> corrupt "invalid recursion tag"
+      in
+      let n = read_name d r in
+      let ps = R.list r (read_ast_type_param d) in
+      let def =
+        match R.u8 r with
+        | 0 ->
+          Ast.Declaration.Record
+            (R.list
+               r
+               (fun r ->
+                  let field_name = read_name d r in
+                  let field_type = read_ast_ty d r in
+                  let field_span = read_span d r in
+                  {
+                    Ast.Declaration.field_name = field_name;
+                    field_type = field_type;
+                    field_span = field_span;
+                  }))
+        | 1 -> Ast.Declaration.Abstract
+        | 2 -> Ast.Declaration.Abstract_unsized
+        | 3 -> Ast.Declaration.Alias (read_ast_ty d r)
+        | 4 -> Ast.Declaration.Variant (R.list r (read_ast_ctor d))
+        | _ -> corrupt "invalid Ast.Declaration.definition tag"
+      in
+      Ast.Declaration.Type (rc, n, ps, def)
+    | 21 -> Ast.Declaration.Error
+    | _ -> corrupt "invalid Ast.Declaration.desc tag"
+  in
+  {Ast.Declaration.desc = desc; span = span}
+
+(* Typed.Pattern, Typed.Template, Typed.Expr readers *)
+
+let read_pat_tag (d : dec) r =
+  match R.u8 r with
+  | 0 -> P.Static (read_binder d r)
+  | 1 -> P.Dynamic (read_binder d r)
+  | _ -> corrupt "invalid Pattern.tag"
+
+let read_tpat (d : dec) r : P.t =
+  let ty = read_ty d r in
+  let span = read_span d r in
+  let desc =
+    match R.u8 r with
+    | 0 -> P.Wildcard
+    | 1 ->
+      let b = read_binder d r in
+      let mv = read_mode_value d r in
+      P.Variable (b, mv)
+    | 2 -> P.Literal (read_literal d r)
+    | 3 ->
+      let fs =
+        R.list
+          r
+          (fun r ->
+             let k = read_str d r in
+             let x = read_tpat d r in
+             (k, x))
+      in
+      let rest = R.option r (read_tpat d) in
+      P.Poly_record (fs, rest)
+    | 4 ->
+      let l = read_str d r in
+      let x = read_tpat d r in
+      P.Poly_variant (l, x)
+    | 5 ->
+      let tag = read_pat_tag d r in
+      let xs = R.list r (read_tpat d) in
+      P.Construct (tag, xs)
+    | 6 ->
+      let xs = R.list r (read_tpat d) in
+      let b = R.bool r in
+      P.Array (xs, b)
+    | 7 ->
+      let ms = R.list r (read_modality d) in
+      let x = read_tpat d r in
+      P.Member (ms, x)
+    | 8 -> P.Deref (read_tpat d r)
+    | 9 -> P.Tuple (R.list r (read_tpat d))
+    | 10 ->
+      let a = read_tpat d r in
+      let b = read_tpat d r in
+      P.Or (a, b)
+    | _ -> corrupt "invalid Typed.Pattern.desc tag"
+  in
+  {P.desc = Box.make desc; ty = ty; span = span}
+
+let read_template (d : dec) r : Q.t[E.t] =
+  let slot =
+    match R.u8 r with
+    | 0 -> Q.Local (R.svarint r)
+    | 1 ->
+      let source = read_ast_expr d r in
+      let viewpoint = read_binder d r in
+      let executable = R.option r (read_binder d) in
+      let exported = R.option r (read_binder d) in
+      let lexical = R.list r (read_binder d) in
+      let symbols = R.list r (read_binder d) in
+      let captured = R.list r (read_binder d) in
+      Q.Published
+        {
+          Q.source = source;
+          viewpoint = viewpoint;
+          executable = executable;
+          exported = exported;
+          lexical = lexical;
+          symbols = symbols;
+          captured = captured;
+        }
+    | _ -> corrupt "invalid Template.origin tag"
+  in
+  let children = R.list r (read_texpr d) in
+  let captures = R.list r (read_texpr d) in
+  let thunk = R.option r (read_texpr d) in
+  {Q.slot = slot; children = children; captures = captures; thunk = thunk}
+
+let read_tbinding (d : dec) r : E.binding =
+  let name = R.option r (read_binder d) in
+  let kind = read_binding_kind r in
+  let value = read_texpr d r in
+  let scheme = read_scheme d r in
+  let binding_span = read_span d r in
+  {
+    E.name = name;
+    kind = kind;
+    value = value;
+    scheme = scheme;
+    binding_span = binding_span;
+  }
+
+let read_tarm (d : dec) r : E.arm =
+  let pattern = read_tpat d r in
+  let body = read_texpr d r in
+  let arm_span = read_span d r in
+  {E.pattern = pattern; body = body; arm_span = arm_span}
+
+let read_texpr (d : dec) r : E.t =
+  let projection =
+    match R.u8 r with
+    | 0 -> E.Components
+    | 1 -> E.Whole
+    | _ -> corrupt "invalid Expr.projection tag"
+  in
+  let ty = read_ty d r in
+  let mode = read_mode_value d r in
+  let span = read_span d r in
+  let desc =
+    match R.u8 r with
+    | 0 ->
+      let rf = read_reference d r in
+      let x = read_texpr d r in
+      E.Reference (rf, x)
+    | 1 -> E.Describe
+    | 2 -> E.Size_of
+    | 3 -> E.Residual (read_texpr d r)
+    | 4 ->
+      let id = read_binder d r in
+      let q = read_template d r in
+      let syn = read_texpr d r in
+      E.Code (id, q, syn)
+    | 5 ->
+      let id = read_binder d r in
+      let pat = read_tpat d r in
+      let body = read_texpr d r in
+      E.Coroutine (id, pat, body)
+    | 6 ->
+      let id = read_binder d r in
+      let s =
+        match R.u8 r with
+        | 0 -> E.Suspend_yield (read_texpr d r)
+        | 1 ->
+          let ch = read_binder d r in
+          let arg = read_texpr d r in
+          let res = R.option r (read_binder d) in
+          E.Suspend_forward (ch, arg, res)
+        | _ -> corrupt "invalid Expr.suspension tag"
+      in
+      E.Suspension (id, s)
+    | 7 ->
+      let id = read_binder d r in
+      let params =
+        R.list
+          r
+          (fun r ->
+             let param_name = R.option r (read_binder d) in
+             let param_ty = read_ty d r in
+             let param_mode = read_mode_value d r in
+             {
+               E.param_name = param_name;
+               param_ty = param_ty;
+               param_mode = param_mode;
+             })
+      in
+      let body = read_texpr d r in
+      let args = R.list r (read_texpr d) in
+      E.Suspend_loop (id, params, body, args)
+    | 8 ->
+      let id = read_binder d r in
+      let args = R.list r (read_texpr d) in
+      E.Suspend_jump (id, args)
+    | 9 -> E.Yield (read_texpr d r)
+    | 10 ->
+      let ch = read_texpr d r in
+      let is_ptr = R.bool r in
+      let arg = read_texpr d r in
+      let res = read_texpr d r in
+      E.Yield_from (ch, is_ptr, arg, res)
+    | 11 -> E.Expect (read_expectation d r)
+    | 12 -> E.Literal (read_literal d r)
+    | 13 -> E.Offset (R.list r (read_step d))
+    | 14 -> E.Readonly_cell (read_binder d r)
+    | 15 -> E.Var (read_binder d r)
+    | 16 -> E.Foreign (read_foreign d r)
+    | 17 -> E.Primitive (read_prim r)
+    | 18 ->
+      let l = read_str d r in
+      let x = read_texpr d r in
+      E.Poly_variant (l, x)
+    | 19 -> E.Fresh_tag (read_binder d r)
+    | 20 ->
+      let tag = read_pat_tag d r in
+      let xs = R.list r (read_texpr d) in
+      E.Construct (tag, xs)
+    | 21 ->
+      let base = R.option r (read_texpr d) in
+      let shape =
+        match R.u8 r with
+        | 0 -> E.Nominal (R.svarint r)
+        | 1 -> E.Structural (read_strs d r)
+        | _ -> corrupt "invalid Expr.shape tag"
+      in
+      let fs =
+        R.list
+          r
+          (fun r ->
+             let st = read_step d r in
+             let x = read_texpr d r in
+             (st, x))
+      in
+      E.Record (base, shape, fs)
+    | 22 ->
+      let x = read_texpr d r in
+      let st = read_step d r in
+      E.Field (x, st)
+    | 23 -> E.Array (R.list r (read_texpr d))
+    | 24 ->
+      let a = read_texpr d r in
+      let b = read_texpr d r in
+      E.Index (a, b)
+    | 25 ->
+      let a = read_texpr d r in
+      let b = read_texpr d r in
+      let c = read_texpr d r in
+      E.Index_set (a, b, c)
+    | 26 ->
+      let a = read_texpr d r in
+      let b = read_texpr d r in
+      E.Array_cell (a, b)
+    | 27 ->
+      let x = read_texpr d r in
+      let st = read_step d r in
+      E.Field_cell (x, st)
+    | 28 -> E.Load (read_texpr d r)
+    | 29 ->
+      let a = read_texpr d r in
+      let b = read_texpr d r in
+      E.Store (a, b)
+    | 30 -> E.Deref (read_texpr d r)
+    | 31 -> E.Tuple (R.list r (read_texpr d))
+    | 32 ->
+      let a = read_texpr d r in
+      let b = read_texpr d r in
+      E.Apply (a, b)
+    | 33 ->
+      let ids = R.list r (fun r -> R.option r (read_binder d)) in
+      let body = read_texpr d r in
+      E.Fun (ids, body)
+    | 34 ->
+      let b = read_tbinding d r in
+      let body = read_texpr d r in
+      E.Let (b, body)
+    | 35 ->
+      let x = read_texpr d r in
+      let arms = R.list r (read_tarm d) in
+      E.Match (x, arms)
+    | 36 ->
+      let x = read_texpr d r in
+      let arms = R.list r (read_tarm d) in
+      let handlers = R.list r (read_tarm d) in
+      E.Handle (x, arms, handlers)
+    | 37 ->
+      let a = read_texpr d r in
+      let b = read_texpr d r in
+      E.Seq (a, b)
+    | _ -> corrupt "invalid Typed.Expr.desc tag"
+  in
+  {E.projection = projection; desc = Box.make desc; ty = ty; mode = mode; span = span}
+
+let read_expect_test (d : dec) r : Expect_test.t =
+  let nested = read_strs d r in
+  let name = read_name d r in
+  let body = read_texpr d r in
+  let span = read_span d r in
+  {Expect_test.nested = nested; name = name; body = body; span = span}
+
+let read_benchmark (d : dec) r : Benchmark.t =
+  let name = read_name d r in
+  let parameter =
+    R.option
+      r
+      (fun r ->
+         let id = read_binder d r in
+         let args = R.list r (read_texpr d) in
+         (id, args))
+  in
+  let body = read_texpr d r in
+  let span = read_span d r in
+  {Benchmark.name = name; parameter = parameter; body = body; span = span}
+
+let read_functor_def (d : dec) r : Body.functor_definition =
+  let key = read_sig_identity d r in
+  let captured = R.list r (read_signature d) in
+  let arguments_in_scope =
+    R.list
+      r
+      (fun r ->
+         let a = read_signature d r in
+         let b = read_signature d r in
+         (a, b))
+  in
+  let captured_file = read_signature d r in
+  let file_types =
+    let entry r =
+      let public = read_binder d r in
+      let span = read_span d r in
+      let private_id = read_binder d r in
+      (public, (span, private_id))
+    in
+    M.of_list B.compare (R.list r entry)
+  in
+  let viewpoints = R.list r (read_binder d) in
+  let dependencies_in_scope = R.list r (read_strs d) in
+  let parameters = R.list r (read_ast_decl_param d) in
+  let result = R.option r (read_ast_mty d) in
+  let body = R.list r (read_ast_decl d) in
+  {
+    Body.key = key;
+    captured = captured;
+    arguments_in_scope = arguments_in_scope;
+    captured_file = captured_file;
+    file_types = Body.Frozen file_types;
+    viewpoints = viewpoints;
+    dependencies_in_scope = dependencies_in_scope;
+    parameters = parameters;
+    result = result;
+    body = body;
+  }
+
+let read_tables (env : decode_env) r =
+  (* 1. string_table *)
+  let str_count = R.nat r in
+  (match Int.gt str_count (R.remaining r) with
+   | true -> corrupt "string_table count exceeds remaining input"
+   | false -> ());
+  let strings = [||] in
+  let read_str_loop n =
+    match Int.equal n 0 with
+    | true -> ()
+    | false ->
+      Array.push strings (R.string r);
+      read_str_loop (Int.sub n 1)
+  in
+  read_str_loop str_count;
+  let str_at idx = get_arr strings idx "string index out of bounds" in
+  let str_list r = R.list r (fun r -> str_at (R.nat r)) in
+  (* 2. local_paths -> mint fresh (Ty.identity, Mode.Graph.owner) per local unit *)
+  let local_paths = R.list r str_list in
+  let local_units =
+    Array.of_list
+      (L.map
+         (fun path ->
+            {
+              ty_identity = Ty.fresh_identity path;
+              mode_owner = G.fresh_owner ();
+            })
+         local_paths)
+  in
+  (* 3. snapshot_table *)
+  let snap_count = R.nat r in
+  (match Int.gt snap_count (R.remaining r) with
+   | true -> corrupt "snapshot_table count exceeds remaining input"
+   | false -> ());
+  let snaps = [||] in
+  let read_snap_loop n =
+    match Int.equal n 0 with
+    | true -> ()
+    | false ->
+      let snap =
+        match R.u8 r with
+        | 0 -> env.snapshots.snap_prelude ()
+        | 1 ->
+          let name = str_at (R.nat r) in
+          (match env.snapshots.snap_core name with
+           | Some s -> s
+           | None -> corrupt "missing core snapshot")
+        | 2 ->
+          let path = str_at (R.nat r) in
+          let expected_len = R.nat r in
+          (match env.snapshots.snap_workspace path with
+           | None -> corrupt "missing workspace snapshot"
+           | Some s ->
+             match Int.equal (Source.Snapshot.length s) expected_len with
+             | true -> s
+             | false -> corrupt "workspace snapshot length mismatch")
+        | _ -> corrupt "invalid snapshot_table tag"
+      in
+      Array.push snaps snap;
+      read_snap_loop (Int.sub n 1)
+  in
+  read_snap_loop snap_count;
+  (* Build external dep lookup map *)
+  let cmp_path = L.compare String.compare in
+  let dep_map =
+    L.fold_left
+      (fun acc b -> M.add cmp_path acc (Body.path b) b)
+      M.empty
+      env.deps
+  in
+  (* 4. unit_table *)
+  let unit_count = R.nat r in
+  (match Int.gt unit_count (R.remaining r) with
+   | true -> corrupt "unit_table count exceeds remaining input"
+   | false -> ());
+  let units = [||] in
+  let read_unit_loop n =
+    match Int.equal n 0 with
+    | true -> ()
+    | false ->
+      let info =
+        match R.u8 r with
+        | 0 ->
+          (match env.prelude () with
+           | None -> corrupt "missing prelude body"
+           | Some p ->
+             {ty_identity = Body.identity p; mode_owner = Body.mode_owner p})
+        | 1 ->
+          let key = str_at (R.nat r) in
+          (match env.core key with
+           | None -> corrupt "missing core body"
+           | Some c ->
+             {ty_identity = Body.identity c; mode_owner = Body.mode_owner c})
+        | 2 ->
+          let path = str_list r in
+          (match M.find cmp_path dep_map path with
+           | None -> corrupt "missing external dependency body"
+           | Some dep ->
+             {ty_identity = Body.identity dep; mode_owner = Body.mode_owner dep})
+        | 3 -> get_arr local_units (R.nat r) "local unit index out of bounds"
+        | _ -> corrupt "invalid unit_table tag"
+      in
+      Array.push units info;
+      read_unit_loop (Int.sub n 1)
+  in
+  read_unit_loop unit_count;
+  (* 5. binder_table (topological: refs strictly < current index) *)
+  let binder_count = R.nat r in
+  (match Int.gt binder_count (R.remaining r) with
+   | true -> corrupt "binder_table count exceeds remaining input"
+   | false -> ());
+  let binders = [||] in
+  let prev_binder idx = get_arr binders idx "binder forward/out-of-bounds reference" in
+  let read_binder_loop n =
+    match Int.equal n 0 with
+    | true -> ()
+    | false ->
+      let tag = R.u8 r in
+      let read_arg r =
+        match R.u8 r with
+        | 0 -> B.File (str_list r)
+        | 1 -> B.Module (prev_binder (R.nat r))
+        | _ -> corrupt "invalid binder_table arg tag"
+      in
+      let scope =
+        match tag with
+        | 0 -> B.Ordinary
+        | 1 -> B.Application (R.list r read_arg)
+        | 2 -> B.Projection (R.list r read_arg)
+        | 3 ->
+          let args = R.list r read_arg in
+          let parent = prev_binder (R.nat r) in
+          B.Member (args, Box.make parent)
+        | _ -> corrupt "invalid binder_table scope tag"
+      in
+      let owner = str_list r in
+      let nested = str_list r in
+      let slot = R.svarint r in
+      let name = str_at (R.nat r) in
+      Array.push
+        binders
+        {B.scope = scope; owner = owner; nested = nested; slot = slot; name = name};
+      read_binder_loop (Int.sub n 1)
+  in
+  read_binder_loop binder_count;
+  (* 6. mode_node_table (topological: source ref strictly < current index) *)
+  let mn_count = R.nat r in
+  (match Int.gt mn_count (R.remaining r) with
+   | true -> corrupt "mode_node_table count exceeds remaining input"
+   | false -> ());
+  let mode_nodes = [||] in
+  let seen_mn : H.t[int * int, unit] = H.create {Pair_hash} (Int.add mn_count 1) in
+  let read_mn_loop n =
+    match Int.equal n 0 with
+    | true -> ()
+    | false ->
+      let u = get_arr units (R.nat r) "mode_node unit out of bounds" in
+      let slot = R.nat r in
+      let mn_key = (G.Codec.owner_key u.mode_owner, slot) in
+      (match H.mem seen_mn mn_key with
+       | true -> corrupt "duplicate mode_node (owner, slot)"
+       | false -> H.set seen_mn mn_key ());
+      let axis = axis_of_u8 (R.u8 r) in
+      let source =
+        R.option
+          r
+          (fun r ->
+             let src =
+               get_arr mode_nodes (R.nat r) "mode_node source out of bounds"
+             in
+             (match A.equal (G.axis src) axis with
+              | true -> ()
+              | false -> corrupt "mode_node proxy axis mismatch");
+             (match G.Codec.node_source src with
+              | None -> ()
+              | Some _ -> corrupt "multi-hop mode_node proxy");
+             (match G.same_owner (G.Codec.node_owner src) u.mode_owner with
+              | true -> corrupt "self-owned mode_node proxy"
+              | false -> ());
+             src)
+      in
+      Array.push mode_nodes (G.Codec.restore_node u.mode_owner slot axis source);
+      read_mn_loop (Int.sub n 1)
+  in
+  read_mn_loop mn_count;
+  (* 7. ty_table (topological: child ty refs strictly < current index) *)
+  let ty_count = R.nat r in
+  (match Int.gt ty_count (R.remaining r) with
+   | true -> corrupt "ty_table count exceeds remaining input"
+   | false -> ());
+  let tys = [||] in
+  let seen_ty : H.t[int * int, unit] = H.create {Pair_hash} (Int.add ty_count 1) in
+  let prev_ty r = get_arr tys (R.nat r) "ty forward/out-of-bounds reference" in
+  let mn_at r = get_arr mode_nodes (R.nat r) "ty mode_node out of bounds" in
+  let mv_at r =
+    let s = mn_at r in
+    let p = mn_at r in
+    let l = mn_at r in
+    let a = mn_at r in
+    match (G.axis s, G.axis p, G.axis l, G.axis a) with
+    | A.Stage, A.Provenance, A.Locality, A.Access -> V.restore s p l a
+    | _ -> corrupt "invalid Mode.Value axes in ty_table"
+  in
+  let cell_at r =
+    let s = mn_at r in
+    let p = mn_at r in
+    match (G.axis s, G.axis p) with
+    | A.Stage, A.Provenance -> {Ty.stage = s; provenance = p}
+    | _ -> corrupt "invalid Ty.cell axes in ty_table"
+  in
+  let b_at r = get_arr binders (R.nat r) "ty binder out of bounds" in
+  let str_at_r r = str_at (R.nat r) in
+  let pair_at r =
+    let k = str_at_r r in
+    let t = prev_ty r in
+    (k, t)
+  in
+  let read_ty_loop n =
+    match Int.equal n 0 with
+    | true -> ()
+    | false ->
+      let u = get_arr units (R.nat r) "ty unit out of bounds" in
+      let index = R.nat r in
+      let ty_key = (Ty.Codec.identity_key u.ty_identity, index) in
+      (match H.mem seen_ty ty_key with
+       | true -> corrupt "duplicate ty (unit, index)"
+       | false -> H.set seen_ty ty_key ());
+      let desc =
+        match R.u8 r with
+        | 0 -> Ty.Int
+        | 1 -> Ty.String
+        | 2 -> Ty.Char
+        | 3 -> Ty.Unit
+        | 4 -> Ty.Bool
+        | 5 -> Ty.Exn
+        | 6 -> Ty.Var (R.svarint r)
+        | 7 -> Ty.Mode_argument (cell_at r)
+        | 8 -> Ty.Self
+        | 9 ->
+          let a = prev_ty r in
+          let b = prev_ty r in
+          Ty.Fix (a, b)
+        | 10 ->
+          let id = b_at r in
+          let xs = R.list r prev_ty in
+          Ty.Named (id, xs)
+        | 11 ->
+          let id = b_at r in
+          let xs = R.list r prev_ty in
+          Ty.Evidence (id, xs)
+        | 12 ->
+          let id = b_at r in
+          let fs = R.list r pair_at in
+          Ty.Package (id, fs)
+        | 13 -> Ty.List (prev_ty r)
+        | 14 -> Ty.Array (prev_ty r)
+        | 15 ->
+          let t = prev_ty r in
+          let c = cell_at r in
+          Ty.Ptr (t, c)
+        | 16 ->
+          let a = prev_ty r in
+          let b = prev_ty r in
+          let c = cell_at r in
+          Ty.Offset (a, b, c)
+        | 17 ->
+          let arg_ty = prev_ty r in
+          let yield_ty = prev_ty r in
+          let ret_ty = prev_ty r in
+          let frame = prev_ty r in
+          let arg_mode = mv_at r in
+          let yield_mode = mv_at r in
+          let ret_mode = mv_at r in
+          Ty.Coroutine
+            {
+              Ty.arg_ty = arg_ty;
+              yield_ty = yield_ty;
+              ret_ty = ret_ty;
+              frame = frame;
+              arg_mode = arg_mode;
+              yield_mode = yield_mode;
+              ret_mode = ret_mode;
+            }
+        | 18 ->
+          let id = b_at r in
+          let args = R.list r prev_ty in
+          let held =
+            R.list
+              r
+              (fun r ->
+                 let binder = b_at r in
+                 let storage =
+                   match R.u8 r with
+                   | 0 -> Ty.Value (prev_ty r)
+                   | 1 -> Ty.Cell (prev_ty r)
+                   | 2 -> Ty.Shared_cell
+                   | 3 -> Ty.Instance
+                   | _ -> corrupt "invalid Ty.storage tag"
+                 in
+                 {Ty.binder = binder; storage = storage})
+          in
+          let captures = R.list r R.svarint in
+          let live =
+            R.list
+              r
+              (fun r ->
+                 let b = b_at r in
+                 let xs = R.list r R.svarint in
+                 (b, xs))
+          in
+          Ty.Frame (id, {Ty.args = args; held = held; captures = captures; live = live})
+        | 19 ->
+          let id = b_at r in
+          let ability = ability_of_u8 (R.u8 r) in
+          let sealed_args = R.list r prev_ty in
+          let free = R.option r b_at in
+          let copy = R.option r b_at in
+          Ty.Sealed_frame
+            {
+              Ty.id = id;
+              ability = ability;
+              sealed_args = sealed_args;
+              free = free;
+              copy = copy;
+            }
+        | 20 -> Ty.Code (prev_ty r)
+        | 21 -> Ty.Box (prev_ty r)
+        | 22 -> Ty.Presence (R.bool r)
+        | 23 -> Ty.Presence_join (R.list r prev_ty)
+        | 24 -> Ty.Context_join (R.list r prev_ty)
+        | 25 ->
+          let a = prev_ty r in
+          let b = prev_ty r in
+          Ty.Maybe_present (a, b)
+        | 26 ->
+          let fs = R.list r pair_at in
+          let tl = R.option r prev_ty in
+          Ty.Row (fs, tl)
+        | 27 ->
+          let fs = R.list r pair_at in
+          let tl = R.option r prev_ty in
+          Ty.Poly_record (fs, tl)
+        | 28 ->
+          let fs = R.list r pair_at in
+          let tl = R.option r prev_ty in
+          Ty.Variant (fs, tl)
+        | 29 -> Ty.Tuple (R.list r prev_ty)
+        | 30 ->
+          let a = prev_ty r in
+          let b = prev_ty r in
+          let domain = mv_at r in
+          let result = mv_at r in
+          let curry = mv_at r in
+          Ty.Arrow (Box.make (a, b), {Ty.domain = domain; result = result; curry = curry})
+        | _ -> corrupt "invalid Ty.desc tag"
+      in
+      let declared_order = R.list r pair_at in
+      (match (declared_order, desc) with
+       | [], _ -> ()
+       | Cons _, (Ty.Row (_, _) | Ty.Variant (_, _) | Ty.Poly_record (_, _)) -> ()
+       | Cons _, _ -> corrupt "declared_order on non-row Ty node");
+      Array.push tys (Ty.Codec.restore_node u.ty_identity index desc declared_order);
+      read_ty_loop (Int.sub n 1)
+  in
+  read_ty_loop ty_count;
+  (local_units,
+   {
+     d_strings = strings;
+     d_snaps = snaps;
+     d_units = units;
+     d_binders = binders;
+     d_mode_nodes = mode_nodes;
+     d_tys = tys;
+   })
+
+let read_body (env : decode_env) (d : dec) (local_info : unit_info) r : Body.t =
+  let has_prelude = R.bool r in
+  let prelude =
+    match has_prelude with
+    | false -> None
+    | true ->
+      match env.prelude () with
+      | Some p -> Some (Box.make p)
+      | None -> corrupt "missing live prelude for body"
+  in
+  let lib_keys = read_strs d r in
+  let libraries =
+    L.map
+      (fun key ->
+         match env.core key with
+         | Some lib -> lib
+         | None -> corrupt "missing live core library")
+      lib_keys
+  in
+  let dependencies =
+    R.list
+      r
+      (fun r ->
+         let u = get_arr d.d_units (R.nat r) "dependency unit out of bounds" in
+         u.ty_identity)
+  in
+  let layouts = read_layout_table d r in
+  let bindings =
+    R.list
+      r
+      (fun r ->
+         let sc = read_binder_scope d r in
+         let b = read_tbinding d r in
+         (sc, b))
+  in
+  let tests = R.list r (read_expect_test d) in
+  let benchmarks = R.list r (read_benchmark d) in
+  let exports = read_signature d r in
+  let definitions = R.list r (read_functor_def d) in
+  let instances = R.list r (read_signature d) in
+  let functors = {Body.definitions = definitions; instances = instances} in
+  let declaration_modes = G.Codec.restore_snapshot (read_mode_scheme d r) in
+  Body.Codec.restore
+    layouts
+    prelude
+    libraries
+    local_info.ty_identity
+    local_info.mode_owner
+    dependencies
+    bindings
+    tests
+    benchmarks
+    exports
+    functors
+    declaration_modes
+
+let decode_prelude_unit (env : decode_env) (bytes : string) =
+  Bin.decode
+    env.digest
+    Bin.Prelude
+    (fun r ->
+       match read_tables env r with
+       | local_units, d ->
+         let names = read_strs d r in
+         let count = R.nat r in
+         match (Int.equal count 1, Int.equal (Array.length local_units) 1) with
+         | true, true ->
+           let body = read_body env d local_units.[0] r in
+           (match Body.validate [body] with
+            | true -> (names, body)
+            | false -> corrupt "decoded prelude unit failed validation")
+         | _ -> corrupt "expected exactly one prelude unit")
+    bytes
+
+let decode_group (env : decode_env) (expected_paths : list[list[string]]) (bytes : string) =
+  Bin.decode
+    env.digest
+    Bin.Group
+    (fun r ->
+       match read_tables env r with
+       | local_units, d ->
+         let count = R.nat r in
+         (match Int.equal count (Array.length local_units) with
+          | true -> ()
+          | false -> corrupt "group body count mismatch");
+         (match Int.equal count (L.length expected_paths) with
+          | true -> ()
+          | false -> corrupt "decoded group count does not match expected units");
+         let loop i acc =
+           match Int.lt i count with
+           | false -> L.rev acc
+           | true ->
+             let b = read_body env d local_units.[i] r in
+             loop (Int.add i 1) (Cons (Box.make (b, acc)))
+         in
+         let bodies = loop 0 [] in
+         (match L.for_all (fun b -> Core.Option.is_some (Body.Codec.prelude b)) bodies with
+          | true -> ()
+          | false -> corrupt "decoded group body missing prelude");
+         let same_path = L.equal String.equal in
+         let actual_paths = L.map Body.path bodies in
+         (match
+            (L.for_all (fun p -> L.mem same_path p expected_paths) actual_paths,
+             L.for_all (fun p -> L.mem same_path p actual_paths) expected_paths)
+          with
+          | true, true -> ()
+          | _ -> corrupt "decoded group paths do not match expected units");
+         (match Body.validate (L.append env.deps bodies) with
+          | true -> bodies
+          | false -> corrupt "decoded group failed Body.validate"))
+    bytes

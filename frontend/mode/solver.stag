@@ -1,0 +1,672 @@
+module List = Core.List
+
+module A = Axis
+
+module C = Clause
+
+module H = Core.Hashtbl
+
+type state = {
+  retained : ptr[bool];
+  current : ptr[option[C.evidence]];
+  waiting : ptr[list[C.clause]];
+  incident : ptr[list[int]];
+  excluded : ptr[option[A.point]];
+  excluded_why : ptr[option[C.reason]];
+  uncertain : ptr[option[A.point]];
+}
+
+type t = {
+  key : C.owner;
+  states : array[state];
+  clauses : array[C.clause];
+  clause_set : H.t[C.clause, int];
+  visited_gen : array[int];
+  included_gen : array[int];
+  boundary_gen : array[int];
+  gen : ptr[int];
+  imported_until : ptr[int];
+  imports : H.t[int, list[C.node * C.node]];
+}
+
+type freeze_node =
+  | Already_visited
+  | Boundary
+  | Fixed of A.point
+  | Variable of list[int]
+
+let unlimited (_ : unit) = ()
+
+let create (_ : unit) =
+  let clause_set : H.t[C.clause, int] = H.create {C.Clause_hash} 16 in
+  let imports : H.t[int, list[C.node * C.node]] = H.create 16 in
+  {
+    key = C.fresh_owner ();
+    states = [||];
+    clauses = [||];
+    clause_set = clause_set;
+    visited_gen = [||];
+    included_gen = [||];
+    boundary_gen = [||];
+    gen = Ptr.make 0;
+    imported_until = Ptr.make 0;
+    imports = imports;
+  }
+
+let owner g = g.key
+let owns g (n : C.node) = C.owned_by g.key n
+
+let fresh g dimension =
+  let slot = Array.length g.states in
+  Array.push
+    g.states
+    {
+      retained = Ptr.make false;
+      current = Ptr.make None;
+      waiting = Ptr.make [];
+      incident = Ptr.make [];
+      excluded = Ptr.make None;
+      excluded_why = Ptr.make None;
+      uncertain = Ptr.make None;
+    };
+  C.fresh_node g.key slot dimension
+
+let state g (n : C.node) =
+  match owns g n with
+  | true -> g.states.[C.slot n]
+  | false -> raise (Invalid_argument "Foreign mode variable")
+
+let require_owned g n = let _ = state g n in ()
+
+let require g (n : C.node) dimension =
+  let _ = state g n in
+  match A.equal (C.axis n) dimension with
+  | true -> ()
+  | false -> raise (Invalid_argument "Incompatible mode axes")
+
+let proof g n = (state g n).current.*
+
+let lower_of (n : C.node) s =
+  match s.current.* with
+  | None -> A.bottom (C.axis n)
+  | Some e ->
+    match C.evidence_conclusion e with
+    | Some f -> f.point
+    | None -> raise (Failure "Contradiction stored as a mode bound")
+
+let lower g n = lower_of n (state g n)
+
+let reached bound p =
+  match bound.* with
+  | None -> false
+  | Some q -> A.le q p
+
+let fixed_of (n : C.node) s =
+  let lo = lower_of n s in
+  match A.succ lo with
+  | None -> Some lo
+  | Some next ->
+    match reached s.excluded next with
+    | true -> Some lo
+    | false -> None
+
+let fixed_point g n = fixed_of n (state g n)
+
+let proof_reason_of s =
+  match s.current.* with
+  | None -> {C.span = None; message = "fixed mode bound"}
+  | Some e -> C.find_located_cause e
+
+let proof_reason g n = proof_reason_of (state g n)
+
+let excluded_reason_of s =
+  match s.excluded_why.* with
+  | Some r -> r
+  | None -> {C.span = None; message = "fixed mode upper bound"}
+
+let excluded_reason g n = excluded_reason_of (state g n)
+
+module Undo = struct
+  type t =
+    | Bound of int * state * option[C.evidence]
+    | Watch of state * list[C.clause]
+end
+
+type observe =
+  | No_observe
+  | Observe_node of C.node * ptr[A.point]
+  | Observe_changes of ptr[option[H.t[int, A.point]]]
+
+let strip_unlocated (c : C.clause) xs =
+  let drop_one rest =
+    match rest with
+    | [] -> []
+    | Cons *(x, tail) ->
+      match (C.Clause_hash.equal x c, x.why.span) with
+      | true, None -> tail
+      | _ -> Cons (Box.make (x, drop_one tail))
+  in
+  drop_one xs
+
+let remember g (c : C.clause) =
+  match H.find g.clause_set c with
+  | Some index ->
+    let old = g.clauses.[index] in
+    (match (old.why.span, c.why.span) with
+     | None, Some _ ->
+       g.clauses.[index] <- c;
+       List.iter
+         (fun (f : C.fact) ->
+            let w = (state g f.node).waiting in
+            w.* <- strip_unlocated c w.*)
+         c.needs
+     | _ -> ())
+  | None ->
+    let index = Array.length g.clauses in
+    H.set g.clause_set c index;
+    Array.push g.clauses c;
+    let record (f : C.fact) =
+      let incident = (state g f.node).incident in
+      incident.* <- Cons (Box.make (index, incident.*))
+    in
+    List.iter record (C.facts c)
+
+(* Reverse unary implications make upper queries constant time. Mark
+   paths through conjunctions for an exact probe instead: a conjunction
+   does not imply separate upper bounds on its inputs.
+   Runs unmetered once propagation commits so excluded/uncertain caches
+   can never be left half-updated by a budget exception. *)
+let index_caps g clauses changed =
+  let work = [||] in
+  let schedule c = Array.push work c in
+  let tighten (f : C.fact) certain (why : C.reason) =
+    let s = state g f.node in
+    let bound =
+      match certain with
+      | true -> s.excluded
+      | false -> s.uncertain
+    in
+    let revisit index =
+      let c = g.clauses.[index] in
+      match c.gives with
+      | None -> ()
+      | Some target ->
+        match C.same target.node f.node with
+        | true -> schedule c
+        | false -> ()
+    in
+    match reached bound f.point with
+    | true ->
+      (match (certain, s.excluded.*, s.excluded_why.*, why.span) with
+       | true, Some q, Some old, Some _ ->
+         (match (A.same q f.point, old.span) with
+          | true, None ->
+            s.excluded_why.* <- Some why;
+            List.iter revisit s.incident.*
+          | _ -> ())
+       | true, Some q, None, Some _ ->
+         (match A.same q f.point with
+          | true ->
+            s.excluded_why.* <- Some why;
+            List.iter revisit s.incident.*
+          | false -> ())
+       | true, Some q, None, None ->
+         (match A.same q f.point with
+          | true -> s.excluded_why.* <- Some why
+          | false -> ())
+       | _ -> ())
+    | false ->
+      bound.* <- Some f.point;
+      (match certain with
+       | true -> s.excluded_why.* <- Some why
+       | false -> ());
+      List.iter revisit s.incident.*
+  in
+  let propagate (c : C.clause) =
+    let restrict certain (base_why : C.reason) =
+      (* Once all other premises hold permanently, this is a unary cap. *)
+      let pending (f : C.fact) =
+        Core.Bool.not (A.le f.point (lower g f.node))
+      in
+      match List.filter pending c.needs with
+      | [f] ->
+        let why =
+          match (certain, base_why.span) with
+          | true, None ->
+            let add_reason (acc : C.reason) (p : C.fact) =
+              match (acc.span, C.same p.node f.node) with
+              | Some _, _ | _, true -> acc
+              | None, false -> C.located acc (proof_reason g p.node)
+            in
+            List.fold_left add_reason base_why c.needs
+          | _ -> base_why
+        in
+        tighten f certain why
+      | xs -> List.iter (fun f -> tighten f false base_why) xs
+    in
+    match c.gives with
+    | None -> restrict true c.why
+    | Some f ->
+      let s = state g f.node in
+      match (reached s.excluded f.point, reached s.uncertain f.point) with
+      | true, _ ->
+        let why =
+          match s.excluded_why.* with
+          | Some w -> C.located c.why w
+          | None -> c.why
+        in
+        restrict true why
+      | _, true -> restrict false c.why
+      | _ -> ()
+  in
+  let loop (_ : unit) =
+    match Array.pop work with
+    | None -> ()
+    | Some c ->
+      propagate c;
+      loop ()
+  in
+  List.iter schedule clauses;
+  List.iter (fun s -> List.iter schedule s.waiting.*) changed;
+  loop ()
+
+let filter_clauses g clauses =
+  let live (c : C.clause) =
+    match C.is_tautology c with
+    | true -> false
+    | false ->
+      let dead =
+        match c.gives with
+        | None -> false
+        | Some f ->
+          match A.le f.point (lower g f.node) with
+          | true -> true
+          | false ->
+            List.exists
+              (fun (p : C.fact) -> reached (state g p.node).excluded p.point)
+              c.needs
+      in
+      match dead with
+      | true -> false
+      | false ->
+        match H.find g.clause_set c with
+        | None -> true
+        | Some idx ->
+          match (g.clauses.[idx].why.span, c.why.span) with
+          | None, Some _ -> true
+          | _ -> false
+  in
+  let kept = List.filter live clauses in
+  match kept with
+  | [] | [_] -> kept
+  | Cons *(_, Cons *(_, Cons *(_, Cons *(_, Cons *(_, _))))) ->
+    let out : array[C.clause] = [||] in
+    let seen : H.t[C.clause, int] = H.create {C.Clause_hash} (List.length kept) in
+    let put (c : C.clause) =
+      match H.find seen c with
+      | None ->
+        H.set seen c (Array.length out);
+        Array.push out c
+      | Some i ->
+        match (out.[i].why.span, c.why.span) with
+        | None, Some _ -> out.[i] <- c
+        | _ -> ()
+    in
+    List.iter put kept;
+    Array.to_list out
+  | _ ->
+    let put_small acc (c : C.clause) =
+      let go xs =
+        match xs with
+        | [] -> [c]
+        | Cons *(x, rest) ->
+          match C.Clause_hash.equal x c with
+          | false -> Cons (Box.make (x, go rest))
+          | true ->
+            match (x.why.span, c.why.span) with
+            | None, Some _ -> Cons (Box.make (c, rest))
+            | _ -> xs
+      in
+      go acc
+    in
+    List.fold_left put_small [] kept
+
+let propagate spend g commit clauses observe =
+  let active = filter_clauses g clauses in
+  let trail = Ptr.make [] in
+  let todo = [||] in
+  let save change = trail.* <- Cons (Box.make (change, trail.*)) in
+  let undo change =
+    match change with
+    | Undo.Bound (_, s, prev) -> s.current.* <- prev
+    | Undo.Watch (s, prev) -> s.waiting.* <- prev
+  in
+  let schedule c =
+    spend ();
+    Array.push todo c
+  in
+  let install (c : C.clause) =
+    let watch (f : C.fact) =
+      spend ();
+      let s = state g f.node in
+      save (Undo.Watch (s, s.waiting.*));
+      s.waiting.* <- Cons (Box.make (c, s.waiting.*))
+    in
+    List.iter watch c.needs;
+    schedule c
+  in
+  let holds (f : C.fact) =
+    spend ();
+    A.le f.point (lower g f.node)
+  in
+  let derive (c : C.clause) =
+    let premise (f : C.fact) =
+      match proof g f.node with
+      | Some e -> e
+      | None -> raise (Failure "Unproved mode premise")
+    in
+    let inputs = List.map premise c.needs in
+    let fact e =
+      match C.evidence_conclusion e with
+      | Some f -> f
+      | None -> raise (Failure "Contradiction used as a premise")
+    in
+    C.make_evidence c.why c.gives (List.map fact inputs) inputs
+  in
+  let loop (_ : unit) =
+    match Array.pop todo with
+    | None -> Ok ()
+    | Some c ->
+      match List.for_all holds c.needs with
+      | false -> loop ()
+      | true ->
+        match c.gives with
+        | None ->
+          (match observe with
+           | Observe_node (_, _) -> loop ()
+           | No_observe | Observe_changes _ -> Error (derive c))
+        | Some f ->
+          (match holds f with
+           | true -> ()
+           | false ->
+             let s = state g f.node in
+             save (Undo.Bound (C.slot f.node, s, s.current.*));
+             s.current.* <- Some (derive c);
+             List.iter schedule s.waiting.*);
+          loop ()
+  in
+  let run (_ : unit) =
+    List.iter install active;
+    loop ()
+  in
+  let result =
+    match run () with
+    | r -> r
+    | exception exn ->
+      List.iter undo trail.*;
+      raise exn
+  in
+  (match observe with
+   | No_observe -> ()
+   | Observe_node (n, output) -> output.* <- lower g n
+   | Observe_changes out ->
+     match result with
+     | Error _ -> ()
+     | Ok () ->
+       let has_bound =
+         List.exists
+           (fun change ->
+              match change with
+              | Undo.Bound (_, _, _) -> true
+              | Undo.Watch (_, _) -> false)
+           trail.*
+       in
+       match has_bound with
+       | false -> out.* <- None
+       | true ->
+         let map : H.t[int, A.point] = H.create 8 in
+         let record change =
+           match change with
+           | Undo.Bound (slot, s, _) ->
+             (match H.mem map slot with
+              | true -> ()
+              | false ->
+                match s.current.* with
+                | Some e ->
+                  (match C.evidence_conclusion e with
+                   | Some f -> H.set map slot f.point
+                   | None -> ())
+                | None -> ())
+           | Undo.Watch (_, _) -> ()
+         in
+         List.iter record trail.*;
+         out.* <- Some map);
+  (match (commit, result) with
+   | true, Ok () ->
+     List.iter (remember g) active;
+     let raised change =
+       match change with
+       | Undo.Bound (_, s, _) -> Some s
+       | Undo.Watch (_, _) -> None
+     in
+     index_caps g active (List.filter_map raised trail.*)
+   | _ -> List.iter undo trail.*);
+  result
+
+let add_clauses g clauses = propagate unlimited g true clauses No_observe
+let add_clauses_metered spend g clauses = propagate spend g true clauses No_observe
+let probe_clauses g clauses = propagate unlimited g false clauses No_observe
+
+let probe_changes spend g clauses =
+  let overrides = Ptr.make None in
+  match propagate spend g false clauses (Observe_changes overrides) with
+  | Ok () -> Ok overrides.*
+  | Error e -> Error e
+
+let lower_assuming g facts n =
+  let output = Ptr.make (lower g n) in
+  let why = {C.span = None; message = "assumption"} in
+  let assume (f : C.fact) =
+    require g f.node (A.axis f.point);
+    C.lower_clause f.node f.point why
+  in
+  let _ =
+    propagate
+      unlimited
+      g
+      false
+      (List.filter_map assume facts)
+      (Observe_node (n, output))
+  in
+  output.*
+
+let upper g n =
+  let reason = {C.span = None; message = "upper bound query"} in
+  let s = state g n in
+  let possible p =
+    match (reached s.excluded p, reached s.uncertain p) with
+    | true, _ -> false
+    | false, false -> true
+    | false, true ->
+      let clauses =
+        match C.lower_clause n p reason with
+        | None -> []
+        | Some c -> [c]
+      in
+      match probe_clauses g clauses with
+      | Ok () -> true
+      | Error _ -> false
+  in
+  match List.find possible (List.rev (A.points (C.axis n))) with
+  | Some p -> p
+  | None -> raise (Failure "Inconsistent mode graph")
+
+(* Existentials are copied once per instance, including witnesses of meets.
+   A shared node is a boundary: its other obligations stay in the parent. *)
+let retain g roots = List.iter (fun n -> (state g n).retained.* <- true) roots
+
+(* Substitute certainly-fixed nodes (lower == certain upper) as constants.
+   Returns None when the clause becomes impossible or tautological. *)
+let simplify_clause g (c : C.clause) =
+  let walk (xs : list[C.fact]) acc (why : C.reason) =
+    match xs with
+    | [] -> Some (List.rev acc, why)
+    | Cons *(f, rest) ->
+      let s = state g f.node in
+      match fixed_of f.node s with
+      | None -> walk rest (Cons (Box.make (f, acc))) why
+      | Some p ->
+        match A.le f.point p with
+        | false -> None
+        | true ->
+          let why' =
+            match why.span with
+            | Some _ -> why
+            | None -> C.located why (proof_reason_of s)
+          in
+          walk rest acc why'
+  in
+  match walk c.needs [] c.why with
+  | None -> None
+  | Some (needs', why') ->
+    match c.gives with
+    | None -> Some {C.needs = needs'; gives = None; why = why'}
+    | Some f ->
+      let s = state g f.node in
+      match fixed_of f.node s with
+      | None -> Some {C.needs = needs'; gives = Some f; why = why'}
+      | Some p ->
+        match A.le f.point p with
+        | true -> None
+        | false ->
+          let why'' =
+            match why'.span with
+            | Some _ -> why'
+            | None -> C.located why' (excluded_reason_of s)
+          in
+          Some {C.needs = needs'; gives = None; why = why''}
+
+let next_gen g =
+  g.gen.* <- Core.Int.succ g.gen.*;
+  g.gen.*
+
+let ensure_gen arr i =
+  let grow (_ : unit) =
+    match Int.lt i (Array.length arr) with
+    | true -> ()
+    | false ->
+      Array.push arr 0;
+      grow ()
+  in
+  grow ()
+
+let mark_gen arr stamp i =
+  ensure_gen arr i;
+  match Int.equal arr.[i] stamp with
+  | true -> true
+  | false ->
+    arr.[i] <- stamp;
+    false
+
+let is_gen arr stamp i =
+  match Int.lt i (Array.length arr) with
+  | false -> false
+  | true -> Int.equal arr.[i] stamp
+
+let mark_included g stamp index = mark_gen g.included_gen stamp index
+
+let mark_boundary g stamp (n : C.node) =
+  let _ = state g n in
+  let _ = mark_gen g.boundary_gen stamp (C.slot n) in
+  ()
+
+let inspect_for_freeze g stamp shared_roots (n : C.node) =
+  let s = state g n in
+  let idx = C.slot n in
+  match mark_gen g.visited_gen stamp idx with
+  | true -> Already_visited
+  | false ->
+    let boundary =
+      match is_gen g.boundary_gen stamp idx with
+      | true -> true
+      | false ->
+        match (shared_roots, C.has_source n) with
+        | true, true -> true
+        | true, false -> s.retained.*
+        | false, _ -> false
+    in
+    match boundary with
+    | true -> Boundary
+    | false ->
+      match fixed_of n s with
+      | Some p -> Fixed p
+      | None -> Variable s.incident.*
+
+let node_count g = Array.length g.states
+let clause_count g = Array.length g.clauses
+let clause_at g index = g.clauses.[index]
+let iter_clauses f g = Array.iter f g.clauses
+let is_retained g n = (state g n).retained.*
+
+let unchanged_since g limit n =
+  let s = state g n in
+  match s.retained.* with
+  | true -> false
+  | false ->
+    match s.incident.* with
+    | [] -> true
+    | Cons *(latest, _) -> Int.lt latest limit
+
+let bucket g (n : C.node) =
+  match H.find g.imports (C.slot n) with
+  | None -> []
+  | Some xs -> xs
+
+let known g n =
+  match owns g n with
+  | true -> Some n
+  | false ->
+    let key = C.source n in
+    match owns g key with
+    | true -> Some key
+    | false -> List.assoc C.same key (bucket g key)
+
+let proxy g (n : C.node) =
+  match known g n with
+  | Some x -> x
+  | None -> C.with_source (fresh g (C.axis n)) (C.source n)
+
+let register_import g pair =
+  match pair with
+  | n, target ->
+    match known g n with
+    | Some _ -> ()
+    | None ->
+      let key = C.source n in
+      let entries = Cons (Box.make ((key, target), bucket g key)) in
+      H.set g.imports (C.slot key) entries
+
+let imported_until g = g.imported_until.*
+
+let require_import_phase g =
+  match Int.equal g.imported_until.* (Array.length g.clauses) with
+  | true -> ()
+  | false -> raise (Invalid_argument "Import after local constraints")
+
+let mark_imported_until g = g.imported_until.* <- Array.length g.clauses
+
+let touched_imports g =
+  let first = g.imported_until.* in
+  let touched n =
+    List.exists (fun i -> Core.Bool.not (Int.lt i first)) (state g n).incident.*
+  in
+  let nodes = Ptr.make [] in
+  let add pair =
+    match pair with
+    | _, n ->
+      match touched n with
+      | true -> nodes.* <- Cons (Box.make (n, nodes.*))
+      | false -> ()
+  in
+  H.iter (fun _ xs -> List.iter add xs) g.imports;
+  nodes.*

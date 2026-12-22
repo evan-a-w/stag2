@@ -1,0 +1,140 @@
+module S = Types.Signature
+
+module M = Core.Map
+
+module L = Core.List
+
+type table = M.t[list[S.identity], S.t, gc]
+module B = Typed.Body
+
+type t = {
+  complete : S.t -> S.t;
+  inherited : table;
+  local : ptr[table];
+  imported : list[B.functor_definition];
+  definitions : ptr[list[B.functor_definition * list[S.value]]];
+}
+
+(* Only lexical applications can close over local values. The file cache
+   exports just the definitions from the outer checking transaction. *)
+let completed t (f : B.functor_definition) = {f with
+  captured = L.map t.complete f.captured;
+  captured_file = t.complete f.captured_file;
+}
+
+let definitions t =
+  let freeze pair =
+    match pair with
+    | f, _ ->
+      let ready = completed t f in
+      {ready with file_types = B.Frozen (B.file_bindings ready.file_types)}
+  in
+  L.map freeze t.definitions.*
+
+let define t f locals =
+  t.definitions.* <- Cons (Box.make ((f, locals), t.definitions.*))
+
+let definition t id =
+  let same (f : B.functor_definition) = S.same f.key id in
+  let matches pair = match pair with f, _ -> same f in
+  match L.find matches t.definitions.* with
+  | Some (f, locals) -> Some (completed t f, locals)
+  | None ->
+    match L.find same t.imported with
+    | Some f -> Some (f, [])
+    | None -> None
+
+let key (callee : S.t) args =
+  Cons (Box.make (callee.identity, L.map (fun (a : S.t) -> a.identity) args))
+
+let compare a b = L.compare S.compare a b
+
+let insert index (api : S.t) =
+  match api.application with
+  | S.Ordinary_module -> raise (Failure "Ordinary module in application cache")
+  | S.Instance (k, _) -> M.add compare index k api
+  | S.Deferred _ -> index
+  | S.Projected k ->
+    match M.find compare index k with
+    | Some {S.application = S.Instance (_, _)} -> index
+    | _ -> M.add compare index k api
+
+(* Application identity is shared by the whole checking transaction.
+   Lexical imports are narrower while checking an imported functor body. *)
+let empty _ = {
+  complete = fun view -> view;
+  inherited = M.empty;
+  local = Ptr.make M.empty;
+  imported = [];
+  definitions = Ptr.make [];
+}
+
+let create solver imports complete =
+  (* Siblings may have solved the same mutable cell to different types.
+     A single runtime instance requires one consistent value scheme. *)
+  let check span left right =
+    let values = Ptr.make M.empty in
+    let remember (v : S.value) =
+      values.* <- M.add Names.Binder.compare values.* v.binder v.scheme;
+      v
+    in
+    let compare_value (v : S.value) =
+      (match M.find Names.Binder.compare values.* v.binder with
+       | Some scheme -> Solver.equivalent solver span scheme v.scheme
+       | None ->
+         Solver.fail
+           span
+           "inconsistent-application"
+           "Inconsistent functor instance");
+      v
+    in
+    let keep x = x in
+    let _ = Signature_map.apply keep keep remember left in
+    let _ = Signature_map.apply keep keep compare_value right in
+    ()
+  in
+  let merge index (api : S.t) =
+    (match api.application with
+     | S.Instance (key, span) ->
+       (match M.find compare index key with
+        | Some earlier ->
+          (match earlier.S.application with
+           | S.Instance (_, _) -> check span earlier api
+           | _ -> ())
+        | None -> ())
+     | _ -> ());
+    insert index api
+  in
+  let inherit_ index (body : Imports.t) =
+    L.fold_left merge index body.functors.instances
+  in
+  {(empty ()) with
+    complete = complete;
+    inherited = L.fold_left inherit_ M.empty imports;
+    imported = L.concat_map (fun (i : Imports.t) -> i.functors.definitions) imports;
+  }
+
+let fork t = {t with
+  local = Ptr.make t.local.*;
+  definitions = Ptr.make t.definitions.*;
+}
+
+let local t =
+  L.map (fun pair -> match pair with _, api -> api) (M.to_list t.local.*)
+
+let export t owner transform =
+  let belongs identity =
+    let path = match identity with S.File p -> p | S.Module id -> id.owner in
+    L.equal String.equal owner path
+  in
+  Imports.map_functors transform {
+    B.definitions = L.filter (fun (f : B.functor_definition) -> belongs f.key) (definitions t);
+    instances = L.filter (fun (api : S.t) -> belongs api.identity) (local t);
+  }
+
+let register t api = t.local.* <- insert t.local.* api
+
+let lookup t k =
+  match M.find compare t.local.* k with
+  | Some api -> Some api
+  | None -> M.find compare t.inherited k

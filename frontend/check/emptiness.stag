@@ -1,0 +1,271 @@
+module S = Types.Signature
+
+module T = Types.Ty
+
+module B = Names.Binder
+
+module Map = Core.Map
+
+module List = Core.List
+
+(* A declaration denotes a monotone predicate on the emptiness of its
+   parameters. Reduced ordered decision diagrams give equal predicates the
+   same id, even if recursive substitution reorders or repeats parameters. *)
+module Formula = struct
+  type t = No | Yes | Test of int * int * box[t] * box[t]
+
+  type table = {
+    next : ptr[int];
+    unique : ptr[Map.t[int * int * int, t, gc]];
+    computed : ptr[Map.t[int * int * int, t, gc]];
+  }
+
+  let create _ = {
+    next = Ptr.make 2;
+    unique = Ptr.make Map.empty;
+    computed = Ptr.make Map.empty;
+  }
+
+  let id x =
+    match x with
+    | No -> 0
+    | Yes -> 1
+    | Test (n, _, _, _) -> n
+
+  let same x y = Int.equal (id x) (id y)
+
+  let compare a b =
+    match (a, b) with
+    | (i, j, k), (x, y, z) ->
+      match Int.compare i x with
+      | 0 ->
+        (match Int.compare j y with
+         | 0 -> Int.compare k z
+         | order -> order)
+      | order -> order
+
+  let cached table key build =
+    match Map.find compare table.* key with
+    | Some result -> result
+    | None ->
+      let result = build () in
+      table.* <- Map.add compare table.* key result;
+      result
+
+  let test table var low high =
+    match same low high with
+    | true -> low
+    | false ->
+      cached
+        table.unique
+        (var, id low, id high)
+        (fun _ ->
+           let n = table.next.* in
+           table.next.* <- Core.Int.succ n;
+           Test (n, var, Box.make low, Box.make high))
+
+  (* The identity element selects conjunction (Yes) or disjunction (No). *)
+  let combine table identity x y =
+    match (x, y) with
+    | Test (_, i, l, h), Test (_, j, a, b) ->
+      (match same x y with
+       | true -> x
+       | false ->
+         cached
+           table.computed
+           (id identity, id x, id y)
+           (fun _ ->
+              let recur = combine table identity in
+              match Int.compare i j with
+              | 0 -> test table i (recur l.* a.*) (recur h.* b.*)
+              | n ->
+                match Int.lt n 0 with
+                | true -> test table i (recur l.* y) (recur h.* y)
+                | false -> test table j (recur x a.*) (recur x b.*)))
+    | (Yes | No), _ ->
+      (match same identity x with
+       | true -> y
+       | false -> x)
+    | _, (Yes | No) ->
+      match same identity y with
+      | true -> x
+      | false -> y
+
+  let fold table identity f items =
+    let loop acc rest =
+      match (acc, rest) with
+      | _, [] -> acc
+      | _, Cons *(x, xs) ->
+        match (identity, acc) with
+        | No, Yes | Yes, No -> acc
+        | _ -> loop (combine table identity acc (f x)) xs
+    in
+    loop identity items
+
+  let compose table formula variable =
+    let seen = Ptr.make Map.empty in
+    let recur x =
+      match x with
+      | Yes | No -> x
+      | Test (n, i, low, high) ->
+        match Map.find Int.compare seen.* n with
+        | Some cached -> cached
+        | None ->
+          let result =
+            match variable i with
+            | No -> recur low.*
+            | Yes -> recur high.*
+            | guard ->
+              (* Monotonicity gives low => high, so no negation is needed. *)
+              combine
+                table
+                No
+                (recur low.*)
+                (combine table Yes guard (recur high.*))
+          in
+          seen.* <- Map.add Int.compare seen.* n result;
+          result
+    in
+    recur formula
+end
+
+module F = Formula
+
+let create (env : Scope.t) =
+  let table = F.create () in
+  let bind params args =
+    let bindings = List.zip_exn params args in
+    fun i ->
+      match List.assoc Int.equal i bindings with
+      | None -> raise (Failure "Missing type parameter")
+      | Some arg -> arg
+  in
+  let visit instantiate variable recur node =
+    match T.view node with
+    | T.Fix (_, body) -> recur body
+    | T.Self
+    | T.Mode_argument _
+    | T.Presence _
+    | T.Context_join _
+    | T.Presence_join _
+    | T.Maybe_present (_, _) ->
+      F.No
+    | T.Box x | T.Ptr (x, _) -> recur x
+    | T.Row (fields, tail) | T.Poly_record (fields, tail) ->
+      F.fold table F.No recur (T.row_types fields tail)
+    | T.Variant (fields, tail) ->
+      F.fold table F.Yes recur (T.row_types fields tail)
+    | T.Tuple xs -> F.fold table F.No recur xs
+    | T.Var i -> variable i
+    | T.Named (id, args) ->
+      (match Scope.declaration env id with
+       | None -> F.No
+       | Some d -> instantiate d args recur)
+    | T.Offset (_, _, _)
+    | T.Int
+    | T.String
+    | T.Char
+    | T.Unit
+    | T.Bool
+    | T.Exn
+    | T.Package (_, _)
+    | T.Evidence (_, _)
+    | T.Coroutine _
+    | T.Frame (_, _)
+    | T.Sealed_frame _
+    | T.Code _
+    | T.Arrow (_, _)
+    | T.List _
+    | T.Array _ ->
+      F.No
+  in
+  let definition instantiate variable (d : S.declaration) =
+    let field = T.memoise (visit instantiate variable) in
+    match d.definition with
+    | S.Abstract | S.Unsized -> F.No
+    | S.Alias rhs -> field rhs
+    | S.Record fields ->
+      F.fold table F.No (fun (f : S.field) -> field f.field_ty) fields
+    | S.Variant cs ->
+      let impossible (c : S.constructor) =
+        F.fold table F.No field (S.argument_types c)
+      in
+      F.fold table F.Yes impossible cs
+  in
+  (* Start recursive declarations at false. A cycle alone is never proof
+     that a value cannot exist. Only publish converged summaries. *)
+  let solved = Ptr.make Map.empty in
+  let summary (root : S.declaration) =
+    let approximations = Ptr.make Map.empty in
+    let pass _ =
+      let seen = Ptr.make Map.empty in
+      let changed = Ptr.make false in
+      let lookup (d : S.declaration) =
+        match Map.find B.compare solved.* d.id with
+        | Some f -> f
+        | None ->
+          let previous =
+            match Map.find B.compare approximations.* d.id with
+            | Some f -> f
+            | None -> F.No
+          in
+          match Map.mem B.compare seen.* d.id with
+          | true -> previous
+          | false ->
+            seen.* <- Map.add B.compare seen.* d.id previous;
+            let instantiate (other : S.declaration) args recur =
+              match lookup other with
+              | F.No -> F.No
+              | F.Yes -> F.Yes
+              | f ->
+                let arg = bind other.parameters args in
+                F.compose table f (fun i -> recur (arg i))
+            in
+            let variable i = F.test table i F.No F.Yes in
+            let f = definition instantiate variable d in
+            approximations.* <- Map.add B.compare approximations.* d.id f;
+            (match F.same previous f with
+             | false -> changed.* <- true
+             | true -> ());
+            f
+      in
+      let result = lookup root in
+      match changed.* with
+      | true -> pass ()
+      | false ->
+        let publish id f = solved.* <- Map.add B.compare solved.* id f in
+        Map.iter publish seen.*;
+        result
+    in
+    pass ()
+  in
+  (* Specialise acyclic calls before building any decision diagrams. An
+     open predicate can be exponentially larger than a concrete evaluation.
+     Only a recursive call needs the fixed point over changing arguments. *)
+  let compare a b =
+    match (a, b) with
+    | (x, xs), (y, ys) ->
+      match B.compare x y with
+      | 0 -> List.compare Int.compare xs ys
+      | order -> order
+  in
+  let known = Ptr.make Map.empty in
+  let specialise active (d : S.declaration) args recur =
+    let values = List.map recur args in
+    let key = (d.id, List.map F.id values) in
+    match Map.find compare known.* key with
+    | Some result -> result
+    | None ->
+      let variable = bind d.parameters values in
+      let result =
+        match List.mem B.equal d.id active with
+        | true -> F.compose table (summary d) variable
+        | false ->
+          let next = Cons (Box.make (d.id, active)) in
+          definition (specialise next) variable d
+      in
+      known.* <- Map.add compare known.* key result;
+      result
+  in
+  let concrete = T.memoise (visit (specialise []) (fun _ -> F.No)) in
+  fun ty -> F.same (concrete ty) F.Yes

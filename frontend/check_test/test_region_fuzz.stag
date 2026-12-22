@@ -1,0 +1,1312 @@
+module A = Syntax.Ast.Expr
+
+module D = Syntax.Ast.Declaration
+
+module P = Syntax.Pattern
+
+module L = Syntax.Literal
+
+module List = Core.List
+
+module String = Core.String
+
+(* Deterministic xorshift64* PRNG *)
+type rng = {state : ptr[int]}
+
+let create_rng seed =
+  let init =
+    match Int.equal seed 0 with
+    | true -> 42424242
+    | false -> seed
+  in
+  {state = Ptr.make init}
+
+let next_raw (r : rng) =
+  let x0 = r.state.* in
+  let x1 = Int.bxor x0 (Unsafe.Int.lsl x0 13) in
+  let x2 = Int.bxor x1 (Unsafe.Int.lsr x1 7) in
+  let x3 = Int.bxor x2 (Unsafe.Int.lsl x2 17) in
+  let x4 = Int.add (Int.mul x3 6364136223846793005) 1442695040888963407 in
+  r.state.* <- x4;
+  Int.band (Unsafe.Int.lsr x4 1) 4611686018427387903
+
+let rand_int (r : rng) bound =
+  match Int.le bound 1 with
+  | true -> 0
+  | false ->
+    let raw = next_raw r in
+    Int.sub raw (Int.mul (Unsafe.Int.udiv raw bound) bound)
+
+let pick r xs =
+  let idx = rand_int r (List.length xs) in
+  let loop i rest =
+    match rest with
+    | [] -> raise (Failure "pick on empty list")
+    | Cons *(x, tail) ->
+      match Int.equal i 0 with
+      | true -> x
+      | false -> loop (Int.sub i 1) tail
+  in
+  loop idx xs
+
+(* =========================================================================
+   Independent Dynamic Region-Lifetime Oracle on Parsed Syntax AST
+   ========================================================================= *)
+
+exception Use_after_free of string
+exception Region_escape of string
+exception Oracle_error of string
+
+type region = {
+  rid : int;
+  depth : int;
+  live : ptr[bool];
+  label : string;
+}
+
+type value =
+  | V_int of int
+  | V_bool of bool
+  | V_unit
+  | V_tuple of list[value]
+  | V_nil
+  | V_poly of string * option[box[value]]
+  | V_obj of box[obj]
+  | V_builtin of string * list[value]
+
+type obj = {
+  oid : int;
+  reg : region;
+  kind : string;
+  payload : payload;
+}
+
+type payload =
+  | P_box of value
+  | P_ptr of ptr[value]
+  | P_array of ptr[list[value]]
+  | P_cons of value * value
+  | P_closure of closure
+
+type closure = {
+  params : list[option[string]];
+  body : A.t;
+  env : ptr[list[string * cell]];
+  cname : string;
+}
+
+type cell = {
+  cval : ptr[value];
+  creg : region;
+}
+
+type vm = {
+  heap : region;
+  next_id : ptr[int];
+  fuel : ptr[int];
+  tail_ends_region : bool;
+  in_regions : ptr[int];
+  on_heap : ptr[int];
+  globals : ptr[list[string * cell]];
+}
+
+let fresh_id (m : vm) =
+  let id = m.next_id.* in
+  m.next_id.* <- Int.add id 1;
+  id
+
+let fresh_region (m : vm) (parent : region) label = {
+  rid = fresh_id m;
+  depth = Int.add parent.depth 1;
+  live = Ptr.make true;
+  label = label;
+}
+
+let alloc_obj (m : vm) (reg : region) kind payload =
+  (match Int.equal reg.rid 0 with
+   | true -> m.on_heap.* <- Int.add m.on_heap.* 1
+   | false -> m.in_regions.* <- Int.add m.in_regions.* 1);
+  V_obj (Box.make {oid = fresh_id m; reg = reg; kind = kind; payload = payload})
+
+let check_live (o : obj) what =
+  match o.reg.live.* with
+  | true -> ()
+  | false ->
+    raise
+      (Use_after_free
+         (String.concat "" [what; ": dead "; o.kind; " from "; o.reg.label]))
+
+let check_value_live (v : value) what =
+  let seen = Ptr.make [] in
+  let walk (x : value) =
+    match x with
+    | V_int _ | V_bool _ | V_unit | V_nil | V_builtin (_, _) -> ()
+    | V_tuple xs -> List.iter walk xs
+    | V_poly (_, None) -> ()
+    | V_poly (_, Some inner) -> walk inner.*
+    | V_obj ob ->
+      let o = ob.* in
+      check_live o what;
+      match List.exists (Int.equal o.oid) seen.* with
+      | true -> ()
+      | false ->
+        seen.* <- Cons (Box.make (o.oid, seen.*));
+        match o.payload with
+        | P_box inner -> walk inner
+        | P_ptr cell -> walk cell.*
+        | P_array elems -> List.iter walk elems.*
+        | P_cons (h, t) ->
+          walk h;
+          walk t
+        | P_closure cl ->
+          List.iter (fun pair -> match pair with _, c -> walk c.cval.*) cl.env.*
+  in
+  walk v
+
+let check_no_escape (v : value) (target_reg : region) what =
+  let seen = Ptr.make [] in
+  let walk (x : value) =
+    match x with
+    | V_int _ | V_bool _ | V_unit | V_nil | V_builtin (_, _) -> ()
+    | V_tuple xs -> List.iter walk xs
+    | V_poly (_, None) -> ()
+    | V_poly (_, Some inner) -> walk inner.*
+    | V_obj ob ->
+      let o = ob.* in
+      check_live o what;
+      (match Int.gt o.reg.depth target_reg.depth with
+       | true ->
+         raise
+           (Region_escape
+              (String.concat
+                 ""
+                 [
+                   what;
+                   ": ";
+                   o.kind;
+                   " from ";
+                   o.reg.label;
+                   " escapes into ";
+                   target_reg.label;
+                 ]))
+       | false -> ());
+      match List.exists (Int.equal o.oid) seen.* with
+      | true -> ()
+      | false ->
+        seen.* <- Cons (Box.make (o.oid, seen.*));
+        match o.payload with
+        | P_box inner -> walk inner
+        | P_ptr cell -> walk cell.*
+        | P_array elems -> List.iter walk elems.*
+        | P_cons (h, t) ->
+          walk h;
+          walk t
+        | P_closure cl ->
+          List.iter (fun pair -> match pair with _, c -> walk c.cval.*) cl.env.*
+  in
+  walk v
+
+type eval_ctx = {
+  current : region;
+  caller : region;
+  can_exclave : bool;
+  can_tail_call : bool;
+  stack_alloc : bool;
+}
+
+let nontail_ctx (c : eval_ctx) = {
+  c with
+  can_exclave = false;
+  can_tail_call = false;
+  stack_alloc = false;
+}
+
+let alloc_region (m : vm) (c : eval_ctx) =
+  match c.stack_alloc with
+  | true -> c.current
+  | false -> m.heap
+
+(* Find the deepest live region reachable from a list of values (at least base).
+   Used to model inferred local placement of boxes/closures that capture local values
+   without explicit stack_. *)
+let deepest_in_values (base : region) (vals : list[value]) =
+  let best = Ptr.make base in
+  let seen = Ptr.make [] in
+  let walk (x : value) =
+    match x with
+    | V_int _ | V_bool _ | V_unit | V_nil | V_builtin (_, _) -> ()
+    | V_tuple xs -> List.iter walk xs
+    | V_poly (_, None) -> ()
+    | V_poly (_, Some inner) -> walk inner.*
+    | V_obj ob ->
+      let o = ob.* in
+      (match Int.gt o.reg.depth best.*.depth with
+       | true -> best.* <- o.reg
+       | false -> ());
+      match List.exists (Int.equal o.oid) seen.* with
+      | true -> ()
+      | false ->
+        seen.* <- Cons (Box.make (o.oid, seen.*));
+        match o.payload with
+        | P_box inner -> walk inner
+        | P_ptr cell -> walk cell.*
+        | P_array elems -> List.iter walk elems.*
+        | P_cons (h, t) ->
+          walk h;
+          walk t
+        | P_closure cl ->
+          List.iter (fun pair -> match pair with _, c -> walk c.cval.*) cl.env.*
+  in
+  List.iter walk vals;
+  best.*
+
+let pat_bound_names (p : P.t) : list[string] =
+  match p.desc.* with
+  | P.Wildcard | P.Literal _ | P.Poly_variant (_, None) -> []
+  | P.Variable n -> [n.text]
+  | P.Deref inner | P.Exception inner | P.Poly_variant (_, Some inner) ->
+    pat_bound_names inner
+  | P.Or (a, _) -> pat_bound_names a
+  | P.Tuple xs | P.List xs | P.Array (xs, _) | P.Construct (_, xs) ->
+    List.concat_map pat_bound_names xs
+  | P.Record xs ->
+    List.concat_map (fun pair -> match pair with _, sub -> pat_bound_names sub) xs
+  | P.Poly_record (xs, rest) ->
+    let fns =
+      List.concat_map (fun pair -> match pair with _, sub -> pat_bound_names sub) xs
+    in
+    match rest with
+    | P.Bind n -> Cons (Box.make (n.text, fns))
+    | _ -> fns
+
+let free_vars (bound : list[string]) (e : A.t) : list[string] =
+  let mem s xs = List.exists (String.equal s) xs in
+  let go bnd (node : A.t) =
+    match node.desc.* with
+    | A.Literal _ | A.Offset _ | A.Type_witness _ -> []
+    | A.Var p ->
+      (match p.modules with
+       | [] ->
+         (match mem p.name.text bnd with
+          | true -> []
+          | false -> [p.name.text])
+       | _ -> [])
+    | A.Assign (p, rhs) ->
+      let lhs =
+        match p.modules with
+        | [] ->
+          (match mem p.name.text bnd with
+           | true -> []
+           | false -> [p.name.text])
+        | _ -> []
+      in
+      List.append lhs (go bnd rhs)
+    | A.Stack x
+    | A.Exclave x
+    | A.Region x
+    | A.Nontail x
+    | A.Annotated (x, _)
+    | A.Deref x
+    | A.Addr x
+    | A.Field (x, _)
+    | A.Poly_field (x, _)
+    | A.Poly_restrict (x, _) ->
+      go bnd x
+    | A.Poly_variant (_, None) -> []
+    | A.Poly_variant (_, Some x) -> go bnd x
+    | A.Tuple xs | A.List xs | A.Array xs | A.Construct (_, xs) ->
+      List.concat_map (go bnd) xs
+    | A.Index (a, b)
+    | A.Store (a, b)
+    | A.At_offset (a, b)
+    | A.Apply (a, b)
+    | A.Seq (a, b) ->
+      List.append (go bnd a) (go bnd b)
+    | A.Index_set (a, b, c) ->
+      List.append (go bnd a) (List.append (go bnd b) (go bnd c))
+    | A.Fun (_, params, body) ->
+      let pns =
+        List.filter_map
+          (fun (p : Syntax.Ast.Parameter.t) ->
+             match p.name with
+             | None -> None
+             | Some n -> Some n.text)
+          params
+      in
+      go (List.append pns bnd) body
+    | A.Let (b, body) ->
+      let bname =
+        match b.name with
+        | None -> []
+        | Some n -> [n.text]
+      in
+      let pns =
+        List.filter_map
+          (fun (p : Syntax.Ast.Parameter.t) ->
+             match p.name with
+             | None -> None
+             | Some n -> Some n.text)
+          b.parameters
+      in
+      let rhs_bnd = List.append bname (List.append pns bnd) in
+      List.append (go rhs_bnd b.value) (go (List.append bname bnd) body)
+    | A.Match (scrut, arms) ->
+      let arm_fvs (a : A.arm) =
+        go (List.append (pat_bound_names a.pattern) bnd) a.body
+      in
+      List.append (go bnd scrut) (List.concat_map arm_fvs arms)
+    | _ -> []
+  in
+  go bound e
+
+let filter_env (env : list[string * cell]) (names : list[string]) =
+  List.filter
+    (fun pair ->
+       match pair with
+       | k, _ -> List.exists (String.equal k) names)
+    env
+
+let path_str (p : Syntax.Path.t) =
+  match p.modules with
+  | [] -> p.name.text
+  | [m] ->
+    (match String.equal m.text "H" with
+     | true -> p.name.text
+     | false -> String.concat "." [m.text; p.name.text])
+  | ms ->
+    String.concat
+      "."
+      (List.append (List.map (fun (n : Syntax.Name.t) -> n.text) ms) [p.name.text])
+
+let lookup_env env name =
+  let rec_find xs =
+    match xs with
+    | [] -> None
+    | Cons *((k, c), rest) ->
+      match String.equal k name with
+      | true -> Some c
+      | false -> rec_find rest
+  in
+  rec_find env
+
+let match_pat (reg : region) env (p : P.t) (v : value) : option[list[string * cell]] =
+  let match_all acc ps vs =
+    match (ps, vs) with
+    | [], [] -> Some acc
+    | Cons *(ph, pt), Cons *(vh, vt) ->
+      (match match_pat reg acc ph vh with
+       | None -> None
+       | Some next -> match_all next pt vt)
+    | _ -> None
+  in
+  match p.desc.* with
+  | P.Wildcard -> Some env
+  | P.Variable n ->
+    let c = {cval = Ptr.make v; creg = reg} in
+    Some (Cons (Box.make ((n.text, c), env)))
+  | P.Literal l ->
+    (match (l, v) with
+     | L.Int a, V_int b ->
+       (match Int.equal a b with
+        | true -> Some env
+        | false -> None)
+     | L.Bool a, V_bool b ->
+       (match Core.Bool.equal a b with
+        | true -> Some env
+        | false -> None)
+     | L.Unit, V_unit -> Some env
+     | _ -> None)
+  | P.Tuple ps ->
+    (match v with
+     | V_tuple vs -> match_all env ps vs
+     | _ -> None)
+  | P.Deref inner ->
+    (match v with
+     | V_obj ob ->
+       let o = ob.* in
+       check_live o "deref pattern";
+       (match o.payload with
+        | P_box x -> match_pat reg env inner x
+        | P_ptr x -> match_pat reg env inner x.*
+        | _ -> None)
+     | _ -> None)
+  | P.Construct (path, args) ->
+    (match (path.name.text, args, v) with
+     | "Nil", [], V_nil -> Some env
+     | "Cons", [arg_pat], V_obj ob ->
+       let o = ob.* in
+       check_live o "match Cons";
+       (match o.payload with
+        | P_cons (h, t) ->
+          (* Cons *(h, t) expects a box containing tuple (h, t) *)
+          let box_v =
+            V_obj
+              (Box.make
+                 {
+                   oid = o.oid;
+                   reg = o.reg;
+                   kind = "Cons";
+                   payload = P_box (V_tuple [h; t]);
+                 })
+          in
+          match_pat reg env arg_pat box_v
+        | _ -> None)
+     | _ -> None)
+  | P.Poly_variant (tag, sub) ->
+    (match (v, sub) with
+     | V_poly (t2, None), None ->
+       (match String.equal tag.text t2 with
+        | true -> Some env
+        | false -> None)
+     | V_poly (t2, Some v2), Some p2 ->
+       (match String.equal tag.text t2 with
+        | true -> match_pat reg env p2 v2.*
+        | false -> None)
+     | _ -> None)
+  | P.Or (a, b) ->
+    (match match_pat reg env a v with
+     | Some e -> Some e
+     | None -> match_pat reg env b v)
+  | _ -> raise (Oracle_error "Unsupported pattern in oracle")
+
+let tick (m : vm) =
+  match Int.le m.fuel.* 0 with
+  | true -> raise (Oracle_error "Fuel exhausted")
+  | false -> m.fuel.* <- Int.sub m.fuel.* 1
+
+let apply_val (m : vm) (c : eval_ctx) (fn : value) (arg : value) (allow_tail : bool) =
+  tick m;
+  let is_tail =
+    match (allow_tail, c.can_tail_call, m.tail_ends_region, Int.gt c.current.rid 0) with
+    | true, true, true, true -> true
+    | _ -> false
+  in
+  let do_tail_cleanup _ =
+    match is_tail with
+    | false -> ()
+    | true ->
+      c.current.live.* <- false;
+      check_value_live fn "tail call callee";
+      check_value_live arg "tail call argument"
+  in
+  match fn with
+  | V_builtin (name, rev_args) ->
+    (match (name, rev_args) with
+     | "Box.make", [] ->
+       do_tail_cleanup ();
+       let reg = deepest_in_values (alloc_region m c) [arg] in
+       check_no_escape arg reg "Box.make";
+       alloc_obj m reg "Box" (P_box arg)
+     | "Ptr.make", [] ->
+       do_tail_cleanup ();
+       let reg = alloc_region m c in
+       check_no_escape arg reg "Ptr.make";
+       alloc_obj m reg "Ptr" (P_ptr (Ptr.make arg))
+     | "Array.length", [] ->
+       do_tail_cleanup ();
+       (match arg with
+        | V_obj ob ->
+          let o = ob.* in
+          check_live o "Array.length";
+          (match o.payload with
+           | P_array elems -> V_int (List.length elems.*)
+           | _ -> raise (Oracle_error "Array.length on non-array"))
+        | _ -> raise (Oracle_error "Array.length on non-obj"))
+     | "Int.add", [] | "Int.sub", [] | "Int.equal", [] ->
+       V_builtin (name, [arg])
+     | "Int.add", [V_int a] ->
+       (match arg with
+        | V_int b -> V_int (Int.add a b)
+        | _ -> raise (Oracle_error "Int.add non-int"))
+     | "Int.sub", [V_int a] ->
+       (match arg with
+        | V_int b -> V_int (Int.sub a b)
+        | _ -> raise (Oracle_error "Int.sub non-int"))
+     | "Int.equal", [V_int a] ->
+       (match arg with
+        | V_int b -> V_bool (Int.equal a b)
+        | _ -> raise (Oracle_error "Int.equal non-int"))
+     | _ -> raise (Oracle_error (String.append "Unknown builtin: " name)))
+  | V_obj ob ->
+    let o = ob.* in
+    check_live o "call closure";
+    (match o.payload with
+     | P_closure cl ->
+       do_tail_cleanup ();
+       let parent_for_callee =
+         match is_tail with
+         | true -> c.caller
+         | false -> c.current
+       in
+       (match cl.params with
+        | [] -> raise (Oracle_error "Closure with no params")
+        | Cons *(pname, rest_params) ->
+          let fn_reg = fresh_region m parent_for_callee cl.cname in
+          let cell = {cval = Ptr.make arg; creg = fn_reg} in
+          let next_env =
+            match pname with
+            | None -> cl.env.*
+            | Some n -> Cons (Box.make ((n, cell), cl.env.*))
+          in
+          let res =
+            match rest_params with
+            | [] ->
+              let body_ctx = {
+                current = fn_reg;
+                caller = parent_for_callee;
+                can_exclave = true;
+                can_tail_call = true;
+                stack_alloc = false;
+              } in
+              eval_expr m body_ctx next_env cl.body
+            | _ ->
+              let partial_reg =
+                deepest_in_values
+                  (alloc_region m c)
+                  (List.map (fun pair -> match pair with _, cell -> cell.cval.*) next_env)
+              in
+              List.iter
+                (fun pair ->
+                   match pair with
+                   | _, cell -> check_no_escape cell.cval.* partial_reg "partial closure capture")
+                next_env;
+              let p_cl = {
+                params = rest_params;
+                body = cl.body;
+                env = Ptr.make next_env;
+                cname = cl.cname;
+              } in
+              alloc_obj m partial_reg "Partial_closure" (P_closure p_cl)
+          in
+          fn_reg.live.* <- false;
+          check_value_live res (String.append "return from " cl.cname);
+          res)
+     | _ -> raise (Oracle_error "Calling non-closure object"))
+  | _ -> raise (Oracle_error "Calling non-function value")
+
+let eval_expr (m : vm) (c : eval_ctx) env (e : A.t) : value =
+  tick m;
+  let nt = nontail_ctx c in
+  match e.desc.* with
+  | A.Literal l ->
+    (match l with
+     | L.Int n -> V_int n
+     | L.Bool b -> V_bool b
+     | L.Unit -> V_unit
+     | _ -> raise (Oracle_error "Unsupported literal"))
+  | A.Var p ->
+    let name = path_str p in
+    (match name with
+     | "Box.make" | "Ptr.make" | "Int.add" | "Int.sub" | "Int.equal"
+     | "Array.length" ->
+       V_builtin (name, [])
+     | _ ->
+       match lookup_env env name with
+       | Some cell ->
+         let v = cell.cval.* in
+         check_value_live v (String.append "read var " name);
+         v
+       | None ->
+         match lookup_env m.globals.* name with
+         | Some cell -> cell.cval.*
+         | None -> raise (Oracle_error (String.append "Unbound var: " name)))
+  | A.Stack inner -> eval_expr m {nt with stack_alloc = true} env inner
+  | A.Region inner ->
+    let sub = fresh_region m c.current "region_" in
+    let sub_ctx = {
+      current = sub;
+      caller = c.current;
+      can_exclave = true;
+      can_tail_call = false;
+      stack_alloc = false;
+    } in
+    let res = eval_expr m sub_ctx env inner in
+    sub.live.* <- false;
+    check_value_live res "exit region_";
+    res
+  | A.Exclave inner ->
+    (match (c.can_exclave, Int.gt c.current.rid 0) with
+     | true, true -> ()
+     | _ -> raise (Oracle_error "exclave_ outside valid tail/region"));
+    c.current.live.* <- false;
+    let exc_ctx = {
+      current = c.caller;
+      caller = c.caller;
+      can_exclave = false;
+      can_tail_call = false;
+      stack_alloc = false;
+    } in
+    eval_expr m exc_ctx env inner
+  | A.Nontail inner -> eval_expr m {c with can_tail_call = false} env inner
+  | A.Annotated (inner, _) -> eval_expr m c env inner
+  | A.Tuple xs -> V_tuple (List.map (eval_expr m nt env) xs)
+  | A.List xs ->
+    let reg = alloc_region m c in
+    let rec_build items =
+      match items with
+      | [] -> V_nil
+      | Cons *(h, t) ->
+        let hv = eval_expr m nt env h in
+        let tv = rec_build t in
+        check_no_escape hv reg "list element";
+        alloc_obj m reg "Cons" (P_cons (hv, tv))
+    in
+    rec_build xs
+  | A.Array xs ->
+    let reg = alloc_region m c in
+    let vs = List.map (eval_expr m nt env) xs in
+    List.iter (fun v -> check_no_escape v reg "array element") vs;
+    alloc_obj m reg "Array" (P_array (Ptr.make vs))
+  | A.Index (arr, idx) ->
+    let av = eval_expr m nt env arr in
+    let iv = eval_expr m nt env idx in
+    (match (av, iv) with
+     | V_obj ob, V_int i ->
+       let o = ob.* in
+       check_live o "array index";
+       (match o.payload with
+        | P_array elems ->
+          let rec_nth k xs =
+            match xs with
+            | [] -> raise (Oracle_error "Array index out of bounds")
+            | Cons *(x, rest) ->
+              match Int.equal k 0 with
+              | true -> x
+              | false -> rec_nth (Int.sub k 1) rest
+          in
+          rec_nth i elems.*
+        | _ -> raise (Oracle_error "Index on non-array"))
+     | _ -> raise (Oracle_error "Bad index expr"))
+  | A.Construct (path, args) ->
+    (match (path.name.text, args) with
+     | "Nil", [] -> V_nil
+     | "Cons", [box_arg] ->
+       let bv = eval_expr m nt env box_arg in
+       (match bv with
+        | V_obj bob ->
+          let bo = bob.* in
+          check_live bo "Cons box";
+          (match bo.payload with
+           | P_box (V_tuple [h; t]) ->
+             alloc_obj m bo.reg "Cons" (P_cons (h, t))
+           | _ -> raise (Oracle_error "Cons non-pair box"))
+        | _ -> raise (Oracle_error "Cons non-box"))
+     | _ -> raise (Oracle_error "Unsupported constructor"))
+  | A.Poly_variant (tag, payload) ->
+    let pv =
+      match payload with
+      | None -> None
+      | Some sub -> Some (Box.make (eval_expr m nt env sub))
+    in
+    V_poly (tag.text, pv)
+  | A.Deref target ->
+    let tv = eval_expr m nt env target in
+    (match tv with
+     | V_obj ob ->
+       let o = ob.* in
+       check_live o "deref .*";
+       (match o.payload with
+        | P_box x -> x
+        | P_ptr cell -> cell.*
+        | _ -> raise (Oracle_error "Deref on non-box/ptr"))
+     | _ -> raise (Oracle_error "Deref on non-obj"))
+  | A.Addr target ->
+    (match target.desc.* with
+     | A.Var p ->
+       let name = path_str p in
+       (match lookup_env env name with
+        | Some cell ->
+          alloc_obj m cell.creg "Addr" (P_ptr cell.cval)
+        | None -> raise (Oracle_error "Addr of unknown var"))
+     | _ -> raise (Oracle_error "Unsupported addr target"))
+  | A.Assign (p, rhs) ->
+    let name = path_str p in
+    let rv = eval_expr m nt env rhs in
+    (match lookup_env env name with
+     | Some cell ->
+       (match cell.creg.live.* with
+        | true -> ()
+        | false -> raise (Use_after_free (String.append "assign dead cell " name)));
+       check_no_escape rv cell.creg (String.append "assign " name);
+       cell.cval.* <- rv;
+       V_unit
+     | None -> raise (Oracle_error (String.append "Assign unbound: " name)))
+  | A.Store (dst, rhs) ->
+    (match dst.desc.* with
+     | A.Deref ptr_expr ->
+       let pv = eval_expr m nt env ptr_expr in
+       let rv = eval_expr m nt env rhs in
+       (match pv with
+        | V_obj ob ->
+          let o = ob.* in
+          check_live o "store .* <-";
+          check_no_escape rv o.reg "store .* <-";
+          (match o.payload with
+           | P_ptr cell ->
+             cell.* <- rv;
+             V_unit
+           | _ -> raise (Oracle_error "Store into non-ptr"))
+        | _ -> raise (Oracle_error "Store into non-obj"))
+     | _ -> raise (Oracle_error "Unsupported store target"))
+  | A.Fun (_, params, body) ->
+    let pnames =
+      List.map
+        (fun (p : Syntax.Ast.Parameter.t) ->
+           match p.name with
+           | None -> None
+           | Some n -> Some n.text)
+        params
+    in
+    let bound = List.filter_map (fun x -> x) pnames in
+    let captured = filter_env env (free_vars bound body) in
+    let reg =
+      deepest_in_values
+        (alloc_region m c)
+        (List.map (fun pair -> match pair with _, cell -> cell.cval.*) captured)
+    in
+    List.iter
+      (fun pair ->
+         match pair with
+         | k, cell ->
+           check_no_escape cell.cval.* reg (String.append "closure capture " k))
+      captured;
+    let cl = {params = pnames; body = body; env = Ptr.make captured; cname = "fun"} in
+    alloc_obj m reg "Closure" (P_closure cl)
+  | A.Apply (f, x) ->
+    let fv = eval_expr m nt env f in
+    let xv = eval_expr m nt env x in
+    apply_val m c fv xv true
+  | A.Let (b, body) ->
+    (match b.parameters with
+     | [] ->
+       let v = eval_expr m nt env b.value in
+       let next_env =
+         match b.name with
+         | None -> env
+         | Some n ->
+           let cell = {cval = Ptr.make v; creg = c.current} in
+           Cons (Box.make ((n.text, cell), env))
+       in
+       eval_expr m c next_env body
+     | ps ->
+       let pnames =
+         List.map
+           (fun (p : Syntax.Ast.Parameter.t) ->
+              match p.name with
+              | None -> None
+              | Some n -> Some n.text)
+           ps
+       in
+       let fname =
+         match b.name with
+         | None -> "anon"
+         | Some n -> n.text
+       in
+       let bound =
+         let p_bound = List.filter_map (fun x -> x) pnames in
+         match b.name with
+         | None -> p_bound
+         | Some n -> Cons (Box.make (n.text, p_bound))
+       in
+       let captured = filter_env env (free_vars bound b.value) in
+       let reg =
+         deepest_in_values
+           (alloc_region m c)
+           (List.map (fun pair -> match pair with _, cell -> cell.cval.*) captured)
+       in
+       List.iter
+         (fun pair ->
+            match pair with
+            | k, cell ->
+              check_no_escape cell.cval.* reg (String.append "local fn capture " k))
+         captured;
+       let env_ptr = Ptr.make captured in
+       let cl = {params = pnames; body = b.value; env = env_ptr; cname = fname} in
+       let fn_val = alloc_obj m reg "Local_closure" (P_closure cl) in
+       let next_env =
+         match b.name with
+         | None -> env
+         | Some n ->
+           let cell = {cval = Ptr.make fn_val; creg = c.current} in
+           env_ptr.* <- Cons (Box.make ((n.text, cell), captured));
+           Cons (Box.make ((n.text, cell), env))
+       in
+       eval_expr m c next_env body)
+  | A.Match (scrut, arms) ->
+    let sv = eval_expr m nt env scrut in
+    let rec_arms rest =
+      match rest with
+      | [] -> raise (Oracle_error "Non-exhaustive match in oracle")
+      | Cons *(arm, tail) ->
+        match match_pat c.current env arm.A.pattern sv with
+        | Some next_env -> eval_expr m c next_env arm.A.body
+        | None -> rec_arms tail
+    in
+    rec_arms arms
+  | A.Seq (a, b) ->
+    let _ = eval_expr m nt env a in
+    eval_expr m c env b
+  | _ -> raise (Oracle_error "Unsupported expr in oracle")
+
+type outcome =
+  | Rejected
+  | Ran of int * int
+  | Bug_use_after_free of string
+  | Bug_region_escape of string
+  | Bug_oracle of string
+
+let run_oracle_decls tail_ends_region header_decls prog_decls entry =
+  let all_decls = List.append header_decls prog_decls in
+  let heap = {rid = 0; depth = 0; live = Ptr.make true; label = "heap"} in
+  let m = {
+    heap = heap;
+    next_id = Ptr.make 1;
+    fuel = Ptr.make 200000;
+    tail_ends_region = tail_ends_region;
+    in_regions = Ptr.make 0;
+    on_heap = Ptr.make 0;
+    globals = Ptr.make [];
+  } in
+  let top_ctx = {
+    current = heap;
+    caller = heap;
+    can_exclave = false;
+    can_tail_call = false;
+    stack_alloc = false;
+  } in
+  (* Two-pass global initialization so mutually recursive functions see each other *)
+  let closure_refs = Ptr.make [] in
+  let bind_decl (d : D.t) =
+    match d.desc with
+    | D.Let b ->
+      (match (b.name, b.parameters) with
+       | Some n, Cons _ ->
+         let pnames =
+           List.map
+             (fun (p : Syntax.Ast.Parameter.t) ->
+                match p.name with
+                | None -> None
+                | Some pn -> Some pn.text)
+             b.parameters
+         in
+         let env_ptr = Ptr.make [] in
+         let cl = {params = pnames; body = b.value; env = env_ptr; cname = n.text} in
+         let fn_val = alloc_obj m heap "Top_fn" (P_closure cl) in
+         let cell = {cval = Ptr.make fn_val; creg = heap} in
+         m.globals.* <- Cons (Box.make ((n.text, cell), m.globals.*));
+         closure_refs.* <- Cons (Box.make (env_ptr, closure_refs.*))
+       | _ -> ())
+    | _ -> ()
+  in
+  let eval_decl (d : D.t) =
+    match d.desc with
+    | D.Let b ->
+      (match (b.name, b.parameters) with
+       | Some n, [] ->
+         let v = eval_expr m top_ctx m.globals.* b.value in
+         check_no_escape v heap (String.append "global " n.text);
+         let cell = {cval = Ptr.make v; creg = heap} in
+         m.globals.* <- Cons (Box.make ((n.text, cell), m.globals.*));
+         List.iter (fun ep -> ep.* <- m.globals.*) closure_refs.*
+       | _ -> ())
+    | _ -> ()
+  in
+  match
+    List.iter bind_decl all_decls;
+    List.iter (fun ep -> ep.* <- m.globals.*) closure_refs.*;
+    List.iter eval_decl all_decls;
+    match lookup_env m.globals.* entry with
+    | None -> raise (Oracle_error (String.append "Missing entry: " entry))
+    | Some entry_cell ->
+      let res = apply_val m top_ctx entry_cell.cval.* V_unit false in
+      check_no_escape res heap "program result";
+      List.iter
+        (fun pair ->
+           match pair with
+           | k, cell ->
+             check_no_escape cell.cval.* heap (String.append "final global " k))
+        m.globals.*;
+      Ran (m.in_regions.*, m.on_heap.*)
+  with
+  | r -> r
+  | exception Use_after_free msg -> Bug_use_after_free msg
+  | exception Region_escape msg -> Bug_region_escape msg
+  | exception Oracle_error msg -> Bug_oracle msg
+
+let run_oracle tail_ends_region header_decls source entry =
+  let parsed = Syntax.Parser.parse (Fixture.snapshot source) in
+  match parsed.diagnostics with
+  | Cons *(d, _) -> Bug_oracle (Source.Diagnostic.message d)
+  | [] -> run_oracle_decls tail_ends_region header_decls parsed.declarations entry
+
+let check_and_run tail_ends_region h_body header_decls source entry =
+  match Fixture.check "Main" [h_body] source None with
+  | Error _ -> Rejected
+  | Ok _ -> run_oracle tail_ends_region header_decls source entry
+
+(* =========================================================================
+   Random Region & Tail-Call Program Generator
+   ========================================================================= *)
+
+let header =
+  "let keep : ptr[box[int]] = Ptr.make (Box.make 0)\n\
+   let keepc : ptr[int -> box[int]] = Ptr.make (fun (y : int) -> Box.make y)\n\
+   let sum (b : box[int] @ local) = match b with *n -> n\n\
+   let mk_heap (x : int) = Box.make x\n\
+   let mk_local (x : int) = exclave_ stack_ (Box.make x)\n\
+   let count (n : int) (x : int) =\n\
+     match Int.equal n 0 with true -> Box.make x | false -> count (Int.sub n 1) (Int.add x 1)\n\
+   let ev (n : int) =\n\
+     match Int.equal n 0 with true -> Box.make 1 | false -> od (Int.sub n 1)\n\
+   let od (n : int) =\n\
+     match Int.equal n 0 with true -> Box.make 0 | false -> ev (Int.sub n 1)\n\
+   let ev_local (n : int) =\n\
+     match Int.equal n 0 with true -> exclave_ stack_ (Box.make 1) | false -> od_local (Int.sub n 1)\n\
+   let od_local (n : int) =\n\
+     match Int.equal n 0 with true -> exclave_ stack_ (Box.make 0) | false -> ev_local (Int.sub n 1)\n\
+   let apply_box (f : int -> box[int]) (x : int) = f x\n"
+
+let header_parsed =
+  let parsed = Syntax.Parser.parse (Fixture.snapshot header) in
+  match parsed.diagnostics with
+  | [] -> parsed.declarations
+  | _ -> raise (Failure "Header failed to parse")
+
+let header_checked =
+  match Fixture.check "H" [] header None with
+  | Ok body -> body
+  | Error _ -> raise (Failure "Header failed to check")
+
+type gen_state = {
+  r : rng;
+  fresh : ptr[int];
+}
+
+let fresh_var (g : gen_state) prefix =
+  let n = g.fresh.* in
+  g.fresh.* <- Int.add n 1;
+  String.append prefix (Int.to_string n)
+
+let gen_int (g : gen_state) ints depth =
+  match Int.le depth 0 with
+  | true -> pick g.r ints
+  | false ->
+    match rand_int g.r 4 with
+    | 0 -> pick g.r ints
+    | 1 -> "2"
+    | 2 -> String.concat "" ["(H.sum "; gen_box g ints (Int.sub depth 1) false; ")"]
+    | _ ->
+      String.concat
+        ""
+        ["(Int.add "; gen_int g ints (Int.sub depth 1); " "; pick g.r ints; ")"]
+
+let gen_box (g : gen_state) ints depth tail =
+  let sub t = gen_box g ints (Int.sub depth 1) t in
+  let iv _ = gen_int g ints (Int.sub depth 1) in
+  let choice =
+    match Int.le depth 0 with
+    | true -> rand_int g.r 3
+    | false -> rand_int g.r 20
+  in
+  match choice with
+  | 0 -> String.concat "" ["(Box.make "; pick g.r ints; ")"]
+  | 1 -> String.concat "" ["(stack_ (Box.make "; pick g.r ints; "))"]
+  | 2 -> String.concat "" ["(H.mk_local "; pick g.r ints; ")"]
+  | 3 ->
+    (match tail with
+     | true -> String.concat "" ["(exclave_ "; sub false; ")"]
+     | false -> sub false)
+  | 4 -> String.concat "" ["(region_ "; sub false; ")"]
+  | 5 ->
+    let x = fresh_var g "b" in
+    String.concat
+      ""
+      ["(let "; x; " = "; sub false; " in Box.make (H.sum "; x; "))"]
+  | 6 ->
+    let x = fresh_var g "b" in
+    String.concat "" ["(let "; x; " = "; sub false; " in "; x; ")"]
+  | 7 ->
+    let x = fresh_var g "b" in
+    String.concat
+      ""
+      [
+        "(let ";
+        x;
+        " = stack_ (Box.make ";
+        iv ();
+        ") in region_ (let _ = H.sum ";
+        x;
+        " in ";
+        sub false;
+        "))";
+      ]
+  | 8 ->
+    let x = fresh_var g "m" in
+    String.concat
+      ""
+      [
+        "(let mut ";
+        x;
+        " = Box.make ";
+        iv ();
+        " in region_ (";
+        x;
+        " <- ";
+        sub false;
+        "); ";
+        x;
+        ")";
+      ]
+  | 9 ->
+    let x = fresh_var g "a" in
+    let call = String.concat "" ["Array.length "; x] in
+    let used =
+      match rand_int g.r 2 with
+      | 0 -> String.concat "" ["("; call; " [@nontail])"]
+      | _ -> call
+    in
+    String.concat
+      ""
+      ["(let "; x; " = stack_ [|"; iv (); "; 1|] in Box.make "; used; ")"]
+  | 10 ->
+    let x = fresh_var g "b" in
+    let f = fresh_var g "fn" in
+    let y = fresh_var g "y" in
+    let call =
+      match rand_int g.r 2 with
+      | 0 -> String.concat "" ["("; f; " 1 [@nontail])"]
+      | _ -> String.concat "" [f; " 1"]
+    in
+    String.concat
+      ""
+      [
+        "(let ";
+        x;
+        " = stack_ (Box.make ";
+        iv ();
+        ") in let ";
+        f;
+        " (";
+        y;
+        " : int) = Box.make (Int.add (H.sum ";
+        x;
+        ") ";
+        y;
+        ") in ";
+        call;
+        ")";
+      ]
+  | 11 ->
+    let x = fresh_var g "b" in
+    String.concat
+      ""
+      ["(let "; x; " = "; sub false; " in H.keep.* <- "; x; "; "; x; ")"]
+  | 12 ->
+    let y = fresh_var g "y" in
+    let body = gen_box g (Cons (Box.make (y, ints))) (Int.sub depth 1) true in
+    let cl =
+      match rand_int g.r 2 with
+      | 0 -> String.concat "" ["(stack_ (fun ("; y; " : int) -> "; body; "))"]
+      | _ -> String.concat "" ["(fun ("; y; " : int) -> "; body; ")"]
+    in
+    let call =
+      match rand_int g.r 2 with
+      | 0 -> String.concat "" ["("; cl; " "; iv (); " [@nontail])"]
+      | _ -> String.concat "" ["("; cl; " "; iv (); ")"]
+    in
+    call
+  | 13 ->
+    let n = pick g.r ["0"; "1"; "3"; "4"] in
+    (match rand_int g.r 3 with
+     | 0 -> String.concat "" ["(H.count "; n; " "; iv (); ")"]
+     | 1 -> String.concat "" ["(H.ev "; n; ")"]
+     | _ -> String.concat "" ["(H.ev_local "; n; ")"])
+  | 14 ->
+    let x = fresh_var g "b" in
+    let call = String.concat "" ["H.sum "; x] in
+    let body =
+      match rand_int g.r 2 with
+      | 0 -> String.concat "" ["(let "; x; " = stack_ (Box.make "; iv (); ") in Box.make ("; call; " [@nontail]))"]
+      | _ -> String.concat "" ["(let "; x; " = stack_ (Box.make "; iv (); ") in exclave_ Box.make ("; call; "))"]
+    in
+    body
+  | 15 ->
+    let p = fresh_var g "p" in
+    let a = fresh_var g "a" in
+    let b = fresh_var g "b" in
+    String.concat
+      ""
+      [
+        "(let ";
+        p;
+        " = (stack_ (Box.make ";
+        iv ();
+        "), ";
+        sub false;
+        ") in match ";
+        p;
+        " with (";
+        a;
+        ", ";
+        b;
+        ") -> ";
+        pick g.r [a; b; String.concat "" ["Box.make (Int.add (H.sum "; a; ") (H.sum "; b; "))"]];
+        ")";
+      ]
+  | 16 ->
+    let x = fresh_var g "l" in
+    let h = fresh_var g "h" in
+    String.concat
+      ""
+      [
+        "(let ";
+        x;
+        " = stack_ [";
+        sub false;
+        "] in match ";
+        x;
+        " with Nil -> Box.make 0 | Cons *(";
+        h;
+        ", _) -> ";
+        pick g.r [h; String.concat "" ["Box.make (H.sum "; h; ")"]];
+        ")";
+      ]
+  | 17 ->
+    let x = fresh_var g "b" in
+    String.concat
+      ""
+      [
+        "(let ";
+        x;
+        " = stack_ (Box.make ";
+        iv ();
+        ") in region_ (exclave_ (Box.make (H.sum ";
+        x;
+        "))))";
+      ]
+  | 18 ->
+    let y = fresh_var g "y" in
+    let f = fresh_var g "f" in
+    String.concat
+      ""
+      [
+        "(let ";
+        f;
+        " = fun (";
+        y;
+        " : int) -> ";
+        gen_box g (Cons (Box.make (y, ints))) (Int.sub depth 1) true;
+        " in H.keepc.* <- ";
+        f;
+        "; ";
+        f;
+        " ";
+        iv ();
+        ")";
+      ]
+  | _ ->
+    let x = fresh_var g "b" in
+    String.concat
+      ""
+      ["(let "; x; " @ local = "; sub false; " in Box.make (H.sum "; x; "))"]
+
+let callers = [
+  ("g", "let g (u : unit) = let r @ global = f 1 in H.sum r\n");
+  ("l", "let l (u : unit) = let r @ local = f 1 in H.sum r [@nontail]\n");
+  ("t", "let t (u : unit) = let r = f 1 in H.keep.* <- r; H.sum H.keep.*\n");
+  ("m", "let m (u : unit) = region_ (let r @ local = f 1 in H.sum r [@nontail])\n");
+]
+
+let%expect_test "oracle self-test catches escaping stack allocations, heap escapes, and tail-call UAF" =
+  let show_outcome o =
+    match o with
+    | Ran (_, _) -> "ran"
+    | Bug_use_after_free _ -> "use-after-free"
+    | Bug_region_escape _ -> "region-escape"
+    | Bug_oracle msg -> String.append "oracle-error: " msg
+    | Rejected -> "rejected"
+  in
+  (* 1. Returning a stack_ allocation directly must trigger use-after-free *)
+  let uaf_prog = "let f (x : int) = stack_ (Box.make x)\nlet g (u : unit) = H.sum (f 1)\n" in
+  print_endline (show_outcome (run_oracle true header_parsed uaf_prog "g"));
+  (* 2. Storing a stack_ allocation into heap keep.* must trigger region-escape *)
+  let esc_prog = "let f (x : int) = let b = stack_ (Box.make x) in H.keep.* <- b; 0\nlet g (u : unit) = f 1\n" in
+  print_endline (show_outcome (run_oracle true header_parsed esc_prog "g"));
+  (* 3. Tail call passing a stack_ argument without [@nontail] triggers UAF when tail_ends_region=true,
+        but would NOT be caught if tail_ends_region=false *)
+  let tail_uaf_prog = "let f (x : int) = let b = stack_ (Box.make x) in H.sum b\nlet g (u : unit) = f 1\n" in
+  print_endline (show_outcome (run_oracle true header_parsed tail_uaf_prog "g"));
+  print_endline (show_outcome (run_oracle false header_parsed tail_uaf_prog "g"));
+  (* 4. Same program with [@nontail] is safe AND accepted by Fixture.check *)
+  let safe_nontail = "let f (x : int) = let b = stack_ (Box.make x) in H.sum b [@nontail]\nlet g (u : unit) = f 1\n" in
+  print_endline (show_outcome (check_and_run true header_checked header_parsed safe_nontail "g"));
+  [%expect {|
+    use-after-free
+    region-escape
+    use-after-free
+    ran
+    ran
+    |}]
+
+let%expect_test "120 seeded random region & tail-call programs (480 checks): zero escapes or use-after-free" =
+  let r = create_rng 777 in
+  let ran = Ptr.make 0 in
+  let rejected = Ptr.make 0 in
+  let bugs = Ptr.make 0 in
+  let region_allocs = Ptr.make 0 in
+  let first_bug = Ptr.make None in
+  let loop i =
+    match Int.equal i 120 with
+    | true -> ()
+    | false ->
+      let g = {r = r; fresh = Ptr.make 0} in
+      let body = gen_box g ["x"] 3 true in
+      let fn_def = String.concat "" ["let f (x : int) = "; body; "\n"] in
+      List.iter
+        (fun pair ->
+           match pair with
+           | entry, caller ->
+             let src = String.append fn_def caller in
+             match check_and_run true header_checked header_parsed src entry with
+             | Rejected -> rejected.* <- Int.add rejected.* 1
+             | Ran (in_r, _) ->
+               ran.* <- Int.add ran.* 1;
+               region_allocs.* <- Int.add region_allocs.* in_r
+             | Bug_use_after_free msg ->
+               bugs.* <- Int.add bugs.* 1;
+               (match first_bug.* with
+                | None -> first_bug.* <- Some (String.concat "" ["UAF: "; msg; "\n"; fn_def; caller])
+                | Some _ -> ())
+             | Bug_region_escape msg ->
+               bugs.* <- Int.add bugs.* 1;
+               (match first_bug.* with
+                | None -> first_bug.* <- Some (String.concat "" ["ESCAPE: "; msg; "\n"; fn_def; caller])
+                | Some _ -> ())
+             | Bug_oracle msg ->
+               bugs.* <- Int.add bugs.* 1;
+               (match first_bug.* with
+                | None -> first_bug.* <- Some (String.concat "" ["ORACLE: "; msg; "\n"; fn_def; caller])
+                | Some _ -> ()))
+        callers;
+      loop (Int.add i 1)
+  in
+  loop 0;
+  (match first_bug.* with
+   | None -> ()
+   | Some msg -> print_endline msg);
+  print_endline
+    (String.concat
+       ""
+       [
+         "total=";
+         Int.to_string (Int.add ran.* (Int.add rejected.* bugs.*));
+         " ran=";
+         Int.to_string ran.*;
+         " rejected=";
+         Int.to_string rejected.*;
+         " bugs=";
+         Int.to_string bugs.*;
+         " region_allocs_positive=";
+         Core.Bool.to_string (Int.gt region_allocs.* 0);
+       ]);
+  [%expect {| total=480 ran=264 rejected=216 bugs=0 region_allocs_positive=true |}]

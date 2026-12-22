@@ -1,0 +1,317 @@
+module K = Token.Kind
+module List = Core.List
+module Span = Source.Span
+module D = Source.Diagnostic
+
+type delim_group = D_paren | D_bracket | D_brace | D_quote
+
+let opener_group (k : K.t) =
+  match k with
+  | K.Lparen -> Some D_paren
+  | K.Lbracket | K.Lbracket_bar | K.Expect_open | K.Generated_open | K.Dot_lbracket ->
+    Some D_bracket
+  | K.Lbrace | K.Dot_lbrace -> Some D_brace
+  | K.Quote_open -> Some D_quote
+  | _ -> None
+
+let closer_group (k : K.t) =
+  match k with
+  | K.Rparen -> Some D_paren
+  | K.Rbracket | K.Bar_rbracket -> Some D_bracket
+  | K.Rbrace -> Some D_brace
+  | K.Quote_close -> Some D_quote
+  | _ -> None
+
+let same_group a b =
+  match (a, b) with
+  | D_paren, D_paren
+  | D_bracket, D_bracket
+  | D_brace, D_brace
+  | D_quote, D_quote ->
+    true
+  | _ -> false
+
+(* Single O(N) stack pass identifying delimiters with no matching closer anywhere
+   in the token stream. Empty for every syntactically balanced file. *)
+let compute_unclosed (tokens : list[Token.t]) =
+  let step stack (tok : Token.t) =
+    match opener_group tok.kind with
+    | Some g -> Cons (Box.make ((g, Span.start tok.span), stack))
+    | None ->
+      match closer_group tok.kind with
+      | None -> stack
+      | Some g ->
+        match stack with
+        | Cons *((top_g, _), rest) ->
+          (match same_group top_g g with
+           | true -> rest
+           | false -> stack)
+        | [] -> []
+  in
+  let remaining = List.fold_left step [] tokens in
+  List.fold_left
+    (fun acc pair ->
+       match pair with
+       | _, off -> Core.Map.add Int.compare acc off true)
+    Core.Map.empty
+    remaining
+
+type position = {
+  rest : list[Token.t];
+  previous : option[Token.t];
+  recovering : bool;
+}
+
+type t = {
+  snapshot : Source.Snapshot.t;
+  position : ptr[position];
+  errors : ptr[list[D.t]];
+  unclosed : ptr[option[Core.Map.t[int, bool, gc]]];
+  delim_depth : ptr[int];
+  all_tokens : list[Token.t];
+}
+
+let create snapshot tokens =
+  let keep (tok : Token.t) =
+    match tok.kind with
+    | K.Invalid -> false
+    | _ -> Core.Bool.not (K.is_trivia tok.kind)
+  in
+  let filtered = List.filter keep tokens in
+  {
+    snapshot = snapshot;
+    position = Ptr.make {rest = filtered; previous = None; recovering = false};
+    errors = Ptr.make [];
+    unclosed = Ptr.make None;
+    delim_depth = Ptr.make 0;
+    all_tokens = filtered;
+  }
+
+let fork (p : t) = {p with
+  position = Ptr.make p.position.*;
+  errors = Ptr.make [];
+  delim_depth = Ptr.make p.delim_depth.*;
+}
+
+let token (p : t) = List.hd_exn p.position.*.rest
+
+let advance p =
+  let tok = token p in
+  match tok.kind with
+  | K.Eof -> ()
+  | _ ->
+    let pos = p.position.* in
+    p.position.* <- {pos with previous = Some tok; rest = List.tl_exn pos.rest}
+
+let peek p = (token p).kind
+let start p = Span.start (token p).span
+
+let since (p : t) first =
+  let stop =
+    match p.position.*.previous with
+    | None -> first
+    | Some tok -> Span.stop tok.span
+  in
+  Span.create p.snapshot first stop
+
+let next (p : t) =
+  match List.tl_exn p.position.*.rest with
+  | [] -> K.Eof
+  | Cons *(tok, _) -> tok.kind
+
+let ensure_unclosed (p : t) =
+  match p.unclosed.* with
+  | Some m -> m
+  | None ->
+    let m = compute_unclosed p.all_tokens in
+    p.unclosed.* <- Some m;
+    m
+
+(* The delimiter index is shared, but speculative parses only activate
+   recovery for their own position until the caller commits it. *)
+let is_unclosed (p : t) offset =
+  let pos = p.position.* in
+  match (pos.recovering, Int.ge p.delim_depth.* 24) with
+  | false, false -> false
+  | _ ->
+    (match pos.recovering with
+     | true -> ()
+     | false -> p.position.* <- {pos with recovering = true});
+    match Core.Map.find Int.compare (ensure_unclosed p) offset with
+    | Some true -> true
+    | _ -> false
+
+let with_delim (p : t) f =
+  let prev = p.delim_depth.* in
+  p.delim_depth.* <- Int.add prev 1;
+  match f () with
+  | result ->
+    p.delim_depth.* <- prev;
+    result
+  | exception e ->
+    p.delim_depth.* <- prev;
+    raise e
+
+let remaining (p : t) = p.position.*.rest
+let previous (p : t) = p.position.*.previous
+let snapshot (p : t) = p.snapshot
+let diagnostics (p : t) = List.rev p.errors.*
+let report (p : t) d = p.errors.* <- Cons (Box.make (d, p.errors.*))
+
+let commit (p : t) (q : t) = p.position.* <- q.position.*
+
+let resume (p : t) prev rest =
+  p.position.* <- {previous = Some prev; rest = rest; recovering = true}
+
+exception Failed of D.t
+
+let attempt run =
+  match run () with
+  | value -> Ok value
+  | exception Failed d -> Error d
+
+let fail_at span message =
+  raise (Failed (D.error "syntax" (Source.Origin.direct span) message))
+
+let fail p message = fail_at (token p).span message
+
+let close p =
+  match peek p with
+  | K.Rparen -> advance p
+  | _ -> fail p "Expected ')'"
+
+let name p text =
+  let span = (token p).span in
+  advance p;
+  {Name.text = text; span = span}
+
+let lower p =
+  match peek p with
+  | K.Lident s -> name p s
+  | _ -> fail p "Expected a lowercase name"
+
+let tyvar p =
+  match peek p with
+  | K.Tyvar s -> name p s
+  | _ -> fail p "Expected a type variable"
+
+let binder p =
+  match peek p with
+  | K.Underscore ->
+    advance p;
+    None
+  | _ -> Some (lower p)
+
+let type_name p =
+  match peek p with
+  | K.Yield -> name p "yield"
+  | _ -> lower p
+
+let path_with p terminal =
+  let first = start p in
+  let root =
+    match peek p with
+    | K.Root ->
+      advance p;
+      true
+    | _ -> false
+  in
+  let loop rev =
+    let finish item upper =
+      ({
+         Path.root = root; reference = None;
+         modules = List.rev rev;
+         name = item;
+         span = since p first;
+       },
+       upper)
+    in
+    match peek p with
+    | K.Uident s ->
+      (let item = name p s in
+       match peek p with
+       | K.Dot ->
+         advance p;
+         loop (Cons (Box.make (item, rev)))
+       | _ -> finish item true)
+    | _ -> finish (terminal p) false
+  in
+  loop []
+
+let path p = path_with p lower
+let type_path p = path_with p type_name
+
+let separated p separator parse_one =
+  let loop rev =
+    let item = parse_one p in
+    let items = Cons (Box.make (item, rev)) in
+    match separator (peek p) with
+    | true ->
+      advance p;
+      loop items
+    | false -> List.rev items
+  in
+  loop []
+
+let comma k =
+  match k with
+  | K.Comma -> true
+  | _ -> false
+
+let star k =
+  match k with
+  | K.Star -> true
+  | _ -> false
+
+let bar k =
+  match k with
+  | K.Bar -> true
+  | _ -> false
+
+let bracket_args p parse_one =
+  match (peek p, next p) with
+  | K.Lbracket, K.At_at -> []
+  | K.Lbracket, _ ->
+    (advance p;
+     let items = separated p comma parse_one in
+     match peek p with
+     | K.Rbracket ->
+       advance p;
+       items
+     | _ -> fail p "Expected ']'")
+  | _ -> []
+
+(* A following declaration can begin with the same token as a
+   provenance mode. Look for a macro or a name followed by a colon. *)
+let starts_external (p : t) =
+  match p.position.*.rest with
+  | Cons *(a, Cons *(b, Cons *(c, _))) ->
+    (match (a.kind, b.kind, c.kind) with
+     | K.External, K.Percent_apply, _ | K.External, K.Lident _, K.Colon -> true
+     | _ -> false)
+  | _ -> false
+
+let default_apply p =
+  match (peek p, next p) with
+  | K.Lident "default", K.Percent_apply -> true
+  | _ -> false
+
+let upper p =
+  match peek p with
+  | K.Uident s -> name p s
+  | _ -> fail p "Expected an uppercase name"
+
+let equal p =
+  match peek p with
+  | K.Equal -> advance p
+  | _ -> fail p "Expected '='"
+
+let colon p =
+  match peek p with
+  | K.Colon -> advance p
+  | _ -> fail p "Expected ':'"
+
+let arrow p =
+  match peek p with
+  | K.Arrow -> advance p
+  | _ -> fail p "Expected '->'"

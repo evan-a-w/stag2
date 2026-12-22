@@ -1,0 +1,366 @@
+module List = Core.List
+
+module A = Axis
+
+module C = Clause
+
+module H = Core.Hashtbl
+
+type polarity = Covariant | Contravariant | Invariant
+
+type support = {level : A.point; seeds : list[C.fact]; origin : C.reason}
+
+type support_set = {
+  alternatives : ptr[list[support]];
+  singles : ptr[option[H.t[int, list[support]]]];
+}
+
+let empty_support_set (_ : unit) = {
+  alternatives = Ptr.make [];
+  singles = Ptr.make None;
+}
+
+let iter_support_set f set =
+  List.iter f set.alternatives.*;
+  match set.singles.* with
+  | None -> ()
+  | Some table -> H.iter (fun _ xs -> List.iter f xs) table
+
+type vertex = {
+  supports : support_set;
+  derived : ptr[option[support_set]];
+  incoming : ptr[list[C.clause]];
+  live : ptr[bool];
+  outgoing : ptr[list[C.clause]];
+  outputs : ptr[option[H.t[int, C.node]]];
+  inputs : ptr[option[H.t[int, C.node]]];
+  boundary : ptr[bool];
+}
+
+let vertex (_ : unit) = {
+  supports = empty_support_set ();
+  derived = Ptr.make None;
+  incoming = Ptr.make [];
+  live = Ptr.make false;
+  outgoing = Ptr.make [];
+  outputs = Ptr.make None;
+  inputs = Ptr.make None;
+  boundary = Ptr.make false;
+}
+
+let table_of cell =
+  match cell.* with
+  | Some t -> t
+  | None ->
+    let t : H.t[int, C.node] = H.create 4 in
+    cell.* <- Some t;
+    t
+
+let derived_of v =
+  match v.derived.* with
+  | Some d -> d
+  | None ->
+    let d = empty_support_set () in
+    v.derived.* <- Some d;
+    d
+
+let includes spend seeds (f : C.fact) =
+  List.exists
+    (fun (x : C.fact) ->
+       spend ();
+       match C.same x.node f.node with
+       | false -> false
+       | true -> A.le f.point x.point)
+    seeds
+
+let merge spend xs ys =
+  let put seeds (f : C.fact) =
+    spend ();
+    match includes spend seeds f with
+    | true -> seeds
+    | false ->
+      let rest =
+        List.filter
+          (fun (x : C.fact) -> spend (); Core.Bool.not (C.same x.node f.node))
+          seeds
+      in
+      Cons (Box.make (f, rest))
+  in
+  List.fold_left put xs ys
+
+let enumerate spend eager shared locals body pairs outer canonical validate output =
+  let approx = Int.add (List.length shared) (List.length locals) in
+  let vertices : H.t[int, vertex] = H.create approx in
+  let all_nodes = List.append shared locals in
+  List.iter (fun (n : C.node) -> H.set vertices (C.slot n) (vertex ())) all_nodes;
+  let at (n : C.node) =
+    match H.find vertices (C.slot n) with
+    | None -> raise (Failure "Missing projected variable")
+    | Some v -> v
+  in
+  let todo = [||] in
+  let port (source : C.node) direction raw =
+    let v = at source in
+    validate raw (C.axis source);
+    let target : C.node = canonical raw in
+    let tslot = C.slot target in
+    let register cell = H.set (table_of cell) tslot target in
+    (match direction with
+     | Invariant ->
+       register v.inputs;
+       register v.outputs
+     | Covariant -> register v.outputs
+     | Contravariant -> register v.inputs);
+    match (v.inputs.*, v.outputs.*) with
+    | Some ins, Some outs ->
+      (match (H.mem ins tslot, H.mem outs tslot) with
+       | true, true -> v.boundary.* <- true
+       | _ -> ())
+    | _ -> ()
+  in
+  List.iter (fun pair -> match pair with (n, d), t -> port n d t) pairs;
+  List.iter
+    (fun (n : C.node) ->
+       match H.find outer (C.slot n) with
+       | Some t -> port n Invariant t
+       | None -> raise (Failure "Missing outer mode"))
+    shared;
+  let seed (source : C.node) =
+    match (at source).inputs.* with
+    | None -> ()
+    | Some ins ->
+      let seed_node _ target =
+        let step p =
+          let input = {C.node = target; point = p} in
+          let f = {C.node = source; point = p} in
+          Array.push
+            todo
+            (f, [input], true, {C.message = "mode input"; span = None})
+        in
+        List.iter step (List.tl_exn (A.points (C.axis source)))
+      in
+      H.iter seed_node ins
+  in
+  List.iter seed all_nodes;
+  (* Hidden meets may have exponentially many minimal supports. Never
+     mistake a resource cutoff for entailment or a counterexample. *)
+  let dominates a b =
+    spend ();
+    match A.le b.level a.level with
+    | false -> false
+    | true -> List.for_all (includes spend b.seeds) a.seeds
+  in
+  (* Unary paths keep at most one chain's worth of supports per
+     input slot. A hidden join with many inputs needs no pairwise scan. *)
+  let bucket set (f : C.fact) =
+    match set.singles.* with
+    | None -> []
+    | Some table ->
+      match H.find table (C.slot f.node) with
+      | None -> []
+      | Some xs -> xs
+  in
+  let singles_table set =
+    match set.singles.* with
+    | Some table -> table
+    | None ->
+      let table : H.t[int, list[support]] = H.create 4 in
+      set.singles.* <- Some table;
+      table
+  in
+  let insert set next =
+    let weaker old = dominates old next in
+    let prune xs =
+      List.filter (fun old -> Core.Bool.not (dominates next old)) xs
+    in
+    match List.exists weaker set.alternatives.* with
+    | true -> false
+    | false ->
+      match next.seeds with
+      | [] ->
+        set.alternatives.* <- Cons (Box.make (next, prune set.alternatives.*));
+        (match set.singles.* with
+         | None -> ()
+         | Some table ->
+           let updates = Ptr.make [] in
+           H.iter
+             (fun k xs ->
+                let kept = prune xs in
+                updates.* <- Cons (Box.make ((k, kept), updates.*)))
+             table;
+           List.iter
+             (fun pair ->
+                match pair with
+                | k, [] -> H.remove table k
+                | k, kept -> H.set table k kept)
+             updates.*);
+        true
+      | [f] ->
+        (let xs = bucket set f in
+         match List.exists weaker xs with
+         | true -> false
+         | false ->
+           let table = singles_table set in
+           H.set table (C.slot f.node) (Cons (Box.make (next, prune xs)));
+           (match set.alternatives.* with
+            | [] -> ()
+            | alts -> set.alternatives.* <- prune alts);
+           true)
+      | xs ->
+        match List.exists (fun f -> List.exists weaker (bucket set f)) xs with
+        | true -> false
+        | false ->
+          set.alternatives.* <- Cons (Box.make (next, prune set.alternatives.*));
+          true
+  in
+  let prohibitions = empty_support_set () in
+  let emit seeds why (c : C.clause) =
+    spend ();
+    match c.gives with
+    | None ->
+      let next = {level = A.Const; seeds = seeds; origin = why} in
+      (match insert prohibitions next with
+       | false -> ()
+       | true ->
+         match eager with
+         | true -> output seeds None why
+         | false -> ())
+    | Some f -> Array.push todo (f, seeds, false, why)
+  in
+  let install (c : C.clause) =
+    match c.needs with
+    | [] -> emit [] c.why c
+    | needs ->
+      let watch (f : C.fact) =
+        let edges = (at f.node).outgoing in
+        edges.* <- Cons (Box.make (c, edges.*))
+      in
+      List.iter watch needs
+  in
+  (* No derivation ending in a purely existential value can refute
+     inclusion. Traverse backwards only from outputs and prohibitions. *)
+  let needed = [||] in
+  let demand v =
+    match v.live.* with
+    | true -> ()
+    | false ->
+      v.live.* <- true;
+      List.iter (fun c -> Array.push needed c) v.incoming.*
+  in
+  let index (c : C.clause) =
+    spend ();
+    match c.gives with
+    | None -> Array.push needed c
+    | Some f ->
+      let incoming = (at f.node).incoming in
+      incoming.* <- Cons (Box.make (c, incoming.*))
+  in
+  List.iter index body;
+  H.iter
+    (fun _ v ->
+       match v.outputs.* with
+       | None -> ()
+       | Some outs -> H.iter (fun _ _ -> demand v) outs)
+    vertices;
+  let select (_ : unit) =
+    match Array.pop needed with
+    | None -> ()
+    | Some c ->
+      install c;
+      List.iter (fun (f : C.fact) -> demand (at f.node)) c.needs;
+      select ()
+  in
+  select ();
+  let propagate_edge (f : C.fact) seeds why (c : C.clause) =
+    spend ();
+    let combine inputs origin (needed : list[C.fact]) =
+      spend ();
+      match needed with
+      | [] -> emit inputs origin c
+      | Cons *(x, rest) ->
+        match C.same x.node f.node with
+        | true ->
+          (match A.le x.point f.point with
+           | true -> combine inputs origin rest
+           | false -> ())
+        | false ->
+          let use s =
+            spend ();
+            match A.le x.point s.level with
+            | true ->
+              combine
+                (merge spend inputs s.seeds)
+                (C.located origin s.origin)
+                rest
+            | false -> ()
+          in
+          iter_support_set use (at x.node).supports
+    in
+    combine seeds (C.located c.why why) c.needs
+  in
+  let derive (f : C.fact) seeds input why =
+    spend ();
+    let v = at f.node in
+    let check target =
+      spend ();
+      let head = {C.node = target; point = f.point} in
+      match includes spend seeds head with
+      | true -> ()
+      | false -> output seeds (Some head) why
+    in
+    let check_outputs (_ : unit) =
+      match (eager, v.outputs.*) with
+      | true, Some outs -> H.iter (fun _ -> check) outs
+      | _ -> ()
+    in
+    (* Stop at a universal node. Its own assumption already propagates
+       onwards; a derived bound there need only be entailed. *)
+    match (v.boundary.*, input) with
+    | true, false ->
+      let next = {level = f.point; seeds = seeds; origin = why} in
+      (match insert (derived_of v) next with
+       | false -> ()
+       | true -> check_outputs ())
+    | _ ->
+      let next = {level = f.point; seeds = seeds; origin = why} in
+      match insert v.supports next with
+      | false -> ()
+      | true ->
+        check_outputs ();
+        List.iter (propagate_edge f seeds why) v.outgoing.*
+  in
+  let loop (_ : unit) =
+    match Array.pop todo with
+    | None -> ()
+    | Some (f, seeds, input, why) ->
+      derive f seeds input why;
+      loop ()
+  in
+  loop ();
+  match eager with
+  | true -> ()
+  | false ->
+    iter_support_set
+      (fun sup -> output sup.seeds None sup.origin)
+      prohibitions;
+    H.iter
+      (fun _ v ->
+         let source =
+           match v.boundary.* with
+           | true -> v.derived.*
+           | false -> Some v.supports
+         in
+         match (v.outputs.*, source) with
+         | Some outs, Some d ->
+           H.iter
+             (fun _ target ->
+                iter_support_set
+                  (fun sup ->
+                     let head = {C.node = target; point = sup.level} in
+                     match includes spend sup.seeds head with
+                     | true -> ()
+                     | false -> output sup.seeds (Some head) sup.origin)
+                  d)
+             outs
+         | _ -> ())
+      vertices

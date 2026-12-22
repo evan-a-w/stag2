@@ -1,0 +1,118 @@
+module List = Core.List
+
+module Map = Core.Map
+
+module B = Names.Binder
+
+module S = Types.Signature
+
+type state['a] = Active | Done of 'a
+
+let memo code message action =
+  let seen = Ptr.make Map.empty in
+  let visit span (d : S.declaration) =
+    match Map.find B.compare seen.* d.id with
+    | Some Active -> Solver.fail span code message
+    | Some (Done result) -> result
+    | None ->
+      seen.* <- Map.add B.compare seen.* d.id Active;
+      let result = action visit span d in
+      seen.* <- Map.add B.compare seen.* d.id (Done result);
+      result
+  in
+  visit
+
+let check_layout layouts lookup =
+  (* Traverse only by-value edges once phantom parameters have been resolved. *)
+  let layout visit origin (d : S.declaration) =
+    let edge id =
+      match lookup origin id with
+      | None -> ()
+      | Some (span, target) -> visit span target
+    in
+    let field ty =
+      let _ = Layout.contains layouts (Layout.Visit edge) ty in
+      ()
+    in
+    match d.definition with
+    | S.Record fields ->
+      List.iter (fun (f : S.field) -> field f.field_ty) fields
+    | S.Variant cases ->
+      List.iter
+        (fun (c : S.constructor) -> List.iter field (S.argument_types c))
+        cases
+    | S.Alias rhs -> field rhs
+    | S.Abstract | S.Unsized -> ()
+  in
+  memo "infinite-layout" "This type contains itself by value" layout
+
+(* Abstract interface types hide edges that only become visible once
+   every member has been sealed. Recheck the concrete graph in isolation. *)
+let check_sealed layouts paths =
+  match Layout.representations layouts with
+  | _, [] -> ()
+  | concrete, roots ->
+    let local (id : B.t) = List.mem (List.equal String.equal) id.owner paths in
+    let keep id d acc =
+      match local id with true -> Cons (Box.make (d, acc)) | false -> acc
+    in
+    let declarations = Map.fold keep (Layout.snapshot concrete).layout_declarations [] in
+    let refresh = Layout.refine concrete declarations in
+    let lookup origin id =
+      match local id with
+      | false -> None
+      | true -> Core.Option.map (fun item -> (origin, item)) (Layout.resolved concrete id)
+    in
+    let visit = check_layout concrete lookup in
+    let check pair =
+      match pair with span, d -> visit span (refresh d)
+    in
+    List.iter check roots
+
+let complete solver layouts group =
+  let insert acc item =
+    match item with span, d -> Map.add B.compare acc d.S.id (span, d)
+  in
+  let headers = List.fold_left insert Map.empty group in
+  let ty = Alias_expansion.create solver layouts headers in
+  let aliases (d : S.declaration) =
+    let changed = Ptr.make false in
+    let expanded before after =
+      (match Types.Ty.same_node before after with
+       | true -> ()
+       | false -> changed.* <- true);
+      after
+    in
+    let member before = expanded before (ty before) in
+    let definition =
+      match d.definition with
+      | S.Alias rhs ->
+        let head = Types.Ty.Named (d.id, Solver.formal_args solver d) in
+        S.Alias (expanded rhs (ty (Solver.make solver head)))
+      | _ -> S.map_definition member d.definition
+    in
+    match changed.* with
+    | true -> {d with definition = definition; written = Some d.definition}
+    | false -> d
+  in
+  let definitions =
+    List.map (fun item -> match item with _, d -> aliases d) group
+  in
+  let refresh = Layout.refine layouts definitions in
+  let lookup _ id =
+    match Map.find B.compare headers id with
+    | None -> None
+    | Some (span, target) -> Some (span, refresh target)
+  in
+  let check = check_layout layouts lookup in
+  let finish item =
+    match item with
+    | span, d ->
+      let result = refresh d in
+      (match result.definition with
+       | S.Alias rhs -> Alias_expansion.validate layouts span rhs
+       | _ -> ());
+      check span result;
+      result
+  in
+  List.map finish group

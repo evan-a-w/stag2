@@ -1,0 +1,812 @@
+module F = Workspace.Files
+module L = Core.List
+module S = Core.String
+module H = Core.Hashtbl
+module Bin = Source.Binary
+module W = Bin.Writer
+
+let file name = Source.File_id.create "test" name
+let snapshot path text = Source.Snapshot.create (file path) text
+
+let get res =
+  match res with
+  | Ok v -> v
+  | Error _ -> raise (Failure "bad fixture")
+
+let settle t =
+  match F.advance t 1024 with
+  | F.Paused -> settle t
+  | F.Stable -> ()
+
+let result o =
+  match F.observe o with
+  | F.Pending -> "pending"
+  | F.Closed -> "closed"
+  | F.Current (_, F.Missing id) -> Source.File_id.path id
+  | F.Current (_, F.Rejected problems) ->
+    S.concat "," (L.map Source.Diagnostic.code problems)
+  | F.Current (_, F.Checked program) ->
+    match Session.Compiler.lower program with
+    | Error message -> message
+    | Ok code ->
+      let outcome = Interpreter.Run.execute code in
+      match outcome.error with
+      | Some message -> message
+      | None -> outcome.output
+
+let plan_for manifest stanzas name =
+  let origin =
+    Source.Origin.direct (Source.Span.create (L.hd_exn stanzas) 0 0)
+  in
+  get
+    (Project.Plan.create
+       manifest
+       {Project.Stanza.Name.text = name; origin = origin})
+
+let edit path code = F.Disk (path, Some code)
+
+let hex_digit n = String.sub "0123456789abcdef" (Int.band n 15) 1
+
+let hex64 v =
+  let loop shift acc =
+    match Int.lt shift 0 with
+    | true -> String.concat "" (L.rev acc)
+    | false ->
+      let d = hex_digit (Unsafe.Int.lsr v shift) in
+      loop (Int.sub shift 4) (Cons (Box.make (d, acc)))
+  in
+  loop 60 []
+
+let fake_digest s =
+  let step h c = Int.bxor (Int.mul h 1099511628211) (Char.code c) in
+  let fold i h =
+    match Int.lt i (String.length s) with
+    | false -> h
+    | true -> fold (Int.add i 1) (step h (String.get s i))
+  in
+  let h0 = fold 0 (-3750763034362895579) in
+  let h1 = Int.bxor h0 51966 in
+  let h2 = Int.mul h0 6364136223846793005 in
+  let h3 = Int.bxor h2 (String.length s) in
+  String.concat "" [hex64 h0; hex64 h1; hex64 h2; hex64 h3]
+
+let make_store tool_id table : F.Store.t = {
+  F.Store.tool_id = tool_id;
+  digest = fake_digest;
+  read = (fun key -> H.find table key);
+  write = (fun key bytes -> H.set table key bytes);
+}
+
+let show_stats (s : F.stats) =
+  S.concat
+    ""
+    [
+      "parsed=";
+      Int.to_string s.parsed;
+      " checked=";
+      Int.to_string s.checked_groups;
+      " hits=";
+      Int.to_string s.cache_hits;
+      " misses=";
+      Int.to_string s.cache_misses;
+      " invalid=";
+      Int.to_string s.cache_invalid;
+    ]
+
+let show_delta (a : F.stats) (b : F.stats) =
+  S.concat
+    ""
+    [
+      "parsed=+";
+      Int.to_string (Int.sub b.parsed a.parsed);
+      " checked=+";
+      Int.to_string (Int.sub b.checked_groups a.checked_groups);
+      " hits=+";
+      Int.to_string (Int.sub b.cache_hits a.cache_hits);
+      " misses=+";
+      Int.to_string (Int.sub b.cache_misses a.cache_misses);
+      " invalid=+";
+      Int.to_string (Int.sub b.cache_invalid a.cache_invalid);
+    ]
+
+let%expect_test "cold build then fresh workspace hits store with zero parsing and checking" =
+  let table : H.t[string, string] = H.create 16 in
+  let store = make_store "tool-v1" table in
+  let stanzas = [
+    snapshot "base/stag" "(library (name base))";
+    snapshot "mid/stag" "(library (name mid) (libraries base))";
+    snapshot "app/stag" "(executable (name app) (libraries mid))";
+  ] in
+  let paths = ["base/v.stag"; "base/v.stagi"; "mid/m.stag"; "app/main.stag"] in
+  let manifest = get (Project.Manifest.load stanzas (L.map file paths)) in
+  let edits = [
+    edit "base/v.stag" "let n = 40\nlet hidden = 99";
+    edit "base/v.stagi" "val n : int";
+    edit "mid/m.stag" "let add2 x = Int.add Base.V.n x";
+    edit "app/main.stag" "let _ = print_int (Mid.M.add2 2)";
+  ] in
+  let ws1 = F.create_with_store F.Limits.default store "test" in
+  F.apply ws1 edits;
+  let sub1 = F.project ws1 (plan_for manifest stanzas "app") in
+  settle ws1;
+  let out1 = result sub1 in
+  let st1 = F.stats ws1 in
+  F.close sub1;
+  let ws2 = F.create_with_store F.Limits.default store "test" in
+  F.apply ws2 edits;
+  let sub2 = F.project ws2 (plan_for manifest stanzas "app") in
+  settle ws2;
+  let out2 = result sub2 in
+  let st2 = F.stats ws2 in
+  F.close sub2;
+  print_endline (S.concat " | " [out1; show_stats st1]);
+  print_endline (S.concat " | " [out2; show_stats st2]);
+  [%expect {|
+    42 | parsed=4 checked=3 hits=0 misses=3 invalid=0
+    42 | parsed=0 checked=0 hits=3 misses=0 invalid=0
+    |}]
+
+let%expect_test "recursive library bodies reload together and support fresh clients" =
+  let table : H.t[string, string] = H.create 16 in
+  let store = make_store "recursive" table in
+  let stanzas = [
+    snapshot "pair/stag" "(library (name pair))";
+    snapshot "app/stag" "(executable (name app) (libraries pair))";
+  ] in
+  let paths = ["pair/a.stag"; "pair/a.stagi"; "pair/b.stag"; "app/main.stag"] in
+  let manifest = get (Project.Manifest.load stanzas (L.map file paths)) in
+  let run main =
+    let ws = F.create_with_store F.Limits.default store "test" in
+    F.apply ws [
+      edit "pair/a.stag" {|
+        type t = int
+        let make (x : int) = x
+        let f n = match Int.equal n 0 with true -> 7 | false -> B.g (Int.sub n 1)
+        module F (X : sig end) = struct let call (x : int) : int = B.id x end
+      |};
+      edit "pair/a.stagi" {|
+        type t
+        val make : int -> t
+        val f : int -> int
+        module F : functor (X : sig end) -> sig val call : t -> t end
+      |};
+      edit "pair/b.stag" {|
+        let id (x : A.t) = x
+        let g n = match Int.equal n 0 with true -> 8 | false -> A.f (Int.sub n 1)
+      |};
+      edit "app/main.stag" main;
+    ];
+    let sub = F.project ws (plan_for manifest stanzas "app") in
+    settle ws;
+    let output = result sub in
+    print_endline (S.concat " | " [output; show_stats (F.stats ws)]);
+    F.close sub
+  in
+  let client = "let _ = print_int (Pair.A.f 5)" in
+  run client;
+  run client;
+  run "let _ = print_int (Pair.B.g 5)";
+  run "module M = Pair.A.F(struct end) let x : Pair.A.t = M.call (Pair.A.make 7) let _ = print_int 42";
+  run "module M = Pair.A.F(struct end) let leak : int = M.call 7";
+  [%expect {|
+    8 | parsed=4 checked=2 hits=0 misses=2 invalid=0
+    8 | parsed=0 checked=0 hits=2 misses=0 invalid=0
+    7 | parsed=1 checked=1 hits=1 misses=1 invalid=0
+    42 | parsed=1 checked=1 hits=1 misses=1 invalid=0
+    type-mismatch | parsed=1 checked=1 hits=1 misses=1 invalid=0
+  |}]
+
+let%expect_test "group cache eviction reloads cleanly from store without parsing or inconsistent-imports" =
+  let table : H.t[string, string] = H.create 16 in
+  let store = make_store "tool-v1" table in
+  let stanzas = [
+    snapshot "base/stag" "(library (name base))";
+    snapshot "mid/stag" "(library (name mid) (libraries base))";
+    snapshot "top/stag" "(executable (name top) (libraries mid))";
+    snapshot "u1/stag" "(executable (name u1))";
+    snapshot "u2/stag" "(executable (name u2))";
+    snapshot "u3/stag" "(executable (name u3))";
+  ] in
+  let paths = [
+    "base/v.stag";
+    "mid/m.stag";
+    "top/main.stag";
+    "u1/main.stag";
+    "u2/main.stag";
+    "u3/main.stag";
+  ] in
+  let manifest = get (Project.Manifest.load stanzas (L.map file paths)) in
+  let ws = F.create_with_store {F.Limits.default with groups = 2} store "test" in
+  F.apply
+    ws
+    [
+      edit "base/v.stag" "type t = Wrap of int let make x = Wrap x let get w = match w with Wrap x -> x";
+      edit "mid/m.stag" "let bump n = Base.V.make (Int.add n 10) let read x = Base.V.get x";
+      edit "top/main.stag" "let _ = print_int (Mid.M.read (Mid.M.bump 5))";
+      edit "u1/main.stag" "let _ = print_int 1";
+      edit "u2/main.stag" "let _ = print_int 2";
+      edit "u3/main.stag" "let _ = print_int 3";
+    ];
+  let build_and_close name =
+    let sub = F.project ws (plan_for manifest stanzas name) in
+    settle ws;
+    let out = result sub in
+    F.close sub;
+    settle ws;
+    out
+  in
+  let r1 = build_and_close "top" in
+  let s1 = F.stats ws in
+  (* Churn unrelated targets to evict top, mid, base from Group_cache *)
+  let _ = build_and_close "u1" in
+  let _ = build_and_close "u2" in
+  let _ = build_and_close "u3" in
+  let s2 = F.stats ws in
+  (* Rebuilding top reloads base, mid, top from Store with 0 parses and 0 checks *)
+  let r2 = build_and_close "top" in
+  let s3 = F.stats ws in
+  print_endline (S.concat " | " [r1; show_stats s1]);
+  print_endline (S.concat " | " [r2; show_delta s2 s3]);
+  [%expect {|
+    15 | parsed=3 checked=3 hits=0 misses=3 invalid=0
+    15 | parsed=+0 checked=+0 hits=+3 misses=+0 invalid=+0
+    |}]
+
+let%expect_test "diamond mode-variable and generative identity sharing across cached and fresh groups" =
+  let table : H.t[string, string] = H.create 16 in
+  let store = make_store "tool-v1" table in
+  let stanzas = [
+    snapshot "base/stag" "(library (name base))";
+    snapshot "lib_a/stag" "(library (name lib_a) (libraries base))";
+    snapshot "lib_b/stag" "(library (name lib_b) (libraries base))";
+    snapshot "app/stag" "(executable (name app) (libraries lib_a lib_b))";
+  ] in
+  let paths = ["base/v.stag"; "lib_a/a.stag"; "lib_b/b.stag"; "app/main.stag"] in
+  let manifest = get (Project.Manifest.load stanzas (L.map file paths)) in
+  let base_code =
+    "type box_t = Boxed of int\nlet mk x = Boxed x\nlet unbox b = match b with Boxed x -> x\nlet id x = x\nlet shared = id (Boxed 10)"
+  in
+  let lib_a_code =
+    "let make_a n = Base.V.mk (Int.add (Base.V.unbox Base.V.shared) n)\nlet use_id x = Base.V.id x"
+  in
+  let lib_b_v1 =
+    "let read_b (x : Base.V.box_t) = Int.add (Base.V.unbox x) 1"
+  in
+  let lib_b_v2 =
+    "let read_b (x : Base.V.box_t) = Int.add (Base.V.unbox (Base.V.id x)) 100"
+  in
+  let app_code =
+    "let _ = print_int (Lib_b.B.read_b (Lib_a.A.use_id (Lib_a.A.make_a 5)))"
+  in
+  (* Warm Base and Lib_a (and Lib_b v1) *)
+  let ws1 = F.create_with_store F.Limits.default store "test" in
+  F.apply
+    ws1
+    [
+      edit "base/v.stag" base_code;
+      edit "lib_a/a.stag" lib_a_code;
+      edit "lib_b/b.stag" lib_b_v1;
+      edit "app/main.stag" app_code;
+    ];
+  let sub1 = F.project ws1 (plan_for manifest stanzas "app") in
+  settle ws1;
+  let r1 = result sub1 in
+  F.close sub1;
+  (* Fresh workspace: Base & Lib_a hit cache; Lib_b v2 & App are freshly checked *)
+  let ws2 = F.create_with_store F.Limits.default store "test" in
+  F.apply
+    ws2
+    [
+      edit "base/v.stag" base_code;
+      edit "lib_a/a.stag" lib_a_code;
+      edit "lib_b/b.stag" lib_b_v2;
+      edit "app/main.stag" app_code;
+    ];
+  let sub2 = F.project ws2 (plan_for manifest stanzas "app") in
+  settle ws2;
+  let r2 = result sub2 in
+  let st2 = F.stats ws2 in
+  F.close sub2;
+  print_endline (S.concat " | " [r1; r2; show_stats st2]);
+  [%expect {|
+    16 | 115 | parsed=2 checked=2 hits=2 misses=2 invalid=0
+    |}]
+
+let%expect_test "negative stagi lookup misses when added and hits previous key when removed" =
+  let table : H.t[string, string] = H.create 16 in
+  let store = make_store "tool-v1" table in
+  let stanzas = [snapshot "lib/stag" "(library (name lib))"] in
+  let m_without = get (Project.Manifest.load stanzas [file "lib/a.stag"]) in
+  let m_with =
+    get (Project.Manifest.load stanzas [file "lib/a.stag"; file "lib/a.stagi"])
+  in
+  let check_with manifest edits =
+    let ws = F.create_with_store F.Limits.default store "test" in
+    F.apply ws edits;
+    let sub = F.project ws (plan_for manifest stanzas "lib") in
+    settle ws;
+    let ok =
+      match F.observe sub with
+      | F.Current (_, F.Checked _) -> "ok"
+      | _ -> "fail"
+    in
+    let st = F.stats ws in
+    F.close sub;
+    S.concat " | " [ok; show_stats st]
+  in
+  let impl = edit "lib/a.stag" "let x = 1 let y = 2" in
+  let api = edit "lib/a.stagi" "val x : int" in
+  print_endline (check_with m_without [impl]);
+  print_endline (check_with m_with [impl; api]);
+  print_endline (check_with m_without [impl]);
+  [%expect {|
+    ok | parsed=1 checked=1 hits=0 misses=1 invalid=0
+    ok | parsed=2 checked=1 hits=0 misses=1 invalid=0
+    ok | parsed=0 checked=0 hits=1 misses=0 invalid=0
+    |}]
+
+let%expect_test "corruption matrix recovers cleanly and overwrites corrupt entries" =
+  let stanzas = [snapshot "app/stag" "(executable (name app))"] in
+  let manifest = get (Project.Manifest.load stanzas [file "app/main.stag"]) in
+  let edits = [edit "app/main.stag" "let _ = print_int 77"] in
+  let populate tool_id table =
+    let ws = F.create_with_store F.Limits.default (make_store tool_id table) "test" in
+    F.apply ws edits;
+    let sub = F.project ws (plan_for manifest stanzas "app") in
+    settle ws;
+    let out = result sub in
+    F.close sub;
+    out
+  in
+  let only_key table =
+    let found = Ptr.make "" in
+    H.iter (fun k _ -> found.* <- k) table;
+    found.*
+  in
+  let run_corrupt label mutate =
+    let table : H.t[string, string] = H.create 8 in
+    let _ = populate "tool-v1" table in
+    let key = only_key table in
+    let orig = H.find_exn table key in
+    H.set table key (mutate orig);
+    (* First fresh ws sees corrupt entry, increments invalid, recomputes & overwrites *)
+    let ws1 = F.create_with_store F.Limits.default (make_store "tool-v1" table) "test" in
+    F.apply ws1 edits;
+    let sub1 = F.project ws1 (plan_for manifest stanzas "app") in
+    settle ws1;
+    let out1 = result sub1 in
+    let st1 = F.stats ws1 in
+    F.close sub1;
+    (* Second fresh ws hits repaired entry cleanly *)
+    let ws2 = F.create_with_store F.Limits.default (make_store "tool-v1" table) "test" in
+    F.apply ws2 edits;
+    let sub2 = F.project ws2 (plan_for manifest stanzas "app") in
+    settle ws2;
+    let out2 = result sub2 in
+    let st2 = F.stats ws2 in
+    F.close sub2;
+    print_endline
+      (S.concat
+         " | "
+         [label; out1; show_stats st1; out2; show_stats st2])
+  in
+  run_corrupt "empty" (fun _ -> "");
+  run_corrupt "truncated" (fun raw -> String.sub raw 0 40);
+  run_corrupt
+    "flipped"
+    (fun raw ->
+       let last = Int.sub (String.length raw) 1 in
+       let b = Int.bxor (Char.code (String.get raw last)) 1 in
+       S.append (String.sub raw 0 last) (Char.to_string (Core.Char.of_code_exn b)));
+  run_corrupt
+    "bad-magic"
+    (fun raw -> S.append "BAD!" (String.sub raw 4 (Int.sub (String.length raw) 4)));
+  run_corrupt
+    "previous-version"
+    (fun raw ->
+       S.concat
+         ""
+         [
+           String.sub raw 0 4;
+           "\x01\x00\x00\x00";
+           String.sub raw 8 (Int.sub (String.length raw) 8);
+         ]);
+  (* Valid digest envelope with bad Mode.Axis tag inside mode_node_table *)
+  run_corrupt
+    "bad-axis"
+    (fun _ ->
+       Bin.encode
+         fake_digest
+         Bin.Group
+         (fun w ->
+            W.uvarint w 1; W.string w "Main"; (* 1 string *)
+            W.uvarint w 1; W.uvarint w 1; W.uvarint w 0; (* 1 local_path ["Main"] *)
+            W.uvarint w 0; (* 0 snaps *)
+            W.uvarint w 1; W.u8 w 3; W.uvarint w 0; (* 1 unit: Local 0 *)
+            W.uvarint w 0; (* 0 binders *)
+            W.uvarint w 1; W.uvarint w 0; W.uvarint w 0; W.u8 w 99; W.u8 w 0));
+  (* Valid digest envelope with out-of-bounds snapshot length *)
+  run_corrupt
+    "oob-snap"
+    (fun _ ->
+       Bin.encode
+         fake_digest
+         Bin.Group
+         (fun w ->
+            W.uvarint w 2; W.string w "Main"; W.string w "app/main.stag";
+            W.uvarint w 1; W.uvarint w 1; W.uvarint w 0;
+            W.uvarint w 1; W.u8 w 2; W.uvarint w 1; W.uvarint w 999999));
+  (* Different tool_id misses cleanly without invalid *)
+  let table2 : H.t[string, string] = H.create 8 in
+  let _ = populate "tool-v1" table2 in
+  let ws_diff = F.create_with_store F.Limits.default (make_store "tool-v2" table2) "test" in
+  F.apply ws_diff edits;
+  let sub_diff = F.project ws_diff (plan_for manifest stanzas "app") in
+  settle ws_diff;
+  let out_diff = result sub_diff in
+  let st_diff = F.stats ws_diff in
+  F.close sub_diff;
+  print_endline (S.concat " | " ["tool-id"; out_diff; show_stats st_diff]);
+  [%expect {|
+    empty | 77 | parsed=1 checked=1 hits=0 misses=0 invalid=1 | 77 | parsed=0 checked=0 hits=1 misses=0 invalid=0
+    truncated | 77 | parsed=1 checked=1 hits=0 misses=0 invalid=1 | 77 | parsed=0 checked=0 hits=1 misses=0 invalid=0
+    flipped | 77 | parsed=1 checked=1 hits=0 misses=0 invalid=1 | 77 | parsed=0 checked=0 hits=1 misses=0 invalid=0
+    bad-magic | 77 | parsed=1 checked=1 hits=0 misses=0 invalid=1 | 77 | parsed=0 checked=0 hits=1 misses=0 invalid=0
+    previous-version | 77 | parsed=1 checked=1 hits=0 misses=0 invalid=1 | 77 | parsed=0 checked=0 hits=1 misses=0 invalid=0
+    bad-axis | 77 | parsed=1 checked=1 hits=0 misses=0 invalid=1 | 77 | parsed=0 checked=0 hits=1 misses=0 invalid=0
+    oob-snap | 77 | parsed=1 checked=1 hits=0 misses=0 invalid=1 | 77 | parsed=0 checked=0 hits=1 misses=0 invalid=0
+    tool-id | 77 | parsed=1 checked=1 hits=0 misses=1 invalid=0
+    |}]
+
+let%expect_test "compile_time_c_calls bypasses store and overlay edits never write to store" =
+  let table : H.t[string, string] = H.create 8 in
+  let store = make_store "tool-v1" table in
+  let stanzas_c = [
+    snapshot "clib/stag" "(library (name clib) (compile_time_c_calls))";
+    snapshot "capp/stag" "(executable (name capp) (libraries clib))";
+  ] in
+  let manifest_c =
+    get (Project.Manifest.load stanzas_c [file "clib/c.stag"; file "capp/main.stag"])
+  in
+  let ws_c = F.create_with_store F.Limits.default store "test" in
+  F.apply
+    ws_c
+    [edit "clib/c.stag" "let x = 5"; edit "capp/main.stag" "let _ = print_int Clib.C.x"];
+  let sub_c = F.project ws_c (plan_for manifest_c stanzas_c "capp") in
+  settle ws_c;
+  let rc = result sub_c in
+  let sc = F.stats ws_c in
+  F.close sub_c;
+  print_endline
+    (S.concat
+       " | "
+       ["c-calls"; rc; show_stats sc; S.append "entries=" (Int.to_string (H.length table))]);
+  (* Overlay edits must never write to the store *)
+  let stanzas_ov = [
+    snapshot "base/stag" "(library (name base))";
+    snapshot "app/stag" "(executable (name app) (libraries base))";
+  ] in
+  let manifest_ov =
+    get (Project.Manifest.load stanzas_ov [file "base/v.stag"; file "app/main.stag"])
+  in
+  let ws_ov = F.create_with_store F.Limits.default store "test" in
+  F.apply
+    ws_ov
+    [
+      F.Overlay ("base/v.stag", Some "let x = 9");
+      F.Disk ("app/main.stag", Some "let _ = print_int Base.V.x");
+    ];
+  let sub_ov = F.project ws_ov (plan_for manifest_ov stanzas_ov "app") in
+  settle ws_ov;
+  let rov = result sub_ov in
+  let sov = F.stats ws_ov in
+  F.close sub_ov;
+  print_endline
+    (S.concat
+       " | "
+       ["overlay"; rov; show_stats sov; S.append "entries=" (Int.to_string (H.length table))]);
+  [%expect {|
+    c-calls | 5 | parsed=2 checked=2 hits=0 misses=0 invalid=0 | entries=0
+    overlay | 9 | parsed=2 checked=2 hits=0 misses=2 invalid=0 | entries=0
+    |}]
+
+let%expect_test "F.check preserves unit init order in cache keys" =
+  let table : H.t[string, string] = H.create 8 in
+  let store = make_store "tool-v1" table in
+  let unit_a : Project.Target.Unit.t = {
+    name = "A";
+    implementation = file "a.stag";
+    interface_file = None;
+  } in
+  let unit_b : Project.Target.Unit.t = {
+    name = "B";
+    implementation = file "b.stag";
+    interface_file = None;
+  } in
+  let edits = [
+    edit "a.stag" "let _ = print_string \"A\"";
+    edit "b.stag" "let _ = print_string \"B\"";
+  ] in
+  let run_order units =
+    let ws = F.create_with_store F.Limits.default store "test" in
+    F.apply ws edits;
+    let sub = F.check ws units in
+    settle ws;
+    let out = result sub in
+    let st = F.stats ws in
+    F.close sub;
+    S.concat " | " [out; show_stats st]
+  in
+  print_endline (run_order [unit_b; unit_a]);
+  print_endline (run_order [unit_a; unit_b]);
+  print_endline (run_order [unit_b; unit_a]);
+  [%expect {|
+    BA | parsed=2 checked=1 hits=0 misses=1 invalid=0
+    AB | parsed=2 checked=1 hits=0 misses=1 invalid=0
+    BA | parsed=0 checked=0 hits=1 misses=0 invalid=0
+    |}]
+
+let%expect_test "Tier 1 rejects empty, wrong-path, duplicate-table, bad-proxy and bad-axis payloads" =
+  let stanzas = [snapshot "app/stag" "(executable (name app))"] in
+  let manifest = get (Project.Manifest.load stanzas [file "app/main.stag"]) in
+  let edits = [edit "app/main.stag" "let _ = print_int 99"] in
+  let run_case label bad_payload =
+    let table : H.t[string, string] = H.create 8 in
+    let store = make_store "tool-v1" table in
+    let ws0 = F.create_with_store F.Limits.default store "test" in
+    F.apply ws0 edits;
+    let sub0 = F.project ws0 (plan_for manifest stanzas "app") in
+    settle ws0;
+    let _ = result sub0 in
+    F.close sub0;
+    let key = Ptr.make "" in
+    H.iter (fun k _ -> key.* <- k) table;
+    H.set table key.* bad_payload;
+    let ws1 = F.create_with_store F.Limits.default store "test" in
+    F.apply ws1 edits;
+    let sub1 = F.project ws1 (plan_for manifest stanzas "app") in
+    settle ws1;
+    let out1 = result sub1 in
+    let st1 = F.stats ws1 in
+    F.close sub1;
+    print_endline (S.concat " | " [label; out1; show_stats st1])
+  in
+  (* Empty valid-SHA-256 Bin.Group payload: 0 bodies when ["Main"] expected *)
+  let empty_group =
+    Bin.encode
+      fake_digest
+      Bin.Group
+      (fun w ->
+         W.uvarint w 0; (* strings *)
+         W.uvarint w 0; (* local_paths *)
+         W.uvarint w 0; (* snaps *)
+         W.uvarint w 0; (* units *)
+         W.uvarint w 0; (* binders *)
+         W.uvarint w 0; (* mode_nodes *)
+         W.uvarint w 0; (* tys *)
+         W.uvarint w 0) (* bodies *)
+  in
+  run_case "empty-group" empty_group;
+  (* Wrong-path valid-SHA-256 Bin.Group payload: 1 local_path ["Wrong"] *)
+  let wrong_path =
+    Bin.encode
+      fake_digest
+      Bin.Group
+      (fun w ->
+         W.uvarint w 1; W.string w "Wrong"; (* strings *)
+         W.uvarint w 1; W.uvarint w 1; W.uvarint w 0; (* local_paths = [["Wrong"]] *)
+         W.uvarint w 0; (* snaps *)
+         W.uvarint w 1; W.u8 w 3; W.uvarint w 0; (* units = [Local 0] *)
+         W.uvarint w 0; (* binders *)
+         W.uvarint w 0; (* mode_nodes *)
+         W.uvarint w 0; (* tys *)
+         W.uvarint w 1; (* 1 body *)
+         W.bool w true; (* has_prelude *)
+         W.uvarint w 0; (* libraries *)
+         W.uvarint w 0; (* deps *)
+         W.uvarint w 0; W.uvarint w 0; (* layouts *)
+         W.uvarint w 0; (* bindings *)
+         W.uvarint w 0; (* tests *)
+         W.uvarint w 0; (* benchmarks *)
+         (* exports: Sig.t with identity File ["Wrong"] *)
+         W.u8 w 0; W.uvarint w 1; W.uvarint w 0;
+         W.u8 w 0; (* arrow = None *)
+         W.u8 w 0; (* Ordinary_module *)
+         W.uvarint w 0; W.uvarint w 0; W.uvarint w 0; (* providers/prereqs *)
+         W.u8 w 0; W.u8 w 0; W.u8 w 0; (* direct, contract_origin, package_origin *)
+         W.uvarint w 0; W.u8 w 0; (* inherited, sealed_at *)
+         W.uvarint w 0; W.uvarint w 0; W.uvarint w 0; W.uvarint w 0; W.uvarint w 0;
+         (* functors *)
+         W.uvarint w 0; W.uvarint w 0;
+         (* declaration_modes: empty scheme *)
+         W.uvarint w 0; W.uvarint w 0; W.uvarint w 0; W.uvarint w 0; W.u8 w 0)
+  in
+  run_case "wrong-path" wrong_path;
+  (* Duplicate (owner, slot) in mode_node_table *)
+  let dup_mn =
+    Bin.encode
+      fake_digest
+      Bin.Group
+      (fun w ->
+         W.uvarint w 1; W.string w "Main";
+         W.uvarint w 1; W.uvarint w 1; W.uvarint w 0;
+         W.uvarint w 0;
+         W.uvarint w 1; W.u8 w 3; W.uvarint w 0;
+         W.uvarint w 0;
+         W.uvarint w 2;
+         W.uvarint w 0; W.uvarint w 0; W.u8 w 0; W.u8 w 0;
+         W.uvarint w 0; W.uvarint w 0; W.u8 w 0; W.u8 w 0)
+  in
+  run_case "dup-mode-node" dup_mn;
+  (* Self-owned proxy in mode_node_table *)
+  let self_proxy =
+    Bin.encode
+      fake_digest
+      Bin.Group
+      (fun w ->
+         W.uvarint w 1; W.string w "Main";
+         W.uvarint w 1; W.uvarint w 1; W.uvarint w 0;
+         W.uvarint w 0;
+         W.uvarint w 1; W.u8 w 3; W.uvarint w 0;
+         W.uvarint w 0;
+         W.uvarint w 2;
+         W.uvarint w 0; W.uvarint w 0; W.u8 w 0; W.u8 w 0;
+         W.uvarint w 0; W.uvarint w 1; W.u8 w 0; W.u8 w 1; W.uvarint w 0)
+  in
+  run_case "self-proxy" self_proxy;
+  (* Duplicate (unit, index) in ty_table *)
+  let dup_ty =
+    Bin.encode
+      fake_digest
+      Bin.Group
+      (fun w ->
+         W.uvarint w 1; W.string w "Main";
+         W.uvarint w 1; W.uvarint w 1; W.uvarint w 0;
+         W.uvarint w 0;
+         W.uvarint w 1; W.u8 w 3; W.uvarint w 0;
+         W.uvarint w 0;
+         W.uvarint w 0;
+         W.uvarint w 2;
+         W.uvarint w 0; W.uvarint w 0; W.u8 w 0; W.uvarint w 0;
+         W.uvarint w 0; W.uvarint w 0; W.u8 w 0; W.uvarint w 0)
+  in
+  run_case "dup-ty" dup_ty;
+  (* Non-Layout scheme guard axis (Stage instead of Layout) *)
+  let bad_guard_axis =
+    Bin.encode
+      fake_digest
+      Bin.Group
+      (fun w ->
+         W.uvarint w 2; W.string w "Main"; W.string w "x";
+         W.uvarint w 1; W.uvarint w 1; W.uvarint w 0;
+         W.uvarint w 0;
+         W.uvarint w 1; W.u8 w 3; W.uvarint w 0;
+         (* 1 binder: Ordinary, owner=["Main"], nested=[], slot=0, name="x" *)
+         W.uvarint w 1; W.u8 w 0; W.uvarint w 1; W.uvarint w 0; W.uvarint w 0; W.svarint w 0; W.uvarint w 1;
+         (* 4 mode_nodes: Stage, Provenance, Locality, Access *)
+         W.uvarint w 4;
+         W.uvarint w 0; W.uvarint w 0; W.u8 w 0; W.u8 w 0;
+         W.uvarint w 0; W.uvarint w 1; W.u8 w 1; W.u8 w 0;
+         W.uvarint w 0; W.uvarint w 2; W.u8 w 2; W.u8 w 0;
+         W.uvarint w 0; W.uvarint w 3; W.u8 w 3; W.u8 w 0;
+         (* 1 ty: Int *)
+         W.uvarint w 1; W.uvarint w 0; W.uvarint w 0; W.u8 w 0; W.uvarint w 0;
+         (* 1 body with 1 exported value having a Stage-axis scheme guard *)
+         W.uvarint w 1;
+         W.bool w true; W.uvarint w 0; W.uvarint w 0;
+         W.uvarint w 0; W.uvarint w 0;
+         W.uvarint w 0; W.uvarint w 0; W.uvarint w 0;
+         (* exports Sig.t *)
+         W.u8 w 0; W.uvarint w 1; W.uvarint w 0;
+         W.u8 w 0; W.u8 w 0;
+         W.uvarint w 0; W.uvarint w 0; W.uvarint w 0;
+         W.u8 w 0; W.u8 w 0; W.uvarint w 0; W.u8 w 0;
+         (* 1 value *)
+         W.uvarint w 1;
+         W.u8 w 0; (* Immutable *)
+         W.uvarint w 0; (* binder 0 *)
+         (* scheme: 1 param with guards = Some (node 0 Stage, node 0 Stage) *)
+         W.uvarint w 1; W.svarint w 0; W.bool w false; W.u8 w 1; W.uvarint w 0; W.uvarint w 0)
+  in
+  run_case "bad-guard-axis" bad_guard_axis;
+  (* Layout point (11 = Pointer_free) inside Sig.Fixed modality *)
+  let bad_sig_mod =
+    Bin.encode
+      fake_digest
+      Bin.Group
+      (fun w ->
+         W.uvarint w 2; W.string w "Main"; W.string w "t";
+         W.uvarint w 1; W.uvarint w 1; W.uvarint w 0;
+         W.uvarint w 0;
+         W.uvarint w 1; W.u8 w 3; W.uvarint w 0;
+         W.uvarint w 1; W.u8 w 0; W.uvarint w 1; W.uvarint w 0; W.uvarint w 0; W.svarint w 0; W.uvarint w 1;
+         W.uvarint w 0;
+         W.uvarint w 1; W.uvarint w 0; W.uvarint w 0; W.u8 w 0; W.uvarint w 0;
+         W.uvarint w 1;
+         W.bool w true; W.uvarint w 0; W.uvarint w 0;
+         W.uvarint w 0; W.uvarint w 0;
+         W.uvarint w 0; W.uvarint w 0; W.uvarint w 0;
+         W.u8 w 0; W.uvarint w 1; W.uvarint w 0;
+         W.u8 w 0; W.u8 w 0;
+         W.uvarint w 0; W.uvarint w 0; W.uvarint w 0;
+         W.u8 w 0; W.u8 w 0; W.uvarint w 0; W.u8 w 0;
+         W.uvarint w 0; (* values *)
+         (* 1 declaration with Record field having Sig.Fixed [Pointer_free(11)] *)
+         W.uvarint w 1;
+         W.uvarint w 0; W.uvarint w 0; W.uvarint w 0; W.uvarint w 0; W.uvarint w 0; W.bool w false;
+         W.u8 w 0; (* Record *)
+         W.uvarint w 1; W.uvarint w 1; W.uvarint w 0;
+         W.u8 w 0; W.uvarint w 1; W.u8 w 11)
+  in
+  run_case "bad-sig-modality" bad_sig_mod;
+  [%expect {|
+    empty-group | 99 | parsed=1 checked=1 hits=0 misses=0 invalid=1
+    wrong-path | 99 | parsed=1 checked=1 hits=0 misses=0 invalid=1
+    dup-mode-node | 99 | parsed=1 checked=1 hits=0 misses=0 invalid=1
+    self-proxy | 99 | parsed=1 checked=1 hits=0 misses=0 invalid=1
+    dup-ty | 99 | parsed=1 checked=1 hits=0 misses=0 invalid=1
+    bad-guard-axis | 99 | parsed=1 checked=1 hits=0 misses=0 invalid=1
+    bad-sig-modality | 99 | parsed=1 checked=1 hits=0 misses=0 invalid=1
+    |}]
+
+let%expect_test "cyclic Tier 0 Core cache entries fail cleanly without stack overflow" =
+  let tool_id = "tier0-cycle-test" in
+  let pkey = Session.Compiler.prelude_digest fake_digest in
+  let core_key name =
+    let w = W.create () in
+    W.string w "stag2-tier0-core-v1";
+    W.u32le w Bin.format_version;
+    W.string w tool_id;
+    W.string w pkey;
+    W.string w name;
+    fake_digest (W.finish w)
+  in
+  let cyclic_payload self_name dep_name =
+    Bin.encode
+      fake_digest
+      Bin.Prelude
+      (fun w ->
+         W.uvarint w 4;
+         W.string w ""; W.string w "Core"; W.string w self_name; W.string w dep_name;
+         (* local_paths = [[""; "Core"; self_name]] *)
+         W.uvarint w 1; W.uvarint w 3; W.uvarint w 0; W.uvarint w 1; W.uvarint w 2;
+         W.uvarint w 0; (* snaps *)
+         (* unit_table: [Unit_core dep_name] -> triggers recursive ensure_component *)
+         W.uvarint w 1; W.u8 w 1; W.uvarint w 3;
+         W.uvarint w 0; (* binders *)
+         W.uvarint w 0; (* mode_nodes *)
+         W.uvarint w 0; (* tys *)
+         W.uvarint w 1; W.uvarint w 2; (* names = [self_name] *)
+         W.uvarint w 0)
+  in
+  let t0_table : H.t[string, string] = H.create 16 in
+  (* Self-cycle: Bitset -> Bitset *)
+  H.set t0_table (core_key "Bitset") (cyclic_payload "Bitset" "Bitset");
+  (* Mutual 2-cycle: Trie -> Lru -> Trie *)
+  H.set t0_table (core_key "Trie") (cyclic_payload "Trie" "Lru");
+  H.set t0_table (core_key "Lru") (cyclic_payload "Lru" "Trie");
+  Session.Compiler.set_prelude_store
+    (Some
+       {
+         Session.Compiler.tool_id = tool_id;
+         digest = fake_digest;
+         read = (fun k -> H.find t0_table k);
+         write = (fun k v -> H.set t0_table k v);
+       });
+  let stanzas = [snapshot "app/stag" "(executable (name app))"] in
+  let manifest = get (Project.Manifest.load stanzas [file "app/main.stag"]) in
+  let ws = F.create "test" in
+  F.apply
+    ws
+    [
+      edit
+        "app/main.stag"
+        "let _ = let b = Core.Bitset.create 8 in let _ = Core.Trie.is_empty Core.Trie.empty in print_int (Core.Bitset.cardinal b)";
+    ];
+  let sub = F.project ws (plan_for manifest stanzas "app") in
+  settle ws;
+  let out = result sub in
+  F.close sub;
+  Session.Compiler.set_prelude_store None;
+  print_endline out;
+  [%expect {| 0 |}]

@@ -1,0 +1,398 @@
+module List = Core.List
+
+module S = Types.Signature
+
+module E = Typed.Expr
+
+module A = Syntax.Ast.Expr
+
+module Frame = struct
+  type t = {
+    index : int;
+    low : ptr[int];
+    provisional : Types.Scheme.t;
+    reference : ptr[unit -> Types.Ty.t];
+    implicits : Pending_implicits.t[Scope.t];
+  }
+end
+
+module Node = struct
+  type status = New | Active of Frame.t * option[E.t] | Done of E.binding
+
+  type state = ptr[status]
+
+  type t = {
+    id : option[Names.Binder.t];
+    source : A.binding;
+    replay : option[Scope.t -> option[Types.Ty.t] -> E.t];
+    prototype : bool;
+    evidence : list[Evidence.t];
+    scope : Scope.t;
+    provisional : Types.Scheme.t;
+    status : state;
+  }
+end
+
+let find nodes (v : S.value) =
+  let member (n : Node.t) =
+    match n.id with
+    | None -> false
+    | Some id -> Names.Binder.equal id v.binder
+  in
+  List.find member nodes
+
+let entry (n : Node.t) scheme =
+  match n.id with
+  | None -> None
+  | Some id ->
+    Some
+      {
+        S.access = Infer_binding.access n.source.kind;
+        binder = id;
+        scheme = scheme;
+        sealed_frames = [];
+      }
+
+let weak (scheme : Types.Scheme.t) =
+  List.exists
+    (fun i ->
+       let matches (p : Types.Scheme.parameter) = Int.equal i p.id in
+       Core.Bool.not (List.exists matches scheme.quantified))
+    (Types.Ty.variables scheme.body)
+
+(* Tarjan pop order is not necessarily a dependency path. Follow actual
+   references inside the component when explaining a cross-file cycle. *)
+let cycle_message nodes (start : Node.t) message =
+  let different (n : Node.t) =
+    Core.Bool.not (List.equal String.equal start.scope.file_owner n.scope.file_owner)
+  in
+  match (List.exists different nodes, start.id) with
+  | true, Some root ->
+    let visited = Ptr.make Core.Map.empty in
+    let found = Ptr.make None in
+    let label (id : Names.Binder.t) =
+      String.concat "." (List.append (Names.Binder.path id) [id.name])
+    in
+    let walk path id =
+      match (found.*, path, Names.Binder.equal root id) with
+      | Some _, _, _ -> ()
+      | None, Cons *(_, Cons _), true ->
+        found.* <- Some (List.rev (Cons (Box.make (label root, path))))
+      | _ ->
+        match Core.Map.mem Names.Binder.compare visited.* id with
+        | true -> ()
+        | false ->
+          visited.* <- Core.Map.add Names.Binder.compare visited.* id ();
+          let matches (n : Node.t) =
+            match n.id with None -> false | Some other -> Names.Binder.equal other id
+          in
+          match List.find matches nodes with
+          | None -> ()
+          | Some n ->
+            let next = walk (Cons (Box.make (label id, path))) in
+            match n.status.* with
+            | Node.Active (_, Some expr) -> E.iter_references next expr
+            | Node.Done b -> E.iter_references next b.value
+            | _ -> ()
+    in
+    walk [] root;
+    (match found.* with
+     | None -> message
+     | Some names -> String.concat "" [message; ": "; String.concat " -> " names])
+  | _ -> message
+
+let check_component solver shared nodes =
+  let finish (n : Node.t) =
+    match n.status.* with
+    | Node.Active (_, Some value) ->
+      (match (n.source.kind, nodes) with
+       | A.Mutable, Cons *(_, Cons _) ->
+         Solver.fail
+           n.source.binding_span
+           "initialisation"
+           (cycle_message nodes n "Mutable binding in recursive group")
+       | _ -> ());
+      (match (value.desc.*, nodes, n.id) with
+       | E.Fun (_, _), _, _ -> ()
+       | _, [_], Some id -> Initialisation.check id value
+       | _, [_], None -> ()
+       | _ ->
+         Solver.fail
+           n.source.binding_span
+           "initialisation"
+           (cycle_message nodes n "Recursive group may force an uninitialised value"));
+      let scheme = Infer_binding.member_scheme n.scope n.source.binding_span shared.* n.source.kind value in
+      (* A mutable or expansive value can share mode constraints even
+         when its type contains no unresolved type variables. *)
+      (match scheme.modes with
+       | None ->
+         Mode.Graph.retain
+           (Solver.graph solver)
+           (Modes.roots scheme.value scheme.body)
+       | Some _ -> ());
+      (match (weak scheme, entry n scheme) with
+       | true, Some v -> shared.* <- Cons (Box.make (v, shared.*))
+       | _ -> ());
+      let item = {
+        E.name = n.id;
+        kind = n.source.kind;
+        value = value;
+        scheme = scheme;
+        binding_span = n.source.binding_span;
+      } in
+      n.status.* <- Node.Done item;
+      Closure.register n.scope.lexical.closure item
+    | _ -> raise (Failure "Incomplete component")
+  in
+  List.iter finish nodes
+
+let completed (n : Node.t) =
+  match (n.status.*, n.prototype) with
+  | Node.Done b, false -> Some (Evidence.provide n.evidence b)
+  | _ -> None
+
+let fresh _ = Ptr.make Node.New
+
+let infer (env : Scope.t) shared nodes sealed =
+  let completed = env.resolution.completed in
+  let s = env.services.solver in
+  let stack : ptr[list[Node.t]] = Ptr.make [] in
+  let counter = Ptr.make 0 in
+  let pending (_ : unit) =
+    let provisional (n : Node.t) =
+      match n.status.* with
+      | Node.Active (frame, _) -> entry n frame.provisional
+      | _ -> raise (Failure "Inactive node on stack")
+    in
+    List.append shared.* (List.filter_map provisional stack.*)
+  in
+  let pop index acc =
+    let n = List.hd_exn stack.* in
+    stack.* <- List.tl_exn stack.*;
+    let component = Cons (Box.make (n, acc)) in
+    match n.status.* with
+    | Node.Active (f, _) ->
+      (match Int.equal f.index index with
+       | true -> component
+       | false -> pop index component)
+    | _ -> raise (Failure "Inactive node on stack")
+  in
+  (* Tarjan's edges come from resolution itself. A completed dependency
+     is polymorphic, but a back edge refers to one monomorphic type. *)
+  let demand_sealed on_node (v : S.value) =
+    let seen = Ptr.make Core.Map.empty in
+    let step id =
+      match Core.Map.mem Names.Binder.compare seen.* id with
+      | true -> ()
+      | false ->
+        seen.* <- Core.Map.add Names.Binder.compare seen.* id ();
+        let same (n : Node.t) =
+          match n.id with
+          | Some nid -> Names.Binder.equal nid id
+          | None -> false
+        in
+        match List.find same nodes with
+        | Some child -> on_node child
+        | None ->
+          let matches (b : E.binding) =
+            match b.name with
+            | Some bid -> Names.Binder.equal bid id
+            | None -> false
+          in
+          match List.find matches (sealed ()) with
+          | None -> ()
+          | Some b -> E.iter_references step b.value
+    in
+    step v.binder
+  in
+  let visit (node : Node.t) =
+    let index = counter.* in
+    counter.* <- Core.Int.succ index;
+    let low = Ptr.make index in
+    let ty = node.provisional in
+    let implicits = Pending_implicits.create (Solver.queue_ids s) in
+    let frame = {
+      Frame.index = index;
+      low = low;
+      provisional = ty;
+      reference = Ptr.make (fun _ -> ty.body);
+      implicits = implicits;
+    } in
+    node.status.* <- Node.Active (frame, None);
+    stack.* <- Cons (Box.make (node, stack.*));
+    let demand (v : S.value) =
+      match find nodes v with
+      | None ->
+        demand_sealed
+          (fun child ->
+             let fresh =
+               match child.status.* with
+               | Node.New ->
+                 visit child;
+                 true
+               | _ -> false
+             in
+             match child.status.* with
+             | Node.Active (target, _) ->
+               let link =
+                 match fresh with
+                 | true -> target.low.*
+                 | false -> target.index
+               in
+               low.* <- Core.Int.min low.* link
+             | Node.Done _ | Node.New -> ())
+          v;
+        Some v
+      | Some child ->
+        match
+          (Types.Ty.same_node child.provisional.body node.provisional.body,
+           node.source.kind)
+        with
+        | true, (A.Nonrecursive | A.Mutable) -> None
+        | _ ->
+          let exposed scheme =
+            Some
+              (Publication.expose
+                 env.services.publication
+                 child.provisional.body
+                 v
+                 scheme)
+          in
+          let fresh =
+            match child.status.* with
+            | Node.New ->
+              visit child;
+              true
+            | _ -> false
+          in
+          match child.status.* with
+          | Node.Done item -> exposed item.scheme
+          | Node.Active (target, _) ->
+            let link =
+              match fresh with
+              | true -> target.low.*
+              | false -> target.index
+            in
+            low.* <- Core.Int.min low.* link;
+            exposed {target.provisional with body = target.reference.* ()}
+          | Node.New -> raise (Failure "Missing component")
+    in
+    let nested = {node.scope with
+      resolution = {
+        Scope.demand = demand;
+        pending = pending;
+        completed = completed;
+      };
+      lexical = {node.scope.lexical with implicits = implicits};
+    } in
+    let value =
+      Infer_binding.toplevel
+        nested
+        (fun f -> frame.reference.* <- f)
+        (fun shape -> Solver.unify s node.source.binding_span ty.body shape)
+        node.replay
+        node.source
+    in
+    Solver.unify s node.source.binding_span ty.body value.ty;
+    Flow.equal s node.source.binding_span ty.value value.mode;
+    Flow.global s node.source.binding_span value.ty value.mode;
+    node.status.* <- Node.Active (frame, Some value);
+    match Int.equal low.* index with
+    | false -> ()
+    | true ->
+      let collect acc (remaining : list[Node.t]) =
+        match remaining with
+        | [] -> acc
+        | Cons *(n, rest) ->
+          let next = Cons (Box.make (n, acc)) in
+          match n.status.* with
+          | Node.Active (f, _) ->
+            (match Int.equal f.index index with
+             | true -> next
+             | false -> collect next rest)
+          | _ -> raise (Failure "Inactive node on stack")
+      in
+      let propagate_low members =
+        let min_low =
+          List.fold_left
+            (fun acc (n : Node.t) ->
+               match n.status.* with
+               | Node.Active (f, _) -> Core.Int.min acc f.low.*
+               | _ -> acc)
+            low.*
+            members
+        in
+        low.* <- min_low
+      in
+      let settle_component (_ : unit) =
+        let members = collect [] stack.* in
+        propagate_low members;
+        match Int.equal low.* index with
+        | false -> ()
+        | true ->
+          let has_work =
+            List.exists
+              (fun (n : Node.t) ->
+                 match n.status.* with
+                 | Node.Active (f, _) -> Pending_implicits.has_pending f.implicits
+                 | _ -> false)
+              members
+          in
+          match has_work with
+          | false -> ()
+          | true ->
+            let combined = Pending_implicits.create (Solver.queue_ids s) in
+            List.iter
+              (fun (n : Node.t) ->
+                 match n.status.* with
+                 | Node.Active (f, _) ->
+                   Pending_implicits.forward f.implicits combined
+                 | _ -> ())
+              members;
+            Argument.settle_all combined;
+            propagate_low (collect [] stack.*);
+            match Int.equal low.* index with
+            | false -> ()
+            | true -> settle_component ()
+      in
+      settle_component ();
+      match Int.equal low.* index with
+      | false -> ()
+      | true -> check_component s shared (pop index [])
+  in
+  let force (n : Node.t) =
+    (match n.status.* with
+     | Node.New -> visit n
+     | _ -> ());
+    match n.status.* with
+    | Node.Done b -> b
+    | Node.Active (_, _) ->
+      Solver.fail
+        n.source.binding_span
+        "stage-persistence"
+        "A splice depends on a binding that is still being inferred"
+    | Node.New -> raise (Failure "Binding was not visited")
+  in
+  let resolve (v : S.value) =
+    match find nodes v with
+    | None ->
+      demand_sealed (fun child -> let _ = force child in ()) v;
+      v
+    | Some n ->
+      (* A sealed scheme is already available, but a splice still needs
+         its implementation in the evaluated dependency graph. *)
+      let scheme = (force n).scheme in
+      Publication.expose
+        env.services.publication
+        n.provisional.body
+        v
+        (Solver.refresh s scheme)
+  in
+  let local (scope : Scope.t) =
+    Scope.with_resolution scope (fun _ -> {
+      Scope.demand = fun v -> Some (resolve v);
+      pending = pending;
+      completed = completed;
+    })
+  in
+  (force, resolve, local)

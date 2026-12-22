@@ -12,7 +12,11 @@ Assumptions for planning
 - Allow a small host interface for OS operations, JS target support and the existing native runtime/toolchain. Write compiler logic and build policy in Stag. Start with Node as the bootstrap host. A native compiler becomes the normal fast path once verified.
 - Keep Sink a separately tested dependency. Pin actual sources including interfaces in the checkout, with an explicit update command and provenance. A bootstrap must work offline without sibling directories.
 
-## Evidence and dependencies
+## Bootstrap baseline
+
+The current revisions are recorded in [bootstrap/pins](bootstrap/pins). Sink e751897 adds incremental binding macros on the `stag2-macros` branch. The original merged baseline was Stag 355ac33a and Sink 5e700384. The Incr session confirmed the full Sink suite on the interpreter, LLVM and JS. The regression with the sealed Reader and request types is resolved on this pair. Stag 2 is now self-hosted on Node from the checked-in JS seed [bootstrap/seed/stag2_build.mjs](bootstrap/seed/stag2_build.mjs) (refreshed via [bootstrap/update-seed.sh](bootstrap/update-seed.sh)). [bootstrap/check.sh](bootstrap/check.sh) runs offline with Node alone, verifying the self-hosted `stag2_build` fixed point, reproducible probe emission, all library and test suites under `--js`, macros, stdlib and backends; Stag 1 is now optional and used only for reference comparisons and cross-backend benchmarks.
+
+## Historical evidence and dependencies
 
 Local main was 046786da. The inspected candidate was fix/incr-prereqs at e623ab4a, descending from origin/main 7574b2ed with the JS backend. Sink was 6317738 plus ongoing edits. These are investigation snapshots. Pin a clean pair after the Incr work lands and record the stdlib, runtime, flags and tool versions. Re-run probes there. The old compiler alone has roughly 193k lines in lib/*/src/*.ml. A direct port would retain the hardest coupling.
 
@@ -122,7 +126,30 @@ The candidate contains about 3,678 OCaml test declaration matches, 61 cram files
 2. Run shared source fixtures against both compilers. Keep readable expect tests, including failures. Compare types, scopes and interfaces structurally up to legitimate renaming. Compare rendered output separately for user-facing contracts. Investigate disagreements against the language spec and regressions. Keep fixed compiler bugs as positive or negative examples.
 3. Replace the second interpreter's testing role with independent properties, reference models, old-compiler results and interpreter/JS/native differential execution on supported intersections. Retain backend-only cases. Cover phase order, aliasing, persistent lifts, generated exceptions, GC stress, region escape, frame copy/free, tail calls, ABI, FFI, resource limits and crashes. Preserve both runtime variants where shipped. See lib/{runtime_eval,llvm}/test/test_*differential.ml.
 4. Run edit sequences against fresh checks and builds, including failed and cancelled ones. Exercise Sink replay and invariants. Check semantic results and recomputation bounds separately. Maintain independent oracle cases for resolution, inference and evaluation since backends share lowering.
-5. For speed, time clean and warm runs and one-test turnaround on identical cases. Record CPU, wall time, peak memory, compiles, links, process starts and query counts. Share frozen prelude and checked fixtures, batch compatible snippets, select by case and cache identical artefacts. Keep mutable execution state isolated and retain separate processes for CLI, failure, native and timeout tests. Shuffle order and compare cold runs. Keep full forced coverage in CI. No performance gain is assumed.
+5. For speed, time clean and warm runs and one-test turnaround on identical cases. Record CPU, wall time, peak memory, compiles, links, process starts and query counts. Share frozen prelude and checked fixtures, batch compatible snippets, select by case and cache identical artefacts. Keep mutable execution state isolated. Use a persistent LLVM ORC JIT worker for most native execution tests. Keep separate processes for CLI, process failure, timeout, runtime code generation, ABI, linker and executable tests. Shuffle order and compare cold runs. Keep full forced coverage in CI. No performance gain is assumed.
+6. Preserve at least every benchmark from the pinned suite, including individual parameter choices and the calls workload. Keep a backend matrix for both reference interpreters, generated JS on Node, the new interpreter, LLVM JIT and ahead-of-time LLVM. Verify results before timing. Report unsupported cases individually. Separate cold start, compilation, linking and steady-state execution. Measure the warm edit-to-one-test loop before migration.
+
+Open code still needs a generated-interface round trip for inferred context and presence joins. The checker preserves joins in schemes, but the interface printer cannot yet express the corresponding `where` constraints on rows, presence, conditional payload equality and assignment. Include disjoint contexts, shared labels and omitted substitutions in the comparison against Stag 1. Overlapping optional payloads currently unify eagerly even when later specialisation removes one occurrence.
+
+First-class modules currently use named flat package contracts, including aliases and nullary abstract type equations. Extend package identity to structural contracts before accepting independently declared equivalent signatures, nested modules or anonymous signatures. Compare generated interfaces against the pinned expanded signature form and recheck them after printing. Keep separate tests for forward signature references, fresh existential binders on each unpack, read-only access through slots and shared mutable exports.
+
+## Planned refactors
+
+These take priority over new parity features but come after open bug fixes. Paths are given relative to the library directories. Commit each refactor separately and run the full verification after each.
+
+### Before mutually recursive files
+
+- **Typed emission.** `backends/js/emit.stag` and `backends/native_emit/emit.stag` build output by string concatenation, and `backends/native_emit/heap.stag` contains raw LLVM IR text. Emit a `Js_ast` and a `Low_ir`/LLVM IR AST as sketched in [DESIGN.md](DESIGN.md), so only a printer produces text. Keep output byte-identical where practical and verify with the JS, JIT and differential tests.
+- **Split `Scope.t`.** `frontend/check/scope.stag` holds about 45 fields mixing immutable lexical scope, mutable checker services and caches, stage and replay context, feature flags and about ten recursion-breaking callbacks. Split it into separate sub-records for the lexical environment, checker services, stage and replay context and options. Keep the callback fields isolated so they can be deleted once files may be mutually recursive.
+- **Split monoliths that do not need cross-file recursion,** such as `frontend/mode/graph.stag` and the separable parts of `frontend/check/scope.stag`.
+
+### Compiler structure after mutually recursive files
+
+Stag 2 groups mutually recursive files within a library in `frontend/session/order.stag` and checks each group with a shared solver. Library-level cycles remain errors. The self-hosted seed supports these groups.
+
+- **Checking.** `Infer` checks expressions, `Infer_pattern` checks patterns, and `Infer_binding` checks functions and generalises bindings. Staging, coroutines, quotation and local modules call these modules directly. `Scope`, `Annotation`, `Type_elaboration`, `Correspondence` and `Applications` also use direct calls for static dependencies. The splice evaluator passed to `Check.Checker.check_with` remains an explicit boundary between the checker and interpreter libraries.
+- **Reflection.** `Reflect` and `Syntax_declaration` decode mutually recursive expressions and declarations. Nested modules share the enclosing expression's splice accumulator.
+- **Parsing.** `Syntax.Parser` provides the file and path entry points. `Parse_expression`, `Parse_pattern`, `Parse_type` and `Parse_declaration` share `Parse_items` and an abstract `Parse_cursor`. `Parse_recovery` locates declaration boundaries after errors. Lookahead commits its token position and recovery state together.
 
 ## Delivery order and gates
 

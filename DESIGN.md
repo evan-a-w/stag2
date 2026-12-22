@@ -2,6 +2,12 @@
 
 Proposed implementation for the [rewrite plan](PLAN.md). The names below describe Stag libraries, files and contracts. Examples are interface sketches, not compiled sources. Start with the files needed by the first example. Create separate libraries at dependency boundaries, not one library per type.
 
+## Macros in compiler sources
+
+Use macros when one declaration can replace several tables or a binding can express repeated control flow. For example, Mode.Axis derives exhaustive matches from one ordered list of chains. Macros.Bind propagates failures from option and result bindings. Sink.Let_syntax builds incremental nodes directly, preserving dependency order and avoiding intermediate tuple nodes.
+
+Keep caller expressions intact, evaluate inputs once, and anchor generated references in the defining module. Reject unsupported annotations explicitly. Test expansions under shadowing and exercise the generated code on each backend. Change Sink macros upstream and refresh the pinned tree together with their callers.
+
 ## Dependency direction
 
 Each row lists direct compiler dependencies. Every library may use Core. Keep public types and operations in .stagi files. Use explicit library signatures to hide internal modules. Applications assemble the libraries. Compiler libraries never import an application.
@@ -47,7 +53,7 @@ Use abstract constructors to enforce transitions. A failure carries partial anal
 These sketches show the direction of calls. Each section belongs in the named file's .stagi. Keep raw inference and execution state out of the interface to Workspace.
 
 ```ocaml
-(* session/session.stagi *)
+(* frontend/session/session.stagi *)
 type outcome = Complete of Checked_program.t | Invalid
 type report = {analysis : Analysis.t; output : Output.t; result : outcome}
 
@@ -59,7 +65,7 @@ val build_with_effects : Compile_host.t -> Inputs.t -> report
 Inputs here is the compiler's immutable bundle of ordered parsed groups, available frozen dependencies, prelude and settings. Session does not know project files or how the workspace obtained the bundle. Checked_program is the closed result for the selected root, which may be a library. Its exported groups are available for further checks. Keep Analysis, report and the input constructors accessible through Session's library interface. Reject an attempted standalone check of an open group before publishing any frozen product.
 
 ```ocaml
-(* workspace/workspace.stagi *)
+(* build_system/workspace/workspace.stagi *)
 type t
 type subscription['a]
 type progress = Paused | Stable
@@ -161,6 +167,14 @@ For every input setting name the consumer. Parsing depends on source bytes and l
 Lower typed expressions to functions with explicit blocks, parameters, ordered operations and terminators. Keep source origins through transformations. Use structured operands for typed constants, locals, places and closures. Represent joins by block arguments. Distinguish ordinary calls, tail calls, throws, yields and returns. Compute capture sets and suspension liveness once. Preserve type witnesses and stage information until each target consumes them. Lower a checked fragment and a complete program through the same code.
 
 Interpreter uses explicit call and handler frames over that representation. JS may recover structured control flow or use a dispatch loop for irreducible blocks. Keep its existing runtime conventions and JS AST printer approach. Native specialises the same high-level program, computes layout and roots, then verifies low-level operations before LLVM emission. A single target description supplies layout facts to checking and emission. JS host object size and native guest ABI size answer different questions.
+
+### Native execution for tests
+
+Feed the same verified LLVM modules to either the ahead-of-time driver or a batch JIT host. Use LLVM ORC for ordinary terminating cases. Keep a worker for a batch, give each program its own symbol namespace and runtime, and release both before the next case. The host owns compilation and execution only. Stag owns test selection, expected results and reporting. Keep LLVM optional for the Node bootstrap.
+
+Exercise cold and repeated runs in different orders. Check both runtime archives against the same reference outputs. Keep tests for optimisation, linking, process effects, exit, timeouts and crashes on the isolated executable path. Record the number of programs and processes, compilation latency, execution time and memory for both paths. The JIT worker handles trusted test programs only.
+
+### Extension points
 
 | Change | Expected edits | Guard |
 | --- | --- | --- |

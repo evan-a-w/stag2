@@ -1,0 +1,260 @@
+module C = Session.Compiler
+
+let unit_ name text =
+  let file = Source.File_id.create "root" (String.append name ".stag") in
+  let parsed = Syntax.Parser.parse (Source.Snapshot.create file text) in
+  (match parsed.diagnostics with
+   | [] -> ()
+   | Cons *(d, _) -> raise (Failure (Source.Diagnostic.message d)));
+  {Session.Input.name = name; implementation = parsed; interface_file = None}
+
+let run modules =
+  match C.check modules with
+  | Error ds ->
+    Core.List.iter (fun d -> print_endline (Source.Diagnostic.message d)) ds
+  | Ok checked ->
+    match C.lower checked with
+    | Error message -> print_endline message
+    | Ok program ->
+      let report = Interpreter.Run.execute program in
+      print_string report.output;
+      match report.error with
+      | Some message -> print_endline message
+      | None -> ()
+
+let%expect_test "a splice preview cannot erase a later functor parameter signature" =
+  run [unit_ "Main"
+    "include .~([])
+     module type Later = sig val n : int end
+     module F (X : Later) = struct let get _ = X.n end
+     module A = F(struct let n = 42 end)
+     let _ = print_int (A.get 0)"];
+  [%expect {| 42 |}]
+
+let%expect_test "a peer can apply a functor defined after a splice through a back edge" =
+  let a = unit_ "A" "module Via = B let n = 40" in
+  let b = unit_ "B"
+    "include .~([])
+     module type Later = sig val m : int end
+     module F (X : Later) = struct let get x = Int.add X.m x end
+     module M = A.Via.F(struct let m = A.n end)
+     let answer = M.get 2"
+  in
+  let client = unit_ "Client" "let _ = print_int B.answer" in
+  run [a; b; client];
+  print_endline "";
+  run [b; a; client];
+  [%expect {|
+    42
+    42
+  |}]
+
+let%expect_test "file aliases follow completed public views through repeated back edges" =
+  let a = unit_ "A" "module Via = B let x = 17" in
+  let b = unit_ "B" "module Via = A let y = Via.x" in
+  let client = unit_ "Client" "let _ = print_int A.Via.Via.Via.Via.Via.y" in
+  run [a; b; client];
+  print_endline "";
+  run [b; a; client];
+  [%expect {|
+    17
+    17
+  |}]
+
+let%expect_test "a sealed peer functor retains its private lexical scope through an alias" =
+  let a =
+    unit_ "A"
+      "module F (X : sig end) = struct let get n = Helper.add n end module Via = B module Helper = struct let add n = Int.add 40 n end"
+  in
+  let file = Source.File_id.create "root" "A.stagi" in
+  let api = Syntax.Parser.parse_interface
+    (Source.Snapshot.create file "module F : functor (X : sig end) -> sig val get : int -> int end")
+  in
+  let b = unit_ "B" "module G = A.F module M = G(struct end) let answer = M.get 2" in
+  let client = unit_ "Client" "module N = B.G(struct end) let _ = print_int B.answer; print_int (N.get 3)" in
+  let both (input : Session.Input.t) =
+    let sealed = {input with interface_file = Some api} in
+    run [sealed; b; client];
+    print_endline "";
+    run [b; sealed; client];
+    print_endline ""
+  in
+  both a;
+  both (unit_ "A"
+    "module Via = B module F (X : sig end) = struct let get n = Helper.add n end module Helper = struct let add n = Int.add 40 n end");
+  both (unit_ "A"
+    "module Via = B module Again = Via module F (X : sig end) = struct let get n = Helper.add n end module Helper = struct let add n = Int.add 40 n end");
+  both (unit_ "A"
+    "module Via = B module Again = struct module Link = Via end module F (X : sig end) = struct let get n = Helper.add n end module Helper = struct let add n = Int.add 40 n end");
+  [%expect {|
+    4243
+    4243
+    4243
+    4243
+    4243
+    4243
+    4243
+    4243
+  |}]
+
+let%expect_test "sealing a file alias sees the completed peer functor" =
+  let a = unit_ "A" "module Via = B let x = 40" in
+  let file = Source.File_id.create "root" "A.stagi" in
+  let api = Syntax.Parser.parse_interface (Source.Snapshot.create file
+    "module Via : sig module G : functor (X : sig end) -> sig val get : int -> int end end val x : int")
+  in
+  let sealed = {a with interface_file = Some api} in
+  let b = unit_ "B"
+    "module G (X : sig end) = struct let get n = Int.add A.x n end module Back = A.Via.G(struct end) let answer = Back.get 3"
+  in
+  let client = unit_ "Client"
+    "module N = A.Via.G(struct end) let _ = print_int (N.get 2); print_int B.answer"
+  in
+  run [sealed; b; client];
+  print_endline "";
+  run [b; sealed; client];
+  [%expect {|
+    4243
+    4243
+  |}]
+
+let%expect_test "a nested provider imports dictionaries and passes them to private methods" =
+  let lib =
+    unit_
+      "Lib"
+      "\n    module type Show = sig type t val show : t -> string end\n\n    implicit module Decimal : Show with type t = int = struct\n      type t = int\n      let show x = Int.to_string x\n    end\n\n    implicit module Pair {A : Show} {B : Show} : Show with type t = A.t * B.t = struct\n      type t = A.t * B.t\n      let first (x : A.t) = A.show x\n      let show (x : t) =\n        match x with a,b -> String.append (first a) (B.show b)\n    end\n\n    let show {M : Show} (x : M.t) = M.show x\n  "
+  in
+  let main =
+    unit_
+      "Main"
+      "\n    let _ = print_endline (Lib.show (1,(2,3)));\n            print_endline (Lib.show {Lib.Pair} ((4,5),6))\n  "
+  in
+  run [lib; main];
+  [%expect {|
+    123
+    456
+    |}]
+
+let%expect_test "Core.Sexp providers round trip nested arrays and pairs" =
+  let main =
+    unit_
+      "Main"
+      "\n    let encoded = Core.Sexp.encode [|(1,true);(2,false)|]\n    let decoded : array[int * bool] = Core.Sexp.decode_exn encoded\n    let _ = print_endline (Core.Sexp.to_string (Core.Sexp.encode decoded))\n  "
+  in
+  run [main];
+  [%expect {| ((1 true)(2 false)) |}]
+
+let%expect_test "a constraint on an implicit parameter names the binding's type variables" =
+  run
+    [
+      unit_
+        "Main"
+        "let show {S : Core.Sexp.Sexp with type t = 'p} (x : 'p) = Core.Sexp.to_string_hum (S.to_sexp x)\nlet _ = print_endline (show 3)";
+    ];
+  [%expect {| 3 |}]
+
+let%expect_test "a constraint on an implicit parameter in a signature names its type variables" =
+  run
+    [
+      unit_
+        "Main"
+        "module M : sig val show : {S : Core.Sexp.Sexp with type t = 'p} -> 'p -> string end = struct\n  let show {S : Core.Sexp.Sexp with type t = 'p} (x : 'p) = Core.Sexp.to_string_hum (S.to_sexp x)\nend\nlet _ = print_endline (M.show true)";
+    ];
+  [%expect {| true |}]
+
+let%expect_test "a provider binds its type parameters before constrained prerequisites" =
+  let lib_impl =
+    "\n    module type Show = sig type t val show : t -> string end\n    implicit module Int_show : Show with type t = int = struct\n      type t = int\n      let show x = Int.to_string x\n    end\n    implicit module Box_show ['a] {E : Show with type t = 'a} : Show with type t = box['a] = struct\n      type t = box['a]\n      let show (x : t) = String.append \"box:\" (E.show x.*)\n    end\n    let show {M : Show} (x : M.t) = M.show x\n  "
+  in
+  let lib_iface =
+    "\n    module type Show = sig type t val show : t -> string end\n    implicit module Int_show : Show with type t = int\n    implicit module Box_show ['b] {F : Show with type t = 'b} : Show with type t = box['b]\n    val show : {M : Show} -> M.t -> string\n  "
+  in
+  let file = Source.File_id.create "root" "Lib.stagi" in
+  let iface = Syntax.Parser.parse_interface (Source.Snapshot.create file lib_iface) in
+  let lib = {(unit_ "Lib" lib_impl) with interface_file = Some iface} in
+  let main =
+    unit_
+      "Main"
+      "let _ = print_endline (Lib.show (Box.make (Box.make 42)))"
+  in
+  run [lib; main];
+  [%expect {| box:box:42 |}]
+
+let%expect_test "deferred implicits execute correctly across higher-order calls, monomorphic lets, and coroutines" =
+  let main =
+    unit_
+      "Main"
+      {|
+        module L = Core.List
+        module S = Core.Set
+        let merged =
+          L.fold_left (fun acc x -> S.union acc (S.of_list x)) (S.empty ()) [[1; 2]; [2; 3]]
+        let with_outer (base : S.t[int]) loops =
+          L.fold_left
+            (fun acc entry ->
+               match entry with
+               | oid, (oself, ofvs) ->
+                 match S.mem acc oid with
+                 | true -> S.union (S.remove acc oid) (S.add (S.of_list ofvs) oself)
+                 | false -> acc)
+            base
+            loops
+        let mono _ =
+          let s = S.empty () in
+          S.add (S.add s 10) 20
+        let coro_count _ =
+          let mut c = fun xs =>
+            let s = S.of_list xs in
+            yield (S.cardinal s)
+          in
+          let unify (co : (list[int] =[int]=> 'r)['k]) = co in
+          let _ = unify c in
+          match resume &c [5; 5; 6] with
+          | Yield n -> n
+          | Return _ -> 0
+        let _ =
+          print_endline (show (S.to_list merged));
+          print_endline (show (S.to_list (with_outer (S.of_list [1; 2]) [(1, (9, [3; 4]))])));
+          print_endline (show (S.to_list (mono ())));
+          print_endline (Int.to_string (coro_count ()))
+      |}
+  in
+  run [main];
+  [%expect {|
+    [1; 2; 3]
+    [2; 3; 4; 9]
+    [10; 20]
+    2
+  |}]
+
+let%expect_test "compound prelude Eq, Ord, Hash, and Show instances execute correctly" =
+  let main =
+    unit_
+      "Main"
+      {|
+        let _ =
+          print_endline (show (equal (Some "hi") (Some "hi")));
+          print_endline (show (equal (Some "hi") None));
+          print_endline (show (compare [1; 2] [1; 3]));
+          print_endline (show (equal (Ok 1 : result[int, string]) (Ok 1)));
+          print_endline (show (Ok 42 : result[int, string]));
+          print_endline (show (equal (1, "a") (1, "a")));
+          print_endline (show (equal (hash (1, "a")) (hash (1, "a"))));
+          print_endline (show (compare (1, "a", false) (1, "a", true)));
+          print_endline (show (equal [|1; 2|] [|1; 2|]));
+          print_endline (show [|1; 2; 3|])
+      |}
+  in
+  run [main];
+  [%expect {|
+    true
+    false
+    -1
+    true
+    Ok(42)
+    true
+    true
+    -1
+    true
+    [|1; 2; 3|]
+  |}]

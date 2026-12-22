@@ -1,0 +1,825 @@
+module E = Typed.Expr
+
+module T = Types.Ty
+
+module B = Names.Binder
+
+module M = Core.Map
+
+module L = Core.List
+
+let binding_index bindings =
+  let add acc (b : E.binding) =
+    match b.name with
+    | None -> acc
+    | Some id -> M.add B.compare acc id b
+  in
+  let index = L.fold_left add M.empty bindings in
+  M.find B.compare index
+
+let peer (env : Scope.t) (id : B.t) =
+  L.mem (L.equal String.equal) id.owner env.modules.scc_peers
+
+let dependencies lookup expression =
+  let seen = Ptr.make M.empty in
+  let needed = Ptr.make [] in
+  let visit id =
+    match M.mem B.compare seen.* id with
+    | true -> ()
+    | false ->
+      seen.* <- M.add B.compare seen.* id ();
+      match lookup id with
+      | None -> ()
+      | Some b ->
+        E.iter_references visit b.E.value;
+        needed.* <- Cons (Box.make (b, needed.*))
+  in
+  E.iter_references visit expression;
+  L.rev needed.*
+
+module A = Syntax.Ast.Expr
+
+let substitute (env : Scope.t) substitutions expand =
+  let s = env.services.solver in
+  let empty =
+    Scope.with_lexical env (fun l -> {l with
+      locals = [];
+      components = Components.empty ();
+    })
+  in
+  let add acc pair =
+    match (acc, pair) with
+    | (scope, rev), (name, supplied) ->
+      let n : Syntax.Name.t = name in
+      let local : Scope.t = scope in
+      let matches (v : Types.Signature.value) =
+        String.equal v.binder.name n.text
+      in
+      (match L.exists matches local.lexical.locals with
+       | true ->
+         Solver.fail
+           n.span
+           "duplicate-substitution"
+           "Duplicate splice substitution"
+       | false -> ());
+      let source =
+        match supplied with
+        | Some value -> value
+        | None ->
+          let path = {
+            Syntax.Path.root = false;
+            reference = None;
+            modules = [];
+            name = n;
+            span = n.span;
+          } in
+          {A.desc = Box.make (A.Var path); span = n.span}
+      in
+      let value : E.t =
+        Infer.infer
+          (Scope.with_closure env (Closure.nontail env.lexical.closure))
+          None
+          source
+      in
+      let id = Scope.binder env n in
+      let scheme = Solver.mono_at value.mode value.ty in
+      let b = {
+        E.name = Some id;
+        kind = A.Nonrecursive;
+        scheme = scheme;
+        value = value;
+        binding_span = n.span;
+      } in
+      let next = Scope.add local Types.Signature.Immutable id scheme in
+      (Scope.with_components next (Components.bind local.lexical.components b),
+       Cons (Box.make ((id, b), rev)))
+  in
+  match L.fold_left add (empty, []) substitutions with
+  | inner, rev ->
+    let result : E.t = expand inner in
+    let used = Ptr.make M.empty in
+    E.iter_references (fun id -> used.* <- M.add B.compare used.* id ()) result;
+    let wrap (body : E.t) pair =
+      match pair with
+      | id, item ->
+        let b : E.binding = item in
+        match M.find B.compare used.* id with
+        | None ->
+          Solver.fail
+            b.binding_span
+            "unused-substitution"
+            "No such free variable in the spliced code"
+        | Some _ -> Flow.expr s b.binding_span (E.Let (b, body)) body.ty
+    in
+    L.fold_left wrap result rev
+
+type capture = Function of A.binding | Value of Types.Signature.value
+
+(* A generic generator can be invoked at several different types.
+   Re-elaborate both its captured literals and the functions closing over
+   them at each use, in the original lexical order. *)
+let materialise span captures literals =
+  let invalid _ =
+    Solver.fail span "splice-evaluation" "Invalid quote captures"
+  in
+  let wrap pair capture =
+    match pair with
+    | body, values ->
+      let bind item rest = (Cons (Box.make (item, body)), rest) in
+      match capture with
+      | Function binding -> bind binding values
+      | Value v ->
+        match values with
+        | [] -> invalid ()
+        | Cons *(literal, rest) ->
+          let name = {Syntax.Name.text = v.binder.name; span = span} in
+          let value = {A.desc = Box.make (A.Literal literal); span = span} in
+          let binding = {
+            A.name = Some name;
+            kind = A.Nonrecursive;
+            parameters = [];
+            implicit_params = [];
+            annotation = None;
+            value = value;
+            binding_span = span;
+          } in
+          bind binding rest
+  in
+  match L.fold_left wrap ([], literals) captures with
+  | body, [] -> body
+  | _, _ -> invalid ()
+
+let with_generator (target : Scope.t) (generator : Scope.t) hole = {target with
+  lexical = {target.lexical with
+    locals = L.append generator.lexical.locals target.lexical.locals;
+  };
+  stage = {target.stage with hole = Some hole};
+}
+
+let generator_scope (env : Scope.t) = {env with
+  options = {env.options with in_expect_test = false};
+  lexical = {env.lexical with
+    locals = [];
+    module_locals = [];
+    frame_locals = Scope.empty_frame_locals;
+    supplied = [];
+    components = Components.empty ();
+    closure = Closure.quote (Closure.create []) env.lexical.local_exceptions;
+  };
+  stage = {Scope.empty_stage with
+    (* Preserve observe_global so rebinding persisted stage_locals during
+       expand_tree still records global references for any enclosing quote. *)
+    observe_global = env.stage.observe_global;
+    (* A runtime local still shadows a global when entering the generator. *)
+    forgotten =
+      L.append
+        (L.map
+           (fun (v : Types.Signature.value) -> v.binder.name)
+           env.lexical.locals)
+        env.stage.forgotten;
+  };
+}
+
+let generate
+    target
+    supplied
+    (evaluate : Typed.Splice.evaluator)
+    (env : Scope.t)
+    span
+    compile =
+  let s = env.services.solver in
+  let templates = [||] in
+  let quote (generator : Scope.t) source =
+    let holes = [||] in
+    let hole _ at_ nested _ =
+      let result = Solver.fresh s in
+      let fn =
+        Solver.arrow s (Poly_record.make s [] (Some (Solver.fresh s))) result
+      in
+      let code = Solver.make s (T.Code fn) in
+      let item = Infer.infer generator (Some code) nested in
+      let slot = Array.length holes in
+      Array.push holes item;
+      Flow.expr s at_ (E.Hole slot) result
+    in
+    let context = with_generator env generator hole in
+    let names = Ptr.make [] in
+    let boundary =
+      Closure.quote
+        generator.lexical.closure
+        (L.append generator.lexical.module_locals generator.lexical.locals)
+    in
+    let globals = Ptr.make [] in
+    let observe id =
+      globals.* <- Cons (Box.make (id, globals.*));
+      match context.stage.observe_global with
+      | Some outer -> outer id
+      | None -> ()
+    in
+    let child_implicits = Pending_implicits.child generator.lexical.implicits in
+    let checked : E.t =
+      Infer.infer
+        {context with
+          lexical = {context.lexical with
+            closure = boundary;
+            implicits = child_implicits;
+          };
+          stage = {context.stage with
+            free_names = Some (Value_lookup.free_name context names);
+            observe_global = Some observe;
+          };
+        }
+        None
+        source
+    in
+    Argument.settle_all child_implicits;
+    Closure.validate_quote s boundary;
+    let used = Ptr.make M.empty in
+    let record id = used.* <- M.add B.compare used.* id () in
+    E.iter_references record checked;
+    let referenced (v : Types.Signature.value) =
+      M.mem B.compare used.* v.binder
+    in
+    let symbols = L.filter referenced (Scope.lexical env).values in
+    let binding pair = match pair with b, _ -> b in
+    let locals =
+      dependencies (binding_index (L.map binding generator.stage.stage_locals)) checked
+    in
+    let inspect (b : E.binding) =
+      match b.value.desc.* with
+      | E.Fun (_, _) -> E.iter_references record b.value
+      | _ -> ()
+    in
+    L.iter inspect locals;
+    let in_list xs (v : Types.Signature.value) =
+      L.exists
+        (fun (item : Types.Signature.value) -> B.equal item.binder v.binder)
+        xs
+    in
+    let generator_exception (v : Types.Signature.value) =
+      match (referenced v, in_list env.lexical.local_exceptions v) with
+      | true, false -> true
+      | _ -> false
+    in
+    (match L.exists generator_exception generator.lexical.local_exceptions with
+     | true ->
+       Solver.fail
+         span
+         "stage-mismatch"
+         "A quoted expression cannot capture a local exception"
+     | false -> ());
+    let unpersisted_module_local (v : Types.Signature.value) =
+      match (referenced v, in_list generator.lexical.locals v) with
+      | true, false -> true
+      | _ -> false
+    in
+    (match L.exists unpersisted_module_local generator.lexical.module_locals with
+     | true ->
+       Solver.fail
+         span
+         "stage-mismatch"
+         "A quoted expression cannot capture a local module binding"
+     | false -> ());
+    let persist (v : Types.Signature.value) =
+      let bound pair =
+        let b : E.binding = binding pair in
+        match b.name with
+        | Some id -> B.equal id v.binder
+        | None -> false
+      in
+      match L.find bound generator.stage.stage_locals with
+      | Some (item, original) ->
+        (match (item.kind, item.value.desc.*) with
+         | A.Mutable, _ ->
+           Solver.fail
+             span
+             "stage-mismatch"
+             "A quote cannot retain a mutable binding"
+         | _, E.Fun (_, _) -> Function original
+         | _ -> Value v)
+      | None -> Value v
+    in
+    let captures = L.map persist (L.filter referenced generator.lexical.locals) in
+    let values =
+      L.filter_map
+        (fun c ->
+           match c with
+           | Function _ -> None
+           | Value v -> Some v)
+        captures
+    in
+    let capture (v : Types.Signature.value) =
+      Flow.reference
+        s
+        checked.span
+        (E.Var v.binder)
+        v.scheme.body
+        v.scheme.value
+    in
+    let slot = Array.length templates in
+    Array.push templates (source, captures, symbols, holes);
+    let fn =
+      Solver.arrow s (Poly_record.make s [] (Some (Solver.fresh s))) checked.ty
+    in
+    (* A functor prototype has signatures but no executable definitions for
+       its parameters. Its quotes may still be spliced as syntax. *)
+    let executable ids =
+      match ids with
+      | [] -> true
+      | _ ->
+        let lookup = env.resolution.completed None in
+        let available id =
+          match peer env id with
+          | true -> false
+          | false -> Core.Option.is_some (lookup id)
+        in
+        L.for_all available ids
+    in
+    let thunk =
+      match
+        (names.*,
+         Array.length holes,
+         L.exists
+           referenced
+           (L.append env.lexical.locals env.lexical.module_locals))
+      with
+      | [], 0, false ->
+        (match executable globals.* with
+         | true -> Some (Flow.expr s checked.span (E.Fun ([None], checked)) fn)
+         | false -> None)
+      | _ -> None
+    in
+    let q = {
+      Typed.Template.slot = Typed.Template.Local slot;
+      children = Array.to_list holes;
+      captures = L.map capture values;
+      thunk = thunk;
+    } in
+    Reify.code
+      env
+      source
+      checked
+      q (Solver.make s (T.Code fn)) None
+  in
+  let earlier_implicits = Pending_implicits.create (Solver.queue_ids s) in
+  let base_gen = generator_scope env in
+  let earlier = {base_gen with
+    stage = {base_gen.stage with quote = Some quote};
+    lexical = {base_gen.lexical with implicits = earlier_implicits};
+  } in
+  let expression : E.t = compile earlier in
+  Argument.settle_all earlier_implicits;
+  let invalid _ =
+    Solver.fail span "splice-type" "Expected code or expression syntax"
+  in
+  let expected_result =
+    match (target, Solver.view s expression.ty) with
+    | Typed.Splice.Signature, _ | Typed.Splice.Type, _ | Typed.Splice.Structure, _ -> None
+    | Typed.Splice.Code, T.Code fn ->
+      (Code_context.close s span fn supplied;
+       match Solver.view s fn with
+       | T.Arrow (pair, _) -> (match pair.* with _, result -> Some result)
+       | _ -> invalid ())
+    | Typed.Splice.Code, T.Named (id, []) ->
+      (match B.equal id (Syntax_value.declaration env ["Expr"]).id with
+       | true -> None
+       | false -> invalid ())
+    | _ -> invalid ()
+  in
+  let frozen = Freeze.expr s expression in
+  let completed = env.resolution.completed (Some span) in
+  let executable id =
+    match peer env id with
+    | true ->
+      Solver.fail span "splice-cycle"
+        "A splice cannot execute a binding from a mutually recursive file"
+    | false -> completed id
+  in
+  let bindings = dependencies executable frozen in
+  let count = Array.length templates in
+  match
+    evaluate
+      {
+        Typed.Splice.bindings = bindings;
+        layouts = Layout.snapshot env.modules.layouts;
+        target = target;
+        span = span;
+        constructors =
+          fun group ->
+            match (Syntax_value.declaration env group).definition with
+            | Types.Signature.Variant cs ->
+              L.map (fun (c : Types.Signature.constructor) -> c.tag) cs
+            | _ -> Solver.fail span "splice-type" "Expected a syntax variant";
+        describe = Reflection.describe env span;
+        templates = count;
+        expression = frozen;
+      }
+  with
+  | Error msg -> Solver.fail span "splice-evaluation" msg
+  | Ok output ->
+    let contract =
+      Core.Option.map (fun result -> (result, expression, bindings)) expected_result
+    in
+    (output, templates, contract)
+
+let type_expression evaluate env span source =
+  match generate Typed.Splice.Type None evaluate env span (fun earlier -> Infer.infer earlier (Some (Syntax_value.named env ["Type_expr"])) source) with
+  | Typed.Splice.Type_expression ty, _, _ -> ty
+  | _ -> Solver.fail span "splice-type" "Expected type syntax"
+
+(* An erased quote outside its seal must cross the same signature as the
+   original code. Re-inferring its private source would reveal abstract types. *)
+let sealed_expression span (origin : Typed.Template.published) =
+  let make desc = {Syntax.Ast.Expr.desc = Box.make desc; span = span} in
+  let reference r =
+    let name = {Syntax.Name.text = Names.Reference.name r; span = span} in
+    let path = {
+      Syntax.Path.reference = Some r;
+      root = false;
+      modules = [];
+      name = name;
+      span = span;
+    } in
+    make (Syntax.Ast.Expr.Var path)
+  in
+  match origin.exported with
+  | None ->
+    Solver.fail
+      span
+      "stage-persistence"
+      "Sealed code requires an exported binding"
+  | Some id ->
+    let run = reference (Names.Reference.Primitive (["Stag"; "Code"], "run")) in
+    make (Syntax.Ast.Expr.Apply (run, reference (Names.Reference.Value id)))
+
+let expand_tree lexical (env : Scope.t) span templates tree expected typed =
+  let s = env.services.solver in
+  let count = Array.length templates in
+  let template i =
+    match Int.ge i 0, Int.lt i count with
+    | true, true -> templates.[i]
+    | _ -> Solver.fail span "splice-evaluation" "Unknown quote in splice result"
+  in
+  let budget = Ptr.make 100000 in
+  let sealed (node : Typed.Splice.expansion) =
+    match node.slot with
+    | Typed.Template.Local _ -> false
+    | Typed.Template.Published origin ->
+      match L.mem B.equal origin.viewpoint env.modules.viewpoints with
+      | false -> true
+      | true -> L.exists sealed node.children
+  in
+  let expand (target : Scope.t) (node : Typed.Splice.expansion) wanted contract =
+    (match Int.gt budget.* 0 with
+     | true -> budget.* <- Int.sub budget.* 1
+     | false ->
+       Solver.fail span "splice-limit" "Quote expansion limit exceeded");
+    let children = Ptr.make node.children in
+    let position = Ptr.make 0 in
+    let hole (here : Scope.t) location _ explicit =
+      match children.* with
+      | [] -> Solver.fail location "splice-evaluation" "Missing quote argument"
+      | Cons *(child, rest) ->
+        children.* <- rest;
+        let nested =
+          match (node.slot, typed) with
+          | Typed.Template.Local i, Some (_, bindings, _) ->
+            let items = match template i with _, _, _, items -> items in
+            let value : E.t =
+              match Int.lt position.* (Array.length items) with
+              | true -> items.[position.*]
+              | false -> Solver.fail location "splice-evaluation" "Unexpected quote argument"
+            in
+            position.* <- Int.add position.* 1;
+            let supplied =
+              match explicit with None -> None | Some _ -> Some here.lexical.locals
+            in
+            (match Solver.view s value.ty with
+             | T.Code fn ->
+               (match sealed child with
+                | true -> Code_context.close s location fn supplied
+                | false -> ());
+               Some (value, bindings, supplied)
+             | _ -> None)
+          | _ -> None
+        in
+        expand here child None nested
+    in
+    let replay (context : Scope.t) source =
+      let checked =
+        Infer.infer
+          (Scope.with_stage context (fun st -> {st with
+            hole = Some hole;
+            replay_target = Some (Box.make target);
+          }))
+          wanted
+          source
+      in
+      (match children.* with
+       | [] -> ()
+       | _ -> Solver.fail span "splice-evaluation" "Unexpected quote argument");
+      checked
+    in
+    let restore_value (scope : Scope.t) (value : Types.Signature.value) =
+      let visible name = Core.Bool.not (String.equal name value.binder.name) in
+      let keep (v : Types.Signature.value) = visible v.binder.name in
+      let globals = scope.modules.globals in
+      {scope with
+        lexical = {scope.lexical with
+          locals = L.filter keep scope.lexical.locals;
+        };
+        stage = {scope.stage with
+          forgotten = L.filter visible scope.stage.forgotten;
+        };
+        modules = {scope.modules with
+          globals =
+            {globals with values = Cons (Box.make (value, globals.values))};
+        };
+      }
+    in
+    let residual =
+      match contract with
+      | None -> None
+      | Some args -> match sealed node with true -> Some args | false -> None
+    in
+    match residual with
+    | Some (expression, bindings, supplied) ->
+      let local i child =
+        let source = match template i with body, _, _, _ -> body in
+        Code_context.replay lexical span source
+          (fun site ty -> expand site child (Some ty) None)
+      in
+      let code = Residual.code span expression bindings local node in
+      Code_context.closed target span code supplied
+    | None ->
+    match node.slot with
+    | Typed.Template.Published origin ->
+      (match L.mem B.equal origin.viewpoint target.modules.viewpoints with
+       | false -> Infer.infer target wanted (sealed_expression span origin)
+       | true ->
+         let restore (scope : Scope.t) id =
+           match target.resolution.completed (Some span) id with
+           | None ->
+             Solver.fail
+               span
+               "stage-persistence"
+               "The quoted binding is unavailable"
+           | Some b ->
+             let access =
+               match b.kind with
+               | A.Mutable -> Types.Signature.Mutable
+               | _ -> Types.Signature.Immutable
+             in
+             let value = {
+               Types.Signature.access = access;
+               binder = id;
+               scheme = b.scheme;
+               sealed_frames = [];
+             } in
+             restore_value scope value
+         in
+         let context = L.fold_left restore target (L.rev origin.lexical) in
+         let materialise acc pair =
+           match (acc, pair) with
+           | (scope, bindings), (id, literal) ->
+             let old : B.t = id in
+             let fresh =
+               Scope.binder scope {Syntax.Name.text = old.name; span = span}
+             in
+             let value : E.t =
+               Infer.infer
+                 scope
+                 None
+                 {A.desc = Box.make (A.Literal literal); span = span}
+             in
+             let scheme = Solver.mono_at value.mode value.ty in
+             let binding = {
+               E.name = Some fresh;
+               kind = A.Nonrecursive;
+               value = value;
+               scheme = scheme;
+               binding_span = span;
+             } in
+             let next =
+               Scope.add scope Types.Signature.Immutable fresh scheme
+             in
+             (next, Cons (Box.make (binding, bindings)))
+         in
+         match
+           L.fold_left
+             materialise
+             (context, [])
+             (L.zip_exn origin.captured node.captures)
+         with
+         | scope, bindings ->
+           let replay_implicits = Pending_implicits.child scope.lexical.implicits in
+           let checked =
+             replay (Scope.with_implicits scope replay_implicits) origin.source
+           in
+           Argument.settle_all replay_implicits;
+           let references = Ptr.make M.empty in
+           let record id = references.* <- M.add B.compare references.* id () in
+           E.iter_references record checked;
+           let validate id =
+             match M.mem B.compare references.* id with
+             | true -> ()
+             | false ->
+               Solver.fail
+                 span
+                 "stage-persistence"
+                 "A quoted symbol changed identity at the splice site"
+           in
+           L.iter validate origin.symbols;
+           let install (inner : E.t) item =
+             Flow.expr s span (E.Let (item, inner)) inner.ty
+           in
+           L.fold_left install checked bindings)
+    | Typed.Template.Local i ->
+      match template i with
+         | source, captures, symbols, _ ->
+           let rebind acc source =
+             match acc with
+             | scope, bindings ->
+               match Infer_binding.bind scope source with
+               | item, next, _ -> (next, Cons (Box.make (item, bindings)))
+           in
+           let fresh = materialise span captures node.captures in
+           let context = generator_scope lexical in
+           match L.fold_left rebind (context, []) fresh with
+           | scope, bindings ->
+             let add components item = Components.bind components item in
+             let restored = L.fold_left restore_value target (L.rev symbols) in
+             let site =
+               Scope.with_lexical restored (fun l -> {l with
+                 locals = L.append scope.lexical.locals l.locals;
+                 components =
+                   L.fold_left add target.lexical.components (L.rev bindings);
+               })
+             in
+             let install (body : E.t) item =
+               Flow.expr s span (E.Let (item, body)) body.ty
+             in
+             L.fold_left install (replay site source) bindings
+  in
+  expand env tree expected typed
+
+let expand_expression
+    evaluate
+    (env : Scope.t)
+    span
+    supplied
+    compile =
+  let s = env.services.solver in
+  match
+    generate Typed.Splice.Code supplied evaluate env span compile
+  with
+  | (Typed.Splice.Signature_items _ | Typed.Splice.Type_expression _ | Typed.Splice.Declarations _), _, _ ->
+    Solver.fail span "splice-type" "Expected an expression"
+  | Typed.Splice.Expression tree, templates, contract ->
+    match contract with
+    | None -> expand_tree env env span templates tree None None
+    | Some (ty, expression, bindings) ->
+      let result =
+        expand_tree env env span templates tree (Some ty) (Some (expression, bindings, supplied))
+      in
+      Solver.unify s span result.ty ty;
+      result
+
+let splice evaluate env span body supplied =
+  expand_expression evaluate env span supplied (fun earlier -> Infer.infer earlier None body)
+
+let macro evaluate (env : Scope.t) span m child =
+  let compile earlier =
+    let s = env.services.solver in
+    let syntax = Syntax_value.named env ["Expr"] in
+    let fn = Infer.infer earlier (Some (Solver.arrow s syntax syntax)) (Quote_structure.target m) in
+    Flow.application s span fn (Reify.expr earlier child) syntax None
+  in
+  expand_expression evaluate env span None compile
+
+type generated = {
+  source : Syntax.Ast.Declaration.t;
+  replay : option[Scope.t -> option[Types.Ty.t] -> E.t];
+  children : list[generated];
+}
+
+let source (item : generated) = item.source
+
+let find (items : list[generated]) name =
+  let same (n : Syntax.Name.t) = String.equal n.text name in
+  let matches item =
+    match item.source.desc with
+    | Syntax.Ast.Declaration.Let b ->
+      (match b.name with
+       | Some n -> same n
+       | None -> false)
+    | Syntax.Ast.Declaration.Module (n, _, _) -> same n
+    | Syntax.Ast.Declaration.Implicit_module (h, _, _, _) -> same h.module_name
+    | _ -> false
+  in
+  L.find matches items
+
+let replay items (b : A.binding) =
+  match b.name with
+  | None -> None
+  | Some name ->
+    match find items name.text with
+    | Some item -> item.replay
+    | None -> None
+
+let children items (name : Syntax.Name.t) =
+  match find items name.text with
+  | Some item -> item.children
+  | None -> []
+
+let declarations evaluate (env : Scope.t) span body =
+  match
+    generate Typed.Splice.Structure None evaluate env span (fun earlier -> Quote_structure.transform Quote_structure.Structure earlier body)
+  with
+  | (Typed.Splice.Signature_items _ | Typed.Splice.Type_expression _ | Typed.Splice.Expression _), _, _ ->
+    Solver.fail span "splice-type" "Expected a declaration list"
+  | Typed.Splice.Declarations items, templates, _ ->
+    let syntax (node : Typed.Splice.expansion) =
+      match node.slot with
+      | Typed.Template.Published origin ->
+        (match L.mem B.equal origin.viewpoint env.modules.viewpoints with
+         | true -> origin.source
+         | false -> sealed_expression span origin)
+      | Typed.Template.Local i ->
+        match templates.[i] with source, _, _, _ -> source
+    in
+    let declaration item =
+      let make desc replay children = {
+        source = {Syntax.Ast.Declaration.desc = desc; span = span};
+        replay = replay;
+        children = children;
+      } in
+      let structure children build =
+        let items = L.map declaration children in
+        let body = Syntax.Ast.Declaration.Structure (L.map source items) in
+        let expr =
+          {Syntax.Ast.Declaration.expr_desc = Box.make body; expr_span = span}
+        in
+        make (build expr) None items
+      in
+      match item with
+      | Typed.Splice.Item source ->
+        {source = source; replay = None; children = []}
+      | Typed.Splice.Binding (kind, name, ips, params, annotation, tree) ->
+        let binding = {
+          A.name = Some name;
+          kind = kind;
+          implicit_params = ips;
+          parameters = params;
+          annotation = annotation;
+          value = syntax tree;
+          binding_span = span;
+        } in
+        let replay target wanted =
+          expand_tree env target span templates tree wanted None
+        in
+        make (Syntax.Ast.Declaration.Let binding) (Some replay) []
+      | Typed.Splice.Module (name, spec, children) ->
+        structure
+          children
+          (fun expr -> Syntax.Ast.Declaration.Module (name, spec, expr))
+      | Typed.Splice.Provider (header, spec, children) ->
+        structure
+          children
+          (fun expr ->
+             Syntax.Ast.Declaration.Implicit_module
+               (header, Some spec, expr, false))
+      | Typed.Splice.Include tree ->
+        let body =
+          match tree.slot with
+          | Typed.Template.Published origin ->
+            (match (origin.symbols, tree.children, tree.captures) with
+             | [], [], [] -> syntax tree
+             | _ ->
+               Solver.fail
+                 span
+                 "stage-persistence"
+                 "Generated include requires embedded syntax")
+          | Typed.Template.Local i ->
+            match (templates.[i], tree.children) with
+            | (source, captures, [], _), [] ->
+              let wrap body item =
+                {A.desc = Box.make (A.Let (item, body)); span = span}
+              in
+              let fresh = materialise span captures tree.captures in
+              L.fold_left wrap source (L.rev fresh)
+            | _ ->
+              Solver.fail
+                span
+                "stage-persistence"
+                "Generated include requires embedded syntax"
+        in
+        make (Syntax.Ast.Declaration.Include_splice body) None []
+    in
+    L.map declaration items
+
+let signature_items evaluate (env : Scope.t) (d : Syntax.Ast.Declaration.t) =
+  let compile earlier = Quote_structure.transform Quote_structure.Signature earlier d in
+  match generate Typed.Splice.Signature None evaluate env d.span compile with
+  | Typed.Splice.Signature_items items, _, _ -> items
+  | _ -> Solver.fail d.span "splice-type" "Expected signature items"

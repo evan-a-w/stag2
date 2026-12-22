@@ -1,0 +1,273 @@
+module Ty = Types.Ty
+
+module List = Core.List
+
+type file_types = Core.Map.t[Names.Binder.t, Source.Span.t * Names.Binder.t, gc]
+
+type file_capture = Live of ptr[file_types] | Frozen of file_types
+
+let file_bindings capture =
+  match capture with
+  | Live bindings -> bindings.*
+  | Frozen entries -> entries
+
+type functor_definition = {
+  key : Types.Signature.identity;
+  captured : list[Types.Signature.t];
+  arguments_in_scope : list[Types.Signature.t * Types.Signature.t];
+  captured_file : Types.Signature.t;
+  file_types : file_capture;
+  viewpoints : list[Names.Binder.t];
+  dependencies_in_scope : list[list[string]];
+  parameters : list[Syntax.Ast.Declaration.parameter];
+  result : option[Syntax.Ast.Declaration.module_type];
+  body : list[Syntax.Ast.Declaration.t];
+}
+
+type functors = {
+  definitions : list[functor_definition];
+  instances : list[Types.Signature.t];
+}
+
+type t = {
+  layouts : Types.Signature.layout_table;
+  prelude : option[box[t]];
+  libraries : list[t];
+  functors : functors;
+  identity : Ty.identity;
+  mode_owner : Mode.Graph.owner;
+  dependencies : list[Ty.identity];
+  bindings : list[Names.Binder.scope * Expr.binding];
+  tests : list[Expect_test.t];
+  benchmarks : list[Benchmark.t];
+  exports : Types.Signature.t;
+  declaration_modes : Mode.Graph.unit_snapshot;
+}
+
+let create
+    layouts
+    prelude
+    libraries
+    identity
+    mode_owner
+    imports
+    bindings
+    tests
+    benchmarks
+    exports
+    functors
+    declaration_modes = {
+  layouts = layouts;
+  prelude = prelude;
+  libraries = libraries;
+  functors = functors;
+  declaration_modes = declaration_modes;
+  identity = identity;
+  mode_owner = mode_owner;
+  dependencies = List.map (fun b -> b.identity) imports;
+  bindings = bindings;
+  tests = tests;
+  benchmarks = benchmarks;
+  exports = exports;
+}
+
+let identity t = t.identity
+let mode_owner t = t.mode_owner
+let path t = Ty.owner t.identity
+let bindings t = List.map (fun pair -> match pair with _, b -> b) t.bindings
+let tests t = t.tests
+let benchmarks t = t.benchmarks
+let functors t = t.functors
+let exports t = t.exports
+let declaration_modes t = t.declaration_modes
+
+let prelude bodies =
+  match bodies with
+  | [] -> None
+  | Cons *(first, _) -> first.prelude
+
+let collect_library_units units =
+  let seen = Ptr.make [] in
+  let visit u =
+    match
+      List.exists (fun item -> Ty.same_identity item.identity u.identity) seen.*
+    with
+    | true -> ()
+    | false ->
+      List.iter visit u.libraries;
+      seen.* <- Cons (Box.make (u, seen.*))
+  in
+  List.iter visit units;
+  List.rev seen.*
+
+let collect_libraries bodies =
+  collect_library_units (List.concat_map (fun b -> b.libraries) bodies)
+
+let select_bindings bodies =
+  (* Independently checked siblings may both contain one application.
+     Select its entire initialisation sequence from the first unit,
+     including bindings without a name. *)
+  let owners = Ptr.make Core.Map.empty in
+  let select body =
+    let own pair =
+      match pair with
+      | Names.Binder.Ordinary, b -> Some b
+      | scope, b ->
+        let cmp = Names.Binder.compare_scope in
+        match Core.Map.find cmp owners.* scope with
+        | None ->
+          owners.* <- Core.Map.add cmp owners.* scope body.identity;
+          Some b
+        | Some first ->
+          match Ty.same_identity first body.identity with
+          | true -> Some b
+          | false -> None
+    in
+    List.filter_map own body.bindings
+  in
+  List.concat_map select bodies
+
+let layouts bodies =
+  let units = collect_libraries bodies in
+  let all = List.append bodies units in
+  let tables = List.map (fun b -> b.layouts) all in
+  match prelude bodies with
+  | None -> tables
+  | Some p -> Cons (Box.make (p.*.layouts, tables))
+
+let environment prelude_opt libraries imports =
+  let base =
+    match prelude_opt with
+    | None -> []
+    | Some p -> bindings p
+  in
+  let units =
+    collect_library_units
+      (List.append (List.concat_map (fun b -> b.libraries) imports) libraries)
+  in
+  let library = List.concat_map bindings units in
+  List.concat [base; library; select_bindings imports]
+
+let linked_bindings bodies =
+  let users = select_bindings bodies in
+  match prelude bodies with
+  | None -> users
+  | Some p ->
+    let units = Cons (Box.make (p.*, collect_libraries bodies)) in
+    let library = List.concat_map bindings units in
+    let compare = Names.Binder.compare in
+    let register map (b : Expr.binding) =
+      match b.name with
+      | None -> map
+      | Some id -> Core.Map.add compare map id b.value
+    in
+    let pending = Ptr.make (List.fold_left register Core.Map.empty library) in
+    let mark id =
+      match Core.Map.find compare pending.* id with
+      | None -> ()
+      | Some value ->
+        pending.* <- Core.Map.remove compare pending.* id;
+        Expr.iter_references mark value
+    in
+    let visit = Expr.iter_references mark in
+    let root (b : Expr.binding) =
+      match (b.name, b.value.desc.*) with
+      | Some _,
+        (Expr.Literal _
+         | Expr.Primitive _
+         | Expr.Fun (_, _)
+         | Expr.Foreign _) ->
+        ()
+      | Some id, _ -> mark id
+      | None, _ -> visit b.value
+    in
+    List.iter root library;
+    List.iter (fun (b : Expr.binding) -> visit b.value) users;
+    let test (item : Expect_test.t) = visit item.body in
+    let bench (item : Benchmark.t) =
+      visit item.body;
+      match item.parameter with
+      | None -> ()
+      | Some (_, args) -> List.iter visit args
+    in
+    List.iter
+      (fun unit_ ->
+         List.iter test unit_.tests;
+         List.iter bench unit_.benchmarks)
+      bodies;
+    let needed (b : Expr.binding) =
+      match b.name with
+      | None -> true
+      | Some id -> Core.Bool.not (Core.Map.mem compare pending.* id)
+    in
+    List.append (List.filter needed library) users
+
+let validate bodies =
+  let same_prelude b =
+    match (prelude bodies, b.prelude) with
+    | None, None -> true
+    | Some a, Some b -> Ty.same_identity a.*.identity b.*.identity
+    | _ -> false
+  in
+  let compare a b = List.compare Core.String.compare a b in
+  let build seen remaining =
+    match remaining with
+    | [] -> Some seen
+    | Cons *(b, rest) ->
+      match Core.Map.mem compare seen (path b) with
+      | true -> None
+      | false -> build (Core.Map.add compare seen (path b) b.identity) rest
+  in
+  match build Core.Map.empty bodies with
+  | None -> false
+  | Some table ->
+    let present key =
+      match Core.Map.find compare table (Ty.owner key) with
+      | None -> false
+      | Some identity -> Ty.same_identity identity key
+    in
+    List.for_all
+      (fun b ->
+         match same_prelude b with
+         | true -> List.for_all present b.dependencies
+         | false -> false)
+      bodies
+
+module Codec = struct
+  let layouts (t : t) = t.layouts
+  let prelude (t : t) =
+    match t.prelude with
+    | None -> None
+    | Some p -> Some p.*
+
+  let libraries (t : t) = t.libraries
+  let dependencies (t : t) = t.dependencies
+  let scoped_bindings (t : t) = t.bindings
+
+  let restore
+      layouts
+      prelude
+      libraries
+      identity
+      mode_owner
+      dependencies
+      bindings
+      tests
+      benchmarks
+      exports
+      functors
+      declaration_modes = {
+    layouts = layouts;
+    prelude = prelude;
+    libraries = libraries;
+    functors = functors;
+    identity = identity;
+    mode_owner = mode_owner;
+    dependencies = dependencies;
+    bindings = bindings;
+    tests = tests;
+    benchmarks = benchmarks;
+    exports = exports;
+    declaration_modes = declaration_modes;
+  }
+end

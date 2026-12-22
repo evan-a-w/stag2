@@ -1,0 +1,919 @@
+(* The code generator of [Sexp.derive], [Sexp.sexp_of], [Sexp.of_sexp] and
+   [Sexp.of_sexp_raising], built on modular implicits ([Core.Sexp.Sexp]). *)
+
+module Dir = struct
+  type t = To_sexp | Of_sexp | Of_sexp_exn
+
+  (* The legacy wrapper name of the type [name], eg. [sexp_of_t]. *)
+  let conv_name dir name =
+    match dir with
+    | To_sexp -> String.append "sexp_of_" name
+    | Of_sexp -> String.append name "_of_sexp"
+    | Of_sexp_exn -> String.append name "_of_sexp_exn"
+end
+
+module Context = struct
+  (* [name]: the [of_sexp]'s name, which its errors start with;
+     [generator]: the [Sexp] function generating, which its failures name;
+     [type_params]: type parameter names of the enclosing derived type
+     (substituted to [P_a.t] inside the generated [implicit module]). *)
+  type t = {name : string; generator : string; type_params : list[string]}
+end
+
+(* A constructor or polymorphic variant tag, and how to construct and match it
+   of its arguments. *)
+module Case = struct
+  type t = {
+    tag : string;
+    args : list[Stag.Type_expr.t];
+    construct : list[Stag.Expr.t] -> Stag.Expr.t;
+    pattern : list[Stag.Pattern.t] -> Stag.Pattern.t;
+  }
+end
+
+(* Raised where a generator fails, so that its error notes where. *)
+let failure generator message =
+  Failure (String.concat "" ["Sexp."; generator; ": "; message])
+
+let erase code = Stag.Code.erase code
+let var name = Stag.Expr.var name
+let pvar name = Stag.Pattern.Var name
+let apply f args = Stag.Expr.apply f args
+let atom_c = Stag.Internal.constructor .< Sexp.Atom "" >.
+let list_c = Stag.Internal.constructor .< Sexp.List [] >.
+let atom tag = Stag.Expr.Construct (atom_c, [Stag.Expr.string tag])
+
+let atom_pattern tag =
+  Stag.Pattern.Construct (atom_c, [Stag.Pattern.Lit (Stag.Lit.String tag)])
+
+let sexp_list es = Stag.Expr.Construct (list_c, [Stag.Expr.list es])
+let list_pattern ps = Stag.Pattern.Construct (list_c, [Stag.Pattern.list ps])
+let strings ss = Stag.Expr.list (List.map Stag.Expr.string ss)
+let snd p = match p with _, y -> y
+
+(* [prefix0], [prefix1], ... *)
+let vars prefix n =
+  List.init n (fun i -> String.append prefix (Int.to_string i))
+
+let param_mod_name a = String.append "P_" a
+let sexp_sig = Stag.Module_type.Path ".Core.Sexp.Sexp"
+let encode_var = var ".Core.Sexp.encode"
+let decode_exn_var = var ".Core.Sexp.decode_exn"
+let decode_var = var ".Core.Sexp.decode"
+
+let sexp_sig_with ty =
+  Stag.Module_type.With
+    (Ptr.make
+       (sexp_sig,
+        Stag.Module_type.Constraint.With_type
+          ([], {`name = "t"; `params = []; `kind = Stag.Type_decl.Kind.Alias ty})))
+
+let param_mod_ty a =
+  Stag.Type_expr.Con (Stag.Path.Name (String.append (param_mod_name a) ".t"), [])
+
+let implicit_param a = (param_mod_name a, sexp_sig)
+
+let result_sexp_ty inner_ty =
+  match Stag.Type.expr (type result[unit, Sexp.Of_sexp_error.t]) with
+  | Stag.Type_expr.Con (result, [_; error]) ->
+    Stag.Type_expr.Con (result, [Stag.Type_expr.Arg.Ty inner_ty; error])
+  | _ -> raise (Failure "Sexp_derive.result_sexp_ty: result is not a constructor")
+
+(* Whether [ty] is the prelude's type [path], without arguments. *)
+let is_prelude_type path ty =
+  let matches_last name =
+    match List.rev path with
+    | Cons *(last, _) -> String.equal name last
+    | [] -> false
+  in
+  match ty with
+  | Stag.Type_expr.Con (Stag.Path.Ref r, []) ->
+    (match matches_last (Stag.Type_ref.name r) with
+     | false -> false
+     | true ->
+       match Stag.Type_ref.path r with
+       | Stag.Type_ref.Path.Prelude p -> List.equal String.equal p path
+       | Stag.Type_ref.Path.Program _ -> false)
+  | _ -> false
+
+(* [ty], a field's type or a constructor's argument, without its modality,
+   which its conversions don't depend on. *)
+let unmoded ty =
+  match ty with
+  | Stag.Type_expr.Modality *(ty, _) -> unmoded ty
+  | _ -> ty
+
+(* Replaces type variables according to [env]. *)
+let subst_ty env ty =
+  let subst_row r =
+    match r with
+    | Stag.Type_expr.Row.Empty -> Stag.Type_expr.Row.Empty
+    | Stag.Type_expr.Row.Var v -> Stag.Type_expr.Row.Var v
+    | Stag.Type_expr.Row.Absent *(l, rest) ->
+      Stag.Type_expr.Row.Absent (Ptr.make (l, subst_row rest))
+    | Stag.Type_expr.Row.Extend *(l, t, rest) ->
+      Stag.Type_expr.Row.Extend (Ptr.make (l, subst_ty env t, subst_row rest))
+  in
+  let subst_arg a =
+    match a with
+    | Stag.Type_expr.Arg.Ty t -> Stag.Type_expr.Arg.Ty (subst_ty env t)
+    | Stag.Type_expr.Arg.Row r -> Stag.Type_expr.Arg.Row (subst_row r)
+    | Stag.Type_expr.Arg.Mode m -> Stag.Type_expr.Arg.Mode m
+  in
+  let lookup a pairs =
+    match pairs with
+    | [] -> ty
+    | Cons *((k, v), rest) ->
+      match String.equal a k with
+      | true -> v
+      | false -> lookup a rest
+  in
+  match ty with
+  | Stag.Type_expr.Var a -> lookup a env
+  | Stag.Type_expr.Con (p, args) ->
+    Stag.Type_expr.Con (p, List.map subst_arg args)
+  | Stag.Type_expr.Tuple ts ->
+    Stag.Type_expr.Tuple (List.map (subst_ty env) ts)
+  | Stag.Type_expr.Variant r -> Stag.Type_expr.Variant (subst_row r)
+  | Stag.Type_expr.Modality *(t, _) -> subst_ty env t
+  | _ -> ty
+
+(* Replaces type variables in [params] with [P_a.t] so concrete module types
+   and annotations inside generated [implicit module]s are well-formed. *)
+let subst_params params ty =
+  subst_ty (List.map (fun a -> (a, param_mod_ty a)) params) ty
+
+(* Validates that [ty] contains no unsupported constructs (functions, code,
+   polymorphic records, open polymorphic variants, row/mode arguments). *)
+let validate_ty (ctx : Context.t) ty =
+  let check_row r =
+    match r with
+    | Stag.Type_expr.Row.Empty -> ()
+    | Stag.Type_expr.Row.Var _ ->
+      raise (failure ctx.generator "open polymorphic variants are not supported")
+    | Stag.Type_expr.Row.Absent *(_, rest) -> check_row rest
+    | Stag.Type_expr.Row.Extend *(_, t, rest) ->
+      validate_ty ctx t;
+      check_row rest
+  in
+  let check_arg a =
+    match a with
+    | Stag.Type_expr.Arg.Ty t -> validate_ty ctx t
+    | Stag.Type_expr.Arg.Row _ ->
+      raise (failure ctx.generator "row arguments are not supported")
+    | Stag.Type_expr.Arg.Mode _ ->
+      raise (failure ctx.generator "mode arguments are not supported")
+  in
+  match ty with
+  | Stag.Type_expr.Var _ -> ()
+  | Stag.Type_expr.Con (Stag.Path.Ref _, args) -> List.iter check_arg args
+  | Stag.Type_expr.Con (Stag.Path.Name path, _) ->
+    raise (failure ctx.generator (String.append "unresolved type " path))
+  | Stag.Type_expr.Tuple ts -> List.iter (validate_ty ctx) ts
+  | Stag.Type_expr.Variant r -> check_row r
+  | Stag.Type_expr.Modality *(t, _) -> validate_ty ctx t
+  | Stag.Type_expr.Arrow *(_, _)
+  | Stag.Type_expr.Curried_arrow *(_, _, _)
+  | Stag.Type_expr.Implicit_arrow *(_, _, _) ->
+    raise (failure ctx.generator "functions have no sexp conversion")
+  | Stag.Type_expr.Code *(_) ->
+    raise (failure ctx.generator "code has no sexp conversion")
+  | Stag.Type_expr.Record _ ->
+    raise (failure ctx.generator "polymorphic records are not supported")
+  | Stag.Type_expr.Wildcard
+  | Stag.Type_expr.Mut _
+  | Stag.Type_expr.Immut _
+  | Stag.Type_expr.Maybe_mut _
+  | Stag.Type_expr.Maybe_present _
+  | Stag.Type_expr.Recursive _
+  | Stag.Type_expr.Splice _
+  | Stag.Type_expr.Moded _
+  | Stag.Type_expr.Write_mode _
+  | Stag.Type_expr.Constrained _
+  | Stag.Type_expr.Bounded _
+  | Stag.Type_expr.Package _
+  | Stag.Type_expr.Coroutine _
+  | Stag.Type_expr.Unboxed_arrow _ ->
+    raise (failure ctx.generator "unsupported type")
+
+(* Collects unique free type variable names in [ty] in order of appearance. *)
+let collect_tyvars ty =
+  let add acc a =
+    match List.mem String.equal a acc with
+    | true -> acc
+    | false -> List.append acc [a]
+  in
+  let walk acc ty =
+    let walk_row acc r =
+      match r with
+      | Stag.Type_expr.Row.Empty | Stag.Type_expr.Row.Var _ -> acc
+      | Stag.Type_expr.Row.Absent *(_, rest) -> walk_row acc rest
+      | Stag.Type_expr.Row.Extend *(_, t, rest) -> walk_row (walk acc t) rest
+    in
+    let walk_arg acc a =
+      match a with
+      | Stag.Type_expr.Arg.Ty t -> walk acc t
+      | Stag.Type_expr.Arg.Row _ | Stag.Type_expr.Arg.Mode _ -> acc
+    in
+    match ty with
+    | Stag.Type_expr.Var a -> add acc a
+    | Stag.Type_expr.Con (_, args) -> List.fold_left walk_arg acc args
+    | Stag.Type_expr.Tuple ts -> List.fold_left walk acc ts
+    | Stag.Type_expr.Variant r -> walk_row acc r
+    | Stag.Type_expr.Modality *(t, _) -> walk acc t
+    | _ -> acc
+  in
+  walk [] ty
+
+let fallback = {`name = "implicit.fallback"; `payload = None}
+
+let structural ty =
+  match ty with
+  | Stag.Type_expr.Variant _ | Stag.Type_expr.Tuple _ -> true
+  | _ -> false
+
+let type_ref_path_equal a b =
+  match a, b with
+  | Stag.Type_ref.Path.Program p1, Stag.Type_ref.Path.Program p2 ->
+    List.equal String.equal p1 p2
+  | Stag.Type_ref.Path.Prelude p1, Stag.Type_ref.Path.Prelude p2 ->
+    List.equal String.equal p1 p2
+  | _ -> false
+
+let ref_in_ty target ty =
+  let in_row r =
+    match r with
+    | Stag.Type_expr.Row.Empty | Stag.Type_expr.Row.Var _ -> false
+    | Stag.Type_expr.Row.Absent *(_, rest) -> in_row rest
+    | Stag.Type_expr.Row.Extend *(_, t, rest) ->
+      match ref_in_ty target t with
+      | true -> true
+      | false -> in_row rest
+  in
+  let in_arg a =
+    match a with
+    | Stag.Type_expr.Arg.Ty t -> ref_in_ty target t
+    | Stag.Type_expr.Arg.Row _ | Stag.Type_expr.Arg.Mode _ -> false
+  in
+  match ty with
+  | Stag.Type_expr.Con (Stag.Path.Ref r, args) ->
+    let same =
+      match Stag.Type.decl r with
+      | None -> false
+      | Some _ -> type_ref_path_equal (Stag.Type_ref.path r) target
+    in
+    (match same with
+     | true -> true
+     | false -> List.exists in_arg args)
+  | Stag.Type_expr.Con (_, args) -> List.exists in_arg args
+  | Stag.Type_expr.Tuple ts -> List.exists (ref_in_ty target) ts
+  | Stag.Type_expr.Variant r -> in_row r
+  | Stag.Type_expr.Modality *(t, _) -> ref_in_ty target t
+  | _ -> false
+
+let zip_ty_params params args =
+  match params, args with
+  | [], [] -> Some []
+  | Cons *(Stag.Type_decl.Param.Ty a, ps), Cons *(Stag.Type_expr.Arg.Ty t, ts) ->
+    (match zip_ty_params ps ts with
+     | Some rest -> Some (Cons (Box.make ((a, t), rest)))
+     | None -> None)
+  | _ -> None
+
+let expand_transparent_alias seen r args =
+  match Stag.Type.decl r with
+  | None -> None
+  | Some decl ->
+    match decl.kind with
+    | Stag.Type.Kind.Alias rhs ->
+      let path = Stag.Type_ref.path r in
+      (match List.mem type_ref_path_equal path seen with
+       | true -> None
+       | false ->
+         let nonrec rhs = unmoded rhs in
+         match ref_in_ty path rhs with
+         | true -> None
+         | false ->
+           match zip_ty_params decl.params args with
+           | None -> None
+           | Some env ->
+             let next_seen = Cons (Box.make (path, seen)) in
+             Some (next_seen, unmoded (subst_ty env rhs)))
+    | _ -> None
+
+(* Collects nested anonymous structural types (innermost first) appearing inside
+   [ty] that need local [let implicit module] instances before calling
+   [Core.Sexp.encode] / [decode] / [decode_exn]. Non-recursive transparent
+   aliases (both structural aliases and container aliases such as
+   [type xs = list[int * string]]) are expanded so fields referencing them work
+   without polluting module-level implicit scope. *)
+let collect_anon_tys seen ty =
+  let from_row r =
+    match r with
+    | Stag.Type_expr.Row.Empty | Stag.Type_expr.Row.Var _ -> []
+    | Stag.Type_expr.Row.Absent *(_, rest) -> from_row rest
+    | Stag.Type_expr.Row.Extend *(_, t, rest) ->
+      List.append (collect_anon_tys seen t) (from_row rest)
+  in
+  let from_arg a =
+    match a with
+    | Stag.Type_expr.Arg.Ty t -> collect_anon_tys seen t
+    | Stag.Type_expr.Arg.Row _ | Stag.Type_expr.Arg.Mode _ -> []
+  in
+  let inner =
+    match ty with
+    | Stag.Type_expr.Con (Stag.Path.Ref r, args) ->
+      let from_args = List.concat (List.map from_arg args) in
+      (match expand_transparent_alias seen r args with
+       | Some (next_seen, expanded) ->
+         List.append from_args (collect_anon_tys next_seen expanded)
+       | None -> from_args)
+    | Stag.Type_expr.Con (_, args) -> List.concat (List.map from_arg args)
+    | Stag.Type_expr.Tuple ts -> List.concat (List.map (collect_anon_tys seen) ts)
+    | Stag.Type_expr.Variant r -> from_row r
+    | Stag.Type_expr.Modality *(t, _) -> collect_anon_tys seen t
+    | _ -> []
+  in
+  match structural ty with
+  | true -> List.append inner [ty]
+  | false -> inner
+
+let nominal_case c =
+  match c with
+  | r, args ->
+    {
+      Case.tag = Stag.Constructor_ref.name r;
+      args = args;
+      construct = fun es -> Stag.Expr.Construct (Stag.Path.Ref r, es);
+      pattern = fun ps -> Stag.Pattern.Construct (Stag.Path.Ref r, ps);
+    }
+
+let poly_cases (ctx : Context.t) row =
+  match row with
+  | Stag.Type_expr.Row.Empty -> []
+  | Stag.Type_expr.Row.Var _ ->
+    raise (failure ctx.generator "open polymorphic variants are not supported")
+  | Stag.Type_expr.Row.Absent *(_, rest) -> poly_cases ctx rest
+  | Stag.Type_expr.Row.Extend *(tag, ty, rest) ->
+    let args =
+      match is_prelude_type ["unit"] ty with
+      | true -> []
+      | false -> [ty]
+    in
+    let case = {
+      Case.tag = tag;
+      args = args;
+      construct = fun es -> Stag.Expr.Poly_variant (Ptr.make (tag, List.hd es));
+      pattern = fun ps -> Stag.Pattern.Poly_variant (Ptr.make (tag, List.hd ps));
+    } in
+    Cons (Box.make (case, poly_cases ctx rest))
+
+(* Wraps [body] with local [let implicit module] bindings for each anonymous
+   structural type appearing inside [ty] (for example, [list[[`A | `B of int]]]). *)
+let wrap_anon_implicits (ctx : Context.t) tys body =
+  List.iter (validate_ty ctx) tys;
+  let anons = List.concat (List.map (collect_anon_tys []) tys) in
+  let step idx anon_ty acc =
+    let concrete = subst_params ctx.type_params anon_ty in
+    let mod_name = String.append "Sexp_anon_" (Int.to_string idx) in
+    match structural_bodies ctx anon_ty with
+    | to_body, of_body ->
+    let items = sexp_struct_items concrete to_body of_body None in
+    let binding = Stag.Expr.Let_module
+      (Ptr.make
+         {
+           `name = mod_name;
+           `mty = Some (sexp_sig_with concrete);
+           `mod_expr = Stag.Module_expr.Struct items;
+           `body = acc;
+           `implicit_ = true;
+         })
+    in
+    Stag.Expr.Attributed (Ptr.make (binding, fallback))
+  in
+  let loop idx rest =
+    match rest with
+    | [] -> body
+    | Cons *(anon_ty, tail) -> step idx anon_ty (loop (Int.succ idx) tail)
+  in
+  loop 0 anons
+
+let apply_implicits f tparams =
+  List.fold_left
+    (fun acc a ->
+       Stag.Expr.Implicit_app (Ptr.make (acc, Stag.Path.Name (param_mod_name a))))
+    f
+    tparams
+
+(* Binds a local fallback [Sexp_self] delegating to the enclosing structural
+   alias helper module's recursive [to_sexp] / [of_sexp_exn]. *)
+let wrap_self_implicit target_ty tparams body =
+  let t_ty = Stag.Type_expr.con "t" [] in
+  let sexp_ty = Stag.Type.expr (type Sexp.t) in
+  let items =
+    [
+      Stag.Toplevel.Type_nonrec
+        {`name = "t"; `params = []; `kind = Stag.Type_decl.Kind.Alias target_ty};
+      Stag.Toplevel.Let_nonrec
+        ("to_sexp",
+         [],
+         [("v", Stag.Annot.ty t_ty)],
+         Stag.Annot.ty sexp_ty,
+         apply (apply_implicits (var "to_sexp") tparams) [var "v"]);
+      Stag.Toplevel.Let_nonrec
+        ("of_sexp_exn",
+         [],
+         [("sexp", Stag.Annot.ty sexp_ty)],
+         Stag.Annot.ty t_ty,
+         apply (apply_implicits (var "of_sexp_exn") tparams) [var "sexp"]);
+      Stag.Toplevel.Let
+        ("of_sexp",
+         [],
+         [("sexp", Stag.Annot.ty sexp_ty)],
+         Stag.Annot.none,
+         apply (erase .< Sexp.Deriving.catch >.) [var "of_sexp_exn"; var "sexp"]);
+    ]
+  in
+  let binding =
+    Stag.Expr.Let_module
+      (Ptr.make
+         {
+           `name = "Sexp_self";
+           `mty = Some (sexp_sig_with target_ty);
+           `mod_expr = Stag.Module_expr.Struct items;
+           `body = body;
+           `implicit_ = true;
+         })
+  in
+  Stag.Expr.Attributed (Ptr.make (binding, fallback))
+
+(* Binds a local fallback [Sexp_default] delegating to [im_name], so a
+   structural alias's wrappers respect any custom in-scope [Sexp] instance while
+   never registering a toplevel implicit that could collide with another alias
+   to the same structural type. *)
+let wrap_default_implicit im_name target_ty tparams body =
+  let mod_expr =
+    match tparams with
+    | [] -> Stag.Module_expr.Path (Stag.Path.Name im_name)
+    | _ ->
+      let t_ty = Stag.Type_expr.con "t" [] in
+      let sexp_ty = Stag.Type.expr (type Sexp.t) in
+      let member m = apply_implicits (var (String.concat "." [im_name; m])) tparams in
+      Stag.Module_expr.Struct
+        [
+          Stag.Toplevel.Type_nonrec
+            {`name = "t"; `params = []; `kind = Stag.Type_decl.Kind.Alias target_ty};
+          Stag.Toplevel.Let
+            ("to_sexp",
+             [],
+             [("v", Stag.Annot.ty t_ty)],
+             Stag.Annot.ty sexp_ty,
+             apply (member "to_sexp") [var "v"]);
+          Stag.Toplevel.Let
+            ("of_sexp_exn",
+             [],
+             [("sexp", Stag.Annot.ty sexp_ty)],
+             Stag.Annot.ty t_ty,
+             apply (member "of_sexp_exn") [var "sexp"]);
+          Stag.Toplevel.Let
+            ("of_sexp",
+             [],
+             [("sexp", Stag.Annot.ty sexp_ty)],
+             Stag.Annot.none,
+             apply (member "of_sexp") [var "sexp"]);
+        ]
+  in
+  let binding =
+    Stag.Expr.Let_module
+      (Ptr.make
+         {
+           `name = "Sexp_default";
+           `mty = Some (sexp_sig_with target_ty);
+           `mod_expr = mod_expr;
+           `body = body;
+           `implicit_ = true;
+         })
+  in
+  Stag.Expr.Attributed (Ptr.make (binding, fallback))
+
+(* The items of a [struct ... end] implementing [Core.Sexp.Sexp with type t = target_ty]. *)
+let sexp_struct_items target_ty to_body of_exn_body of_body_opt =
+  let t_ty = Stag.Type_expr.con "t" [] in
+  let sexp_ty = Stag.Type.expr (type Sexp.t) in
+  let of_body =
+    match of_body_opt with
+    | Some e -> e
+    | None -> apply (erase .< Sexp.Deriving.catch >.) [var "of_sexp_exn"; var "sexp"]
+  in
+  [
+    Stag.Toplevel.Type_nonrec
+      {`name = "t"; `params = []; `kind = Stag.Type_decl.Kind.Alias target_ty};
+    Stag.Toplevel.Let
+      ("to_sexp", [], [("v", Stag.Annot.ty t_ty)], Stag.Annot.ty sexp_ty, to_body);
+    Stag.Toplevel.Let
+      ("of_sexp_exn", [], [("sexp", Stag.Annot.ty sexp_ty)], Stag.Annot.ty t_ty, of_exn_body);
+    Stag.Toplevel.Let
+      ("of_sexp", [], [("sexp", Stag.Annot.ty sexp_ty)], Stag.Annot.none, of_body);
+  ]
+
+let encode name = apply encode_var [var name]
+let decode name = apply decode_exn_var [var name]
+
+(* Children already have evidence in scope. Only the fallback itself matches
+   the structure; every use, including nested components, goes via resolution. *)
+let structural_bodies (ctx : Context.t) ty =
+  match ty with
+  | Stag.Type_expr.Tuple tys ->
+    let names = vars "v" (List.length tys) in
+    (Stag.Expr.match_ (var "v")
+       [(Stag.Pattern.Tuple (List.map pvar names), sexp_list (List.map encode names))],
+     tuple_of_sexp ctx tys "sexp" "v")
+  | Stag.Type_expr.Variant row ->
+    let cases = poly_cases ctx row in
+    (variant_to_sexp cases (var "v") "v", variant_of_sexp ctx true cases "sexp" "v")
+  | _ -> raise (failure ctx.generator "expected a structural type")
+
+let tuple_of_sexp (ctx : Context.t) tys v prefix =
+  let n = List.length tys in
+  let vs = vars prefix n in
+  let error =
+    apply
+      (erase .< Sexp.Deriving.tuple_error >.)
+      [Stag.Expr.string ctx.name; Stag.Expr.int n; var v]
+  in
+  Stag.Expr.match_
+    (var v)
+    [
+      (list_pattern (List.map pvar vs), Stag.Expr.Tuple (List.map decode vs));
+      (Stag.Pattern.Any, error);
+    ]
+
+let variant_to_sexp cases e prefix =
+  let arm (case : Case.t) =
+    let binds = vars prefix (List.length case.args) in
+    let sexp =
+      match binds with
+      | [] -> atom case.tag
+      | _ -> sexp_list (Cons (Box.make (atom case.tag, List.map encode binds)))
+    in
+    (case.pattern (List.map pvar binds), sexp)
+  in
+  Stag.Expr.match_ e (List.map arm cases)
+
+(* Constructors are also matched uncapitalized, unless [poly], of a polymorphic
+   variant's tags. *)
+let variant_of_sexp (ctx : Context.t) poly cases v prefix =
+  let arm (case : Case.t) =
+    match case.args with
+    | [] -> (atom_pattern case.tag, case.construct [])
+    | args ->
+      let vs = vars prefix (List.length args) in
+      (list_pattern (Cons (Box.make (atom_pattern case.tag, List.map pvar vs))),
+       case.construct (List.map decode vs))
+  in
+  let tags with_args =
+    let tag (case : Case.t) =
+      match Bool.equal (List.is_empty case.args) with_args with
+      | true -> None
+      | false -> Some case.tag
+    in
+    strings (List.filter_map tag cases)
+  in
+  let error =
+    match poly with
+    | true -> erase .< Sexp.Deriving.poly_variant_error >.
+    | false -> erase .< Sexp.Deriving.variant_error >.
+  in
+  let scrutinee =
+    match poly with
+    | true -> var v
+    | false -> apply (erase .< Sexp.Deriving.capitalize >.) [var v]
+  in
+  let otherwise =
+    (Stag.Pattern.Any,
+     apply error [Stag.Expr.string ctx.name; tags false; tags true; var v])
+  in
+  Stag.Expr.match_ scrutinee (List.append (List.map arm cases) [otherwise])
+
+let record_to_sexp fields =
+  let field f =
+    match f with
+    | r, _ ->
+      let value = Stag.Expr.Field (Ptr.make (var "v", Stag.Path.Ref r)) in
+      apply
+        (erase .< Sexp.Deriving.field >.)
+        [Stag.Expr.string (Stag.Field_ref.name r); apply encode_var [value]]
+  in
+  sexp_list (List.map field fields)
+
+let record_of_sexp (ctx : Context.t) fields v =
+  let names =
+    List.map (fun f -> match f with r, _ -> Stag.Field_ref.name r) fields
+  in
+  let binders = vars "v" (List.length names) in
+  let field f value = match f with r, _ -> (Stag.Path.Ref r, value) in
+  Stag.Expr.match_
+    (apply
+       (erase .< Sexp.Deriving.record_fields >.)
+       [Stag.Expr.string ctx.name; strings names; var v])
+    [
+      (Stag.Pattern.list (List.map pvar binders),
+       Stag.Expr.Record
+         (List.map2_exn field fields (List.map decode binders)));
+      (Stag.Pattern.Any, erase .< raise (Failure "Sexp.Deriving.record_fields") >.);
+    ]
+
+let derive_failure message = failure "derive" message
+
+(* The type ref, name, and declaration of the type [ty] that [derive] derives
+   conversions of. *)
+let declared ty =
+  let r =
+    match Stag.Type.expr ty with
+    | Stag.Type_expr.Con (Stag.Path.Ref r, _) -> r
+    | _ ->
+      raise
+        (derive_failure "a declared type is needed, as in [derive (type t)]")
+  in
+  let type_name = Stag.Type_ref.name r in
+  let decl =
+    match Stag.Type.decl r with
+    | Some decl -> decl
+    | None -> raise (derive_failure (String.append type_name " is abstract"))
+  in
+  (match Stag.Type_ref.path r with
+   | Stag.Type_ref.Path.Program _ -> ()
+   | Stag.Type_ref.Path.Prelude _ ->
+     raise (derive_failure (String.append type_name " is the prelude's")));
+  match String.equal type_name "sexp" with
+  | true ->
+    raise
+      (derive_failure
+         "a type named sexp would have two conversions named sexp_of_sexp")
+  | false -> (r, type_name, decl)
+
+(* The type parameter names of [decl]. *)
+let type_param_names (decl : Stag.Type.Decl.t) =
+  let param p =
+    match p with
+    | Stag.Type_decl.Param.Ty a | Stag.Type_decl.Param.Unsized_ty a -> a
+    | Stag.Type_decl.Param.Row _ ->
+      raise (derive_failure "row parameters are not supported")
+    | Stag.Type_decl.Param.Mode _ ->
+      raise (derive_failure "mode parameters are not supported")
+  in
+  List.map param decl.params
+
+(* Only nominal types emit a toplevel [implicit module]. Structural aliases emit
+   a plain helper module and bind it locally as a fallback inside their
+   [sexp_of_*] / [*_of_sexp*] wrappers, so two aliases to the same structural
+   type in one module never collide. *)
+let is_nominal (decl : Stag.Type.Decl.t) =
+  match decl.kind with
+  | Stag.Type.Kind.Variant _ | Stag.Type.Kind.Record _ -> true
+  | Stag.Type.Kind.Alias _ -> false
+
+let is_structural_alias (decl : Stag.Type.Decl.t) =
+  match decl.kind with
+  | Stag.Type.Kind.Alias ty -> structural (unmoded ty)
+  | Stag.Type.Kind.Variant _ | Stag.Type.Kind.Record _ -> false
+
+(* The bodies of [to_sexp] and [of_sexp_exn] of [decl]. *)
+let decl_bodies ctx (decl : Stag.Type.Decl.t) =
+  let wrap tys bodies =
+    let with_instances = wrap_anon_implicits ctx tys in
+    match bodies with a, b -> (with_instances a, with_instances b)
+  in
+  match decl.kind with
+  | Stag.Type.Kind.Variant [] ->
+    raise (derive_failure "empty variants are not supported")
+  | Stag.Type.Kind.Variant cs ->
+    let unmoded_args c = match c with r, args -> (r, List.map unmoded args) in
+    let cases = List.map nominal_case (List.map unmoded_args cs) in
+    wrap (List.concat (List.map snd cs))
+    (variant_to_sexp cases (var "v") "v",
+     variant_of_sexp ctx false cases "sexp" "v")
+  | Stag.Type.Kind.Record declared ->
+    let fields =
+      List.map (fun f -> match f with r, ty -> (r, unmoded ty)) declared
+    in
+    wrap (List.map snd fields) (record_to_sexp fields, record_of_sexp ctx fields "sexp")
+  | Stag.Type.Kind.Alias ty ->
+    let nonrec ty = unmoded ty in
+    validate_ty ctx ty;
+    let children =
+      match ty with
+      | Stag.Type_expr.Tuple ts -> ts
+      | Stag.Type_expr.Variant row ->
+        List.concat (List.map (fun (c : Case.t) -> c.args) (poly_cases ctx row))
+      | _ -> []
+    in
+    wrap children (structural_bodies ctx ty)
+
+(* [Sexp.derive]: generates [implicit module Sexp_<t>] implementing
+   [Core.Sexp.Sexp] (for nominal types) or a non-implicit helper [module
+   Sexp_<t>] (for structural aliases), plus [sexp_of_<t>], [<t>_of_sexp_exn],
+   and [<t>_of_sexp] wrappers. *)
+let derive ty =
+  match declared ty with
+  | r, type_name, decl ->
+    let tparams = type_param_names decl in
+    let im_params = List.map implicit_param tparams in
+    let target_ty =
+      Stag.Type_expr.Con
+        (Stag.Path.Ref r,
+         List.map (fun a -> Stag.Type_expr.Arg.Ty (param_mod_ty a)) tparams)
+    in
+    let sexp_ty = Stag.Type.expr (type Sexp.t) in
+    let of_name = Dir.conv_name Dir.Of_sexp type_name in
+    let exn_name = Dir.conv_name Dir.Of_sexp_exn type_name in
+    let to_name = Dir.conv_name Dir.To_sexp type_name in
+    let im_name = String.append "Sexp_" type_name in
+    let ctx =
+      {Context.name = of_name; generator = "derive"; type_params = tparams}
+    in
+    match is_nominal decl, is_structural_alias decl with
+    | true, _ ->
+      (match decl_bodies ctx decl with
+       | to_body, of_body ->
+         let items = sexp_struct_items target_ty to_body of_body None in
+         let im_decl =
+           Stag.Toplevel.Implicit_module
+             {
+               `name = im_name;
+               `type_params = [];
+               `implicit_params = im_params;
+               `mty = Some (sexp_sig_with target_ty);
+               `rhs = Stag.Implicit_module_rhs.Implicit_struct items;
+             }
+         in
+         let wrappers =
+           match tparams with
+           | [] ->
+             [
+               Stag.Toplevel.let_
+                 to_name
+                 ["v"]
+                 (apply (var (String.append im_name ".to_sexp")) [var "v"]);
+               Stag.Toplevel.let_
+                 exn_name
+                 ["sexp"]
+                 (apply (var (String.append im_name ".of_sexp_exn")) [var "sexp"]);
+               Stag.Toplevel.let_
+                 of_name
+                 ["sexp"]
+                 (apply (var (String.append im_name ".of_sexp")) [var "sexp"]);
+             ]
+           | _ ->
+             [
+               Stag.Toplevel.Let
+                 (to_name,
+                  im_params,
+                  [("v", Stag.Annot.ty target_ty)],
+                  Stag.Annot.none,
+                  apply encode_var [var "v"]);
+               Stag.Toplevel.Let
+                 (exn_name,
+                  im_params,
+                  [("sexp", Stag.Annot.ty sexp_ty)],
+                  Stag.Annot.ty target_ty,
+                  apply decode_exn_var [var "sexp"]);
+               Stag.Toplevel.Let
+                 (of_name,
+                  im_params,
+                  [("sexp", Stag.Annot.ty sexp_ty)],
+                  Stag.Annot.ty (result_sexp_ty target_ty),
+                  apply decode_var [var "sexp"]);
+             ]
+         in
+         Cons (Box.make (im_decl, wrappers)))
+    | false, true ->
+      (match decl_bodies ctx decl with
+       | to_body, of_body ->
+         let is_rec =
+           match decl.kind with
+           | Stag.Type.Kind.Alias rhs -> ref_in_ty (Stag.Type_ref.path r) rhs
+           | _ -> false
+         in
+         let maybe_self e =
+           match is_rec with
+           | true -> wrap_self_implicit target_ty tparams e
+           | false -> e
+         in
+         let nonrec to_body = maybe_self to_body in
+         let nonrec of_body = maybe_self of_body in
+         let helper_items =
+           match tparams with
+           | [] -> sexp_struct_items target_ty to_body of_body None
+           | _ ->
+             [
+               Stag.Toplevel.Let
+                 ("to_sexp",
+                  im_params,
+                  [("v", Stag.Annot.ty target_ty)],
+                  Stag.Annot.ty sexp_ty,
+                  to_body);
+               Stag.Toplevel.Let
+                 ("of_sexp_exn",
+                  im_params,
+                  [("sexp", Stag.Annot.ty sexp_ty)],
+                  Stag.Annot.ty target_ty,
+                  of_body);
+               Stag.Toplevel.Let
+                 ("of_sexp",
+                  im_params,
+                  [("sexp", Stag.Annot.ty sexp_ty)],
+                  Stag.Annot.ty (result_sexp_ty target_ty),
+                  apply
+                    (erase .< Sexp.Deriving.catch >.)
+                    [apply_implicits (var "of_sexp_exn") tparams; var "sexp"]);
+             ]
+         in
+         let helper_mod = Stag.Toplevel.Module (im_name, helper_items) in
+         let wrap = wrap_default_implicit im_name target_ty tparams in
+         [
+           helper_mod;
+           Stag.Toplevel.Let
+             (to_name,
+              im_params,
+              [("v", Stag.Annot.ty target_ty)],
+              Stag.Annot.none,
+              wrap (apply encode_var [var "v"]));
+           Stag.Toplevel.Let
+             (exn_name,
+              im_params,
+              [("sexp", Stag.Annot.ty sexp_ty)],
+              Stag.Annot.ty target_ty,
+              wrap (apply decode_exn_var [var "sexp"]));
+           Stag.Toplevel.Let
+             (of_name,
+              im_params,
+              [("sexp", Stag.Annot.ty sexp_ty)],
+              Stag.Annot.ty (result_sexp_ty target_ty),
+              wrap (apply decode_var [var "sexp"]));
+         ])
+    | false, false ->
+      let wrap =
+        match decl.kind with
+        | Stag.Type.Kind.Alias rhs ->
+          validate_ty ctx rhs;
+          wrap_anon_implicits ctx [rhs]
+        | _ -> raise (derive_failure "expected a transparent alias")
+      in
+      [
+        Stag.Toplevel.Let
+          (to_name,
+           im_params,
+           [("v", Stag.Annot.ty target_ty)],
+           Stag.Annot.none,
+           wrap (apply encode_var [var "v"]));
+        Stag.Toplevel.Let
+          (exn_name,
+           im_params,
+           [("sexp", Stag.Annot.ty sexp_ty)],
+           Stag.Annot.ty target_ty,
+           wrap (apply decode_exn_var [var "sexp"]));
+        Stag.Toplevel.Let
+          (of_name,
+           im_params,
+           [("sexp", Stag.Annot.ty sexp_ty)],
+           Stag.Annot.ty (result_sexp_ty target_ty),
+           wrap (apply decode_var [var "sexp"]));
+      ]
+
+(* [name]'s converter expression of [ty], using modular implicits. Free type
+   variables in [ty] become implicit [{P_a : .Core.Sexp.Sexp}] parameters. *)
+let expr name dir t =
+  let ty = unmoded (Stag.Type.expr t) in
+  let free_vars = collect_tyvars ty in
+  let ctx = {Context.name = name; generator = name; type_params = free_vars} in
+  validate_ty ctx ty;
+  let im_params = List.map implicit_param free_vars in
+  let subst_ty = subst_params free_vars ty in
+  let sexp_ty = Stag.Type.expr (type Sexp.t) in
+  let wrap = wrap_anon_implicits ctx [ty] in
+    match dir with
+    | Dir.To_sexp ->
+      Stag.Expr.Fun
+        (Ptr.make
+           (im_params,
+            [("v", Stag.Annot.ty subst_ty)],
+            wrap (apply encode_var [var "v"])))
+    | Dir.Of_sexp ->
+      Stag.Expr.Fun
+        (Ptr.make
+           (im_params,
+            [("sexp", Stag.Annot.ty sexp_ty)],
+            Stag.Expr.Annotated
+              (Ptr.make
+                 (wrap (apply decode_var [var "sexp"]),
+                  Stag.Annot.ty (result_sexp_ty subst_ty)))))
+    | Dir.Of_sexp_exn ->
+      Stag.Expr.Fun
+        (Ptr.make
+           (im_params,
+            [("sexp", Stag.Annot.ty sexp_ty)],
+            Stag.Expr.Annotated
+              (Ptr.make
+                 (wrap (apply decode_exn_var [var "sexp"]),
+                  Stag.Annot.ty subst_ty))))

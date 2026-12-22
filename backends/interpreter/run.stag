@@ -1,0 +1,884 @@
+module V = Value
+
+module L = Syntax.Literal
+
+module B = Executable.Block
+
+module P = Types.Primitive
+
+module M = Core.Map
+
+exception Runtime_error of string
+
+module Registers = struct
+  type t = M.t[int, V.t, gc]
+
+  let bind (env : t) id value = M.add Int.compare env id value
+
+  let lookup (env : t) id =
+    match M.find Int.compare env id with
+    | Some value -> value
+    | None ->
+      raise
+        (Runtime_error (String.append "Unbound register " (Int.to_string id)))
+end
+
+module Global = struct
+  type t = Runtime_only | Pending of B.t * option[Names.Binder.t] | Running | Ready of V.t | Failed of V.t
+end
+
+module Frame = struct
+  type resume = {
+    env : Registers.t;
+    result : int;
+    next : box[B.t];
+    initialising : option[int * option[Names.Binder.t]];
+  }
+
+  type t = Resume of resume | Handler of Registers.t * list[B.arm] * list[B.arm]
+end
+
+let uncaught value =
+  match value with
+  | V.Construct (V.Static tag, label, fields) ->
+    (match
+       (Core.List.mem Int.equal tag Names.Binder.message_tags,
+        Array.to_list fields)
+     with
+     | true, [V.Literal (L.String message)] -> message
+     | _ ->
+       match label with
+       | Some name -> String.append "Uncaught exception " name
+       | None -> "Uncaught exception")
+  | V.Construct (V.Dynamic _, label, _) ->
+    (match label with
+     | Some name -> String.append "Uncaught exception " name
+     | None -> "Uncaught exception")
+  | _ -> "Uncaught exception"
+
+let element value key =
+  match (value, key) with
+  | V.Array a, V.Literal (L.Int i) ->
+    (let items = a.*.items in
+     match (Int.lt i 0, Int.ge i a.*.used) with
+     | false, false -> Some (items, i)
+     | _ -> None)
+  | _ -> raise (Runtime_error "Invalid array index")
+
+let pointer value =
+  match value with
+  | V.Pointer p -> p
+  | _ -> raise (Runtime_error "Invalid pointer")
+
+let record value =
+  match value with
+  | V.Poly_record fields -> fields
+  | _ -> raise (Runtime_error "Invalid structural record")
+
+let push_field fields name value =
+  let rest =
+    match M.find String.compare fields name with
+    | None -> []
+    | Some xs -> xs
+  in
+  M.add String.compare fields name (Cons (Box.make (value, rest)))
+
+let pop fields name =
+  match M.find String.compare fields name with
+  | Some (Cons *(_, [])) -> M.remove String.compare fields name
+  | Some (Cons *(_, rest)) -> M.add String.compare fields name rest
+  | _ -> raise (Runtime_error "Missing record field")
+
+let restrict fields removed = Core.List.fold_left pop fields removed
+
+let field value index =
+  match (value, V.project value index) with
+  | (V.Tuple _ | V.Poly_record _), Some child -> child
+  | _ -> raise (Runtime_error "Invalid field projection")
+
+let load value =
+  let p = pointer value in
+  Core.List.fold_left field p.storage.[p.index] (Core.List.rev p.path)
+
+let store value replacement =
+  let update parent path =
+    match path with
+    | [] -> replacement
+    | Cons *(step, rest) ->
+      let child = update (field parent step) rest in
+      match (parent, step) with
+      | V.Tuple fields, Types.Step.Index index ->
+        let copy = Array.copy fields in
+        copy.[index] <- child;
+        V.Tuple copy
+      | V.Poly_record fields, Types.Step.Label label ->
+        V.Poly_record (push_field (pop fields label) label child)
+      | _ -> raise (Runtime_error "Invalid field projection")
+  in
+  let p = pointer value in
+  match p.writable with
+  | false -> raise (Runtime_error "Read-only pointer")
+  | true ->
+    p.storage.[p.index] <- update p.storage.[p.index] (Core.List.rev p.path)
+
+let address storage index writable =
+  V.Pointer {V.storage = storage; index = index; path = []; writable = writable}
+
+let cell value = address [|value|] 0 true
+
+let unary op x =
+  match op with
+  | P.Neg -> Int.neg x
+  | P.Bnot -> Int.bnot x
+
+module U = Types.Unsafe_int
+
+let unsafe_int op x y =
+  let check condition =
+    let valid =
+      match condition with
+      | U.Shift -> Int.ult y 64
+      | U.Nonzero -> Core.Bool.not (Int.equal y 0)
+      | U.Representable ->
+        match (x, y) with
+        | -9223372036854775808, -1 -> false
+        | _ -> true
+    in
+    match valid with
+    | true -> ()
+    | false -> raise (Runtime_error (U.message op condition))
+  in
+  Core.List.iter check (U.conditions op);
+  match op with
+  | U.Lsl -> Unsafe.Int.lsl x y
+  | U.Lsr -> Unsafe.Int.lsr x y
+  | U.Asr -> Unsafe.Int.asr x y
+  | U.Udiv -> Unsafe.Int.udiv x y
+  | U.Urem -> Unsafe.Int.urem x y
+  | U.Sdiv -> Unsafe.Int.sdiv x y
+  | U.Srem -> Unsafe.Int.srem x y
+
+let binary op x y =
+  match op with
+  | P.Add -> Int.add x y
+  | P.Sub -> Int.sub x y
+  | P.Mul -> Int.mul x y
+  | P.Div -> Int.div x y
+  | P.Rem -> Int.rem x y
+  | P.Compare -> Int.compare x y
+  | P.Band -> Int.band x y
+  | P.Bor -> Int.bor x y
+  | P.Bxor -> Int.bxor x y
+  | P.Unsafe op -> unsafe_int op x y
+
+let predicate op x y =
+  match op with
+  | P.Equal -> Int.equal x y
+  | P.Lt -> Int.lt x y
+  | P.Le -> Int.le x y
+  | P.Gt -> Int.gt x y
+  | P.Ge -> Int.ge x y
+  | P.Ult -> Int.ult x y
+  | P.Ule -> Int.ule x y
+  | P.Ugt -> Int.ugt x y
+  | P.Uge -> Int.uge x y
+
+let concat sep values =
+  let parts = [||] in
+  let invalid _ = raise (Runtime_error "Invalid string list") in
+  let loop value =
+    match value with
+    | V.Construct (V.Static tag, _, [||]) ->
+      (match Int.equal tag Names.Binder.nil.slot with
+       | true -> V.Literal (L.String (String.concat sep (Array.to_list parts)))
+       | false -> invalid ())
+    | V.Construct (V.Static tag, _, [|payload|]) ->
+      (match (Int.equal tag Names.Binder.cons.slot, load payload) with
+       | true, V.Tuple [|V.Literal (L.String text); tail|] ->
+         Array.push parts text;
+         loop tail
+       | _ -> invalid ())
+    | _ -> invalid ()
+  in
+  loop values
+
+exception Guest of V.t
+exception Exited of int
+
+type host_io = {
+  allow_io : bool;
+  args : list[string];
+  read_line : option[unit -> option[string]];
+  flush : unit -> unit;
+}
+
+let sandboxed : host_io = {
+  allow_io = false;
+  args = [];
+  read_line = None;
+  flush = fun _ -> ();
+}
+
+let encode_strings xs =
+  let nil = V.Construct (V.Static Names.Binder.nil.slot, None, [||]) in
+  Core.List.fold_left
+    (fun tail s ->
+       let pair = V.Tuple [|V.Literal (L.String s); tail|] in
+       let boxed = address [|pair|] 0 false in
+       V.Construct (V.Static Names.Binder.cons.slot, None, [|boxed|]))
+    nil
+    (Core.List.rev xs)
+
+let invalid message =
+  let id = Names.Binder.invalid_argument in
+  raise
+    (Guest (V.Construct
+       (V.Static id.slot, Some id.name, [|V.Literal (L.String message)|])))
+
+let primitive (host : host_io) output fn arg =
+  let emit text =
+    output text;
+    V.Literal L.Unit
+  in
+  match (fn, arg) with
+  | V.Primitive (P.Offset (P.Ptr_at | P.Box_at)), V.Pointer ptr -> V.At ptr
+  | V.At p, V.Offset fields ->
+    V.Pointer {p with path = Core.List.rev_append fields p.path}
+  | V.Primitive (P.Offset P.Compose), V.Offset fields -> V.Compose fields
+  | V.Compose prefix, V.Offset suffix ->
+    V.Offset (Core.List.append prefix suffix)
+  | V.Primitive P.Ptr_make, x -> cell x
+  | V.Primitive P.Box_make, x -> address [|x|] 0 false
+  | V.Primitive P.Array_length, V.Array a -> V.Literal (L.Int a.*.used)
+  | V.Primitive P.Array_capacity, V.Array a -> V.Literal (L.Int a.*.capacity)
+  | V.Primitive P.Array_clear, V.Array a ->
+    a.* <- {a.* with used = 0};
+    V.Literal L.Unit
+  | V.Primitive P.Array_drop, V.Array a ->
+    (match a.*.used with
+     | 0 -> ()
+     | n -> a.* <- {a.* with used = Int.sub n 1});
+    V.Literal L.Unit
+  | V.Partial (P.Array_make, L.Int n), item ->
+    (match (Int.lt n 0, Int.gt n Executable.Array_growth.maximum) with
+     | false, false ->
+       V.Array (Ptr.make {V.items = Array.make n item; capacity = n; used = n})
+     | _ -> invalid "Array.make")
+  | V.Primitive P.Array_get, V.Array a -> V.Array_get a
+  | V.Array_get a, index ->
+    (match element (V.Array a) index with
+     | Some (items, i) -> items.[i]
+     | None -> invalid "index out of bounds")
+  | V.Primitive P.Array_set, V.Array a -> V.Array_set a
+  | V.Array_set a, V.Literal (L.Int i) -> V.Array_write (a, i)
+  | V.Array_write (a, index), item ->
+    (match element (V.Array a) (V.Literal (L.Int index)) with
+     | Some (items, i) ->
+       items.[i] <- item;
+       V.Literal L.Unit
+     | None -> invalid "index out of bounds")
+  | V.Primitive P.Array_push, V.Array a -> V.Push a
+  | V.Push a, item ->
+    let buffer = a.* in
+    (match Int.equal buffer.used buffer.capacity with
+     | false -> ()
+     | true ->
+       let capacity =
+         match Executable.Array_growth.next buffer.capacity with
+         | None -> invalid "Array.push"
+         | Some capacity -> capacity
+       in
+       a.* <-
+         {buffer with items = Array.copy buffer.items; capacity = capacity});
+    (match Int.lt buffer.used (Array.length a.*.items) with
+     | true -> a.*.items.[buffer.used] <- item
+     | false -> Array.push a.*.items item);
+    a.* <- {a.* with used = Core.Int.succ buffer.used};
+    V.Literal L.Unit
+  | V.Primitive P.Print_string, V.Literal (L.String s) -> emit s
+  | V.Primitive P.Print_char, V.Literal (L.Char c) ->
+    emit (Core.Char.to_string c)
+  | V.Primitive P.Bool_not, V.Literal (L.Bool x) ->
+    V.Literal (L.Bool (Core.Bool.not x))
+  | V.Primitive P.Char_code, V.Literal (L.Char c) ->
+    V.Literal (L.Int (Core.Char.code c))
+  | V.Primitive P.Char_of_code, V.Literal (L.Int x) ->
+    (match Core.Char.of_code_exn x with
+     | exception Invalid_argument message -> invalid message
+     | c -> V.Literal (L.Char c))
+  | V.Primitive P.Char_to_string, V.Literal (L.Char c) ->
+    V.Literal (L.String (Core.Char.to_string c))
+  | V.Primitive P.String_length, V.Literal (L.String s) ->
+    V.Literal (L.Int (String.length s))
+  | V.Primitive P.Print_endline, V.Literal (L.String s) ->
+    emit (String.append s "\n")
+  | V.Primitive P.Prerr_endline, V.Literal (L.String s) ->
+    (match host.allow_io with
+     | true ->
+       prerr_endline s;
+       V.Literal L.Unit
+     | false -> emit (String.append s "\n"))
+  | V.Primitive P.Flush, V.Literal L.Unit ->
+    (match host.allow_io with
+     | true -> host.flush ()
+     | false -> ());
+    V.Literal L.Unit
+  | V.Primitive P.Read_line, V.Literal L.Unit ->
+    (match host.allow_io with
+     | false ->
+       raise
+         (Runtime_error "Stdin is not allowed during compile-time evaluation")
+     | true ->
+       match host.read_line with
+       | None ->
+         raise
+           (Runtime_error "Stdin is not available in this interpreter host")
+       | Some next ->
+         match next () with
+         | exception Sys_error msg ->
+           let id = Names.Binder.sys_error in
+           raise
+             (Guest
+                (V.Construct
+                   (V.Static id.slot, Some id.name, [|V.Literal (L.String msg)|])))
+         | None ->
+           V.Construct
+             (V.Static Names.Binder.option_none.slot, Some "None", [||])
+         | Some line ->
+           V.Construct
+             (V.Static Names.Binder.option_some.slot,
+              Some "Some",
+              [|V.Literal (L.String line)|]))
+  | V.Primitive P.Exit, V.Literal (L.Int code) ->
+    (match host.allow_io with
+     | false ->
+       raise
+         (Runtime_error
+            (String.append "Program exited with code " (Int.to_string code)))
+     | true ->
+       match (Int.lt code 0, Int.gt code 255) with
+       | false, false -> raise (Exited code)
+       | _ ->
+         prerr_endline
+           (String.concat
+              ""
+              [
+                "Error: exit ";
+                Int.to_string code;
+                ": the exit code must be in 0..255";
+              ]);
+         raise (Exited 1))
+  | V.Primitive P.Read_file, V.Literal (L.String path) ->
+    (match host.allow_io with
+     | false ->
+       raise (Runtime_error "File I/O is not allowed during compile-time evaluation")
+     | true ->
+       match read_file path with
+       | exception Sys_error msg ->
+         let id = Names.Binder.sys_error in
+         raise
+           (Guest
+              (V.Construct
+                 (V.Static id.slot, Some id.name, [|V.Literal (L.String msg)|])))
+       | data -> V.Literal (L.String data))
+  | V.Primitive P.Argv, V.Literal L.Unit -> encode_strings host.args
+  | V.Primitive P.Print_int, V.Literal (L.Int i) -> emit (Int.to_string i)
+  | V.Primitive P.Int_to_string, V.Literal (L.Int i) ->
+    V.Literal (L.String (Int.to_string i))
+  | V.Primitive (P.Int_unary op), V.Literal (L.Int x) ->
+    V.Literal (L.Int (unary op x))
+  | V.Primitive p, V.Literal x ->
+    (match (p, x) with
+     | P.Array_make, L.Int _
+     | P.Int_binary _, L.Int _
+     | P.Int_predicate _, L.Int _
+     | P.Scalar_equal P.Char, L.Char _
+     | P.Scalar_equal P.Bool, L.Bool _
+     | (P.Write_file
+        | P.String_append
+        | P.String_compare
+        | P.String_concat
+        | P.String_get
+        | P.String_sub
+        | P.Scalar_equal P.String),
+       L.String _ ->
+       V.Partial (p, x)
+     | _ -> raise (Runtime_error "Invalid primitive argument"))
+  | V.Partial (P.Int_binary op, L.Int x), V.Literal (L.Int y) ->
+    (match binary op x y with
+     | exception Division_by_zero ->
+       let id = Names.Binder.division_by_zero in
+       raise (Guest (V.Construct (V.Static id.slot, Some id.name, [||])))
+     | n -> V.Literal (L.Int n))
+  | V.Partial (P.Int_predicate op, L.Int x), V.Literal (L.Int y) ->
+    V.Literal (L.Bool (predicate op x y))
+  | V.Partial (P.Write_file, L.String path), V.Literal (L.String data) ->
+    (match host.allow_io with
+     | false ->
+       raise (Runtime_error "File I/O is not allowed during compile-time evaluation")
+     | true ->
+       match write_file path data with
+       | exception Sys_error msg ->
+         let id = Names.Binder.sys_error in
+         raise
+           (Guest
+              (V.Construct
+                 (V.Static id.slot, Some id.name, [|V.Literal (L.String msg)|])))
+       | () -> V.Literal L.Unit)
+  | V.Partial (P.Scalar_equal P.Bool, L.Bool x), V.Literal (L.Bool y) ->
+    V.Literal (L.Bool (Core.Bool.equal x y))
+  | V.Partial (P.Scalar_equal P.Char, L.Char x), V.Literal (L.Char y) ->
+    V.Literal (L.Bool (Core.Char.equal x y))
+  | V.Partial (P.Scalar_equal P.String, L.String x), V.Literal (L.String y) ->
+    V.Literal (L.Bool (String.equal x y))
+  | V.Partial (P.String_compare, L.String x), V.Literal (L.String y) ->
+    V.Literal (L.Int (String.compare x y))
+  | V.Partial (P.String_concat, L.String sep), values -> concat sep values
+  | V.Partial (P.String_get, L.String s), V.Literal (L.Int i) ->
+    (match String.get s i with
+     | exception Invalid_argument message -> invalid message
+     | c -> V.Literal (L.Char c))
+  | V.Partial (P.String_sub, L.String s), V.Literal (L.Int i) ->
+    V.Substring (s, i)
+  | V.Substring (s, i), V.Literal (L.Int n) ->
+    (match String.sub s i n with
+     | exception Invalid_argument message -> invalid message
+     | text -> V.Literal (L.String text))
+  | V.Partial (P.String_append, L.String x), V.Literal (L.String y) ->
+    V.Literal (L.String (String.append x y))
+  | _ -> raise (Runtime_error "Invalid primitive argument")
+
+let select value env arms =
+  let check value registers tests =
+    match tests with
+    | Nil -> Some registers
+    | Cons *(test, rest) ->
+      let continue bound =
+        match bound with
+        | Some updated -> check value updated rest
+        | None -> None
+      in
+      match test with
+      | B.Check condition ->
+        (match V.matches (Registers.lookup env) value condition with
+         | true -> check value registers rest
+         | false -> None)
+      | B.Rest (labels, id) ->
+        let remaining = V.Poly_record (restrict (record value) labels) in
+        check value (Registers.bind registers id remaining) rest
+      | B.Bind id -> check value (Registers.bind registers id value) rest
+      | B.Deref nested -> continue (check (load value) registers nested)
+      | B.Field (index, nested) ->
+        (match V.project value index with
+         | Some child -> continue (check child registers nested)
+         | None -> raise (Runtime_error "Invalid pattern binding"))
+      | B.Either (left, right) ->
+        continue
+          (match check value registers left with
+           | Some bound -> Some bound
+           | None -> check value registers right)
+  in
+  let choose (rest : list[B.arm]) =
+    match rest with
+    | Nil -> None
+    | Cons *(arm, tail) ->
+      match check value env arm.tests with
+      | Some bound -> Some (bound, arm.body)
+      | None -> choose tail
+  in
+  choose arms
+
+let push env id (next : box[B.t]) stack =
+  let frame =
+    {Frame.env = env; result = id; next = next; initialising = None}
+  in
+  match next.* with
+  | B.Return register ->
+    (match Int.equal register id with
+     | true -> stack
+     | false -> Cons (Box.make (Frame.Resume frame, stack)))
+  | B.Let (_, _, _) -> Cons (Box.make (Frame.Resume frame, stack))
+
+module Program = Executable.Program
+
+exception Limit
+
+let pending_globals globals =
+  Array.of_list (Core.List.map (fun code -> Global.Pending (code, None)) globals)
+
+let initialise program = pending_globals (Program.globals program)
+
+type transition = Continue of Registers.t * B.t * list[Frame.t] | Done of V.t
+
+let unwind globals value frames =
+  match frames with
+  | [] -> raise (Runtime_error (uncaught value))
+  | Cons *(Frame.Resume f, rest) ->
+    (match f.initialising with
+     | None -> ()
+     | Some (index, _) -> globals.[index] <- Global.Failed value);
+    unwind globals value rest
+  | Cons *(Frame.Handler (scope, _, arms), rest) ->
+    match select value scope arms with
+    | None -> unwind globals value rest
+    | Some (inner, branch) -> Continue (inner, branch, rest)
+
+let drive advance state =
+  match state with
+  | Done value -> value
+  | Continue (env, block, stack) -> drive advance (advance env block stack)
+
+let exported_code id value =
+  let project part = V.project value (Typed.Template.field part) in
+  match project Typed.Template.Callable, project Typed.Template.Erased with
+  | Some (V.Template (tree, thunk)), Some erased ->
+    (match tree.slot with
+     | Typed.Template.Published origin ->
+       let slot = Typed.Template.Published {origin with exported = Some id} in
+       let callable = V.Template ({tree with slot = slot}, thunk) in
+       V.Tuple (Array.of_list (Typed.Template.pack_code callable erased))
+     | Typed.Template.Local _ -> value)
+  | _ -> raise (Runtime_error "Expected a code global")
+
+let evaluate_in host reflect fuel output expect next_tag globals initial body =
+  let spend =
+    match fuel with
+    | None -> fun _ -> ()
+    | Some n ->
+      let left = Ptr.make n in
+      fun _ ->
+        match Int.lt 0 left.* with
+        | true -> left.* <- Int.sub left.* 1
+        | false -> raise Limit
+  in
+  let step env block stack = Continue (env, block, stack) in
+  let advance (env : Registers.t) (block : B.t) (stack : list[Frame.t]) =
+    spend ();
+    let get id = Registers.lookup env id in
+    let dispatch value scope arms rest =
+      match select value scope arms with
+      | None -> raise (Runtime_error "Match failure")
+      | Some (inner, branch) -> step inner branch rest
+    in
+    match block with
+    | B.Return id ->
+      (let value = get id in
+       match stack with
+       | Nil -> Done value
+       | Cons *(Frame.Handler (scope, arms, _), rest) ->
+         dispatch value scope arms rest
+       | Cons *(Frame.Resume f, rest) ->
+         let result = match f.initialising with
+          | None -> value
+          | Some (index, owner) ->
+            let result = match owner with
+              | None -> value
+              | Some id -> exported_code id value in
+            globals.[index] <- Global.Ready result;
+            result in
+         step (Registers.bind f.env f.result result) f.next.* rest)
+    | B.Let (id, op, next) ->
+      let resume value = step (Registers.bind env id value) next.* stack in
+      let indexed id key action =
+        match element (get id) (get key) with
+        | Some (items, i) -> resume (action items i)
+        | None ->
+          let message = V.Literal (L.String "index out of bounds") in
+          unwind
+            globals
+            (V.Construct
+               (V.Static Names.Binder.invalid_argument.slot, None, [|message|]))
+            stack
+      in
+      match op with
+      | B.Global index ->
+        (match globals.[index] with
+         | Global.Runtime_only ->
+           raise (Runtime_error "A mutable toplevel is only available at runtime")
+         | Global.Ready value -> resume value
+         | Global.Failed value -> unwind globals value stack
+         | Global.Running ->
+           raise (Runtime_error "Cyclic global initialisation")
+         | Global.Pending (code, owner) ->
+           globals.[index] <- Global.Running;
+           let frame = {
+             Frame.env = env;
+             result = id;
+             next = next;
+             initialising = Some (index, owner);
+           } in
+           step M.empty code (Cons (Box.make (Frame.Resume frame, stack))))
+      | B.Reference (reference, payload) ->
+        resume (V.Reference (reference, Box.make (get payload)))
+      | B.Describe -> resume V.Describe
+      | B.Template q ->
+        let child r =
+          match V.project (get r) (Typed.Template.field Typed.Template.Callable) with
+          | Some (V.Template (tree, _)) -> tree
+          | _ -> raise (Runtime_error "Expected a quote in nested splice")
+        in
+        let capture r =
+          match get r with
+          | V.Literal lit -> lit
+          | _ -> raise (Runtime_error "Expected a persistent literal")
+        in
+        let tree = {Typed.Splice.slot = q.slot; children = Core.List.map child q.children; captures = Core.List.map capture q.captures} in
+        resume (V.Template (tree, Core.Option.map (fun r -> Box.make (get r)) q.thunk))
+      | B.Expect marker ->
+        expect marker;
+        resume (V.Literal L.Unit)
+      | B.Offset fields -> resume (V.Offset fields)
+      | B.Suspend _ | B.Transfer (_, _) -> raise (Runtime_error "Unconverted suspension")
+      | B.Layout (n, _) -> resume (V.Literal (L.Int n))
+      | B.Literal x -> resume (V.Literal x)
+      | B.Foreign item ->
+        raise
+          (Runtime_error
+             (String.append
+                "JavaScript external requires JS execution: "
+                item.symbol))
+      | B.Primitive p -> resume (V.Primitive p)
+      | B.Project (record, index) ->
+        (match V.project (get record) index with
+         | None -> raise (Runtime_error "Invalid field projection")
+         | Some field -> resume field)
+      | B.Array fields ->
+        let items = Array.of_list (Core.List.map get fields) in
+        resume
+          (V.Array
+             (Ptr.make
+                {
+                  V.items = items;
+                  capacity = Array.length items;
+                  used = Array.length items;
+                }))
+      | B.Index (id, key) -> indexed id key (fun items i -> items.[i])
+      | B.Cell x -> resume (cell (get x))
+      | B.Array_cell (id, key) ->
+        indexed id key (fun items i -> address items i true)
+      | B.Field_cell (id, index) ->
+        let p = pointer (get id) in
+        resume (V.Pointer {p with path = Cons (Box.make (index, p.path))})
+      | B.Load id -> resume (load (get id))
+      | B.Store (id, x) ->
+        store (get id) (get x);
+        resume (V.Literal L.Unit)
+      | B.Poly_record (base, fields, removed) ->
+        let original =
+          match base with
+          | None -> M.empty
+          | Some r -> record (get r)
+        in
+        let put acc pair =
+          match pair with label, id -> push_field acc label (get id)
+        in
+        resume
+          (V.Poly_record
+             (Core.List.fold_left put (restrict original removed) fields))
+      | B.Tuple fields ->
+        resume (V.Tuple (Array.of_list (Core.List.map get fields)))
+      | B.Fresh_tag _ ->
+        let tag = next_tag.* in
+        next_tag.* <- Core.Int.succ tag;
+        resume (V.Exn_tag tag)
+      | B.Construct (tag, label, fields) ->
+        let runtime_tag =
+          match tag with
+          | B.Static n -> V.Static n
+          | B.Dynamic r ->
+            match get r with
+            | V.Exn_tag n -> V.Dynamic n
+            | _ -> raise (Runtime_error "Expected a dynamic exception tag")
+        in
+        resume
+          (V.Construct
+             (runtime_tag, label, Array.of_list (Core.List.map get fields)))
+      | B.Closure (self, arg, captures, code) ->
+        let captured =
+          Core.List.fold_left
+            (fun scope key -> Registers.bind scope key (get key))
+            M.empty
+            captures
+        in
+        resume (V.Closure (self, arg, captured, code))
+      | B.Select (source, arms) ->
+        dispatch (get source) env arms (push env id next stack)
+      | B.Handle (subject, values, raised) ->
+        let handler = Frame.Handler (env, values, raised) in
+        step env subject.* (Cons (Box.make (handler, push env id next stack)))
+      | B.Call (fn, arg) ->
+        let callee =
+          match get fn with
+          | V.Template (_, Some thunk) -> thunk.*
+          | V.Template (_, None) -> raise (Runtime_error "Cannot run an open template")
+          | target -> target
+        in
+        let value = get arg in
+        match callee with
+          | V.Describe ->
+            (match reflect, value with
+             | Some describe, V.Reference (reference, _) ->
+               (match describe reference with
+                | Error message -> raise (Runtime_error message)
+                | Ok fragment ->
+                  step M.empty (Program.entry fragment) (push env id next stack))
+             | _ -> raise (Runtime_error "Expected a reflected type"))
+          | V.Primitive P.Raise -> unwind globals value stack
+          | V.Closure (self, parameter, captured, code) ->
+            let scope =
+              match self with
+              | None -> captured
+              | Some k -> Registers.bind captured k callee
+            in
+            step
+              (Registers.bind scope parameter value)
+              code.*
+              (push env id next stack)
+          | _ ->
+            match primitive host output callee value with
+            | exception Guest raised -> unwind globals raised stack
+            | result -> resume result
+  in
+  drive advance (step initial body [])
+
+let evaluate host fuel output expect next_tag globals body =
+  let _ = evaluate_in host None fuel output expect next_tag globals M.empty body in
+  ()
+
+type report = {output : string; error : option[string]}
+
+let unexpected _ = raise (Failure "Checkpoint in verified application")
+
+let stage_output target span constructor value =
+  let ctx = Syntax_data.create span constructor load in
+  match target with
+  | Typed.Splice.Type -> Typed.Splice.Type_expression (Syntax_data.ty ctx value)
+  | Typed.Splice.Signature -> Typed.Splice.Signature_items (Syntax_declaration.signature ctx value)
+  | Typed.Splice.Structure ->
+    Typed.Splice.Declarations (Syntax_declaration.decode ctx value)
+  | Typed.Splice.Code -> Typed.Splice.Expression (Reflect.expression ctx value)
+
+let splice fuel target span constructor describe p =
+  let output _ =
+    raise (Runtime_error "Compile-time output requires an output sink")
+  in
+  let globals = pending_globals (Program.environment p) in
+  let configure pair = match pair with
+    | index, Program.Runtime_only -> globals.[index] <- Global.Runtime_only
+    | index, Program.Code id ->
+      (match globals.[index] with
+       | Global.Pending (code, _) -> globals.[index] <- Global.Pending (code, Some id)
+       | _ -> raise (Runtime_error "Invalid code global")) in
+  Core.List.iter configure (Program.access p);
+  match
+    stage_output target span constructor (evaluate_in sandboxed (Some describe)
+      (Some fuel)
+      output
+      unexpected
+      (Ptr.make 0)
+      globals
+      M.empty
+      (Program.entry p))
+  with
+  | result -> Ok result
+  | exception Runtime_error message -> Error message
+  | exception Syntax_data.Invalid message -> Error message
+  | exception Limit -> Error "Splice instruction limit exceeded"
+
+let stream output p =
+  match evaluate sandboxed None output unexpected (Ptr.make 0) (initialise p) (Program.body p) with
+  | exception Runtime_error message -> Some message
+  | () -> None
+
+let execute p =
+  let output = [||] in
+  let error = stream (Array.push output) p in
+  {output = String.concat "" (Array.to_list output); error = error}
+
+let run_cli_with read_line flush args output p =
+  let host = {
+    allow_io = true;
+    args = args;
+    read_line = read_line;
+    flush = flush;
+  } in
+  match evaluate host None output unexpected (Ptr.make 0) (initialise p) (Program.body p) with
+  | () -> Ok 0
+  | exception Exited code -> Ok code
+  | exception Runtime_error message -> Error message
+
+let run_cli args output p = run_cli_with (Some read_line) flush args output p
+
+type issue = Failed of string | Exhausted
+
+type sink = {
+  write : string -> unit;
+  expect : Syntax.Expectation.t -> unit;
+  finish : option[issue] -> unit;
+}
+
+let tests fuel print suite begin_test =
+  let setup = Program.setup suite in
+  let globals = initialise setup in
+  let next_tag = Ptr.make 0 in
+  let run output expect body =
+    match evaluate sandboxed fuel output expect next_tag globals body with
+    | () -> None
+    | exception Runtime_error message -> Some (Failed message)
+    | exception Limit -> Some Exhausted
+  in
+  match run print unexpected (Program.body setup) with
+  | Some issue -> Some issue
+  | None ->
+    let test (item : Program.case) =
+      let receiver : sink = begin_test item in
+      receiver.finish (run receiver.write receiver.expect item.code)
+    in
+    Core.List.iter test (Program.cases suite);
+    None
+
+let benchmarks output series selected measure fail =
+  let setup = Program.initialisers series in
+  let globals = initialise setup in
+  let next_tag = Ptr.make 0 in
+  let run = evaluate_in sandboxed None None output unexpected next_tag globals in
+  let one label argument body =
+    let env =
+      match argument with
+      | None -> M.empty
+      | Some (id, arg) -> Registers.bind M.empty id (run M.empty arg)
+    in
+    let iteration _ =
+      let _ = run env body in
+      ()
+    in
+    measure label iteration
+  in
+  let select (item : Program.benchmark) =
+    let entry label argument =
+      match selected label with
+      | false -> None
+      | true ->
+        let execute _ =
+          match one label argument item.iteration with
+          | exception Runtime_error error -> fail label error
+          | () -> ()
+        in
+        Some execute
+    in
+    match item.entries with
+    | Program.Single label ->
+      (match entry label None with
+       | None -> []
+       | Some f -> [f])
+    | Program.Arguments (id, args) ->
+      Core.List.filter_map
+        (fun pair -> match pair with label, arg -> entry label (Some (id, arg)))
+        args
+  in
+  match Core.List.concat_map select (Program.benchmarks series) with
+  | [] -> ()
+  | cases ->
+    match run M.empty (Program.body setup) with
+    | exception Runtime_error error -> fail "initialisation" error
+    | _ -> Core.List.iter (fun execute -> execute ()) cases

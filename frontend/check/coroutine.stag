@@ -1,0 +1,241 @@
+module T = Types.Ty
+
+module A = Syntax.Ast.Expr
+
+module E = Typed.Expr
+
+module L = Core.List
+
+module V = Mode.Value
+
+module G = Mode.Graph
+
+module Axis = Mode.Axis
+
+let context (env : Scope.t) span =
+  match env.lexical.coroutine with
+  | None ->
+    Solver.fail
+      span
+      "yield-outside"
+      "Yield is only available inside a coroutine"
+  | Some c -> c
+
+let yield_ (env : Scope.t) span value =
+  let s = env.services.solver in
+  let c = context env span in
+  let payload = Infer.infer env (Some c.yield_ty) value in
+  Flow.end_region s span c.yield_mode payload;
+  let expr = Flow.expr s span (E.Yield payload) c.arg_ty in
+  Flow.move s span V.Enter c.arg_ty c.arg_mode expr.mode;
+  expr
+
+let resume_method (env : Scope.t) span ty (c : T.coroutine) =
+  let s = env.services.solver in
+  let path = {
+    Syntax.Path.root = true;
+    reference = None;
+    modules = [];
+    name = {Syntax.Name.text = "resume"; span = span};
+    span = span;
+  } in
+  match Value_lookup.value env path with
+  | _, scheme, _, _ ->
+    let step =
+      Solver.make s (T.Named (Names.Binder.step, [c.yield_ty; c.ret_ty]))
+    in
+    let signature =
+      Solver.arrow s (Solver.pointer s ty) (Solver.arrow s c.arg_ty step)
+    in
+    match Solver.view s scheme with
+    | T.Arrow (pair, _) ->
+      (match pair.* with
+       | domain, result ->
+         Solver.use s span result signature;
+         let method_ = Argument.member env span domain "resume" in
+         Solver.use s span method_.ty result;
+         method_)
+    | _ -> Solver.fail span "invalid-resume" "Expected a Coroutine instance"
+
+let forward (env : Scope.t) span child arg =
+  let s = env.services.solver in
+  let outer = context env span in
+  let source = Infer.infer env None child in
+  Argument.settle_for_var env source.ty;
+  let c = {(Coroutine_type.fresh s) with
+    arg_ty = outer.arg_ty;
+    yield_ty = outer.yield_ty;
+  } in
+  let target =
+    match Solver.view s source.ty with
+    | T.Ptr (item, _) ->
+      Flow.require
+        s
+        source.span
+        "Resuming requires writable access"
+        [G.Upper (V.component source.mode Axis.Access, Axis.Writable)];
+      (item, true)
+    | _ -> (source.ty, false)
+  in
+  match target with
+  | item, pointer ->
+    Argument.settle_for_var env item;
+    let resume =
+      match Solver.view s item with
+      | T.Coroutine _ | T.Var _ ->
+        Solver.use s source.span item (Solver.make s (T.Coroutine c));
+        Flow.expr
+          s
+          span
+          (E.Primitive Types.Primitive.Coroutine_resume)
+          (Coroutine_type.resume s c)
+      | _ -> resume_method env span item c
+    in
+    Flow.move s span V.Same c.arg_ty outer.arg_mode c.arg_mode;
+    Flow.move s span V.Same c.yield_ty c.yield_mode outer.yield_mode;
+    let input = Infer.infer env (Some c.arg_ty) arg in
+    Flow.move s input.span V.Same c.arg_ty input.mode c.arg_mode;
+    let result =
+      Flow.expr s span (E.Yield_from (source, pointer, input, resume)) c.ret_ty
+    in
+    Flow.move s span V.Same c.ret_ty c.ret_mode result.mode;
+    result
+
+let literal
+    (env : Scope.t)
+    expected
+    span
+    (source : A.coroutine) =
+  let s = env.services.solver in
+  (match source.unboxed_closure with
+   | true ->
+     Solver.fail
+       span
+       "unsupported-unboxed"
+       "An unboxed closure requires an implicit resume loop"
+   | false -> ());
+  let c = Coroutine_type.fresh s in
+  let id = Scope.binder env {Syntax.Name.text = ""; span = span} in
+  let slots = [c.arg_ty; c.yield_ty; c.ret_ty] in
+  let entry = c in
+  let ty = Solver.make s (T.Coroutine entry) in
+  (match expected with
+   | Some target -> Solver.use s span ty target
+   | None -> ());
+  let vars = Annotation.child env.lexical.annotations in
+  let annotate side mode written =
+    match written with
+    | None -> ()
+    | Some spec ->
+      match Annotation.binding env vars spec with
+      | item, held ->
+        Solver.unify s spec.span side item;
+        match held with
+        | Some m -> Flow.equal s spec.span mode m
+        | None -> ()
+  in
+  annotate entry.arg_ty entry.arg_mode source.arg_annotation;
+  annotate entry.ret_ty entry.ret_mode source.return_annotation;
+  let arrow = {(Solver.fresh_arrow s) with
+    domain = entry.arg_mode;
+    result = entry.ret_mode;
+  } in
+  let mode = Flow.parameter s span entry.arg_ty arrow None in
+  let closure =
+    Closure.enter
+      s
+      env.lexical.closure
+      (L.append env.lexical.module_locals env.lexical.locals)
+  in
+  let child_implicits = Pending_implicits.child env.lexical.implicits in
+  let local =
+    Scope.with_lexical env (fun l -> {l with
+      annotations = vars;
+      coroutine = Some entry;
+      frame_locals = {l.frame_locals with suspending = []};
+      closure = Closure.parameter closure entry.arg_ty entry.arg_mode;
+      components = Components.empty ();
+      implicits = child_implicits;
+    })
+  in
+  match Infer_pattern.pattern local entry.arg_ty (Components.opaque mode) source.arg with
+  | pat, scope ->
+    let body = Infer.infer scope (Some entry.ret_ty) source.coroutine_body in
+    let weak =
+      L.append
+        env.lexical.module_locals
+        (L.append env.lexical.locals (env.resolution.pending ()))
+    in
+    let bubbled =
+      Argument.settle_or_bubble
+        s
+        weak
+        slots
+        []
+        child_implicits
+        env.lexical.implicits
+    in
+    match bubbled with
+    | [] ->
+      let check_coverage (_ : unit) =
+        Coverage.check
+          local
+          source.arg.span
+          entry.arg_ty
+          [{E.pattern = pat; body = body; arm_span = span}]
+      in
+      (match Argument.outermost_queue_for s env.lexical.implicits entry.arg_ty with
+       | Some q -> Pending_implicits.add_check q check_coverage
+       | None -> check_coverage ());
+      (match Suspension.check env slots pat body with
+       | checked, layout ->
+         Solver.unify s span entry.frame (Solver.make s (T.Frame (id, layout)));
+         Flow.result s body.span arrow body;
+         let held =
+           Closure.finish s span local.lexical.closure [(entry.arg_ty, arrow)]
+         in
+         Flow.reference s span (E.Coroutine (id, pat, checked)) ty held)
+    | Cons _ ->
+      let body_cell = Ptr.make (Some body) in
+      let wrapped = {body with desc = Box.make (E.Deferred body_cell)} in
+      let all_settled (_ : unit) =
+        L.for_all
+          (fun (ob : Pending_implicits.obligation[Scope.t]) ->
+             match ob.slot.* with
+             | Some _ -> true
+             | None -> false)
+          bubbled
+      in
+      let finalise_suspension (_ : unit) =
+        let current =
+          match body_cell.* with
+          | Some b -> b
+          | None -> body
+        in
+        match Suspension.check env slots pat current with
+        | checked, layout ->
+          Solver.unify s span entry.frame (Solver.make s (T.Frame (id, layout)));
+          body_cell.* <- Some checked
+      in
+      Pending_implicits.add_ready_check
+        env.lexical.implicits
+        all_settled
+        finalise_suspension;
+      Pending_implicits.add_check
+        env.lexical.implicits
+        (fun _ ->
+           let current =
+             match body_cell.* with
+             | Some b -> b
+             | None -> body
+           in
+           Coverage.check
+             local
+             source.arg.span
+             entry.arg_ty
+             [{E.pattern = pat; body = current; arm_span = span}]);
+      Flow.result s body.span arrow body;
+      let held =
+        Closure.finish s span local.lexical.closure [(entry.arg_ty, arrow)]
+      in
+      Flow.reference s span (E.Coroutine (id, pat, wrapped)) ty held

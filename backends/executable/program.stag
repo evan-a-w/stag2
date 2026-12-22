@@ -1,0 +1,244 @@
+module B = Block
+
+module S = Core.Set
+
+module L = Core.List
+
+let next_program_id = Ptr.make 0
+
+type t = {id : int; globals : list[B.t]; body : B.t}
+
+let id (t : t) = t.id
+let same_program (a : t) (b : t) = Int.equal a.id b.id
+let body (t : t) = t.body
+let globals (t : t) = t.globals
+
+exception Invalid of string
+
+let bind (scope : S.t[int]) reg =
+  match S.mem scope reg with
+  | true -> raise (Invalid "duplicate register")
+  | false -> S.add scope reg
+
+let require (scope : S.t[int]) reg =
+  match S.mem scope reg with
+  | true -> ()
+  | false -> raise (Invalid "unbound register")
+
+let projection step =
+  match step with
+  | Types.Step.Label _ -> ()
+  | Types.Step.Index i ->
+    match Int.lt i 0 with
+    | true -> raise (Invalid "negative projection")
+    | false -> ()
+
+let unique labels =
+  let add seen label =
+    match Core.Map.mem String.compare seen label with
+    | true -> raise (Invalid "duplicate structural field")
+    | false -> Core.Map.add String.compare seen label ()
+  in
+  let _ = L.fold_left add Core.Map.empty labels in
+  ()
+
+let empty (_ : unit) : S.t[int] = S.empty ()
+
+let check_test outer scope test =
+  match test with
+  | B.Check (B.Tag (B.Dynamic reg)) ->
+    require outer reg;
+    scope
+  | B.Check _ -> scope
+  | B.Bind id -> bind scope id
+  | B.Rest (labels, id) ->
+    unique labels;
+    bind scope id
+  | B.Deref tests -> L.fold_left (check_test outer) scope tests
+  | B.Field (index, tests) ->
+    projection index;
+    L.fold_left (check_test outer) scope tests
+  | B.Either (left, right) ->
+    let a = L.fold_left (check_test outer) scope left in
+    let b = L.fold_left (check_test outer) scope right in
+    match (S.subset a b, S.subset b a) with
+    | true, true -> a
+    | _ -> raise (Invalid "inconsistent alternative bindings")
+
+type context = Runtime | Test | Stage of int
+
+let check context count scope (block : B.t) =
+  match block with
+  | B.Return r -> require scope r
+  | B.Let (r, op, rest) ->
+    L.iter (require scope) (B.inputs op);
+    let branch (arm : B.arm) =
+      check context count (L.fold_left (check_test scope) scope arm.tests) arm.body
+    in
+    (match op with
+     | B.Primitive Types.Primitive.Code_run ->
+       raise (Invalid "unlowered code invocation")
+     | B.Expect _ ->
+       (match context with
+        | Test -> ()
+        | _ -> raise (Invalid "checkpoint outside a test"))
+     | B.Describe | B.Reference (_, _) ->
+       (match context with
+        | Stage _ -> ()
+        | _ -> raise (Invalid "reflection outside a stage"))
+     | B.Template q ->
+       (match q.slot with
+        | Typed.Template.Published _ ->
+          (match (context, q.thunk) with
+           | Stage _, Some _ -> ()
+           | Stage _, None -> raise (Invalid "missing code thunk")
+           | _ -> raise (Invalid "published template outside a stage"))
+        | Typed.Template.Local i ->
+          let size =
+            match context with
+            | Stage n -> n
+            | Runtime | Test -> 0
+          in
+          match (Int.ge i 0, Int.lt i size) with
+          | true, true -> ()
+          | _ -> raise (Invalid "unbound quote template"))
+     | B.Suspend _ | B.Transfer (_, _) -> raise (Invalid "Suspension outside a coroutine")
+     | B.Global idx ->
+       (match (Int.lt idx 0, Int.lt idx count) with
+        | false, true -> ()
+        | _ -> raise (Invalid "unbound global"))
+     | B.Poly_record (None, _, Cons _) ->
+       raise (Invalid "removing fields without a base")
+     | B.Poly_record (_, fields, removed) ->
+       unique removed;
+       unique (L.map (fun pair -> match pair with name, _ -> name) fields)
+     | B.Offset [] -> raise (Invalid "empty offset")
+     | B.Offset fields -> L.iter projection fields
+     | B.Project (_, index) | B.Field_cell (_, index) -> projection index
+     | B.Closure (self, arg, captures, code) ->
+       let local_scope = L.fold_left bind (empty ()) captures in
+       let params = bind local_scope arg in
+       let inner =
+         match self with
+         | Some id -> bind params id
+         | None -> params
+       in
+       check context count inner code.*
+     | B.Select (_, arms) -> L.iter branch arms
+     | B.Handle (subject, values, raised) ->
+       check context count scope subject.*;
+       L.iter branch values;
+       L.iter branch raised
+     | _ -> ());
+    check context count (bind scope r) rest.*
+
+let verify_with_globals items block =
+  let validate = check Runtime (L.length items) (empty ()) in
+  match (L.iter validate items; validate block) with
+  | exception Invalid msg -> Error msg
+  | () ->
+    let pid = next_program_id.* in
+    next_program_id.* <- Int.add pid 1;
+    Ok {id = pid; globals = items; body = block}
+
+type stage = list[B.t]
+
+let verify_stage_globals items =
+  let validate = check (Stage 0) (L.length items) (empty ()) in
+  match L.iter validate items with
+  | exception Invalid msg -> Error msg
+  | () -> Ok items
+
+type access = Runtime_only | Code of Names.Binder.t
+type fragment = {environment : stage; entry : B.t; access : list[int * access]}
+
+let access fragment = fragment.access
+
+let environment fragment = fragment.environment
+let entry fragment = fragment.entry
+
+let verify_fragment setup access size block =
+  let count = L.length setup in
+  let check_slot seen pair =
+    match pair with
+    | index, _ ->
+      match (Int.ge index 0, Int.lt index count) with
+      | true, true ->
+        (match S.mem seen index with
+         | true -> raise (Invalid "duplicate stage global policy")
+         | false -> S.add seen index)
+      | _ -> raise (Invalid "unbound stage global")
+  in
+  match
+    (let _ = L.fold_left check_slot (empty ()) access in
+     check (Stage size) count (empty ()) block)
+  with
+  | exception Invalid msg -> Error msg
+  | () -> Ok {environment = setup; entry = block; access = access}
+
+let verify block = verify_with_globals [] block
+
+type case = {
+  name : Syntax.Name.t;
+  body_span : Source.Span.t;
+  ends_in_match : bool;
+  code : Block.t;
+}
+
+type suite_event =
+  | Initialised
+  | Hit of Syntax.Expectation.t
+  | Completed
+  | Failed
+  | Diagnostic
+
+type suite = {setup : t; cases : list[case]}
+
+let setup suite = suite.setup
+let cases suite = suite.cases
+
+let verify_suite setup cases =
+  let validate = check Test (L.length setup.globals) (empty ()) in
+  match L.iter (fun item -> validate item.code) cases with
+  | exception Invalid msg -> Error msg
+  | () -> Ok {setup = setup; cases = cases}
+
+type entries = Single of string | Arguments of int * list[string * Block.t]
+
+type benchmark = {entries : entries; iteration : Block.t}
+
+type series = {initialisers : t; benchmarks : list[benchmark]}
+
+let initialisers series = series.initialisers
+let benchmarks series = series.benchmarks
+
+let verify_series initialisers benchmarks =
+  let validate = check Runtime (L.length initialisers.globals) in
+  let seen : ptr[S.t[string]] = Ptr.make (S.empty ()) in
+  let claim label =
+    match S.mem seen.* label with
+    | true -> raise (Invalid (String.append "Duplicate benchmark name: " label))
+    | false -> seen.* <- S.add seen.* label
+  in
+  let verify_one b =
+    let scope =
+      match b.entries with
+      | Single label ->
+        claim label;
+        empty ()
+      | Arguments (_, []) -> raise (Invalid "Missing benchmark arguments")
+      | Arguments (id, args) ->
+        let argument pair =
+          match pair with
+          | label, arg ->
+            claim label;
+            validate (empty ()) arg
+        in
+        L.iter argument args;
+        bind (empty ()) id
+    in
+    validate scope b.iteration
+  in
+  match L.iter verify_one benchmarks with
+  | exception Invalid msg -> Error msg
+  | () -> Ok {initialisers = initialisers; benchmarks = benchmarks}

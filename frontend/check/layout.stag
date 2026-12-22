@@ -1,0 +1,338 @@
+module T = Types.Ty
+
+module List = Core.List
+
+module B = Names.Binder
+
+module S = Types.Signature
+
+module Map = Core.Map
+
+(* A constraint can be solved after leaving its defining scope. Keep the
+   resolved layouts in the checking transaction and visibility persistent. *)
+type t = {
+  unsized : ptr[bool];
+  all : ptr[Map.t[B.t, S.declaration, gc]];
+  sealed_types : ptr[Map.t[B.t, Source.Span.t * S.declaration, gc]];
+  frames : ptr[Map.t[B.t, S.frame_witness, gc]];
+  unsized_frames : ptr[Map.t[B.t, unit, gc]];
+  local_helpers : ptr[Map.t[B.t, unit, gc]];
+  visible : Map.t[B.t, S.declaration, gc];
+  views : Map.t[S.identity, unit, gc];
+}
+
+let empty (_ : unit) = {
+  unsized = Ptr.make false;
+  all = Ptr.make Map.empty;
+  sealed_types = Ptr.make Map.empty;
+  frames = Ptr.make Map.empty;
+  unsized_frames = Ptr.make Map.empty;
+  local_helpers = Ptr.make Map.empty;
+  visible = Map.empty;
+  views = Map.empty;
+}
+
+let has_unsized (index : t) = index.unsized.*
+
+let snapshot (index : t) =
+  let declarations =
+    Map.fold
+      (fun id pair acc -> match pair with _, d -> Map.add B.compare acc id d)
+      index.sealed_types.*
+      index.all.*
+  in
+  {S.layout_declarations = declarations; layout_frames = index.frames.*}
+
+let record_frame (index : t) (w : S.frame_witness) =
+  index.frames.* <- Map.add B.compare index.frames.* w.witness_id w
+
+let record_sealed_type (index : t) span (d : S.declaration) =
+  index.sealed_types.* <- Map.add B.compare index.sealed_types.* d.id (span, d)
+
+(* Use the runtime representation only for the layout check. Mutating the
+   live index here would expose private representations during inference. *)
+let representations (index : t) =
+  let all = (snapshot index).layout_declarations in
+  let roots = Map.fold (fun _ pair acc -> Cons (Box.make (pair, acc))) index.sealed_types.* [] in
+  ({(empty ()) with all = Ptr.make all}, roots)
+
+let rewrite_types (index : t) (ids : list[B.t]) (f : T.t -> T.t) =
+  match ids with
+  | [] -> ()
+  | _ ->
+    let mentions ty =
+      let found = Ptr.make false in
+      T.iter
+        (fun node ->
+           match (found.*, T.view node) with
+           | false, T.Named (id, _) ->
+             (match List.mem B.equal id ids with
+              | true -> found.* <- true
+              | false -> ())
+           | _ -> ())
+        ty;
+      found.*
+    in
+    let mentions_decl (d : S.declaration) =
+      match d.definition with
+      | S.Abstract | S.Unsized -> false
+      | S.Alias ty -> mentions ty
+      | S.Record fields ->
+        List.exists (fun (fd : S.field) -> mentions fd.field_ty) fields
+      | S.Variant cs ->
+        List.exists
+          (fun (c : S.constructor) -> List.exists mentions (S.argument_types c))
+          cs
+    in
+    index.frames.* <-
+      Map.map
+        (fun _ (w : S.frame_witness) ->
+           match mentions w.witness_body with
+           | false -> w
+           | true -> {w with witness_body = f w.witness_body})
+        index.frames.*;
+    index.sealed_types.* <-
+      Map.map
+        (fun _ pair ->
+           match pair with
+           | span, d ->
+             match mentions_decl d with
+             | false -> pair
+             | true -> (span, S.map_declaration f d))
+        index.sealed_types.*;
+    index.all.* <-
+      Map.map
+        (fun _ (d : S.declaration) ->
+           match mentions_decl d with
+           | false -> d
+           | true -> S.map_declaration f d)
+        index.all.*
+
+let mark_unsized_frame (index : t) (id : B.t) =
+  index.unsized.* <- true;
+  index.unsized_frames.* <- Map.add B.compare index.unsized_frames.* id ()
+
+let is_unsized_frame (index : t) (id : B.t) =
+  Map.mem B.compare index.unsized_frames.* id
+
+let mark_local_helper (index : t) (id : B.t) =
+  index.local_helpers.* <- Map.add B.compare index.local_helpers.* id ()
+
+let is_local_helper (index : t) (id : B.t) =
+  Map.mem B.compare index.local_helpers.* id
+
+let register (index : t) (d : S.declaration) =
+  (match d.definition with
+   | S.Unsized -> index.unsized.* <- true
+   | _ -> ());
+  index.all.* <- Map.add B.compare index.all.* d.id d
+
+let parameter index id = register index (describe index id [] S.Abstract)
+
+let add index d =
+  register index d;
+  {index with visible = Map.add B.compare index.visible d.id d}
+
+(* An alias makes declarations visible without transferring ownership
+   to the enclosing structure. *)
+type traversal = Owned | Visible
+
+let fold_headers traversal add initial (view : S.t) =
+  let own = List.fold_left add initial view.declarations in
+  let child acc pair =
+    match pair with
+    | _, entry ->
+      let item : S.child = entry in
+      match (traversal, item.sharing) with
+      | Owned, S.Alias_of -> acc
+      | _ -> fold_headers traversal add acc item.api
+  in
+  List.fold_left child own view.modules
+
+let owned_headers span view =
+  let collect acc d = Cons (Box.make ((span, d), acc)) in
+  List.rev (fold_headers Owned collect [] view)
+
+(* A preliminary view must not satisfy a later request for the complete,
+   possibly sealed API. *)
+let headers index view = fold_headers Visible add index view
+
+(* A lexical frame may share an identity with an already visible public
+   view. Visit each captured root explicitly, and guard recursive edges
+   by identity. Existing public declarations take precedence. *)
+let expose_with install revisit (index : t) (view : S.t) =
+  match (revisit, Map.mem S.compare index.views view.identity) with
+  | false, true -> index
+  | _ ->
+    let views = Map.add S.compare index.views view.identity () in
+    List.iter (parameter index) (S.variables view);
+    let own = List.fold_left install {index with views = views} view.declarations in
+    let child acc pair =
+      match pair with _, api -> expose_with install false acc (S.view api)
+    in
+    List.fold_left child own view.modules
+
+let expose index view = expose_with add false index view
+
+let capture index view =
+  let restore current (d : S.declaration) =
+    match Map.mem B.compare current.visible d.id with
+    | true -> current
+    | false -> add current d
+  in
+  expose_with restore true index view
+
+let resolved (index : t) id = Map.find B.compare index.all.* id
+
+let declaration (index : t) id = Map.find B.compare index.visible id
+
+type target =
+  | Parameter of int
+  | Visit of (Names.Binder.t -> unit)
+  | Pointer of (int -> bool)
+
+(* Use a declaration's by-value parameter mask without opening its body.
+   In particular a phantom argument can contain the very type being checked. *)
+let contains_with (lookup : B.t -> option[S.declaration]) target ty =
+  let compute recur node =
+    match T.view node with
+    | T.Fix (_, body) -> recur body
+    | T.Maybe_present (_, value) -> recur value
+    | T.Presence _
+    | T.Presence_join _
+    | T.Self
+    | T.Mode_argument _
+    | T.Offset (_, _, _)
+    | T.Int
+    | T.Unit
+    | T.Char
+    | T.Bool ->
+      false
+    | T.Exn
+    | T.Package (_, _)
+    | T.Evidence (_, _)
+    | T.String
+    | T.Arrow (_, _)
+    | T.Ptr (_, _)
+    | T.Frame (_, _)
+    | T.Sealed_frame _
+    | T.Coroutine _
+    | T.Code _
+    | T.Box _
+    | T.List _
+    | T.Array _ ->
+      (match target with
+       | Pointer _ -> true
+       | _ -> false)
+    | T.Var key ->
+      (match target with
+       | Parameter wanted -> Int.equal key wanted
+       | Pointer variable -> variable key
+       | _ -> false)
+    | T.Row (fields, tail)
+    | T.Poly_record (fields, tail)
+    | T.Variant (fields, tail) ->
+      List.exists recur (T.row_types fields tail)
+    | T.Context_join fields | T.Tuple fields -> List.exists recur fields
+    | T.Named (id, args) ->
+      (match target with
+       | Visit f -> f id
+       | _ -> ());
+      match lookup id with
+      | None -> raise (Failure "Missing layout for a resolved type")
+      | Some d ->
+        let contributes pair =
+          match pair with
+          | true, t -> recur t
+          | false, _ -> false
+        in
+        match (target, d.has_pointers) with
+        | Pointer _, true -> true
+        | _ -> List.exists contributes (List.zip_exn d.by_value args)
+  in
+  T.memoise compute ty
+
+let contains index = contains_with (resolved index)
+
+let describe_with lookup id parameters definition =
+  let contributes target =
+    let field = contains_with lookup target in
+    match definition with
+    | S.Abstract | S.Unsized -> true
+    | S.Alias rhs -> field rhs
+    | S.Record fields ->
+      List.exists (fun (f : S.field) -> field f.field_ty) fields
+    | S.Variant cs ->
+      List.exists
+        (fun (c : S.constructor) -> List.exists field (S.argument_types c))
+        cs
+  in
+  {
+    S.id = id;
+    parameters = parameters;
+    parameter_names = [];
+    mode_parameters = [];
+    by_value = List.map (fun key -> contributes (Parameter key)) parameters;
+    has_pointers = contributes (Pointer (fun _ -> false));
+    definition = definition;
+    written = None;
+  }
+
+let describe index = describe_with (resolved index)
+
+(* A refinement can remove pointers or make parameters phantom. Record
+   the named layouts actually consulted by each summary. Short-circuiting
+   can expose additional dependencies when a summary changes. *)
+let refine index declarations =
+  let dependents = Ptr.make Map.empty in
+  let users id =
+    match Map.find B.compare dependents.* id with
+    | None -> Map.empty
+    | Some ids -> ids
+  in
+  let work = [||] in
+  let queued = Ptr.make Map.empty in
+  let enqueue id =
+    match Map.mem B.compare queued.* id with
+    | true -> ()
+    | false ->
+      queued.* <- Map.add B.compare queued.* id ();
+      Array.push work id
+  in
+  let current id =
+    match resolved index id with
+    | Some result -> result
+    | None -> raise (Failure "Unregistered declaration")
+  in
+  let update id =
+    let lookup other =
+      let ids = Map.add B.compare (users other) id () in
+      dependents.* <- Map.add B.compare dependents.* other ids;
+      resolved index other
+    in
+    let d = current id in
+    let next = {(describe_with lookup id d.parameters d.definition) with
+      mode_parameters = d.mode_parameters;
+      parameter_names = d.parameter_names;
+      written = d.written;
+    } in
+    match
+      (Core.Bool.equal next.has_pointers d.has_pointers,
+       List.equal Core.Bool.equal next.by_value d.by_value)
+    with
+    | true, true -> ()
+    | _ ->
+      register index next;
+      Map.iter (fun user _ -> enqueue user) (users id)
+  in
+  let solve _ =
+    match Array.pop work with
+    | None -> ()
+    | Some id ->
+      queued.* <- Map.remove B.compare queued.* id;
+      update id;
+      solve ()
+  in
+  List.iter (fun d -> register index d; enqueue d.id) declarations;
+  solve ();
+  fun (d : S.declaration) -> current d.id

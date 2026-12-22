@@ -1,0 +1,478 @@
+module S = Types.Signature
+
+module T = Types.Ty
+
+module E = Typed.Expr
+
+module B = Names.Binder
+
+module L = Core.List
+
+type t = {
+  outer : Scope.t;
+  signature : S.t;
+  scope : Scope.t;
+  binder : B.t;
+  domain : T.t;
+  span : Source.Span.t;
+  substitutions : list[B.t * T.t];
+  fields : list[S.value];
+}
+
+(* Provider members receive their enclosing dictionaries before any
+   arguments written at the call site, including explicit implicits. *)
+let members params ids =
+  let argument (p : t) =
+    (p.domain, Provider_view.Selected {provider = p.signature; children = []})
+  in
+  let slot = Provider_view.Bound (L.map argument params) in
+  L.map (fun id -> (id, slot)) ids
+
+let scope t = t.scope
+let binder t = t.binder
+let domain t = t.domain
+
+let parameters t =
+  L.map (fun pair -> match pair with id, _ -> id) t.substitutions
+
+let unsupported span =
+  Solver.fail
+    span
+    "unsupported-implicit"
+    "Expected a flat named signature with immutable values"
+
+let check_sealed span (v : S.value) =
+  match v.sealed_frames with
+  | [] -> ()
+  | _ ->
+    Solver.fail
+      span
+      "unsupported-implicit"
+      "An implicit contract cannot contain a sealed coroutine frame"
+
+let fields span (api : S.t) =
+  let check (v : S.value) =
+    check_sealed span v;
+    match v.access with
+    | S.Immutable -> v
+    | _ -> unsupported span
+  in
+  (* Slot order belongs to the requested signature. Instances can implement
+     additional signatures or declare their values in a different order. *)
+  let compare (a : S.value) (b : S.value) =
+    String.compare a.binder.name b.binder.name
+  in
+  L.sort compare (L.map check api.values)
+
+let reject_sealed span (api : S.t) =
+  L.iter (check_sealed span) api.values
+
+let flat span (api : S.t) =
+  reject_sealed span api;
+  match (api.modules, api.module_types, api.exceptions) with
+  | [], [], [] -> ()
+  | _ -> unsupported span
+
+let bind_signature (env : Scope.t) (name : Syntax.Name.t) span (api : S.t) =
+  flat span api;
+  let key =
+    match api.direct with
+    | Some (S.Module key) -> key
+    | _ -> unsupported span
+  in
+  let formal = Instances.contract env span key in
+  let s = env.services.solver in
+  let arguments = Instances.arguments s span formal api in
+  let fresh (d : S.declaration) =
+    match (d.definition, d.parameters) with
+    | (S.Abstract | S.Unsized), [] -> Some (d.id, Solver.fresh s)
+    | S.Alias _, _ -> None
+    | _ -> unsupported span
+  in
+  let substitutions = L.filter_map fresh api.declarations in
+  let local = Scope.child env name in
+  let entry = {S.api = api; sharing = S.View; priority = S.Implicit} in
+  let nested = Scope.define local name entry in
+  let values = fields span api in
+  (* Only arrow-typed dictionary methods of an implicit parameter are
+     tracked as [instances]; value fields are owned by the coroutine frame
+     and checked by Copy/Free/sized/Storage.plan like ordinary values. *)
+  let method_binder (v : S.value) =
+    match Solver.expand_scheme_head s v.scheme.body with
+    | T.Arrow (_, _) -> Some v.binder
+    | _ -> None
+  in
+  {
+    outer = env;
+    signature = api;
+    scope =
+      Scope.with_lexical nested (fun l -> {l with
+        module_locals = L.append values env.lexical.module_locals;
+        frame_locals = {env.lexical.frame_locals with
+          instances =
+            L.append
+              (L.filter_map method_binder values)
+              env.lexical.frame_locals.instances;
+        };
+      });
+    binder = Scope.binder env name;
+    span = span;
+    domain = Solver.make s (T.Evidence (key, arguments));
+    substitutions = substitutions;
+    fields = values;
+  }
+
+let bind (env : Scope.t) (p : Syntax.Ast.Declaration.parameter) (api : S.t) =
+  bind_signature env p.parameter_name p.parameter_span api
+
+(* A same-contract prerequisite must consume structure. An adapter between
+   distinct contracts can pass a parameter through, but cannot grow it. *)
+let decreasing variables (result : S.t) p =
+  let solver = p.outer.services.solver in
+  let contains strict needle root =
+    let found = Ptr.make false in
+    let test ty =
+      match (found.*, strict, T.same_node ty root) with
+      | true, _, _ | _, true, true -> ()
+      | _ ->
+        match Solver.match_provider solver p.span [] ty needle with
+        | Some _ -> found.* <- true
+        | None -> ()
+    in
+    T.iter test root;
+    found.*
+  in
+  let threaded needle =
+    let found = Ptr.make false in
+    let test ty =
+      match T.view ty with
+      | T.Named (id, _) ->
+        (match L.mem B.equal id variables with
+         | true -> found.* <- true
+         | false -> ())
+      | T.Var _ -> found.* <- true
+      | _ -> ()
+    in
+    T.iter test needle;
+    found.*
+  in
+  let overlaps =
+    L.exists
+      (fun key -> L.mem S.same key (S.contracts result))
+      (S.contracts p.signature)
+  in
+  let manifest (d : S.declaration) =
+    match d.definition with
+    | S.Alias ty -> Some (d.id.name, ty)
+    | _ -> None
+  in
+  let members = L.filter_map manifest result.declarations in
+  let witness = Ptr.make false in
+  let fail _ =
+    Solver.fail
+      p.span
+      "implicit-cycle"
+      "A provider prerequisite does not decrease"
+  in
+  let target (d : S.declaration) =
+    let check constrained ty =
+      let shared = L.assoc String.equal d.id.name members in
+      (match (shared, overlaps, constrained) with
+       | Some rhs, true, true ->
+         (match contains false ty rhs with
+          | true -> ()
+          | false -> fail ())
+       | Some rhs, false, _ ->
+         (match contains true rhs ty with
+          | false -> ()
+          | true -> fail ())
+       | _ -> ());
+      let subterm =
+        match shared with
+        | Some rhs -> contains overlaps ty rhs
+        | None ->
+          L.exists
+            (fun pair -> match pair with _, rhs -> contains overlaps ty rhs)
+            members
+      in
+      match (subterm, overlaps) with
+      | true, true -> witness.* <- true
+      | true, false ->
+        (match threaded ty with
+         | true -> witness.* <- true
+         | false -> ())
+      | _ -> ()
+    in
+    match (d.parameters, d.definition) with
+    | [], (S.Abstract | S.Unsized) ->
+      check false (Solver.make solver (T.Named (d.id, [])))
+    | [], S.Alias rhs -> check true rhs
+    | _ -> ()
+  in
+  L.iter target p.signature.declarations;
+  match witness.* with
+  | true -> ()
+  | false -> fail ()
+
+let check_escape t ty (bubbled : list[Pending_implicits.obligation[Scope.t]]) =
+  match t.substitutions with
+  | [] -> ()
+  | _ ->
+    let private_id id =
+      match L.assoc B.equal id t.substitutions with
+      | None -> false
+      | Some _ -> true
+    in
+    Boundary.parameter t.outer t.span private_id;
+    Boundary.check t.outer t.span private_id ty;
+    let check_ob (ob : Pending_implicits.obligation[Scope.t]) =
+      Boundary.check t.outer t.span private_id ob.domain;
+      match ob.slot.* with
+      | None -> ()
+      | Some dict ->
+        E.iter
+          (fun (node : E.t) -> Boundary.check t.outer t.span private_id node.ty)
+          dict
+    in
+    L.iter check_ob bubbled
+
+let abstract t ty =
+  let replace id _ = L.assoc B.equal id t.substitutions in
+  let s = t.scope.services.solver in
+  let private_id id =
+    match L.assoc B.equal id t.substitutions with
+    | None -> false
+    | Some _ -> true
+  in
+  Boundary.parameter t.outer t.span private_id;
+  Solver.reveal s replace (Solver.apply s ty)
+
+(* Rewrite the parameter's private abstract types to their abstracted
+   variables inside the function body (including unpacked dictionary
+   bindings), so inlining a local suspending function never leaks an
+   abstract parameter type into an enclosing coroutine frame. *)
+let abstract_expr t (root : E.t) =
+  match t.substitutions with
+  | [] -> root
+  | _ ->
+    let s = t.scope.services.solver in
+    let replace id _ = L.assoc B.equal id t.substitutions in
+    let map_ty ty = Solver.reveal s replace (Solver.apply s ty) in
+    Layout.rewrite_types
+      t.scope.modules.layouts
+      (L.map (fun pair -> match pair with id, _ -> id) t.substitutions)
+      map_ty;
+    let map_scheme (sc : Types.Scheme.t) =
+      let refreshed = Solver.refresh s sc in
+      {refreshed with body = Solver.reveal s replace refreshed.body}
+    in
+    let map_pat (p : Typed.Pattern.t) =
+      let desc =
+        match p.desc.* with
+        | Typed.Pattern.Wildcard
+        | Typed.Pattern.Variable (_, _)
+        | Typed.Pattern.Literal _ ->
+          p.desc.*
+        | Typed.Pattern.Array (xs, rest) ->
+          Typed.Pattern.Array (L.map map_pat xs, rest)
+        | Typed.Pattern.Member (m, x) -> Typed.Pattern.Member (m, map_pat x)
+        | Typed.Pattern.Deref x -> Typed.Pattern.Deref (map_pat x)
+        | Typed.Pattern.Tuple xs -> Typed.Pattern.Tuple (L.map map_pat xs)
+        | Typed.Pattern.Poly_record (fields, rest) ->
+          Typed.Pattern.Poly_record
+            (L.map (fun pair -> match pair with k, x -> (k, map_pat x)) fields,
+             Core.Option.map map_pat rest)
+        | Typed.Pattern.Poly_variant (l, x) ->
+          Typed.Pattern.Poly_variant (l, map_pat x)
+        | Typed.Pattern.Construct (id, xs) ->
+          Typed.Pattern.Construct (id, L.map map_pat xs)
+        | Typed.Pattern.Or (a, b) -> Typed.Pattern.Or (map_pat a, map_pat b)
+      in
+      {p with desc = Box.make desc; ty = map_ty p.ty}
+    in
+    let visit (e : E.t) =
+      let arm (a : E.arm) =
+        {a with pattern = map_pat a.pattern; body = visit a.body}
+      in
+      let desc =
+        match e.desc.* with
+        | E.Readonly_cell _
+        | E.Foreign _
+        | E.Offset _
+        | E.Expect _
+        | E.Literal _
+        | E.Fresh_tag _
+        | E.Var _
+        | E.Primitive _
+        | E.Describe
+        | E.Size_of
+        | E.Hole _ ->
+          e.desc.*
+        | E.Deferred cell ->
+          (match cell.* with
+           | None -> e.desc.*
+           | Some inner ->
+             cell.* <- Some (visit inner);
+             e.desc.*)
+        | E.Residual x -> E.Residual (visit x)
+        | E.Reference (id, x) -> E.Reference (id, visit x)
+        | E.Code (id, q, syntax) ->
+          E.Code (id, Typed.Template.map visit q, visit syntax)
+        | E.Coroutine (id, pat, body) ->
+          E.Coroutine (id, map_pat pat, visit body)
+        | E.Suspension (id, E.Suspend_yield x) ->
+          E.Suspension (id, E.Suspend_yield (visit x))
+        | E.Suspension (id, E.Suspend_forward (child, arg, resume)) ->
+          E.Suspension (id, E.Suspend_forward (child, visit arg, resume))
+        | E.Suspend_loop (loop_id, params, body, args) ->
+          let map_param (p : E.loop_param) =
+            {p with param_ty = map_ty p.param_ty}
+          in
+          E.Suspend_loop
+            (loop_id, L.map map_param params, visit body, L.map visit args)
+        | E.Suspend_jump (target, args) ->
+          E.Suspend_jump (target, L.map visit args)
+        | E.Yield x -> E.Yield (visit x)
+        | E.Yield_from (child, ptr, arg, resume) ->
+          E.Yield_from (visit child, ptr, visit arg, visit resume)
+        | E.Field (x, slot) -> E.Field (visit x, slot)
+        | E.Record (base, count, fields) ->
+          E.Record
+            (Core.Option.map visit base,
+             count,
+             L.map (fun pair -> match pair with idx, x -> (idx, visit x)) fields)
+        | E.Array xs -> E.Array (L.map visit xs)
+        | E.Load x -> E.Load (visit x)
+        | E.Store (x, y) -> E.Store (visit x, visit y)
+        | E.Array_cell (x, y) -> E.Array_cell (visit x, visit y)
+        | E.Field_cell (x, i) -> E.Field_cell (visit x, i)
+        | E.Index_set (x, i, y) -> E.Index_set (visit x, visit i, visit y)
+        | E.Deref x -> E.Deref (visit x)
+        | E.Index (x, y) -> E.Index (visit x, visit y)
+        | E.Tuple xs -> E.Tuple (L.map visit xs)
+        | E.Poly_variant (l, x) -> E.Poly_variant (l, visit x)
+        | E.Construct (id, xs) -> E.Construct (id, L.map visit xs)
+        | E.Apply (f, x) -> E.Apply (visit f, visit x)
+        | E.Fun (ids, body) -> E.Fun (ids, visit body)
+        | E.Let (b, body) ->
+          let item = {b with value = visit b.value; scheme = map_scheme b.scheme} in
+          E.Let (item, visit body)
+        | E.Handle (x, arms, handlers) ->
+          E.Handle (visit x, L.map arm arms, L.map arm handlers)
+        | E.Match (x, arms) -> E.Match (visit x, L.map arm arms)
+        | E.Seq (x, y) -> E.Seq (visit x, visit y)
+      in
+      {e with desc = Box.make desc; ty = map_ty e.ty}
+    in
+    visit root
+
+(* A recursive call chooses fresh witnesses for the module parameters.
+   All other unknowns and arrow modes stay shared throughout the group.
+   Recheck the entire call once inference has exposed any occurrences
+   of the private types hidden behind ordinary variables. *)
+let recursive s span params publish header annotation =
+  let pending = Ptr.make [] in
+  let result = Ptr.make None in
+  let fresh pair = match pair with id, _ -> (id, Solver.fresh s) in
+  let instantiate _ =
+    let members = L.concat_map (fun p -> L.map fresh p.substitutions) params in
+    let replace id _ = L.assoc B.equal id members in
+    let specialise ty = Solver.reveal s replace (Solver.apply s ty) in
+    match result.* with
+    | Some ty -> specialise (header ty)
+    | None ->
+      let res =
+        match annotation with
+        | Some ty -> ty
+        | None -> Solver.fresh s
+      in
+      let provisional = specialise (header res) in
+      let check ty = Solver.unify s span provisional (specialise (header ty)) in
+      pending.* <- Cons (Box.make (check, pending.*));
+      provisional
+  in
+  publish instantiate;
+  fun ty ->
+    result.* <- Some ty;
+    L.iter (fun check -> check ty) pending.*;
+    pending.* <- []
+
+let unpack t mode body =
+  let s = t.scope.services.solver in
+  let dictionary = Flow.reference s t.span (E.Var t.binder) t.domain mode in
+  let field index (v : S.value) =
+    let local = Solver.instantiate s v.scheme in
+    let get =
+      Flow.expr s t.span (E.Field (dictionary, Types.Step.Index index)) local
+    in
+    {
+      E.name = Some v.binder;
+      kind = Syntax.Ast.Expr.Nonrecursive;
+      value = get;
+      scheme = v.scheme;
+      binding_span = t.span;
+    }
+  in
+  let bind (inner : E.t) item =
+    Flow.expr s t.span (E.Let (item, inner)) inner.ty
+  in
+  L.fold_left bind body (L.rev (L.mapi field t.fields))
+
+let provide_with (outer : Scope.t) span params build_body =
+  match params with
+  | [] -> build_body outer
+  | Cons _ ->
+    let solver = outer.services.solver in
+    let closure =
+      Closure.enter
+        solver
+        outer.lexical.closure
+        (L.append outer.lexical.module_locals outer.lexical.locals)
+    in
+    let last_scope = (L.hd_exn (L.rev params)).scope in
+    let body_scope = Scope.with_closure last_scope closure in
+    let body : E.t = build_body body_scope in
+    let wrap inner pair =
+      match pair with
+      | p, (ty, arrow) ->
+        let held = Flow.parameter solver p.span ty arrow None in
+        unpack p held inner
+    in
+    match Provider_view.prefix solver (L.map domain params) body.ty with
+    | ty, arrows ->
+      let inner = L.fold_left wrap body (L.zip_exn (L.rev params) arrows) in
+      (match L.hd_exn arrows with
+       | _, last -> Flow.result solver span last inner);
+      let mode = Closure.finish solver span closure arrows in
+      let ids = L.map (fun p -> Some p.binder) params in
+      Flow.reference solver span (E.Fun (ids, inner)) ty mode
+
+(* The exposed method has the type declared by its signature. At runtime
+   each method takes the prerequisite dictionaries before that value. *)
+let provide params (b : E.binding) =
+  match params with
+  | [] -> b
+  | Cons *(first, _) ->
+    let solver = first.scope.services.solver in
+    let span = b.binding_span in
+    let closure = Closure.enter solver first.outer.lexical.closure [] in
+    let wrap inner pair =
+      match pair with
+      | p, (ty, arrow) ->
+        let held = Flow.parameter solver p.span ty arrow None in
+        unpack p held inner
+    in
+    match Provider_view.prefix solver (L.map domain params) b.value.ty with
+    | ty, arrows ->
+      let inner = L.fold_left wrap b.value (L.zip_exn (L.rev params) arrows) in
+      (match L.hd_exn arrows with
+       | _, last -> Flow.result solver span last inner);
+      let mode = Closure.finish solver span closure arrows in
+      let ids = L.map (fun p -> Some p.binder) params in
+      let value = Flow.reference solver span (E.Fun (ids, inner)) ty mode in
+      let weak =
+        L.append first.outer.lexical.module_locals
+          (L.append first.outer.lexical.locals (first.outer.resolution.pending ()))
+      in
+      let scheme = Solver.generalise_at solver weak value.mode value.ty in
+      {b with value = value; scheme = scheme}

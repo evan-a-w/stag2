@@ -1,0 +1,916 @@
+module T = Types.Ty
+module S = Types.Signature
+module A = Syntax.Ast.Expr
+module E = Typed.Expr
+module L = Syntax.Literal
+module P = Syntax.Pattern
+module Q = Typed.Pattern
+module List = Core.List
+
+let signature_items (env : Scope.t) (d : Syntax.Ast.Declaration.t) =
+  match env.services.evaluator with
+  | Some evaluate -> Staging.signature_items evaluate env d
+  | None ->
+    match d.desc with
+    | Syntax.Ast.Declaration.Include_splice _ ->
+      Solver.fail d.span "unsupported-staging" "Staging is not supported yet"
+    | _ ->
+      Solver.fail
+        d.span
+        "unexpanded-macro"
+        "Macro expansion is not supported yet"
+
+let type_expression (env : Scope.t) span source =
+  match env.services.evaluator with
+  | None ->
+    Solver.fail span "unsupported-staging" "Staging is not supported yet"
+  | Some evaluate -> Staging.type_expression evaluate env span source
+
+let declarations (env : Scope.t) span (body : Syntax.Ast.Declaration.t) =
+  match env.services.evaluator with
+  | None ->
+    (match body.desc with
+     | Syntax.Ast.Declaration.Apply_macro (_, _)
+     | Syntax.Ast.Declaration.Include_apply (_, _) ->
+       Solver.fail
+         span
+         "unexpanded-macro"
+         "Macro expansion is not supported yet"
+     | _ ->
+       Solver.fail span "unsupported-staging" "Staging is not supported yet")
+  | Some evaluate -> Staging.declarations evaluate env span body
+
+let expr env a = infer env None a
+
+let implicit_domain s ty =
+  match Solver.view s ty with
+  | T.Arrow (pair, _) ->
+    (match pair.* with
+     | domain, result ->
+       match Solver.view s domain with
+       | T.Evidence (_, _) -> Some (domain, result)
+       | _ -> None)
+  | _ -> None
+
+(* Delay selection until all arguments and the expected result have
+   constrained the abstract members of each implicit parameter. *)
+let curried (f : A.t) =
+  match f.desc.* with
+  | A.Apply (_, _) | A.Implicit_apply (_, _) -> true
+  | _ -> false
+
+let supply (env : Scope.t) span position chained ty build =
+  let s = env.services.solver in
+  match implicit_domain s ty with
+  | None -> (ty, build)
+  | Some (domain, result) ->
+    let site =
+      match implicit_domain s result with
+      | None -> position
+      | Some _ -> match Closure.call position true with inner, _ -> inner
+    in
+    match Closure.call site chained with
+    | _, call ->
+      let next _ =
+        let fn = build () in
+        let arg = Argument.defer_or_select env span domain in
+        Closure.apply s span call fn arg result
+      in
+      supply env span position true result next
+
+let application (env : Scope.t) expected (a : A.t) =
+  let s = env.services.solver in
+  match a.desc.* with
+  | A.Apply (f, x) ->
+    (match Closure.call env.lexical.closure (curried f) with
+     | callee, initial_call ->
+       match application (Scope.with_closure env callee) None f with
+       | ty, build ->
+         let local =
+           Scope.with_closure env (Closure.nontail env.lexical.closure)
+         in
+         let chain =
+           match implicit_domain s ty with
+           | None -> (callee, initial_call)
+           | Some _ -> Closure.call env.lexical.closure true
+         in
+         match chain with
+         | position, call ->
+           match supply local f.span position (curried f) ty build with
+           | fn, ready ->
+             Argument.settle_for_var local fn;
+             let parts =
+               match Solver.view s fn with
+               | T.Arrow (pair, _) -> pair.*
+               | _ ->
+                 let arg = Solver.fresh s in
+                 let result = Solver.fresh s in
+                 Solver.unify s a.span fn (Solver.arrow s arg result);
+                 (arg, result)
+             in
+             match parts with
+             | domain, result ->
+               (match expected with
+                | None -> ()
+                | Some wanted -> Solver.use s a.span result wanted);
+               (* A later argument may determine the dictionary of an
+                  earlier argument, as in add (empty ()) key. *)
+               let arg = pending local (Some domain) x in
+               let nonrec result = Solver.application_result s a.span result in
+               (result,
+                fun _ ->
+                  Closure.apply s a.span call (ready ()) (arg ()) result))
+  | A.Implicit_apply (f, path) ->
+    (match Closure.call env.lexical.closure (curried f) with
+     | callee, call ->
+       match application (Scope.with_closure env callee) None f with
+       | ty, build ->
+         Argument.settle_for_var env ty;
+         match implicit_domain s ty with
+         | None ->
+           Solver.fail
+             path.expr_span
+             "unexpected-implicit"
+             "This function does not take an implicit argument"
+         | Some (domain, result) ->
+           let arg =
+             Argument.prepare
+               env
+               path.expr_span
+               domain
+               (Some (Template.alias env path))
+           in
+           (result,
+            fun _ -> Closure.apply s a.span call (build ()) (arg ()) result))
+  | _ ->
+    let fn = infer_node env None a in
+    (fn.ty, fun _ -> fn)
+
+let pending (env : Scope.t) expected (a : A.t) =
+  let s = env.services.solver in
+  let checked result build =
+    (match expected with
+     | None -> ()
+     | Some ty -> Solver.use s a.span result ty);
+    Solver.require_sized s a.span result;
+    build
+  in
+  match a.desc.* with
+  | A.Apply (_, _) | A.Implicit_apply (_, _) ->
+    (match application env expected a with
+     | result, build ->
+       checked
+         result
+         (fun _ ->
+            Closure.application_result s env.lexical.closure (build ())))
+  | A.Var _ ->
+    (let value = infer_node env expected a in
+     match
+       supply env a.span env.lexical.closure false value.ty (fun _ -> value)
+     with
+     | result, build -> checked result build)
+  | _ ->
+    let value = infer_node env expected a in
+    checked value.ty (fun _ -> value)
+
+let infer env expected a : E.t = pending env expected a ()
+
+let dereference (env : Scope.t) (value : E.t) =
+  let s = env.services.solver in
+  Argument.settle_for_var env value.ty;
+  match Solver.view s value.ty with
+  | T.Box item -> (T.Box item, item)
+  | _ ->
+    let item = Solver.fresh s in
+    Solver.unify s value.span value.ty (Solver.pointer s item);
+    (T.Ptr (item, Solver.fresh_cell s), item)
+
+let place (env : Scope.t) (a : A.t) =
+  let s = env.services.solver in
+  let cell desc item =
+    (Flow.expr s a.span desc (Solver.pointer s item), item)
+  in
+  let readonly (_ : unit) =
+    Solver.fail a.span "read-only" "Expected a writable place"
+  in
+  match a.desc.* with
+  | A.Var ref ->
+    (match Value_lookup.value env ref with
+     | E.Var id, item, access, held ->
+       (* Applied members are computations, with no addressable storage
+          for the value returned by the dictionary application. *)
+       (match Scope.supplied env id with
+        | Some _ ->
+          Solver.fail a.span "provider-address" "An applied provider member has no address"
+        | None -> ());
+       (match Package.address env a.span id item access held with
+        | Some pointer -> (pointer, item)
+        | None ->
+          match
+            List.exists
+              (fun (v : S.value) -> Names.Binder.equal id v.binder)
+              (List.append env.lexical.module_locals env.lexical.locals)
+          with
+          | true ->
+            (match access with
+             | S.Read_only -> readonly ()
+             | S.Mutable | S.Read_only_mut ->
+               (Flow.address
+                  s
+                  a.span
+                  (E.Var id)
+                  item
+                  held
+                  (Closure.read_path env.lexical.closure (E.Var id)),
+                item)
+             | S.Immutable ->
+               (Closure.immutable_address
+                  s
+                  env.lexical.closure
+                  a.span
+                  id
+                  item
+                  held,
+                item))
+          | false ->
+            Solver.fail
+              a.span
+              "global-address"
+              "A toplevel binding has no address")
+     | _ -> readonly ())
+  | A.Deref x ->
+    (let ptr = expr env x in
+     match dereference env ptr with _, item -> (ptr, item))
+  | A.Index (x, i) ->
+    let item = Solver.fresh s in
+    let array = infer env (Some (Solver.make s (T.Array item))) x in
+    let index = infer env (Some (Solver.make s T.Int)) i in
+    Scope.require_pointer_free env a.span item;
+    cell (E.Array_cell (array, index)) item
+  | A.Field (x, _) | A.Poly_field (x, _) ->
+    (match place env x with
+     | base, ty ->
+       let member =
+         match a.desc.* with
+         | A.Field (_, path) ->
+           let record = Record.resolve env a.span None (Some ty) [path] in
+           let field = Record.field record path in
+           (Types.Step.Index field.index, field.ty, field.modality)
+         | A.Poly_field (_, label) ->
+           Argument.settle_for_var env ty;
+           (Types.Step.Label label.text, Poly_record.project s ty label, [])
+         | _ -> raise (Failure "Expected a record field")
+       in
+       match member with
+       | step, item, modality ->
+         let desc = E.Field_cell (base, step) in
+         match Solver.view s base.ty with
+         | T.Box _ ->
+           ({
+              E.desc = Box.make desc;
+              projection = E.Whole;
+              mode = base.mode;
+              ty = Solver.make s (T.Box item);
+              span = a.span;
+            },
+            item)
+         | T.Ptr (_, held) ->
+           let nonrec held = Offset.field s a.span held modality in
+           (Flow.expr s a.span desc (Solver.make s (T.Ptr (item, held))), item)
+         | _ -> raise (Failure "Expected an addressable record"))
+  | A.At_offset (inner, offset) ->
+    (match place env inner with
+     | base, _ ->
+       Offset.project s a.span base (fun ty -> infer env (Some ty) offset))
+  | _ -> readonly ()
+
+let offset_literal (env : Scope.t) span expected steps =
+  let s = env.services.solver in
+  let source = Solver.fresh s in
+  let target = Solver.fresh s in
+  let ty = Solver.make s (T.Offset (source, target, Solver.fresh_cell s)) in
+  (match expected with
+   | Some wanted -> Solver.use s span ty wanted
+   | None -> ());
+  let step state field =
+    match state with
+    | input, rev, held ->
+      match field with
+      | Syntax.Ast.Offset_step.Poly_field n ->
+        Argument.settle_for_var env input;
+        (Poly_record.project s input n,
+         Cons (Box.make (Types.Step.Label n.text, rev)),
+         held)
+      | Syntax.Ast.Offset_step.Field path ->
+        let record = Record.resolve env path.span None (Some input) [path] in
+        let member = Record.field record path in
+        (member.ty,
+         Cons (Box.make (Types.Step.Index member.index, rev)),
+         Offset.field s path.span held member.modality)
+  in
+  match List.fold_left step (source, [], Offset.identity s span) steps with
+  | output, rev, held ->
+    Solver.unify s span ty (Solver.make s (T.Offset (source, output, held)));
+    Flow.expr s span (E.Offset (List.rev rev)) ty
+
+let infer_node (env : Scope.t) expected (a : A.t) : E.t =
+  let s = env.services.solver in
+  let position = env.lexical.closure in
+  let nonrec env = Scope.with_closure env (Closure.nontail position) in
+  let part = Scope.with_closure env (Closure.part position) in
+  let make = Flow.expr s a.span in
+  let local_module priority name annotation source body =
+    let local =
+      Local_module.enter env priority name annotation source
+    in
+    let result =
+      infer
+        (Scope.with_closure local.scope (Closure.continuation position))
+        expected
+        body
+    in
+    let check_boundary (_ : unit) =
+      List.iter
+        (fun api -> Boundary.local env name.span api result.ty)
+        local.owned
+    in
+    check_boundary ();
+    (match Pending_implicits.nearest_with_obligations env.lexical.implicits with
+     | Some q -> Pending_implicits.add_check q check_boundary
+     | None -> ());
+    List.fold_left
+      (fun (inner : E.t) item -> make (E.Let (item, inner)) inner.ty)
+      result
+      local.bindings
+  in
+  let store ptr item rhs =
+    let value = infer env (Some item) rhs in
+    make (E.Store (ptr, value)) (Solver.make s T.Unit)
+  in
+  match a.desc.* with
+  | A.Apply_macro (m, child) ->
+    (match env.services.evaluator with
+     | None ->
+       Solver.fail
+         m.span
+         "unexpanded-macro"
+         "Macro expansion is not supported yet"
+     | Some evaluate ->
+       Staging.macro
+         evaluate
+         (Scope.with_closure env position)
+         a.span
+         m
+         child)
+  | A.Stack body ->
+    Closure.stack
+      position
+      a.span
+      (fun ctx -> infer (Scope.with_closure env ctx) expected body)
+  | A.Region body ->
+    let target = Flow.fresh s in
+    let locals = List.append env.lexical.module_locals env.lexical.locals in
+    let closure = Closure.region position locals target in
+    let value =
+      infer
+        (Scope.with_lexical env (fun l -> {l with
+          closure = closure;
+          components = Components.empty ();
+        }))
+        expected
+        body
+    in
+    Flow.end_region s a.span target value;
+    {value with mode = target; span = a.span; projection = E.Whole}
+  | A.Exclave body ->
+    (match
+       Closure.exclave
+         position
+         a.span
+         (List.append env.lexical.module_locals env.lexical.locals)
+     with
+     | closure, target ->
+       let value =
+         infer
+           (Scope.with_lexical env (fun l -> {l with
+             closure = closure;
+             components = Components.empty ();
+           }))
+           expected
+           body
+       in
+       Flow.forward s a.span target value)
+  | A.Implicit_fallback inner ->
+    (match inner.desc.* with
+     | A.Let_module (true, name, annotation, source, body) ->
+       local_module S.Fallback name annotation source body
+     | _ ->
+       Solver.fail a.span "invalid-fallback" "Expected a local implicit module")
+  | A.Nontail body -> infer env expected body
+  | A.Poly_record entries
+  | A.Poly_extend (entries, _)
+  | A.Poly_update (_, entries) ->
+    (let labels = Poly_record.labels entries in
+     let base =
+       match a.desc.* with
+       | A.Poly_extend (_, x) | A.Poly_update (x, _) -> Some (expr part x)
+       | _ -> None
+     in
+     let structure =
+       match (a.desc.*, base) with
+       | _, None -> ([], None)
+       | A.Poly_extend (_, _), Some x ->
+         let tail = Some (Solver.fresh s) in
+         Solver.unify s x.span x.ty (Poly_record.make s [] tail);
+         ([], tail)
+       | _, Some x ->
+         Argument.settle_for_var env x.ty;
+         match Poly_record.split s a.span x.ty labels with
+         | _, tail -> (labels, tail)
+     in
+     match structure with
+     | removed, tail ->
+       let fields = Poly_record.fresh s labels in
+       let ty = Poly_record.make s fields tail in
+       (match expected with
+        | None -> ()
+        | Some t -> Solver.use s a.span ty t);
+       let check pair =
+         match pair with
+         | (_, value), (label, item) ->
+           (Types.Step.Label label, infer part (Some item) value)
+       in
+       let patch = List.map check (List.zip_exn entries fields) in
+       make (E.Record (base, E.Structural removed, patch)) ty)
+  | A.Poly_restrict (body, label) ->
+    (let receiver = expr part body in
+     Argument.settle_for_var env receiver.ty;
+     match Poly_record.split s a.span receiver.ty [label.text] with
+     | _, tail ->
+       make
+         (E.Record (Some receiver, E.Structural [label.text], []))
+         (Poly_record.make s [] tail))
+  | A.Quote body ->
+    (match env.stage.quote with
+     | Some template -> template env body
+     | None -> Code_context.quote env expected a.span body)
+  | A.Splice (body, substitutions) ->
+    (let expand (scope : Scope.t) =
+       let supplied =
+         match substitutions with
+         | None -> None
+         | Some _ -> Some scope.lexical.locals
+       in
+       match (scope.stage.hole, scope.services.evaluator) with
+       | Some hole, _ ->
+         let lexical =
+           match substitutions with
+           | None -> None
+           | Some _ -> Some env.lexical.locals
+         in
+         hole scope a.span body lexical
+       | None, None ->
+         Solver.fail a.span "unsupported-staging" "Staging is not supported yet"
+       | None, Some evaluate ->
+         Staging.splice evaluate scope a.span body supplied
+     in
+     let destination = Scope.with_closure env position in
+     match (substitutions, env.stage.free_names, env.stage.code_parameter) with
+     | None, _, _ | _, Some _, None -> expand destination
+     | Some xs, _, _ -> Staging.substitute destination xs expand)
+  | A.Forget (names, body) ->
+    infer
+      (Code_context.forget_names (Scope.with_closure env position) names)
+      expected
+      body
+  | A.Quote_structure items -> Quote_structure.build env a.span items
+  | A.Poly_field (body, label) ->
+    let receiver = expr env body in
+    Argument.settle_for_var env receiver.ty;
+    let item = Poly_record.project s receiver.ty label in
+    Components.field
+      s
+      env.lexical.components
+      a.span
+      receiver
+      (Types.Step.Label label.text)
+      item
+      []
+  | A.Expect marker ->
+    (match env.options.in_expect_test with
+     | true -> make (E.Expect marker) (Solver.make s T.Unit)
+     | false ->
+       Solver.fail
+         marker.span
+         "expect-outside-test"
+         "[%expect] is only allowed in a let%expect_test body")
+  | A.Literal v -> make (E.Literal v) (Solver.make s (Infer_pattern.literal v))
+  | A.Var ref ->
+    (match Value_lookup.value env ref with
+     | desc, ty, S.Immutable, mode ->
+       Argument.reference env position a.span desc ty mode
+     | desc, ty, _, held ->
+       let slot =
+         match desc with
+         | E.Var id -> Package.cell env a.span id ty held
+         | _ -> None
+       in
+       match slot with
+       | Some ptr -> make (E.Load ptr) ty
+       | None ->
+         Flow.read s a.span desc ty held (Closure.read_path position desc))
+  | A.Assign (ref, rhs) ->
+    (match Value_lookup.value env ref with
+     | desc, item, S.Mutable, held ->
+       (let slot =
+          match desc with
+          | E.Var id -> Package.address env a.span id item S.Mutable held
+          | _ -> None
+        in
+        match slot with
+        | Some ptr -> store ptr item rhs
+        | None ->
+          let value = infer env (Some item) rhs in
+          Flow.assign
+            s
+            a.span
+            desc
+            item
+            held
+            (Closure.write_path s position desc value)
+            value)
+     | _ -> Solver.fail ref.span "read-only" "Expected a writable place")
+  | A.Store (target, rhs) ->
+    (match place env target with
+     | ptr, item ->
+       Solver.unify s target.span ptr.ty (Solver.pointer s item);
+       store ptr item rhs)
+  | A.Index_set (x, i, rhs) ->
+    let item = Solver.fresh s in
+    let array = infer env (Some (Solver.make s (T.Array item))) x in
+    let index = infer env (Some (Solver.make s T.Int)) i in
+    let value = infer env (Some item) rhs in
+    make (E.Index_set (array, index, value)) (Solver.make s T.Unit)
+  | A.Offset steps -> offset_literal env a.span expected steps
+  | A.At_offset (_, _) ->
+    (match place env a with
+     | addr, item ->
+       match Solver.view s addr.ty with
+       | T.Box _ -> make (E.Deref addr) item
+       | _ -> make (E.Load addr) item)
+  | A.Poly_variant (label, arg) ->
+    let item = Solver.fresh s in
+    let ty =
+      Solver.make s (T.Variant ([(label.text, item)], Some (Solver.fresh s)))
+    in
+    (* An unsolved result has no information for the payload yet.
+       Link it after inferring the payload so a recursive occurrence
+       closes over the entire variant, as it does for structural records. *)
+    (match expected with
+     | None -> ()
+     | Some wanted ->
+       match Solver.view s wanted with
+       | T.Var _ -> ()
+       | _ -> Solver.use s a.span ty wanted);
+    let value =
+      match arg with
+      | None ->
+        Solver.unify s a.span item (Solver.make s T.Unit);
+        make (E.Literal L.Unit) item
+      | Some payload -> infer part (Some item) payload
+    in
+    make (E.Poly_variant (label.text, value)) ty
+  | A.Type_witness ty -> Reflection.witness env a.span ty
+  | A.Coroutine source ->
+    Closure.allocated
+      s
+      position
+      (Coroutine.literal env expected a.span source)
+  | A.Yield value -> Coroutine.yield_ env a.span value
+  | A.Yield_from (child, arg) -> Coroutine.forward env a.span child arg
+  | A.Pack (source, written) ->
+    let ty =
+      match (written, expected) with
+      | Some spec, _ -> Package.annotation env spec
+      | None, Some ty -> ty
+      | None, None ->
+        Solver.fail a.span "package-signature" "Expected a package signature"
+    in
+    Argument.settle_for_var env ty;
+    let id =
+      match Solver.view s ty with
+      | T.Package (id, _) -> id
+      | _ -> Solver.fail a.span "package-signature" "Expected a package type"
+    in
+    let name = {Syntax.Name.text = id.name; span = a.span} in
+    let required = Package.signature env name ty in
+    let local = Local_module.enter env S.Ordinary name None source in
+    let implementation =
+      List.assoc_exn String.equal name.text local.scope.modules.globals.modules
+    in
+    let packed = Local_module.pack local a.span ty (S.view implementation) required in
+    let check_boundary (_ : unit) =
+      List.iter (fun api -> Boundary.local env a.span api ty) local.owned
+    in
+    check_boundary ();
+    (match Pending_implicits.nearest_with_obligations env.lexical.implicits with
+     | Some q -> Pending_implicits.add_check q check_boundary
+     | None -> ());
+    (match packed with
+     | result, bindings ->
+       List.fold_left
+         (fun (inner : E.t) binding -> make (E.Let (binding, inner)) ty)
+         result
+         bindings)
+  | A.Addr x -> (match place env x with ptr, _ -> ptr)
+  | A.Deref x ->
+    (let value = expr env x in
+     match dereference env value with
+     | T.Box _, item -> make (E.Deref value) item
+     | _, item -> make (E.Load value) item)
+  | A.Index (x, i) ->
+    let item = Solver.fresh s in
+    let value = infer env (Some (Solver.make s (T.Array item))) x in
+    let index = infer env (Some (Solver.make s T.Int)) i in
+    make (E.Index (value, index)) item
+  | A.Array xs ->
+    let item = Solver.fresh s in
+    let ty = Solver.make s (T.Array item) in
+    (match expected with
+     | None -> ()
+     | Some t -> Solver.unify s a.span ty t);
+    Closure.allocated
+      s
+      position
+      (make (E.Array (List.map (infer env (Some item)) xs)) ty)
+  | A.List xs ->
+    let shape = Primitive_types.list_shape s in
+    (match expected with
+     | None -> ()
+     | Some t -> Solver.unify s a.span shape.spine t);
+    let empty = make (E.Construct (Q.Static Names.Binder.nil, [])) shape.spine in
+    let box =
+      make
+        (E.Primitive Types.Primitive.Box_make)
+        (Solver.arrow s shape.pair shape.payload)
+    in
+    let cons tail head =
+      let pair = make (E.Tuple [head; tail]) shape.pair in
+      let payload =
+        Closure.allocated s position (make (E.Apply (box, pair)) shape.payload)
+      in
+      make (E.Construct (Q.Static Names.Binder.cons, [payload])) shape.spine
+    in
+    let items = List.map (infer env (Some shape.item)) xs in
+    List.fold_left cons empty (List.rev items)
+  | A.Field (base, path) ->
+    let receiver = expr env base in
+    let record = Record.resolve env a.span None (Some receiver.ty) [path] in
+    let field = Record.field record path in
+    Components.field
+      s
+      env.lexical.components
+      a.span
+      receiver
+      (Types.Step.Index field.index)
+      field.ty
+      field.modality
+  | A.Record (base, entries) ->
+    let paths =
+      List.map (fun pair -> match pair with name, _ -> name) entries
+    in
+    let previous =
+      match base with
+      | None -> None
+      | Some e -> Some (expr env e)
+    in
+    let old =
+      match previous with
+      | None -> None
+      | Some e -> Some e.ty
+    in
+    let record = Record.resolve env a.span old expected paths in
+    (match previous with
+     | None -> Record.literal a.span record paths
+     | Some _ -> ());
+    let check pair =
+      match pair with
+      | path, value ->
+        let field = Record.field record path in
+        let item = infer part (Some field.ty) value in
+        Flow.fit s field.modality item;
+        (Types.Step.Index field.index, item)
+    in
+    let fields = List.map check entries in
+    make
+      (E.Record (previous, E.Nominal (List.length record.fields), fields))
+      record.result
+  | A.Tuple items ->
+    let xs =
+      match expected with
+      | None -> List.map (expr part) items
+      | Some ty ->
+        Argument.settle_for_var env ty;
+        match Solver.view s ty with
+        | T.Tuple fields ->
+          (match List.map2 (fun e t -> infer part (Some t) e) items fields with
+           | Some xs -> xs
+           | None ->
+             Solver.fail a.span "tuple-arity" "Wrong number of tuple elements")
+        | _ -> List.map (expr part) items
+    in
+    make
+      (E.Tuple xs)
+      (Solver.make s (T.Tuple (List.map (fun (e : E.t) -> e.ty) xs)))
+  | A.Construct (ref, args) ->
+    ((match expected with
+      | Some ty -> Argument.settle_for_var env ty
+      | None -> ());
+     match Value_lookup.constructor env expected ref with
+     | id, fields, result ->
+       let tag =
+         match Scope.local_exception env id with
+         | None -> Q.Static id
+         | Some entry ->
+           Closure.lookup_exception s env.lexical.closure ref.span entry;
+           Q.Dynamic id
+       in
+       (match expected with
+        | None -> ()
+        | Some ty -> Solver.unify s a.span ty result);
+       let items =
+         match (fields, args) with
+         | [_], Cons *(_, Cons _) ->
+           [{A.desc = Box.make (A.Tuple args); span = a.span}]
+         | _ -> args
+       in
+       let check arg field =
+         match field with
+         | ty, modality ->
+           let item = infer part (Some ty) arg in
+           Flow.fit s modality item;
+           item
+       in
+       match List.map2 check items fields with
+       | Some values -> make (E.Construct (tag, values)) result
+       | None -> Infer_pattern.arity a.span)
+  | A.Apply (_, _) | A.Implicit_apply (_, _) ->
+    raise (Failure "Application outside inference spine")
+  | A.Let_module (is_implicit, name, annotation, source, body) ->
+    let priority =
+      match is_implicit with
+      | true -> S.Implicit
+      | false -> S.Ordinary
+    in
+    local_module priority name annotation source body
+  | A.Fun (ips, params, body) ->
+    Closure.allocated
+      s
+      position
+      (Infer_binding.lambda env expected ips params body a.span)
+  | A.Let (b, inner) ->
+    (match Infer_binding.bind env b with
+     | item, scope, _ ->
+       let body =
+         infer
+           (Scope.with_closure scope (Closure.continuation position))
+           expected
+           inner
+       in
+       make (E.Let (item, body)) body.ty)
+  | A.Match (x, arms) ->
+    let value = expr env x in
+    Argument.settle_for_var env value.ty;
+    let result =
+      match expected with
+      | Some ty -> ty
+      | None -> Solver.fresh s
+    in
+    let parts = Components.of_expr env.lexical.components value in
+    let case (arm : A.arm) subject source lhs =
+      match Infer_pattern.pattern env subject source lhs with
+      | pat, scope ->
+        let body =
+          infer
+            (Scope.with_closure scope (Closure.continuation position))
+            (Some result)
+            arm.body
+        in
+        {E.pattern = pat; body = body; arm_span = arm.arm_span}
+    in
+    let handler item =
+      match item with
+      | arm, lhs ->
+        case arm (Solver.make s T.Exn) (Components.opaque (Flow.fresh s)) lhs
+    in
+    let split cases handlers (remaining : list[A.arm]) =
+      match remaining with
+      | [] ->
+        (let values = List.rev cases in
+         let raised = List.map handler (List.rev handlers) in
+         (match (values, raised) with
+          | [], Cons _ ->
+            Solver.fail
+              a.span
+              "missing-value-case"
+              "A match must handle normal values too"
+          | _ ->
+            let check (_ : unit) = Coverage.check env a.span value.ty values in
+            match Argument.outermost_queue_for s env.lexical.implicits value.ty with
+            | Some q -> Pending_implicits.add_check q check
+            | None -> check ());
+         match raised with
+         | [] -> make (E.Match (value, values)) result
+         | _ -> make (E.Handle (value, values, raised)) result)
+      | Cons *(arm, rest) ->
+        match P.branch arm.pattern with
+        | P.Value lhs ->
+          let input =
+            match lhs.desc.* with
+            | P.Variable _ -> Coverage.residual env value.ty cases
+            | _ -> value.ty
+          in
+          let item = case arm input parts lhs in
+          split (Cons (Box.make (item, cases))) handlers rest
+        | P.Raised lhs ->
+          split cases (Cons (Box.make ((arm, lhs), handlers))) rest
+    in
+    split [] [] arms
+  | A.Seq (x, y) ->
+    let first = expr env x in
+    let second =
+      infer (Scope.with_closure env (Closure.continuation position)) expected y
+    in
+    make (E.Seq (first, second)) second.ty
+  | A.Annotated (x, ty) ->
+    match Annotation.binding env (Annotation.child env.lexical.annotations) ty with
+    | wanted, annotation ->
+      let closure = Closure.annotated s a.span position wanted annotation in
+      let value = infer (Scope.with_closure env closure) (Some wanted) x in
+      (* Expression modes bound the use. Only a binding declares the
+         mode that subsequent references see. *)
+      let _ = Flow.annotate s a.span wanted value.mode annotation in
+      let projection =
+        match annotation with
+        | None -> value.projection
+        | Some _ -> E.Whole
+      in
+      {value with ty = wanted; span = a.span; projection = projection}
+
+let expect_test (scope : Scope.t) name span source =
+  let s = scope.services.solver in
+  let implicits = Pending_implicits.create (Solver.queue_ids s) in
+  let env = {scope with
+    options = {scope.options with in_expect_test = true};
+    lexical = {scope.lexical with implicits = implicits};
+  } in
+  let body = infer env (Some (Solver.make s T.Unit)) source in
+  Argument.settle_all implicits;
+  {
+    Typed.Expect_test.nested = env.modules.nested;
+    name = name;
+    span = span;
+    body = body;
+  }
+
+let benchmark (env : Scope.t) name span parameter source =
+  let s = env.services.solver in
+  let implicits = Pending_implicits.create (Solver.queue_ids s) in
+  let nonrec env = Scope.with_implicits env implicits in
+  let finish parameter body = {
+    Typed.Benchmark.name = name;
+    parameter = parameter;
+    body = body;
+    span = span;
+  } in
+  match parameter with
+  | None ->
+    let body = expr env source in
+    Argument.settle_all implicits;
+    finish None body
+  | Some (n, args) ->
+    (* Each argument lives for its benchmark. The iteration has its own
+       function region, so a reference into that region cannot escape. *)
+    let ty = Solver.fresh s in
+    let arrow = Solver.fresh_arrow s in
+    let argument a =
+      let value = infer env (Some ty) a in
+      Flow.move s value.span Mode.Value.Same ty value.mode arrow.domain;
+      (* Elaboration may erase a local module around the argument. *)
+      {value with span = a.span}
+    in
+    let values = List.map argument args in
+    let id = Scope.binder env n in
+    let held = Flow.parameter s n.span ty arrow None in
+    let local =
+      Scope.add (Infer_binding.enter_function env) S.Immutable id (Solver.mono_at held ty)
+    in
+    let body =
+      expr
+        (Scope.with_closure local (Closure.returning local.lexical.closure arrow))
+        source
+    in
+    Argument.settle_all implicits;
+    Flow.result s body.span arrow body;
+    let _ = Closure.finish s span local.lexical.closure [(ty, arrow)] in
+    finish (Some (id, values)) body

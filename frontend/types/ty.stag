@@ -1,0 +1,658 @@
+module List = Core.List
+
+type identity = {identity_id : int; path : list[string]; tag : exn; matches : exn -> bool}
+type arena = {identity : identity; next : ptr[int]}
+
+type t = {
+  unit_identity : identity;
+  index : int;
+  node : box[desc];
+  declared_order : list[string * t];
+  variables : list[int];
+}
+
+type arrow = {
+  domain : Mode.Value.t;
+  result : Mode.Value.t;
+  curry : Mode.Value.t;
+}
+
+type cell = {stage : Mode.Graph.node; provenance : Mode.Graph.node}
+
+type storage =
+  | Value of t
+  | Cell of t
+  | Shared_cell
+  | Instance
+
+type slot = {
+  binder : Names.Binder.t;
+  storage : storage;
+}
+
+type frame = {
+  args : list[t];
+  held : list[slot];
+  captures : list[int];
+  live : list[Names.Binder.t * list[int]];
+}
+
+type frame_ability = Opaque | Freeable | Copyable
+
+type sealed_frame = {
+  id : Names.Binder.t;
+  ability : frame_ability;
+  sealed_args : list[t];
+  free : option[Names.Binder.t];
+  copy : option[Names.Binder.t];
+}
+
+type coroutine = {
+  arg_ty : t;
+  yield_ty : t;
+  ret_ty : t;
+  frame : t;
+  arg_mode : Mode.Value.t;
+  yield_mode : Mode.Value.t;
+  ret_mode : Mode.Value.t;
+}
+
+type desc =
+  | Int
+  | String
+  | Char
+  | Unit
+  | Bool
+  | Exn
+  | Var of int
+  | Mode_argument of cell
+  | Self
+  | Fix of t * t
+  | Named of Names.Binder.t * list[t]
+  | Evidence of Names.Binder.t * list[t]
+  | Package of Names.Binder.t * list[string * t]
+  | List of t
+  | Array of t
+  | Ptr of t * cell
+  | Offset of t * t * cell
+  | Coroutine of coroutine
+  | Frame of Names.Binder.t * frame
+  | Sealed_frame of sealed_frame
+  | Code of t
+  | Box of t
+  | Presence of bool
+  | Presence_join of list[t]
+  | Context_join of list[t]
+  | Maybe_present of t * t
+  | Row of list[string * t] * option[t]
+  | Poly_record of list[string * t] * option[t]
+  | Variant of list[string * t] * option[t]
+  | Tuple of list[t]
+  | Arrow of box[t * t] * arrow
+
+let next_identity_id = Ptr.make 0
+
+let fresh_identity path =
+  let id = next_identity_id.* in
+  next_identity_id.* <- Core.Int.succ id;
+  (* Local exception declarations mint a fresh tag on every call. *)
+  let module Token =
+    struct
+      exception Tag
+
+      let matches tag =
+        match tag with
+        | Tag -> true
+        | _ -> false
+    end
+  in
+  {identity_id = id; path = path; tag = Token.Tag; matches = Token.matches}
+
+let arena path = {identity = fresh_identity path; next = Ptr.make 0}
+
+let identity arena = arena.identity
+let owner key = key.path
+let same_identity a b = a.matches b.tag
+
+let view t = t.node.*
+let variables t = t.variables
+
+(* Node identity is scoped to one checked version of its unit. Structural
+   type equality never depends on the order in which nodes were allocated. *)
+let same_node a b =
+  match Int.equal a.index b.index with
+  | false -> false
+  | true -> same_identity a.unit_identity b.unit_identity
+
+let row_types fields tail =
+  let items = List.map (fun pair -> match pair with _, ty -> ty) fields in
+  match tail with
+  | None -> items
+  | Some t -> Cons (Box.make (t, items))
+
+let row_like desc fields tail =
+  match desc with
+  | Row (_, _) -> Row (fields, tail)
+  | Variant (_, _) -> Variant (fields, tail)
+  | Poly_record (_, _) -> Poly_record (fields, tail)
+  | _ -> raise (Failure "Expected a structural row")
+
+(* Store the original sequence only where canonical sorting changes it.
+   Rewrites preserve the sequence for reflection. Equality and unification
+   always use the sorted view. *)
+let declared ty =
+  match ty.declared_order with
+  | [] -> view ty
+  | fields ->
+    match view ty with
+    | Row (_, tail) | Variant (_, tail) | Poly_record (_, tail) ->
+      row_like (view ty) fields tail
+    | _ -> raise (Failure "Expected a structural row")
+
+(* Both structural type constructors admit the same kind of row tail. *)
+let row desc fields tail =
+  let compare a b = match (a, b) with (x, _), (y, _) -> String.compare x y in
+  let normal pair =
+    match pair with
+    | label, ty ->
+      match view ty with
+      | Maybe_present (presence, value) ->
+        (match view presence with
+         | Presence false -> None
+         | Presence true -> Some (label, value)
+         | _ -> Some pair)
+      | _ -> Some pair
+  in
+  let finish fields tail =
+    let original = List.filter_map normal fields in
+    let sorted = List.sort compare original in
+    let equal x y = Int.equal (compare x y) 0 in
+    let order =
+      match List.equal equal original sorted with
+      | true -> []
+      | false -> original
+    in
+    (row_like desc sorted tail, order)
+  in
+  match tail with
+  | Some rest ->
+    (match declared rest with
+     | Row (more, next) -> finish (List.append fields more) next
+     | _ -> finish fields tail)
+  | None -> finish fields None
+
+let slot_type (s : slot) =
+  match s.storage with
+  | Value ty | Cell ty -> Some ty
+  | Shared_cell | Instance -> None
+
+let frame_types (f : frame) =
+  List.append f.args (List.filter_map slot_type f.held)
+
+let same_ability a b =
+  match (a, b) with
+  | Opaque, Opaque | Freeable, Freeable | Copyable, Copyable -> true
+  | _ -> false
+
+let channels (c : coroutine) = [c.arg_ty; c.yield_ty; c.ret_ty; c.frame]
+
+let compute_variables desc =
+  let merge acc child =
+    let add ids id =
+      match List.mem Int.equal id ids with
+      | true -> ids
+      | false -> Cons (Box.make (id, ids))
+    in
+    List.fold_left add acc child.variables
+  in
+  match desc with
+  | Var i -> [i]
+  | Presence _ | Mode_argument _ -> []
+  | Self -> []
+  | Fix (_, body) -> body.variables
+  | Code x | List x | Array x | Box x | Ptr (x, _) -> x.variables
+  | Row (fields, tail)
+  | Poly_record (fields, tail)
+  | Variant (fields, tail) ->
+    List.rev (List.fold_left merge [] (row_types fields tail))
+  | Package (_, fields) ->
+    List.rev (List.fold_left merge [] (row_types fields None))
+  | Coroutine c -> List.rev (List.fold_left merge [] (channels c))
+  | Frame (_, f) -> List.rev (List.fold_left merge [] (frame_types f))
+  | Sealed_frame sf -> List.rev (List.fold_left merge [] sf.sealed_args)
+  | Context_join xs
+  | Presence_join xs
+  | Tuple xs
+  | Named (_, xs)
+  | Evidence (_, xs) ->
+    List.rev (List.fold_left merge [] xs)
+  | Maybe_present (a, b) | Offset (a, b, _) ->
+    List.rev (merge (merge [] a) b)
+  | Arrow (pair, _) ->
+    (match pair.* with a, b -> List.rev (merge (merge [] a) b))
+  | Int | String | Char | Unit | Bool | Exn -> []
+
+let make arena desc =
+  let normal =
+    match desc with
+    | Row (fields, tail)
+    | Poly_record (fields, tail)
+    | Variant (fields, tail) ->
+      row desc fields tail
+    | _ -> (desc, [])
+  in
+  match normal with
+  | desc, order ->
+    let index = arena.next.* in
+    arena.next.* <- Core.Int.succ index;
+    {
+      unit_identity = arena.identity;
+      index = index;
+      node = Box.make desc;
+      declared_order = order;
+      variables = compute_variables desc;
+    }
+
+let same_term a b =
+  match (view a, view b) with
+  | Var i, Var j ->
+    (match same_identity a.unit_identity b.unit_identity with
+     | false -> false
+     | true -> Int.equal i j)
+  | _ -> same_node a b
+
+let context_join arena rows =
+  let add rev item =
+    match view item with
+    | Context_join terms -> List.fold_left add rev terms
+    | Row ([], None) -> rev
+    | Row ([], Some rest) -> add rev rest
+    | _ ->
+      match List.mem same_term item rev with
+      | true -> rev
+      | false -> Cons (Box.make (item, rev))
+  in
+  match List.fold_left add [] rows with
+  | [] -> make arena (Row ([], None))
+  | [one] -> one
+  | rev -> make arena (Context_join (List.rev rev))
+
+(* The requirement of two splices is the disjunction of their requirements.
+   Flatten at each substitution so a solved input can remove the whole field. *)
+let presence_join arena flags =
+  let add acc flag =
+    match (acc, view flag) with
+    | None, _ | _, Presence true -> None
+    | _, Presence false -> acc
+    | _, Presence_join terms -> List.fold_left add acc terms
+    | Some terms, _ ->
+      match List.mem same_term flag terms with
+      | true -> acc
+      | false -> Some (Cons (Box.make (flag, terms)))
+  in
+  match List.fold_left add (Some []) flags with
+  | None -> make arena (Presence true)
+  | Some [] -> make arena (Presence false)
+  | Some [one] -> one
+  | Some terms -> make arena (Presence_join (List.rev terms))
+
+(* A bucket can contain different revisions of the same unit. Only the
+   generative identity and index together establish node equality. *)
+let memoise compute =
+  let compare a b =
+    match Int.compare a.index b.index with
+    | 0 -> List.compare String.compare a.unit_identity.path b.unit_identity.path
+    | n -> n
+  in
+  let seen = Ptr.make Core.Map.empty in
+  let bucket node =
+    match Core.Map.find compare seen.* node with
+    | None -> []
+    | Some xs -> xs
+  in
+  let visit node =
+    match List.assoc same_node node (bucket node) with
+    | Some result -> result
+    | None ->
+      let result = compute visit node in
+      let items = Cons (Box.make ((node, result), bucket node)) in
+      seen.* <- Core.Map.add compare seen.* node items;
+      result
+  in
+  visit
+
+(* Transform each node once and preserve unmodified subgraphs even across
+   separate instantiations. Variable replacements are simultaneous. *)
+type key_kind = Evidence_key | Package_key
+
+let transform arena resolve variable named sealed contract modes unfolding ty =
+  let compute visit node =
+    match resolve node with
+    | Some replacement -> visit replacement
+    | None ->
+      let unary ctor x =
+        let y = visit x in
+        match same_node x y with
+        | true -> node
+        | false -> make arena (ctor y)
+      in
+      match declared node with
+      | Self ->
+        (match unfolding with
+         | None -> node
+         | Some (binder, value) ->
+           match same_node binder node with
+           | true -> value
+           | false -> node)
+      | Fix (binder, body) ->
+        (let descend _ = unary (fun x -> Fix (binder, x)) body in
+         match unfolding with
+         | None -> descend ()
+         | Some (target, _) ->
+           match same_node target binder with
+           | true -> node
+           | false -> descend ())
+      | List x -> unary (fun y -> List y) x
+      | Presence _ -> node
+      | Context_join rows ->
+        (let mapped = List.map visit rows in
+         match List.equal same_node rows mapped with
+         | true -> node
+         | false -> context_join arena mapped)
+      | Presence_join flags ->
+        (let terms = List.map visit flags in
+         match List.equal same_node flags terms with
+         | true -> node
+         | false -> presence_join arena terms)
+      | Maybe_present (a, b) ->
+        (let x = visit a in
+         let y = visit b in
+         match (same_node x a, same_node y b) with
+         | true, true -> node
+         | _ -> make arena (Maybe_present (x, y)))
+      | Offset (a, b, cell) ->
+        (let x = visit a in
+         let y = visit b in
+         match (modes, same_node x a, same_node y b) with
+         | None, true, true -> node
+         | None, _, _ -> make arena (Offset (x, y, cell))
+         | Some (_, map_cell), _, _ ->
+           make arena (Offset (x, y, map_cell cell)))
+      | Mode_argument c ->
+        (match modes with
+         | None -> node
+         | Some (_, map_cell) -> make arena (Mode_argument (map_cell c)))
+      | Ptr (x, cell) ->
+        (match modes with
+         | None -> unary (fun y -> Ptr (y, cell)) x
+         | Some (_, map_cell) -> make arena (Ptr (visit x, map_cell cell)))
+      | Frame (id, f) ->
+        (let map_slot (v : slot) =
+           match v.storage with
+           | Value ty -> {v with storage = Value (visit ty)}
+           | Cell ty -> {v with storage = Cell (visit ty)}
+           | Shared_cell | Instance -> v
+         in
+         let updated = {f with
+           args = List.map visit f.args;
+           held = List.map map_slot f.held;
+         } in
+         match List.equal same_node (frame_types f) (frame_types updated) with
+         | true -> node
+         | false -> make arena (Frame (id, updated)))
+      | Sealed_frame sf ->
+        (let ys = List.map visit sf.sealed_args in
+         match sealed sf ys with
+         | Some replacement -> replacement
+         | None ->
+           match List.equal same_node sf.sealed_args ys with
+           | true -> node
+           | false -> make arena (Sealed_frame {sf with sealed_args = ys}))
+      | Coroutine c ->
+        (let mapped = {c with
+           arg_ty = visit c.arg_ty;
+           yield_ty = visit c.yield_ty;
+           ret_ty = visit c.ret_ty;
+           frame = visit c.frame;
+         } in
+         match modes with
+         | None ->
+           (match List.equal same_node (channels c) (channels mapped) with
+            | true -> node
+            | false -> make arena (Coroutine mapped))
+         | Some (value, _) ->
+           make
+             arena
+             (Coroutine
+                {mapped with
+                  arg_mode = value c.arg_mode;
+                  yield_mode = value c.yield_mode;
+                  ret_mode = value c.ret_mode;
+                }))
+      | Code x -> unary (fun y -> Code y) x
+      | Box x -> unary (fun y -> Box y) x
+      | Array x -> unary (fun y -> Array y) x
+      | Int | String | Char | Unit | Bool | Exn -> node
+      | Var i ->
+        (match variable i with
+         | Some replacement -> replacement
+         | None -> node)
+      | Row (fields, tail)
+      | Poly_record (fields, tail)
+      | Variant (fields, tail) ->
+        (let field pair = match pair with key, value -> (key, visit value) in
+         let mapped = List.map field fields in
+         let rest =
+           match tail with
+           | None -> None
+           | Some x -> Some (visit x)
+         in
+         match
+           List.equal same_node (row_types fields tail) (row_types mapped rest)
+         with
+         | true -> node
+         | false -> make arena (row_like (view node) mapped rest))
+      | Tuple xs ->
+        (let ys = List.map visit xs in
+         match List.equal same_node xs ys with
+         | true -> node
+         | false -> make arena (Tuple ys))
+      | Package (id, fields) ->
+        (let mapped =
+           List.map (fun item -> match item with k, t -> (k, visit t)) fields
+         in
+         let renamed = contract Package_key id in
+         match
+           (Names.Binder.equal id renamed,
+            List.equal
+              same_node
+              (row_types fields None)
+              (row_types mapped None))
+         with
+         | true, true -> node
+         | _ -> make arena (Package (renamed, mapped)))
+      | Evidence (id, xs) ->
+        (let ys = List.map visit xs in
+         let renamed = contract Evidence_key id in
+         match (Names.Binder.equal id renamed, List.equal same_node xs ys) with
+         | true, true -> node
+         | _ -> make arena (Evidence (renamed, ys)))
+      | Named (id, xs) ->
+        (let ys = List.map visit xs in
+         match named id ys with
+         | Some replacement -> replacement
+         | None ->
+           match List.equal same_node xs ys with
+           | true -> node
+           | false -> make arena (Named (id, ys)))
+      | Arrow (pair, arrow) ->
+        match pair.* with
+        | a, b ->
+          let x = visit a in
+          let y = visit b in
+          match (modes, same_node a x, same_node b y) with
+          | None, true, true -> node
+          | None, _, _ -> make arena (Arrow (Box.make (x, y), arrow))
+          | Some (value, _), _, _ ->
+            let mapped = {
+              domain = value arrow.domain;
+              result = value arrow.result;
+              curry = value arrow.curry;
+            } in
+            make arena (Arrow (Box.make (x, y), mapped))
+  in
+  memoise compute ty
+
+let rewrite arena resolve variable named ty =
+  transform
+    arena
+    resolve
+    variable
+    named
+    (fun _ _ -> None)
+    (fun _ id -> id)
+    None
+    None
+    ty
+
+let rewrite_sealed arena sealed ty =
+  transform
+    arena
+    (fun _ -> None)
+    (fun _ -> None)
+    (fun _ _ -> None)
+    sealed
+    (fun _ id -> id)
+    None
+    None
+    ty
+
+(* Recursive types remain finite DAGs. The binder is a generative leaf,
+   shared by references in this body and hidden by a nested copy. *)
+let unfold arena ty =
+  match view ty with
+  | Fix (binder, body) ->
+    transform
+      arena
+      (fun _ -> None)
+      (fun _ -> None)
+      (fun _ _ -> None)
+      (fun _ _ -> None)
+      (fun _ id -> id)
+      None
+      (Some (binder, ty))
+      body
+  | _ -> ty
+
+let rename_keys arena contract ty =
+  transform
+    arena
+    (fun _ -> None)
+    (fun _ -> None)
+    (fun _ _ -> None)
+    (fun _ _ -> None)
+    contract
+    None
+    None
+    ty
+
+let remap arena value cell ty =
+  transform
+    arena
+    (fun _ -> None)
+    (fun _ -> None)
+    (fun _ _ -> None)
+    (fun _ _ -> None)
+    (fun _ id -> id)
+    (Some (value, cell))
+    None
+    ty
+
+let iter_children visit t =
+  match view t with
+  | Presence _
+  | Int
+  | String
+  | Char
+  | Bool
+  | Unit
+  | Exn
+  | Mode_argument _
+  | Var _
+  | Self ->
+    ()
+  | Fix (_, body) -> visit body
+  | Coroutine c -> List.iter visit (channels c)
+  | Frame (_, f) -> List.iter visit (frame_types f)
+  | Sealed_frame sf -> List.iter visit sf.sealed_args
+  | Code x | List x | Array x | Box x | Ptr (x, _) -> visit x
+  | Maybe_present (a, b) | Offset (a, b, _) ->
+    visit a;
+    visit b
+  | Row (fields, tail)
+  | Poly_record (fields, tail)
+  | Variant (fields, tail) ->
+    List.iter visit (row_types fields tail)
+  | Context_join xs
+  | Presence_join xs
+  | Tuple xs
+  | Named (_, xs)
+  | Evidence (_, xs) ->
+    List.iter visit xs
+  | Package (_, fields) -> List.iter visit (row_types fields None)
+  | Arrow (pair, _) ->
+    match pair.* with
+    | x, y ->
+      visit x;
+      visit y
+
+let iter f =
+  let collect visit t =
+    f t;
+    iter_children visit t
+  in
+  memoise collect
+
+let mode_nodes ty =
+  let nodes = Ptr.make [] in
+  let add xs = nodes.* <- List.rev_append xs nodes.* in
+  let collect t =
+    match view t with
+    | Mode_argument c | Ptr (_, c) | Offset (_, _, c) ->
+      add [c.stage; c.provenance]
+    | Coroutine c ->
+      List.iter
+        (fun v -> add (Mode.Value.nodes v))
+        [c.arg_mode; c.yield_mode; c.ret_mode]
+    | Arrow (_, m) ->
+      List.iter
+        (fun v -> add (Mode.Value.nodes v))
+        [m.domain; m.result; m.curry]
+    | _ -> ()
+  in
+  iter collect ty;
+  List.rev nodes.*
+
+module Codec = struct
+  let identity_key (k : identity) = k.identity_id
+  let node_identity (t : t) = t.unit_identity
+  let node_index (t : t) = t.index
+  let declared_order (t : t) = t.declared_order
+
+  let restore_node unit_identity index desc declared_order =
+    (match Int.lt index 0 with
+     | true -> raise (Invalid_argument "Negative type node index")
+     | false -> ());
+    (match (declared_order, desc) with
+     | [], _ -> ()
+     | Cons _, (Row (_, _) | Variant (_, _) | Poly_record (_, _)) -> ()
+     | Cons _, _ ->
+       raise (Invalid_argument "declared_order on non-row type node"));
+    {
+      unit_identity = unit_identity;
+      index = index;
+      node = Box.make desc;
+      declared_order = declared_order;
+      variables = compute_variables desc;
+    }
+end

@@ -1,0 +1,747 @@
+module S = Types.Signature
+
+module T = Types.Ty
+
+module E = Typed.Expr
+
+module B = Names.Binder
+
+module L = Core.List
+
+let resolve (env : Scope.t) span v =
+  match env.resolution.demand v with
+  | Some ready -> ready
+  | None -> Solver.fail span "unbound-value" "Unavailable module member"
+
+let furnish_with (env : Scope.t) span active ty actual children select =
+  let s = env.services.solver in
+  match Solver.view s ty with
+  | T.Evidence (key, args) ->
+    let formal = Instances.contract env span key in
+    Evidence.flat span formal;
+    let given = Instances.arguments s span formal actual in
+    L.iter
+      (fun pair -> match pair with x, y -> Solver.unify s span x y)
+      (L.zip_exn args given);
+    let nonrec resolve = resolve env span in
+    let defer _ check = check (fun s -> s) resolve in
+    let view =
+      Seal_core.prepare
+        Seal_core.Non_generative
+        env
+        span
+        defer
+        {actual with prerequisites = []}
+        formal
+    in
+    (* An explicit module constrains the result immediately. Subsequent
+       arguments may still determine the provider's own prerequisites. *)
+    fun _ ->
+      construct env span active actual (children ()) (select view)
+  | _ ->
+    Solver.fail
+      span
+      "unexpected-implicit"
+      "This function does not take an implicit argument"
+
+let furnish (env : Scope.t) span active ty actual children =
+  furnish_with env span active ty actual children (fun view pick ->
+    let field (v : S.value) = pick v.binder None in
+    Flow.expr
+      env.services.solver
+      span
+      (E.Tuple (L.map field (Evidence.fields span view)))
+      ty)
+
+let supply (env : Scope.t) span active domain choice =
+  match choice with
+  | Provider_view.Selected proof ->
+    furnish env span active domain proof.provider (fun _ -> proof.children)
+  | Provider_view.Self root ->
+    fun _ ->
+      let fn = L.assoc_exn T.same_node root active in
+      Automatic.build env span domain (Automatic.Dispatch fn)
+  | Provider_view.Automatic (recursive, shape) ->
+    fun _ ->
+      let field pair =
+        match pair with
+        | _, value ->
+          match T.view value.E.ty with
+          | T.Evidence (_, [item]) -> (item, value)
+          | _ -> Evidence.unsupported span
+      in
+      let build frames =
+        dictionaries
+          env
+          span
+          frames
+          shape
+          (fun args ->
+             Automatic.build
+               env
+               span
+               domain
+               (Automatic.Structural (Provider_view.map field args)))
+      in
+      match recursive with
+      | None -> build active
+      | Some root ->
+        Automatic.tie
+          env
+          span
+          domain
+          (fun fn -> build (Cons (Box.make ((root, fn), active))))
+
+let dictionaries (env : Scope.t) span active children build =
+  let s = env.services.solver in
+  let argument pair =
+    match pair with
+    | domain, proof ->
+      let value = supply env span active domain proof () in
+      let binder =
+        Scope.binder env {Syntax.Name.text = "dictionary"; span = span}
+      in
+      let binding = {
+        E.name = Some binder;
+        kind = Syntax.Ast.Expr.Nonrecursive;
+        value = value;
+        scheme = Solver.mono_at value.mode domain;
+        binding_span = span;
+      } in
+      (binding, Flow.reference s span (E.Var binder) domain value.mode)
+  in
+  let arguments = Provider_view.map argument children in
+  let bind (inner : E.t) pair =
+    match pair with b, _ -> Flow.expr s span (E.Let (b, inner)) inner.ty
+  in
+  L.fold_left bind (build arguments) (L.rev (Provider_view.parts arguments))
+
+(* Derive the prerequisite arrows from exactly the evidence being applied,
+   preserving the order of the dictionaries supplied by the caller. *)
+let with_dictionaries s span ty arguments lookup =
+  let domains = L.map (fun (arg : E.t) -> arg.ty) arguments in
+  let fn = lookup (Provider_view.lift s domains ty) in
+  let apply (fn : E.t) arg =
+    match T.view fn.ty with
+    | T.Arrow (types, _) ->
+      (match types.* with
+       | _, result -> Flow.application s span fn arg result None)
+    | _ -> raise (Failure "Missing prerequisite arrow")
+  in
+  L.fold_left apply fn arguments
+
+let construct_with (env : Scope.t) span (actual : S.t) (arguments : list[E.t]) build =
+  let s = env.services.solver in
+  let member id selected =
+    let named (item : S.value) = B.equal item.binder id in
+    match L.find named actual.values with
+    | None -> raise (Failure "Missing checked implicit member")
+    | Some value ->
+      let ready = resolve env span value in
+      let instance =
+        match selected with
+        | None -> Solver.instance s ready.scheme
+        | Some pair -> pair
+      in
+      match instance with
+      | item, mode ->
+        let position = Closure.nontail env.lexical.closure in
+        let lookup ty =
+          match Closure.lookup s env.lexical.closure span (E.Var id, ty, ready.access, mode) with
+          | desc, t, S.Immutable, held -> (desc, t, held)
+          | _ -> Evidence.unsupported span
+        in
+        (* Ordinary members can be lexical views of an applied provider.
+           A selected provider already owns its arguments, even on re-entry. *)
+        match arguments with
+        | [] ->
+          (match lookup item with
+           | desc, t, held -> reference env position span desc t held)
+        | _ ->
+          with_dictionaries s span item arguments (fun lifted ->
+            match lookup lifted with
+            | desc, t, held -> Closure.reference s position span desc t held)
+  in
+  build member
+
+let construct (env : Scope.t) span active (actual : S.t) children build =
+  let finish arguments = construct_with env span actual arguments build in
+  let args = Provider_view.Product (L.zip_exn actual.prerequisites children) in
+  dictionaries
+    env
+    span
+    active
+    args
+    (fun shape ->
+       finish
+         (L.map
+            (fun p -> match p with _, value -> value)
+            (Provider_view.parts shape)))
+
+let defer_or_select (env : Scope.t) span domain =
+  let s = env.services.solver in
+  match T.variables (Solver.apply s domain) with
+  | [] -> supply env span [] domain (Instances.select env span domain) ()
+  | Cons _ ->
+    let slot = Ptr.make None in
+    let mode = Flow.fresh s in
+    Pending_implicits.add
+      env.lexical.implicits
+      {
+        Pending_implicits.env = env;
+        span = span;
+        domain = domain;
+        mode = mode;
+        slot = slot;
+      };
+    Flow.reference s span (E.Deferred slot) domain mode
+
+let prepare (env : Scope.t) span ty (explicit : option[S.t]) =
+  match explicit with
+  | None -> fun _ -> defer_or_select env span ty
+  | Some api ->
+    let s = env.services.solver in
+    let actual = Provider_view.fresh s api in
+    match Solver.view s ty with
+    | T.Evidence (key, args) ->
+      let formal = Instances.contract env span key in
+      Evidence.flat span formal;
+      let given = Instances.arguments s span formal actual in
+      L.iter
+        (fun pair -> match pair with x, y -> Solver.unify s span x y)
+        (L.zip_exn args given);
+      let nonrec resolve = resolve env span in
+      let defer _ check = check (fun s -> s) resolve in
+      let view =
+        Seal_core.prepare
+          Seal_core.Non_generative
+          env
+          span
+          defer
+          {actual with prerequisites = []}
+          formal
+      in
+      fun _ ->
+        let make_arg domain =
+          let value = defer_or_select env span domain in
+          let binder =
+            Scope.binder env {Syntax.Name.text = "dictionary"; span = span}
+          in
+          let binding = {
+            E.name = Some binder;
+            kind = Syntax.Ast.Expr.Nonrecursive;
+            value = value;
+            scheme = Solver.mono_at value.mode domain;
+            binding_span = span;
+          } in
+          (binding, Flow.reference s span (E.Var binder) domain value.mode)
+        in
+        let parts = L.map make_arg actual.prerequisites in
+        let refs = L.map (fun pair -> match pair with _, r -> r) parts in
+        let body =
+          construct_with env span actual refs (fun pick ->
+            let field (v : S.value) = pick v.binder None in
+            Flow.expr
+              s
+              span
+              (E.Tuple (L.map field (Evidence.fields span view)))
+              ty)
+        in
+        L.fold_left
+          (fun (inner : E.t) pair ->
+             match pair with b, _ -> Flow.expr s span (E.Let (b, inner)) inner.ty)
+          body
+          (L.rev parts)
+    | _ ->
+      Solver.fail
+        span
+        "unexpected-implicit"
+        "This function does not take an implicit argument"
+
+let member (env : Scope.t) span ty name =
+  match Instances.select env span ty with
+  | Provider_view.Selected proof ->
+    furnish_with
+      env
+      span
+      []
+      ty
+      proof.provider
+      (fun _ -> proof.children)
+      (fun view pick ->
+         match
+           L.find
+             (fun (v : S.value) -> String.equal v.binder.name name)
+             (Evidence.fields span view)
+         with
+         | Some v -> pick v.binder None
+         | None ->
+           Solver.fail
+             span
+             "missing-value"
+             (String.append "Missing implicit member " name))
+      ()
+  | _ ->
+    Solver.fail span "invalid-implicit" "Expected a module instance"
+
+(* Seals can change the module identity. The executable binder survives
+   both sealing and aliasing, and identifies exactly which application
+   supplies the method. The client keeps its own view of the method type. *)
+let reference (env : Scope.t) position span desc ty mode =
+  let entry =
+    match desc with
+    | E.Var id -> Scope.supplied env id
+    | _ -> None
+  in
+  match entry with
+  | None -> Closure.reference env.services.solver position span desc ty mode
+  | Some (Provider_view.Bound inputs) ->
+    let s = env.services.solver in
+    let argument pair =
+      match pair with domain, proof -> supply env span [] domain proof ()
+    in
+    with_dictionaries s span ty (L.map argument inputs) (fun lifted ->
+      Closure.reference s (Closure.nontail position) span desc lifted mode)
+  | Some (Provider_view.Applied (proof, original)) ->
+    construct
+      env
+      span
+      []
+      proof.provider
+      proof.children
+      (fun member -> member original (Some (ty, mode)))
+
+(* An applied provider can capture local dictionaries. Keep its proof
+   with the lexical arguments and expose only manifest aliases and
+   ordinary method signatures through module lookup. *)
+let bind
+    (env : Scope.t)
+    defer
+    name
+    (expr : Syntax.Ast.Declaration.module_expr) =
+  let module_error span =
+    Solver.fail span "unsupported-implicit" "Expected a provider application"
+  in
+  let s = env.services.solver in
+  let apply (source : Syntax.Ast.Declaration.module_expr) =
+    let span = source.expr_span in
+    match source.expr_desc.* with
+    | Syntax.Ast.Declaration.Module_path path ->
+      (let api = Scope.resolve env path in
+       match S.parameterised api with
+       | true -> module_error span
+       | false -> {Provider_view.provider = api; children = []})
+    | Syntax.Ast.Declaration.Apply (fn, args) ->
+      (let api = Template.alias env fn in
+       match api.prerequisites with
+       | [] -> module_error span
+       | domains ->
+         (match Int.equal (L.length domains) (L.length args) with
+          | false ->
+            Solver.fail
+              span
+              "provider-arity"
+              "Wrong number of provider arguments"
+          | true -> ());
+         let children = L.map apply args in
+         let argument (pair : T.t * Provider_view.proof) =
+           match pair with
+           | domain, proof ->
+             match T.view domain with
+             | T.Evidence (key, _) ->
+               let formal = Instances.contract env span key in
+               let actual = {proof.provider with prerequisites = []} in
+               let types = Instances.arguments s span formal actual in
+               let _ =
+                 Seal_core.prepare
+                   Seal_core.Non_generative
+                   env
+                   span
+                   defer
+                   actual
+                   formal
+               in
+               Solver.make s (T.Evidence (key, types))
+             | _ -> raise (Failure "Expected a provider domain")
+         in
+         let given = L.map argument (L.zip_exn domains children) in
+         let tuple ts = Solver.make s (T.Tuple ts) in
+         match
+           Solver.match_provider
+             s
+             span
+             (S.variables api)
+             (tuple given)
+             (tuple domains)
+         with
+         | None ->
+           Solver.fail
+             span
+             "provider-argument"
+             "Provider argument types do not match"
+         | Some bindings ->
+           let provider = Provider_view.apply s api bindings in
+           Solver.unify s span (tuple given) (tuple provider.prerequisites);
+           {
+             Provider_view.provider = provider;
+             children = L.map (fun x -> Provider_view.Selected x) children;
+           })
+    | _ -> module_error span
+  in
+  let proof = apply expr in
+  let id = S.Module (Scope.binder env name) in
+  let supplied = Ptr.make env.lexical.supplied in
+  let expose (v : S.value) =
+    let fresh =
+      Scope.binder env {Syntax.Name.text = v.binder.name; span = expr.expr_span}
+    in
+    let slot = Provider_view.Applied (proof, v.binder) in
+    supplied.* <- Cons (Box.make ((fresh, slot), supplied.*));
+    {v with binder = fresh}
+  in
+  let api = {proof.provider with
+    identity = id;
+    prerequisites = [];
+    values = L.map expose proof.provider.values;
+  } in
+  let child = {S.api = api; priority = S.Ordinary; sharing = S.View} in
+  let local = Scope.define env name child in
+  Scope.with_lexical local (fun l -> {l with supplied = supplied.*})
+
+let is_ground (ob : Pending_implicits.obligation[Scope.t]) =
+  match T.variables (Solver.apply ob.env.services.solver ob.domain) with
+  | [] -> true
+  | Cons _ -> false
+
+let settle_choice (ob : Pending_implicits.obligation[Scope.t]) choice =
+  let dict = supply ob.env ob.span [] ob.domain choice () in
+  Flow.move
+    ob.env.services.solver
+    ob.span
+    Mode.Value.Same
+    ob.domain
+    dict.mode
+    ob.mode;
+  ob.slot.* <- Some dict
+
+let settle_list (q : Pending_implicits.t[Scope.t]) items =
+  let try_pass only_ground list =
+    let step acc (ob : Pending_implicits.obligation[Scope.t]) =
+      match acc with
+      | settled, remaining ->
+        match (only_ground, is_ground ob) with
+        | true, false -> (settled, Cons (Box.make (ob, remaining)))
+        | _ ->
+          match Instances.try_select false ob.env ob.span ob.domain with
+          | Some choice ->
+            settle_choice ob choice;
+            (true, remaining)
+          | None -> (settled, Cons (Box.make (ob, remaining)))
+    in
+    match L.fold_left step (false, []) list with
+    | progress, rev -> (progress, L.rev rev)
+  in
+  let try_one_fallback (list : list[Pending_implicits.obligation[Scope.t]]) =
+    let scan rev (remaining : list[Pending_implicits.obligation[Scope.t]]) =
+      match remaining with
+      | [] -> (false, L.rev rev)
+      | Cons *(ob, rest) ->
+        match Instances.try_select true ob.env ob.span ob.domain with
+        | Some choice ->
+          settle_choice ob choice;
+          (true, L.rev_append rev rest)
+        | None -> scan (Cons (Box.make (ob, rev))) rest
+    in
+    scan [] list
+  in
+  let loop (remaining : list[Pending_implicits.obligation[Scope.t]]) =
+    match remaining with
+    | [] -> ()
+    | Cons *(first, rest) ->
+      match try_pass true remaining with
+      | true, more ->
+        let _ = Pending_implicits.run_ready_checks q in
+        loop more
+      | false, _ ->
+        match try_pass false remaining with
+        | true, more ->
+          let _ = Pending_implicits.run_ready_checks q in
+          loop more
+        | false, stuck ->
+          match Pending_implicits.run_ready_checks q with
+          | true -> loop stuck
+          | false ->
+            match try_one_fallback stuck with
+            | true, more ->
+              let _ = Pending_implicits.run_ready_checks q in
+              loop more
+            | false, _ ->
+              let choice = Instances.select first.env first.span first.domain in
+              settle_choice first choice;
+              let _ = Pending_implicits.run_ready_checks q in
+              loop rest
+  in
+  loop items
+
+let settle_all (q : Pending_implicits.t[Scope.t]) =
+  let loop (_ : unit) =
+    match Pending_implicits.drain q with
+    | [] ->
+      Pending_implicits.run_checks q;
+      (match Pending_implicits.has_pending q with
+       | true -> loop ()
+       | false -> ())
+    | items ->
+      settle_list q items;
+      loop ()
+  in
+  loop ()
+
+let settle_ready (q : Pending_implicits.t[Scope.t]) =
+  let loop (_ : unit) =
+    match Pending_implicits.drain q with
+    | [] -> ()
+    | items ->
+      let step acc (ob : Pending_implicits.obligation[Scope.t]) =
+        match acc with
+        | progress, rev ->
+          match is_ground ob with
+          | false -> (progress, Cons (Box.make (ob, rev)))
+          | true ->
+            match Instances.try_select false ob.env ob.span ob.domain with
+            | Some choice ->
+              settle_choice ob choice;
+              (true, rev)
+            | None -> (progress, Cons (Box.make (ob, rev)))
+      in
+      match L.fold_left step (false, []) items with
+      | progress, rev ->
+        Pending_implicits.requeue q (L.rev rev);
+        let ran = Pending_implicits.run_ready_checks q in
+        match (progress, ran) with
+        | false, false -> ()
+        | _ -> loop ()
+  in
+  loop ()
+
+let add_component s map id =
+  match Core.Map.mem Int.compare map id with
+  | true -> map
+  | false ->
+    L.fold_left
+      (fun acc j -> Core.Map.add Int.compare acc j ())
+      map
+      (Solver.component s id)
+
+let settle_for_var (env : Scope.t) ty =
+  let s = env.services.solver in
+  let intersects map vars =
+    L.exists (fun id -> Core.Map.mem Int.compare map id) vars
+  in
+  let add_vars map vars = L.fold_left (add_component s) map vars in
+  let collect_connected map items =
+    let step acc (ob : Pending_implicits.obligation[Scope.t]) =
+      match acc with
+      | changed, vars_map, rel, unrel ->
+        let vs = T.variables (Solver.apply s ob.domain) in
+        match intersects vars_map vs with
+        | true ->
+          (true, add_vars vars_map vs, Cons (Box.make (ob, rel)), unrel)
+        | false ->
+          (changed, vars_map, rel, Cons (Box.make (ob, unrel)))
+    in
+    match L.fold_left step (false, map, [], []) items with
+    | true, next_map, rel, unrel ->
+      (match collect_connected next_map (L.rev unrel) with
+       | more_rel, final_unrel -> (L.rev_append rel more_rel, final_unrel))
+    | false, _, rel, unrel -> (L.rev rel, L.rev unrel)
+  in
+  let settle_queue q =
+    let loop (_ : unit) =
+      match Solver.view s ty with
+      | T.Var _ ->
+        (match Pending_implicits.drain q with
+         | [] -> ()
+         | items ->
+           let seeds =
+             add_vars Core.Map.empty (T.variables (Solver.apply s ty))
+           in
+           match collect_connected seeds items with
+           | [], unrel -> Pending_implicits.requeue q unrel
+           | rel, unrel ->
+             let try_pass only_ground list =
+               let step acc (ob : Pending_implicits.obligation[Scope.t]) =
+                 match acc with
+                 | progress, rev ->
+                   match (only_ground, is_ground ob) with
+                   | true, false -> (progress, Cons (Box.make (ob, rev)))
+                   | _ ->
+                     match Instances.try_select false ob.env ob.span ob.domain with
+                     | Some choice ->
+                       settle_choice ob choice;
+                       (true, rev)
+                     | None -> (progress, Cons (Box.make (ob, rev)))
+               in
+               match L.fold_left step (false, []) list with
+               | progress, rev -> (progress, L.rev rev)
+             in
+             match
+               match try_pass true rel with
+               | true, rem -> (true, rem)
+               | false, rem -> try_pass false rem
+             with
+             | progress, remaining ->
+               Pending_implicits.requeue q (L.append unrel remaining);
+               let ran = Pending_implicits.run_ready_checks q in
+               match (progress, ran) with
+               | false, false -> ()
+               | _ -> loop ())
+      | _ -> ()
+    in
+    loop ()
+  in
+  match Solver.view s ty with
+  | T.Var _ ->
+    let walk q =
+      (match Pending_implicits.has_obligations q with
+       | true -> settle_queue q
+       | false -> ());
+      match Solver.view s ty with
+      | T.Var _ ->
+        (match Pending_implicits.parent q with
+         | Some outer -> walk outer
+         | None -> ())
+      | _ -> ()
+    in
+    walk env.lexical.implicits
+  | _ -> ()
+
+let outermost_queue_for (s : Solver.t) (q : Pending_implicits.t[Scope.t]) ty =
+  match T.variables (Solver.apply s ty) with
+  | [] -> None
+  | vars ->
+    let target = L.fold_left (add_component s) Core.Map.empty vars in
+    let mentions (ob : Pending_implicits.obligation[Scope.t]) =
+      L.exists
+        (fun id -> Core.Map.mem Int.compare target id)
+        (T.variables (Solver.apply s ob.domain))
+    in
+    let walk cur found =
+      let next =
+        match Pending_implicits.exists_obligation mentions cur with
+        | true -> Some cur
+        | false -> found
+      in
+      match Pending_implicits.parent cur with
+      | Some outer -> walk outer next
+      | None -> next
+    in
+    walk q None
+
+let outer_vars s (weak : list[S.value]) (extra_tys : list[T.t]) =
+  let add_var = add_component s in
+  let add_ty map ty =
+    L.fold_left add_var map (T.variables (Solver.apply s ty))
+  in
+  let add_value map (v : S.value) =
+    match Modes.foreign (Solver.graph s) v.scheme with
+    | true -> map
+    | false ->
+      let bound id =
+        L.exists
+          (fun (p : Types.Scheme.parameter) -> Int.equal id p.id)
+          v.scheme.quantified
+      in
+      let vars = T.variables (Solver.apply s v.scheme.body) in
+      L.fold_left
+        (fun acc id ->
+           match bound id with
+           | true -> acc
+           | false -> add_var acc id)
+        map
+        vars
+  in
+  L.fold_left add_ty (L.fold_left add_value Core.Map.empty weak) extra_tys
+
+let mentions_rigid s rigid ty =
+  match rigid with
+  | [] -> false
+  | _ ->
+    let found = Ptr.make false in
+    let inspect node =
+      match found.* with
+      | true -> ()
+      | false ->
+        match T.view node with
+        | T.Named (id, _) ->
+          (match L.mem B.equal id rigid with
+           | true -> found.* <- true
+           | false -> ())
+        | _ -> ()
+    in
+    T.iter inspect (Solver.apply s ty);
+    found.*
+
+let settle_or_bubble
+    (s : Solver.t)
+    (weak : list[S.value])
+    (extra_tys : list[T.t])
+    (rigid : list[B.t])
+    (child : Pending_implicits.t[Scope.t])
+    (parent : Pending_implicits.t[Scope.t]) =
+  match Pending_implicits.has_pending child with
+  | false ->
+    Pending_implicits.forward child parent;
+    []
+  | true ->
+    let items = Pending_implicits.drain child in
+    let outer = outer_vars s weak extra_tys in
+    let intersects map vars =
+      L.exists (fun id -> Core.Map.mem Int.compare map id) vars
+    in
+    let add_vars map vars = L.fold_left (add_component s) map vars in
+    let eligible (ob : Pending_implicits.obligation[Scope.t]) =
+      Core.Bool.not (mentions_rigid s rigid ob.domain)
+    in
+    let close_outer map bubbled remaining =
+      let step acc (ob : Pending_implicits.obligation[Scope.t]) =
+        match acc with
+        | changed, vars_map, bub, rem ->
+          let vs = T.variables (Solver.apply s ob.domain) in
+          match (eligible ob, intersects vars_map vs) with
+          | true, true ->
+            (true, add_vars vars_map vs, Cons (Box.make (ob, bub)), rem)
+          | _ -> (changed, vars_map, bub, Cons (Box.make (ob, rem)))
+      in
+      match L.fold_left step (false, map, bubbled, []) remaining with
+      | true, next_map, next_bub, next_rem ->
+        close_outer next_map next_bub (L.rev next_rem)
+      | false, _, next_bub, next_rem -> (L.rev next_bub, L.rev next_rem)
+    in
+    match close_outer outer [] items with
+    | to_bubble, to_settle ->
+      match to_settle with
+      | Cons _ ->
+        settle_list child to_settle;
+        let _ = Pending_implicits.run_ready_checks child in
+        Pending_implicits.requeue child to_bubble;
+        settle_or_bubble s weak extra_tys rigid child parent
+      | [] ->
+        let ran = Pending_implicits.run_ready_checks child in
+        match (ran, Pending_implicits.has_obligations child) with
+        | true, _ | _, true ->
+          Pending_implicits.requeue child to_bubble;
+          settle_or_bubble s weak extra_tys rigid child parent
+        | false, false ->
+          match to_bubble with
+          | [] ->
+            Pending_implicits.run_checks child;
+            (match Pending_implicits.has_pending child with
+             | true -> settle_or_bubble s weak extra_tys rigid child parent
+             | false ->
+               Pending_implicits.forward child parent;
+               [])
+          | Cons _ ->
+            Pending_implicits.requeue child to_bubble;
+            Pending_implicits.forward child parent;
+            to_bubble

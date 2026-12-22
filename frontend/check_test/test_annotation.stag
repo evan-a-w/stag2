@@ -1,0 +1,325 @@
+module A = Mode.Axis
+
+module G = Mode.Graph
+
+module V = Mode.Value
+
+module T = Types.Ty
+
+module Solver = Check.Solver
+
+let signature text f =
+  let file = Source.File_id.create "root" "modes.stagi" in
+  let parsed =
+    Syntax.Parser.parse_interface (Source.Snapshot.create file text)
+  in
+  let scope = Check.Scope.create ["Main"] [] in
+  match parsed.diagnostics with
+  | Cons *(d, _) -> print_endline (Source.Diagnostic.code d)
+  | [] ->
+    match Check.Template.signature scope parsed.declarations with
+    | exception Solver.Failed d -> print_endline (Source.Diagnostic.code d)
+    | api -> f scope.services.solver (Core.List.hd_exn api.values).scheme
+
+let check text = signature text (fun _ _ -> print_endline "ok")
+
+let%expect_test "invalid modes and placements" =
+  check "val f : int -> int @ const";
+  check "val f : int @ const gc -> int";
+  check "val f : 'm @ 'm -> int";
+  check "val f : int -> @(local) int";
+  check "val f : int @@ 'm";
+  check "val f : list[int @@ static]";
+  check "type ptr['a] = 'a val f : ptr[int @@ static]";
+  check "type t = int @ 'm -> int val f : t";
+  check "val f : ptr[int @@ local]";
+  check "val f : ptr[int @@ _[<= global]]";
+  check "val f : int @ 'm[<= static, >= external] -> int";
+  check "val f : int @ meet('m,'n) -> int";
+  [%expect {|
+    mode-mismatch
+    invalid-mode
+    invalid-mode
+    invalid-mode
+    invalid-mode
+    invalid-mode
+    invalid-mode
+    invalid-mode
+    invalid-mode
+    invalid-mode
+    mode-mismatch
+    invalid-mode
+    |}]
+
+let%expect_test "Above q is left adjoint to joining with q on every axis" =
+  let check_axis axis =
+    let every f = Core.List.for_all f (A.points axis) in
+    let holds q x y =
+      let join =
+        match A.le q y with
+        | true -> y
+        | false -> q
+      in
+      match (A.le (A.apply (A.Above q) x) y, A.le x join) with
+      | true, true | false, false -> true
+      | _ -> false
+    in
+    every (fun q -> every (fun x -> every (holds q x)))
+  in
+  (match
+     Core.List.for_all
+       check_axis
+       [A.Stage; A.Provenance; A.Locality; A.Access; A.Layout]
+   with
+   | true -> print_endline "adjunction holds"
+   | false -> print_endline "adjunction failed");
+  [%expect {| adjunction holds |}]
+
+let probe graph rules =
+  let mark rule = {G.rule = rule; reason = {span = None; message = "test"}} in
+  match G.probe graph (Core.List.map mark rules) with
+  | Ok () -> print_endline "possible"
+  | Error _ -> print_endline "impossible"
+
+let arrow ty =
+  match T.view ty with
+  | T.Arrow (pair, m) -> (match pair.* with a, b -> (a, b, m))
+  | _ -> raise (Failure "expected arrow")
+
+let pointer ty =
+  match T.view ty with
+  | T.Ptr (_, cell) -> cell
+  | _ -> raise (Failure "expected pointer")
+
+let lower v p = G.Lower (V.component v (A.axis p), p)
+let upper v p = G.Upper (V.component v (A.axis p), p)
+
+let%expect_test "arrows, held values and signature defaults survive import" =
+  signature
+    "val f : ptr[int] -> int @@ const read_only"
+    (fun _ scheme ->
+       let scope = Check.Scope.create ["Use"] [] in
+       let g = Solver.graph scope.services.solver in
+       match Solver.instance scope.services.solver scheme with
+       | ty, value ->
+         match arrow ty with
+         | arg, _, m ->
+           let cell = pointer arg in
+           probe g [lower value A.Portable];
+           probe g [upper value A.Writable];
+           probe g [upper m.domain A.Portable];
+           probe g [lower m.result A.Regional];
+           probe g [lower m.curry A.Local];
+           probe g [upper m.curry A.Global];
+           probe g [G.Upper (cell.stage, A.Portable)];
+           probe g [G.Lower (cell.provenance, A.External)];
+           probe
+             g
+             [
+               upper value A.Const;
+               lower m.domain A.Nonportable;
+               upper m.curry A.Regional;
+             ]);
+  [%expect {|
+    impossible
+    impossible
+    impossible
+    impossible
+    impossible
+    impossible
+    impossible
+    impossible
+    possible
+    |}]
+
+let%expect_test "mode variables link within instances only" =
+  signature
+    "val f : int @ 'a -> int @ 'b[>= access('a), <= 'a]"
+    (fun s scheme ->
+       let g = Solver.graph s in
+       let fresh _ =
+         match arrow (Solver.instantiate s scheme) with _, _, m -> m
+       in
+       let x = fresh () in
+       let y = fresh () in
+       probe g [lower x.domain A.Read_only; upper x.result A.Writable];
+       probe g [lower x.result A.External; upper x.domain A.Static];
+       probe g [lower x.domain A.Read_only; upper y.result A.Writable];
+       probe g [upper x.domain A.Const]);
+  [%expect {|
+    impossible
+    impossible
+    possible
+    impossible
+    |}]
+
+let%expect_test "curry locality is the join of regional and the partial result" =
+  signature
+    "val f : int -> @('a) int -> int"
+    (fun s scheme ->
+       let g = Solver.graph s in
+       match arrow (Solver.instantiate s scheme) with
+       | _, _, m ->
+         probe g [lower m.curry A.Local; upper m.result A.Regional];
+         probe g [lower m.result A.Local; upper m.curry A.Regional];
+         probe g [upper m.curry A.Regional; upper m.result A.Global];
+         probe g [lower m.result A.Local; lower m.curry A.Local]);
+  signature
+    "val f : int @ 'a -> int -> int @ 'a[<= global]"
+    (fun s scheme ->
+       match arrow (Solver.instantiate s scheme) with
+       | _, _, m -> probe (Solver.graph s) [lower m.result A.Regional]);
+  signature
+    "val f : int @ 'a -> int -> int"
+    (fun s scheme ->
+       let g = Solver.graph s in
+       match arrow (Solver.instantiate s scheme) with
+       | _, _, m ->
+         probe g [lower m.domain A.Regional; upper m.result A.Regional];
+         probe g [lower m.domain A.External; upper m.result A.Gc];
+         probe g [lower m.domain A.Read_only; upper m.result A.Writable]);
+  [%expect {|
+    impossible
+    impossible
+    possible
+    possible
+    impossible
+    impossible
+    impossible
+    possible
+    |}]
+
+let%expect_test "locality override, inline caps and exclave" =
+  let sample text p q =
+    signature
+      text
+      (fun s scheme ->
+         match arrow (Solver.instantiate s scheme) with
+         | _, _, m ->
+           probe (Solver.graph s) [lower m.domain p; upper m.result q])
+  in
+  sample "val f : int @ local 'a -> int @ 'a" A.Local A.Global;
+  sample "val f : int @ local 'a -> int @ 'a" A.Read_only A.Writable;
+  sample "val f : int @ 'a -> int @ ('a <= regional)" A.Local A.Regional;
+  sample "val f : int @ 'a -> int @ ('a <= regional)" A.Local A.Global;
+  sample "val f : int @ 'a -> int @ exclave('a)" A.Regional A.Regional;
+  [%expect {|
+    possible
+    impossible
+    possible
+    impossible
+    impossible
+    |}]
+
+let%expect_test "pointer meet links both operands" =
+  signature
+    "val f : ptr[int @@ 'a] -> ptr[int @@ 'b] -> ptr[int @@ meet('a,'b)]"
+    (fun s scheme ->
+       let g = Solver.graph s in
+       match arrow (Solver.instantiate s scheme) with
+       | x, rest, _ ->
+         match arrow rest with
+         | y, z, _ ->
+           let a = (pointer x).provenance in
+           let b = (pointer y).provenance in
+           let c = (pointer z).provenance in
+           probe
+             g
+             [
+               G.Lower (a, A.Gc);
+               G.Lower (b, A.External);
+               G.Upper (c, A.Static);
+             ];
+           probe g [G.Lower (c, A.Gc); G.Upper (b, A.Static)];
+           probe g [G.Lower (a, A.External); G.Upper (c, A.Static)]);
+  [%expect {|
+    impossible
+    impossible
+    possible
+    |}]
+
+let binding text =
+  let file = Source.File_id.create "root" "modes.stag" in
+  let parsed = Syntax.Parser.parse (Source.Snapshot.create file text) in
+  let env = Check.Scope.create ["Main"] [] in
+  let vars = Check.Annotation.create () in
+  let mode written =
+    match written with
+    | None -> raise (Failure "expected an annotation")
+    | Some item ->
+      match Check.Annotation.binding env vars item with
+      | _, Some m -> m
+      | _ -> raise (Failure "expected a mode")
+  in
+  match (Core.List.hd_exn parsed.declarations).desc with
+  | Syntax.Ast.Declaration.Let b ->
+    let a = mode (Core.List.hd_exn b.parameters).annotation in
+    let r = mode b.annotation in
+    let g = Solver.graph env.services.solver in
+    probe g [lower a A.Read_only; upper r A.Writable];
+    probe g [lower a A.Local; upper r A.Global]
+  | _ -> raise (Failure "expected a binding")
+
+let%expect_test "parameters and returns share one annotation context" =
+  binding "let f (x @ 'm) @ local 'm = x";
+  binding "let f (x @ local 'm) @ 'm = x";
+  binding "let f (x @ _) @ _ = x";
+  [%expect {|
+    impossible
+    impossible
+    impossible
+    possible
+    possible
+    possible
+    |}]
+
+let mutable_views (scope : Check.Scope.t) span template =
+  let copy _ =
+    let fresh = Check.Template.instantiate scope span template in
+    (Core.List.hd_exn fresh.values).scheme
+  in
+  let stage scheme =
+    (pointer (Solver.instantiate scope.services.solver scheme)).stage
+  in
+  let a = copy () in
+  let b = copy () in
+  let g = Solver.graph scope.services.solver in
+  probe g [G.Lower (stage a, A.Portable); G.Upper (stage a, A.Const)];
+  probe g [G.Lower (stage a, A.Portable); G.Upper (stage b, A.Const)]
+
+let%expect_test "mutable signature items share only within one view" =
+  let file = Source.File_id.create "root" "mutable.stagi" in
+  let input = Source.Snapshot.create file "val mut x : ptr[int @@ 'm]" in
+  let parsed = Syntax.Parser.parse_interface input in
+  let scope = Check.Scope.create ["Main"] [] in
+  let template = Check.Template.signature scope parsed.declarations in
+  let span = (Core.List.hd_exn parsed.declarations).span in
+  mutable_views scope span template;
+  [%expect {|
+    impossible
+    possible
+    |}]
+
+let%expect_test "a re-exported mutable template creates independent cells" =
+  let body name imports text =
+    match Fixture.check name imports text None with
+    | Ok b -> b
+    | Error _ -> raise (Failure "Expected a valid module type")
+  in
+  let lib =
+    body "Lib" [] "module type S = sig val mut x : ptr[int @@ 'm] end"
+  in
+  let bridge = body "Bridge" [lib] "module Alias = Lib" in
+  let scope = Check.Scope.create ["Main"] [bridge; lib] in
+  let api = (Core.List.hd_exn scope.modules.imports).api in
+  let alias =
+    match Core.List.hd_exn api.modules with
+    | _, child -> Types.Signature.view child
+  in
+  let template = match Core.List.hd_exn alias.module_types with _, t -> t in
+  let span = Source.Span.create (Fixture.snapshot "Bridge.Alias.S") 0 14 in
+  mutable_views scope span template;
+  [%expect {|
+    impossible
+    possible
+    |}]

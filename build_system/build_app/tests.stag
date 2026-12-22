@@ -1,0 +1,296 @@
+module L = Core.List
+
+module S = Core.String
+
+module T = Project.Target
+
+module M = Project.Manifest
+
+module F = Workspace.Files
+
+module P = Project.Plan
+
+module R = Expect_runner.Run
+
+module Cli = Driver.Cli
+
+type backend = Interpret of option[int] | Jit | Js
+
+type t = {names : list[string]; backend : backend; jobs : int}
+
+let parse_jobs count =
+  match Core.Int.of_string count with
+  | Some n ->
+    (match Int.ge n 1 with
+     | true -> Some n
+     | false -> None)
+  | None -> None
+
+let parse args =
+  let loop rest names backend_opt jobs_opt =
+    match rest with
+    | [] ->
+      (match (backend_opt, jobs_opt) with
+       | Some Js, None -> Ok {names = L.rev names; backend = Js; jobs = 1}
+       | Some Js, Some n -> Ok {names = L.rev names; backend = Js; jobs = n}
+       | Some b, None -> Ok {names = L.rev names; backend = b; jobs = 1}
+       | None, None ->
+         Ok {names = L.rev names; backend = Interpret None; jobs = 1}
+       | (None | Some (Interpret _) | Some Jit), Some _ ->
+         Error (Some "-j/--jobs is only supported with --js"))
+    | Cons *("--js", tail) | Cons *("-js", tail) ->
+      (match backend_opt with
+       | Some _ -> Error None
+       | None -> loop tail names (Some Js) jobs_opt)
+    | Cons *("--jit", tail) ->
+      (match backend_opt with
+       | Some _ -> Error None
+       | None -> loop tail names (Some Jit) jobs_opt)
+    | Cons *("-fuel", Cons *(count, tail)) ->
+      (match (backend_opt, Core.Int.of_string count) with
+       | None, Some n ->
+         (match Int.lt n 0 with
+          | true -> Error None
+          | false -> loop tail names (Some (Interpret (Some n))) jobs_opt)
+       | _ -> Error None)
+    | Cons *("-j", Cons *(count, tail))
+    | Cons *("--jobs", Cons *(count, tail)) ->
+      (match (jobs_opt, parse_jobs count) with
+       | None, Some n -> loop tail names backend_opt (Some n)
+       | _ -> Error None)
+    | Cons *(arg, tail) ->
+      match S.starts_with "--jobs=" arg with
+      | true ->
+        let count = String.sub arg 7 (Int.sub (String.length arg) 7) in
+        (match (jobs_opt, parse_jobs count) with
+         | None, Some n -> loop tail names backend_opt (Some n)
+         | _ -> Error None)
+      | false ->
+        match (S.starts_with "-" arg, L.mem S.equal arg names) with
+        | true, _ -> Error None
+        | _, true -> loop tail names backend_opt jobs_opt
+        | _, false ->
+          loop tail (Cons (Box.make (arg, names))) backend_opt jobs_opt
+  in
+  loop args [] None None
+
+let targets manifest names report =
+  let has_tests target =
+    match (T.stanza target).kind with
+    | Project.Stanza.Kind.Executable -> false
+    | _ -> true
+  in
+  let find name =
+    match M.find manifest name with
+    | None -> raise (Sys_error (S.append "Unknown test or library " name))
+    | Some target ->
+      match has_tests target with
+      | true -> target
+      | false ->
+        raise
+          (Sys_error
+             (S.append name " is an executable, whose tests are not run"))
+  in
+  match names with
+  | [] -> L.filter has_tests (M.targets manifest)
+  | _ ->
+    L.filter_map
+      (fun name ->
+         match find name with
+         | target -> Some target
+         | exception Sys_error message ->
+           report message;
+           None)
+      names
+
+let run (project : Discovery.t) cache files options =
+  let failed = Ptr.make false in
+  let fail message =
+    failed.* <- true;
+    prerr_endline message
+  in
+  let attempt f arg =
+    match f arg with
+    | () -> ()
+    | exception Sys_error message -> fail message
+  in
+  let selected = targets project.manifest options.names fail in
+  let clear_tests target = L.iter (attempt (Correction.clear project.root)) (T.files target) in
+  let checked plan issues =
+    let blocked name =
+      L.exists
+        (fun pair ->
+           match pair with
+           | owner, F.Blocked -> S.equal name owner
+           | _ -> false)
+        issues
+    in
+    L.iter
+      (fun target ->
+         match blocked (T.name target) with
+         | true -> ()
+         | false -> L.iter (attempt (Correction.clear_compiler project.root)) (T.files target))
+      (P.targets plan)
+  in
+  let loaded : ptr[Core.Set.t[Source.File_id.t]] = Ptr.make (Core.Set.empty ()) in
+  let ensure_loaded p =
+    let ids = L.filter (fun id -> Core.Bool.not (Core.Set.mem loaded.* id)) (P.files p) in
+    match ids with
+    | [] -> ()
+    | _ ->
+      Cache.load_files cache files ids;
+      L.iter (fun id -> loaded.* <- Core.Set.add loaded.* id) ids
+  in
+  (* Corrections replace entire files. Never allow a later proposal to
+     silently overwrite a different replacement for the same source. *)
+  let corrections = Ptr.make Core.Map.empty in
+  let propose owner snapshot text =
+    let file = Source.Snapshot.file snapshot in
+    let store proposal =
+      corrections.* <- Core.Map.add Source.File_id.compare corrections.* file proposal
+    in
+    match Core.Map.find Source.File_id.compare corrections.* file with
+    | None -> store (Some (owner, snapshot, text))
+    | Some None -> ()
+    | Some (Some (_, previous, replacement)) ->
+      match S.equal text replacement,
+            S.equal (Source.Snapshot.contents snapshot) (Source.Snapshot.contents previous) with
+      | true, true -> ()
+      | _ -> store None
+  in
+  let save file proposal =
+    match proposal with
+    | Some (owner, snapshot, text) -> Correction.write_kind owner project.root snapshot text
+    | None ->
+      failed.* <- true;
+      Correction.clear project.root file;
+      prerr_endline (S.append "Conflicting corrections for " (Source.File_id.path file))
+  in
+  let errors ds =
+    Cli.save_corrections (propose Correction.Compiler) ds;
+    failed.* <- true;
+    L.iter Cli.report ds
+  in
+  (* Shared dependencies may appear in many plans. Report the full failure
+     once per target, even when several targets have the same source file. *)
+  let reported : ptr[Core.Set.t[string]] = Ptr.make (Core.Set.empty ()) in
+  let report_failure pair =
+    match pair with
+    | _, F.Blocked -> ()
+    | name, F.Origin problem ->
+      match Core.Set.mem reported.* name with
+      | true -> ()
+      | false ->
+        reported.* <- Core.Set.add reported.* name;
+        match problem with
+        | F.Missing_file file ->
+          failed.* <- true;
+          prerr_endline (Source.File_id.path file)
+        | F.Diagnostics ds -> errors ds
+  in
+  let report_result target (report : R.report) =
+    (* Files with no remaining tests also supersede their old corrections. *)
+    let skipped = Core.Set.of_list report.unexecuted in
+    let clear file =
+      match Core.Set.mem skipped file with
+      | true -> ()
+      | false -> attempt (Correction.clear project.root) file
+    in
+    L.iter clear (T.files target);
+    (match report.diagnostics with
+     | [] -> ()
+     | ds -> errors ds);
+    (match Int.equal report.failed 0 with
+     | true -> ()
+     | false ->
+       failed.* <- true;
+       prerr_endline
+         (S.concat
+            ""
+            [
+              T.name target;
+              ": ";
+              Int.to_string report.failed;
+              " of ";
+              Int.to_string report.count;
+              " test(s) failed";
+            ]));
+    L.iter
+      (fun (fix : R.correction) ->
+         propose Correction.Expectation fix.original fix.corrected)
+      report.corrections
+  in
+  let is_compiled =
+    match options.backend with
+    | Interpret _ -> false
+    | Jit | Js -> true
+  in
+  let execute_suites target p suite_key_opt res =
+    match res with
+    | None -> clear_tests target
+    | Some (first, suites) ->
+      match options.backend with
+      | Js ->
+        (match Discovery.resolve_js_externals project.root Host.js_import_url p with
+         | Error d -> errors [d]
+         | Ok urls ->
+           let prepare =
+             Js_test.prepare_cached cache suite_key_opt urls options.jobs
+           in
+           report_result target (R.run_suites prepare print_string first suites))
+      | Jit ->
+        let prepare = Jit.prepare_cached cache suite_key_opt in
+        report_result target (R.run_suites prepare print_string first suites)
+      | Interpret fuel ->
+        report_result target (R.run_suites (R.interpret fuel) print_string first suites)
+  in
+  let run_target pair =
+    match pair with
+    | target, p ->
+      let units = T.units target in
+      let files_sel = L.map (fun (u : T.Unit.t) -> u.implementation) units in
+      let pkey_opt = Cache.plan_key cache p in
+      let suite_key_opt =
+        Core.Option.map (fun pkey -> Cache.suites_key cache pkey files_sel) pkey_opt
+      in
+      let cached =
+        match ((T.stanza target).compiled_only, is_compiled, pkey_opt) with
+        | true, false, _ -> None
+        | _, _, Some pkey -> Cache.read_suites cache pkey files_sel
+        | _, _, None -> None
+      in
+      match cached with
+      | Some suites_opt ->
+        checked p [];
+        execute_suites target p suite_key_opt suites_opt
+      | None ->
+        ensure_loaded p;
+        let sub = F.project_report files p in
+        Cli.settle files;
+        match Cli.current sub with
+        | Error failures ->
+          checked p failures;
+          L.iter report_failure failures
+        | Ok program ->
+          checked p [];
+          match ((T.stanza target).compiled_only, is_compiled) with
+          | true, false ->
+            print_endline
+              (S.append (T.name target) ": tests skipped (compiled_only)")
+          | _ ->
+            match Session.Compiler.tests program files_sel with
+            | Error d -> errors [d]
+            | Ok res ->
+              (match pkey_opt with
+               | None -> ()
+               | Some pkey -> Cache.write_suites cache pkey files_sel res);
+              execute_suites target p suite_key_opt res
+  in
+  let plan target =
+    match P.create project.manifest (T.stanza target).name with
+    | Error ds -> errors ds
+    | Ok p -> run_target (target, p)
+  in
+  L.iter (attempt plan) selected;
+  Core.Map.iter (fun file proposal -> attempt (save file) proposal) corrections.*;
+  Core.Bool.not failed.*

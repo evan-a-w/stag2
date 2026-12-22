@@ -1,0 +1,220 @@
+module B = Names.Binder
+
+module R = Names.Reference
+
+module S = Types.Signature
+
+module P = Syntax.Printer
+
+module L = Core.List
+
+module Span = Source.Span
+
+let member (api : S.t) space text =
+  let named (id : B.t) = String.equal id.name text in
+  let tag (c : S.constructor) =
+    match named c.tag with
+    | true -> Some c.tag
+    | false -> None
+  in
+  let decl (d : S.declaration) =
+    match (space, d.definition) with
+    | P.Type, _ ->
+      (match named d.id with
+       | true -> Some d.id
+       | false -> None)
+    | P.Field, S.Record fields ->
+      (match
+         L.exists (fun (f : S.field) -> String.equal f.label text) fields
+       with
+       | true -> Some d.id
+       | false -> None)
+    | P.Constructor, S.Variant cs -> L.find_map tag cs
+    | _ -> None
+  in
+  match space with
+  | P.Value ->
+    let value (v : S.value) =
+      match named v.binder with
+      | true -> Some v.binder
+      | false -> None
+    in
+    L.find_map value api.values
+  | P.Constructor ->
+    (match L.find_map tag api.exceptions with
+     | None -> L.find_map decl api.declarations
+     | Some id -> Some id)
+  | _ -> L.find_map decl api.declarations
+
+let path env locals space (p : Syntax.Path.t) =
+  let shadowed (modules : list[Syntax.Name.t]) =
+    let key =
+      match modules with
+      | [] -> (space, p.name.text)
+      | Cons *(n, _) -> (P.Module, n.text)
+    in
+    let same a b =
+      match (a, b) with
+      | P.Type, P.Type
+      | P.Module, P.Module
+      | P.Field, P.Field
+      | P.Value, P.Value
+      | P.Signature, P.Signature
+      | P.Constructor, P.Constructor ->
+        true
+      | _ -> false
+    in
+    L.exists
+      (fun pair ->
+         match (pair, key) with
+         | (a, name), (b, other) ->
+           match same a b with
+           | true -> String.equal name other
+           | false -> false)
+      locals
+  in
+  let lookup q =
+    match Scope.find_path env q with
+    | None -> None
+    | Some api -> member api space p.name.text
+  in
+  let raw modules root =
+    {p with reference = None; modules = modules; root = root}
+  in
+  let module_names labels =
+    L.map (fun label -> {Syntax.Name.text = label; span = p.span}) labels
+  in
+  let public id =
+    let visible modules =
+      let candidate = raw modules false in
+      match (shadowed modules, lookup candidate) with
+      | false, Some other -> B.equal id other
+      | _ -> false
+    in
+    let modules = module_names (Reference.qualifiers env id) in
+    let shortest prefix rest =
+      match (visible prefix, rest) with
+      | true, _ -> raw prefix false
+      | false, [] -> raw modules true
+      | false, Cons *(n, tail) -> shortest (Cons (Box.make (n, prefix))) tail
+    in
+    shortest [] (L.rev modules)
+  in
+  let relative_or_root modules =
+    let relative = raw modules false in
+    let absolute = raw modules true in
+    match shadowed modules with
+    | true -> absolute
+    | false ->
+      match (Scope.find_path env relative, Scope.find_path env absolute) with
+      | Some a, Some b ->
+        (match S.same a.identity b.identity with
+         | true -> relative
+         | false -> absolute)
+      | None, None -> relative
+      | _ -> absolute
+  in
+  let builtin modules =
+    let relative = raw modules false in
+    match modules with
+    | [] ->
+      (match (shadowed [], lookup relative) with
+       | false, None -> relative
+       | _ -> raw modules true)
+    | _ -> relative_or_root modules
+  in
+  match p.reference with
+  | Some (R.Declared id)
+  | Some (R.Value id)
+  | Some (R.Field (id, _))
+  | Some (R.Constructor (_, id)) ->
+    public id
+  | Some (R.Builtin _) | Some (R.Builtin_constructor _) -> builtin []
+  | Some (R.Primitive (modules, _)) -> builtin (module_names modules)
+  | None ->
+    match (p.root, p.modules) with
+    | false, _ -> p
+    | _, _ ->
+      match lookup p with
+      | Some id -> public id
+      | None -> relative_or_root p.modules
+
+module M = Core.Map
+
+type t = ptr[M.t[Source.File_id.t * int, Generated.edit, gc]]
+
+let compare_key a b =
+  match (a, b) with
+  | (f, i), (g, j) ->
+    match Source.File_id.compare f g with
+    | 0 -> Int.compare i j
+    | order -> order
+
+let create _ = Ptr.make M.empty
+
+let indentation snapshot first column =
+  let start = Int.sub first column in
+  let text = Source.Snapshot.contents snapshot in
+  let finish i =
+    match Int.lt i first with
+    | false -> i
+    | true ->
+      match String.get text i with
+      | ' ' | '\t' -> finish (Int.add i 1)
+      | _ -> i
+  in
+  String.sub text start (Int.sub (finish start) start)
+
+let check (changes : t) env span (body : Syntax.Ast.Expr.t) written generated =
+  let original = Span.snapshot span in
+  let first = Span.start span in
+  let column = (Source.Snapshot.position original first).column in
+  let width = Core.Int.max 1 (Int.sub 78 column) in
+  let print context items =
+    match P.program context items with
+    | document -> document
+    | exception P.Unsupported ->
+      Solver.fail
+        span
+        "unsupported-inline"
+        "Cannot render this inline expansion"
+  in
+  (* Only the review copy is compared after layout. The splice is checked
+     and executed from its generated syntax, retaining every binder. *)
+  let expansion = print {P.path = path env} generated in
+  let review = print {P.path = fun _ _ p -> p} written in
+  match Syntax.Document.same review expansion with
+  | true -> ()
+  | false ->
+    let nonrec expansion = Syntax.Document.render width expansion in
+    let target = Span.create original (Span.stop body.span) (Span.stop span) in
+    let indent = indentation original first column in
+    let pad line =
+      match String.equal line "" with
+      | true -> ""
+      | false -> String.concat "" [indent; "  "; line]
+    in
+    let lines =
+      match expansion with
+      | "" -> []
+      | _ -> L.map pad (Core.String.split_on_char '\n' expansion)
+    in
+    let replacement =
+      String.concat
+        "\n"
+        (L.concat [[""]; lines; [String.append indent "end%inline"]])
+    in
+    changes.* <-
+      Core.Map.add
+        compare_key
+        changes.*
+        (Source.Snapshot.file original, Span.start target)
+        {Generated.origin = span; target = target; text = replacement}
+
+let finish changes =
+  Generated.correct
+    "stale-inline"
+    "This inline expansion is out of date"
+    (L.map
+       (fun entry -> match entry with _, v -> v)
+       (Core.Map.to_list changes.*))

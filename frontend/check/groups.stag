@@ -1,0 +1,891 @@
+module List = Core.List
+
+module S = Types.Signature
+
+module E = Typed.Expr
+
+module A = Syntax.Ast.Expr
+
+module D = Syntax.Ast.Declaration
+
+module Node = Group_inference.Node
+
+type plan =
+  | Binding of Node.t
+  | External of Names.Binder.scope * E.binding
+  | Test of Scope.t * Syntax.Name.t * Source.Span.t * A.t
+  | Bench of Scope.t *
+             Syntax.Name.t *
+             Source.Span.t *
+             option[Syntax.Name.t * list[A.t]] *
+             A.t
+
+type scope_phase = Preview | Complete
+
+type progress = Pending | Running | Verified
+
+type obligation = {
+  target : list[Names.Binder.t];
+  progress : ptr[progress];
+  check : (S.value -> S.value) -> unit;
+}
+
+let discharge resolve (item : obligation) =
+  match item.progress.* with
+  | Verified | Running -> ()
+  | Pending ->
+    item.progress.* <- Running;
+    item.check resolve;
+    item.progress.* <- Verified
+
+let rebase_plan rebase item =
+  match item with
+  | Binding n -> Binding {n with scope = rebase n.scope}
+  | Test (scope, label, span, body) ->
+    Test (rebase scope, label, span, body)
+  | Bench (scope, label, span, arg, body) ->
+    Bench (rebase scope, label, span, arg, body)
+  | External (_, _) -> item
+
+let node item =
+  match item with
+  | Binding n -> Some n
+  | External (_, _) | Test (_, _, _, _) | Bench (_, _, _, _, _) -> None
+
+let inference (env : Scope.t) sealed_bindings deferred shared plans =
+  let nodes = List.filter_map node plans in
+  let resolve_ref = Ptr.make None in
+  let add_plan index plan =
+    let name =
+      match plan with
+      | Binding n -> n.id
+      | External (_, b) -> b.name
+      | _ -> None
+    in
+    match name with
+    | Some id -> Core.Map.add Names.Binder.compare index id plan
+    | None -> index
+  in
+  let producers = List.fold_left add_plan Core.Map.empty plans in
+  let completed span =
+    let outer = env.resolution.completed span in
+    (* Index producers, not their completion state. Discharging a helper
+       may finish another provider while this splice is being collected. *)
+    let index acc (item : obligation) =
+      let add map id =
+        let previous =
+          match Core.Map.find Names.Binder.compare map id with
+          | None -> []
+          | Some items -> items
+        in
+        Core.Map.add Names.Binder.compare map id (Cons (Box.make (item, previous)))
+      in
+      List.fold_left add acc item.target
+    in
+    let obligations = List.fold_left index Core.Map.empty deferred.* in
+    let verified id =
+      let require (item : obligation) =
+        match (item.progress.*, span, resolve_ref.*) with
+        | Verified, _, _ -> true
+        | Pending, Some _, Some (_, resolve) ->
+          discharge resolve item;
+          true
+        (* A quote probes for an emitted binding without executing it.
+           Traversal of the executable thunk verifies it before use. *)
+        | Pending, None, _ -> true
+        | Running, None, _ -> false
+        | _, Some at_, _ ->
+          Solver.fail at_ "stage-persistence" "A splice depends on an unfinished signature check"
+      in
+      match Core.Map.find Names.Binder.compare obligations id with
+      | None -> true
+      | Some items -> List.for_all require items
+    in
+    let freeze b = Some (Freeze.binding env.services.solver b) in
+    let fetch id =
+      match Core.Map.find Names.Binder.compare producers id with
+      | Some (Binding n) ->
+        (match (Group_inference.completed n, span, resolve_ref.*) with
+         | Some b, _, _ -> freeze b
+         | None, Some _, Some (force, _) ->
+           (match n.prototype with
+            | true -> None
+            | false ->
+              let _ = force n in
+              Core.Option.map (Freeze.binding env.services.solver) (Group_inference.completed n))
+         | _ -> None)
+      | Some (External (_, b)) -> freeze b
+      | _ ->
+        let matches (pair : list[string] * Names.Binder.scope * E.binding) =
+          match pair with
+          | _, _, b ->
+            match b.name with
+            | Some name -> Names.Binder.equal id name
+            | None -> false
+        in
+        match List.find matches sealed_bindings.* with
+        | None -> outer id
+        | Some (_, _, b) -> freeze b
+    in
+    let lookup id =
+      match verified id with
+      | false -> None
+      | true -> fetch id
+    in
+    lookup
+  in
+  let sealed_list (_ : unit) =
+    List.map (fun pair -> match pair with _, _, b -> b) sealed_bindings.*
+  in
+  let scope = Scope.with_resolution env (fun r -> {r with completed = completed}) in
+  match Group_inference.infer scope shared nodes sealed_list with
+  | force, resolve, local ->
+    resolve_ref.* <- Some (force, resolve);
+    (nodes, (force, resolve, local))
+
+(* Collect the value graph before inference. Structure bodies share the
+   file's solver and SCC stack. Module declarations add no runtime nodes. *)
+type application = {
+  emit : Names.Binder.scope -> E.binding -> unit;
+  defer : Seal.defer;
+  schedule : Seal.defer;
+  sealed_bindings : ptr[list[list[string] * Names.Binder.scope * E.binding]];
+  deferred : ptr[list[obligation]];
+  record_scope : scope_phase -> list[D.t] -> S.t -> unit;
+  changes : Inline.t;
+  shared : ptr[list[S.value]];
+  enclosing : unit -> list[S.t] * list[plan];
+}
+
+let scheduling (app : application) = (app.defer, app.schedule)
+
+let emission (app : application) origin =
+  let emit = app.emit origin in
+  Seal.generative emit emit
+
+let prepare
+    (app : application)
+    forward
+    (tree : option[S.t])
+    generated
+    (scope : Scope.t)
+    declarations =
+  let nonrec declarations = Macro_block.expand declarations in
+  let origins = Ptr.make generated in
+  let record phase api =
+    app.record_scope phase (List.map Staging.source origins.*) api
+  in
+  let nonrec tree =
+    match (tree, S.parameterised scope.modules.globals) with
+    | None, false -> Type_elaboration.structure_types scope declarations
+    | _ -> tree
+  in
+  let nonrec scope =
+    match tree with
+    | None -> scope
+    | Some api ->
+      Scope.with_modules scope (fun m -> {m with
+        globals = {m.globals with identity = api.identity};
+        layouts = Layout.headers m.layouts api;
+      })
+  in
+  let binding header (env : Scope.t) (b : A.binding) (final : Scope.t) =
+    let node id provisional status =
+      Binding
+        {
+          Node.id = id;
+          source = b;
+          replay = Staging.replay origins.* b;
+          prototype = false;
+          evidence = [];
+          scope = final;
+          provisional = provisional;
+          status = status;
+        }
+    in
+    match b.name with
+    | None ->
+      let s = env.services.solver in
+      node None (Solver.mono s (Solver.fresh s)) (Group_inference.fresh ())
+    | Some name ->
+      let named (v : S.value) = String.equal v.binder.name name.text in
+      match List.find named env.modules.globals.values with
+      | Some v ->
+        node (Some v.binder) v.scheme (Forward_values.state header v.binder)
+      | None -> raise (Failure "Missing provisional value")
+  in
+  let available env rev rest later generating =
+    match app.enclosing () with
+    | parents, outer ->
+      match
+        Forward_values.preview
+          forward
+          tree
+          generating
+          env
+          parents
+          (List.append rest later)
+      with
+      | active, pending ->
+        (* Each frame supplies its own splice history, including enclosing
+           frames visited while preparing a nested declaration. *)
+        record Preview active.modules.globals;
+        let prior = List.concat_map (fun plan -> plan active) (List.rev rev) in
+        let ahead item =
+          match item with header, view, b -> binding header view b view
+        in
+        (active, List.append outer (List.append prior (List.map ahead pending)))
+  in
+  let parent env rev rest later _ =
+    match available env rev rest later false with
+    | active, plans ->
+      (Cons (Box.make (active.modules.globals, active.modules.parents)), plans)
+  in
+  let add_module
+      later
+      (env : Scope.t)
+      rev
+      priority
+      implicit_params
+      parameters
+      name
+      (annot : option[D.module_type])
+      (expr : D.module_expr) =
+    match Template.provider_context env name parameters implicit_params annot expr with
+    | outer, ids, evidence ->
+      let context = {app with enclosing = parent env rev [] later} in
+      let result =
+        match (expr.expr_desc.*, annot, priority) with
+        | D.Module_path path, None, S.Ordinary ->
+          (S.Alias_of, Scope.alias_target env path, [], expr)
+        | D.Structure body, _, _ ->
+          (let implementation =
+             match annot with
+             | None -> outer
+             | Some _ ->
+               Scope.sealed
+                 (Scope.with_modules outer (fun m -> {m with reservation = None}))
+           in
+           let local = Scope.structure_scope implementation name ids in
+           let child =
+             match tree with
+             | Some api ->
+               (match List.assoc String.equal name.text api.modules with
+                | None -> None
+                | Some child -> Some (S.view child))
+             | None -> None
+           in
+           let scope =
+             Scope.with_globals
+               local
+               (Template.require local.modules.globals evidence)
+           in
+           match
+             prepare
+               context
+               (Forward_values.child forward name)
+               child
+               (Staging.children origins.* name)
+               scope
+               body
+           with
+           | api, nodes, items ->
+             let expanded = {expr with expr_desc = Box.make (D.Structure items)} in
+             match evidence with
+             | [] -> (S.View, api, nodes, expanded)
+             | _ ->
+               let nonrec api : S.t = api in
+               let ids = List.map (fun (v : S.value) -> v.binder) api.values in
+               let slots = Evidence.members evidence ids in
+               let bind item =
+                 match item with
+                 | Binding n ->
+                   let scope = Scope.with_lexical n.scope (fun l -> {l with
+                     supplied = List.append l.supplied slots;
+                   }) in
+                   Binding {n with evidence = evidence; scope = scope}
+                 | _ -> item
+               in
+               (S.View, api, List.map bind nodes, expanded))
+        | _ ->
+          Applications.build (Applications.Group context) env name expr
+      in
+      match result with
+      | sharing, api, nodes, expanded ->
+        let public =
+          match annot with
+          | None -> {S.sharing = sharing; priority = priority; api = api}
+          | Some spec ->
+            let required =
+              Template.provider outer name ids evidence spec
+            in
+            (match priority with
+             | S.Ordinary -> ()
+             | S.Implicit | S.Fallback ->
+               Evidence.reject_sealed spec.type_span required);
+            let view =
+              Seal.prepare
+                outer
+                (app.emit env.modules.origin)
+                spec.type_span
+                app.schedule
+                api
+                required
+            in
+            {S.sharing = S.View; priority = priority; api = view}
+        in
+        let finish (final : Scope.t) =
+          (* Value bodies are inferred after enclosing structures are complete.
+             Use their completed lexical parents, including later siblings. *)
+          let parent (view : S.t) =
+            match S.same view.identity final.modules.globals.identity with
+            | true -> final.modules.globals
+            | false -> view
+          in
+          let rebase (scope : Scope.t) =
+            Scope.with_modules scope (fun m -> {m with
+              parents = List.map parent m.parents;
+              layouts = Layout.expose m.layouts final.modules.globals;
+            })
+          in
+          List.map (rebase_plan rebase) nodes
+        in
+        let next = Scope.define env name public in
+        (match next.modules.scc_peers with
+         | [] -> ()
+         | _ -> record Preview next.modules.globals);
+        (next, Cons (Box.make (finish, rev)), expanded)
+  in
+  (* Keep the source order of each segment for generated interfaces.
+     Type groups reorder deferred bindings during elaboration. *)
+  let split prefix (items : list[D.t]) =
+    match items with
+    | [] -> (List.rev prefix, None, [])
+    | Cons *(d, rest) ->
+      match d.desc, Macro_block.generates d with
+      | D.Module (_, _, _), _ | D.Implicit_module (_, _, _, _), _ | _, true ->
+        (List.rev prefix, Some d, rest)
+      | _ -> split (Cons (Box.make (d, prefix))) rest
+  in
+  let segment initial plans source declarations =
+    match split [] declarations with
+    | items, boundary, later ->
+      let prior = List.rev_append items source in
+      let loop (env : Scope.t) rev (items : list[D.t]) =
+        match items with
+        | [] ->
+          (match boundary with
+           | None ->
+             Exception_views.check
+               env.modules.imports
+               env.modules.parents
+               env.modules.globals;
+             record Complete env.modules.globals;
+             let nodes =
+               List.concat_map (fun plan -> plan env) (List.rev rev)
+             in
+             (env.modules.globals, nodes, List.rev prior)
+           | Some body ->
+             let push next plans desc =
+               segment next plans (Cons (Box.make ({body with desc = desc}, prior))) later
+             in
+             match body.desc with
+             | D.Module (name, annot, expr) ->
+               (match S.parameterised env.modules.globals with
+                | true -> push (Argument.bind env app.defer name expr) rev body.desc
+                | false ->
+                  match add_module later env rev S.Ordinary [] [] name annot expr with
+                  | next, plans, expanded -> push next plans (D.Module (name, annot, expanded)))
+             | D.Implicit_module (h, annot, expr, fallback) ->
+               (match add_module later env rev (Template.priority fallback)
+                        h.implicit_params h.type_params h.module_name annot expr with
+                | next, plans, expanded ->
+                  push next plans (D.Implicit_module (h, annot, expanded, fallback)))
+             | _ ->
+               let span = body.span in
+               let rest = later in
+               match available env rev rest [] true with
+               | active, plans ->
+                 match
+                   inference active app.sealed_bindings app.deferred app.shared plans
+                 with
+                 | _, (_, _, local) ->
+                   let items = Infer.declarations (local active) span body in
+                   origins.* <- List.append items origins.*;
+                   let generated = List.map Staging.source items in
+                   (match body.desc with
+                    | D.Include_inline (expression, written) ->
+                      app.defer
+                        []
+                        (fun _ _ ->
+                           Inline.check
+                             app.changes
+                             active
+                             span
+                             expression
+                             written
+                             generated)
+                    | _ -> ());
+                   let next =
+                     List.fold_left Forward_values.register env generated
+                   in
+                   let previous plans (final : Scope.t) =
+                     let view = Generated.visible_from generated env.modules.globals final.modules.globals in
+                     let scope = Scope.with_globals final view in
+                     List.concat_map (fun plan -> plan scope) (List.rev plans)
+                   in
+                   segment next [previous rev] prior (List.append generated rest))
+        | Cons *(d, rest) ->
+          match d.desc with
+          | D.External x ->
+            (match Foreign.declare env d.span x with
+             | next, binding ->
+               loop
+                 next
+                 (Cons
+                    (Box.make
+                       ((fun _ -> [External (env.modules.origin, binding)]), rev)))
+                 rest)
+          | D.Bench (name, parameter, body) ->
+            let plan final = [Bench (final, name, d.span, parameter, body)] in
+            loop env (Cons (Box.make (plan, rev))) rest
+          | D.Expect_test (name, body) ->
+            let plan final = [Test (final, name, d.span, body)] in
+            loop env (Cons (Box.make (plan, rev))) rest
+          | D.Let b ->
+            let plan final = [binding forward env b final] in
+            loop env (Cons (Box.make (plan, rev))) rest
+          | D.Exception c ->
+            (match Type_elaboration.declare_exception env c with
+             | next, _ -> loop next rev rest)
+          | D.Type (_, n, _, _) ->
+            (let sequential _ =
+               match Type_elaboration.type_group env false items with
+               | next, pending -> loop next rev pending
+             in
+             match tree with
+             | None -> sequential ()
+             | Some api ->
+               match api.declarations with
+               | Cons _ -> loop (Type_elaboration.prepared env api n) rev rest
+               | [] -> sequential ())
+          | D.Module_type (name, spec) ->
+            loop (Template.define_type env tree name spec) rev rest
+          | _ ->
+            Solver.fail d.span "invalid-declaration" "Invalid implementation"
+      in
+      loop initial plans items
+  in
+  Template.validate_body scope declarations;
+  segment
+    (Forward_values.initialise forward scope declarations)
+    []
+    []
+    declarations
+
+(* Prototypes participate in inference but never emit runtime bindings. *)
+let application_body (app : application) real scope body =
+  let abstract nodes =
+    let mark item =
+      match item with
+      | Binding n -> Some (Binding {n with prototype = true})
+      | _ -> None
+    in
+    List.filter_map mark nodes
+  in
+  let context =
+    match real with
+    | true -> app
+    | false -> {app with emit = fun _ _ -> ()}
+  in
+  match prepare context (Forward_values.create ()) None [] scope body with
+  | api, nodes, items ->
+    match real with
+    | true -> (api, nodes, items)
+    | false -> (api, abstract nodes, items)
+
+type member = {
+  scope : Scope.t;
+  declarations : list[Syntax.Ast.Declaration.t];
+  interface : option[list[Syntax.Ast.Declaration.t]];
+  signature_only : bool;
+}
+
+type preparation['a] = Reserved | Preparing | Linking | Prepared of 'a
+
+let check_scc members =
+  let first : member = List.hd_exn members in
+  let s = first.scope.services.solver in
+  let shared = Ptr.make [] in
+  let resolved = Ptr.make None in
+  let peers = Ptr.make [] in
+  let deferred = Ptr.make [] in
+  let sealed_bindings = Ptr.make [] in
+  let scopes = Ptr.make Core.Map.empty in
+  let record_scope phase generated (api : S.t) =
+    match (phase, Core.Map.find S.compare scopes.* api.identity) with
+    | Preview, Some (Complete, _, _) -> ()
+    | _ -> scopes.* <- Core.Map.add S.compare scopes.* api.identity (phase, generated, api)
+  in
+  (* A splice can preview a scope before a later functor captures it.
+     Only the finished scope can safely replace that lexical capture. *)
+  let latest_scope (view : S.t) =
+    match Core.Map.find S.compare scopes.* view.identity with
+    | None -> view
+    | Some (_, _, fresh) -> fresh
+  in
+  let lexical allow_preview (view : S.t) =
+    match allow_preview, Core.Map.find S.compare scopes.* view.identity with
+    | false, Some (Preview, _, _) | _, None -> view
+    | _, Some (_, generated, fresh) -> Generated.visible_from generated view fresh
+  in
+  let applications =
+    Application_cache.create s first.scope.modules.imports (lexical false)
+  in
+  let rebase_scope (scope : Scope.t) =
+    Scope.with_modules (Scope.with_peers scope peers.*) (fun m ->
+      let parents = List.map (lexical true) m.parents in
+      {m with
+        parents = parents;
+        layouts = List.fold_left Layout.expose m.layouts parents;
+      })
+  in
+  let public_source (input : member) =
+    match input.interface with
+    | None -> (input.scope, input.signature_only, input.declarations)
+    | Some ds -> (input.scope, true, Syntax.Traversal.interface_items ds)
+  in
+  let headers =
+    match members with
+    | [_] -> []
+    | _ -> Type_elaboration.group_types (List.map public_source members)
+  in
+  let start (input : member) =
+    let env = Scope.with_peer_headers input.scope headers in
+    let tree = List.find_map
+      (fun (item : Imports.t) ->
+         match List.equal String.equal item.path env.file_owner with
+         | true -> Some item.api
+         | false -> None)
+      headers
+    in
+    let interface = input.interface in
+    let declarations = input.declarations in
+    let emit origin (b : E.binding) =
+      sealed_bindings.* <- Cons (Box.make ((env.file_owner, origin, b), sealed_bindings.*))
+    in
+    let changes = Inline.create () in
+    let schedule target check =
+      match resolved.* with
+      | Some resolve -> check rebase_scope resolve
+      | None ->
+        let item = {
+          target = target;
+          progress = Ptr.make Pending;
+          check = fun resolve -> check rebase_scope resolve;
+        } in
+        deferred.* <- Cons (Box.make (item, deferred.*))
+    in
+    let defer _ check = schedule [] check in
+    let nonrec env =
+      match interface with
+      | None -> env
+      | Some _ -> Scope.sealed env
+    in
+    let nonrec env = {env with
+      services = {env.services with applications = applications; defer = Some defer};
+    } in
+    let forward = Forward_values.create () in
+    let implementation = match interface with None -> tree | Some _ -> None in
+    let signature ds =
+      Template.signature_with_headers env tree (Syntax.Traversal.interface_items ds)
+    in
+    let required =
+      (* Only peers need a contract before implementation inference. For a
+         singleton, let the implementation establish applicative identities
+         and validate generated blocks before elaborating its interface. *)
+      match (input.signature_only, interface, env.modules.scc_peers) with
+      | true, _, _ -> Some (signature declarations)
+      | false, Some ds, Cons _ -> Some (signature ds)
+      | _ -> None
+    in
+    let header =
+      match (required, tree) with
+      | Some api, _ -> api
+      | None, Some api -> Forward_values.file_header forward env api declarations
+      | None, None -> env.modules.globals
+    in
+    let build views prepare_peer =
+      let base = Scope.with_peer_headers env views in
+      let nonrec env = Scope.with_modules base (fun m -> {m with prepare_peer = prepare_peer}) in
+      let prepared =
+        match (input.signature_only, required) with
+        | true, Some api ->
+          Exception_views.check env.modules.imports env.modules.parents api;
+          (api, [], declarations)
+        | true, None -> raise (Failure "Missing interface")
+        | false, contract ->
+          let body_scope =
+            match contract with
+            | Some api -> Scope.reserve_file env api
+            | None -> env
+          in
+          let context = {
+            emit = emit;
+            defer = defer;
+            schedule = schedule;
+            sealed_bindings = sealed_bindings;
+            deferred = deferred;
+            record_scope = record_scope;
+            changes = changes;
+            shared = shared;
+            enclosing = fun _ -> ([], []);
+          } in
+          prepare
+            context
+            forward
+            implementation
+            []
+            body_scope
+            declarations
+      in
+      match prepared with
+      | api, plans, expanded ->
+        let seal spec ds =
+          Seal.check env (emit env.modules.origin) schedule api spec ds
+        in
+        let public =
+          match (interface, required) with
+          | Some ds, Some spec -> seal spec ds
+          | _ -> api
+        in
+        let finish resolve =
+          let checked =
+            match interface with
+            | None -> public
+            | Some ds ->
+              let load _ =
+                let keep x = x in
+                Signature_map.apply keep keep resolve api
+              in
+              let scope = Scope.with_peers env peers.* in
+              Generated.check scope load expanded ds;
+              let result =
+                match required with
+                | Some _ -> public
+                | None -> seal (signature ds) ds
+              in
+              Exception_views.check scope.modules.imports scope.modules.parents result;
+              result
+          in
+          (Scope.peer_view env checked, changes)
+        in
+        let view = Scope.peer_view env public in
+        (env, view, plans, finish)
+    in
+    let active prepare_peer =
+      match required with
+      | None -> latest_scope header
+      | Some spec ->
+        let scope = Scope.with_modules env (fun m -> {m with prepare_peer = prepare_peer}) in
+        Seal.link_functors scope (latest_scope spec) spec
+    in
+    (Scope.peer_view env header, build, active, Ptr.make Reserved)
+  in
+  (* Preparing a module alias or application may require a peer's full
+     structure. A back edge can only see its reserved public header. *)
+  let reserved = List.map start members in
+  let views = List.map (fun item -> match item with view, _, _, _ -> view) reserved in
+  let entry item = match item with _, view, _, _ -> view in
+  let force item =
+    match item with
+    | _, build, _, state ->
+      match state.* with
+      | Prepared result -> result
+      | Preparing | Linking -> raise (Failure "Recursive file preparation")
+      | Reserved ->
+        state.* <- Preparing;
+        let prepare_peer path =
+          let matches candidate =
+            match candidate with
+            | view, _, _, _ -> List.equal String.equal view.Imports.path path
+          in
+          match List.find matches reserved with
+          | None -> None
+          | Some peer ->
+            match peer with
+            | view, _, active, progress ->
+              match progress.* with
+              | Linking -> Some (Scope.Preparing view.Imports.api)
+              | Preparing ->
+                progress.* <- Linking;
+                (match active prepare_peer with
+                 | public ->
+                   progress.* <- Preparing;
+                   Some (Scope.Preparing public)
+                 | exception exn ->
+                   progress.* <- Preparing;
+                   raise exn)
+              | _ -> Some (Scope.Ready (entry (force peer)).Imports.api)
+        in
+        let result = build views prepare_peer in
+        state.* <- Prepared result;
+        result
+  in
+  let prepared = List.map force reserved in
+  peers.* <- List.map (fun item -> match item with _, view, _, _ -> view) prepared;
+  (match first.scope.modules.scc_peers with
+   | [] -> ()
+   | others ->
+     Recursive_types.check_sealed first.scope.modules.layouts
+       (Cons (Box.make (first.scope.file_owner, others))));
+  let rebase (scope : Scope.t) =
+    match scope.modules.scc_peers with
+    | [] -> scope
+    | _ -> rebase_scope scope
+  in
+  let connect item =
+    match item with
+    | env, view, plans, finish ->
+      (env, view, List.map (rebase_plan rebase) plans, finish)
+  in
+  let files = List.map connect prepared in
+  let plans = List.concat_map (fun item -> match item with _, _, xs, _ -> xs) files in
+  match inference first.scope sealed_bindings deferred shared plans with
+  | nodes, (force, resolve, local) ->
+    List.iter (fun n -> let _ = force n in ()) nodes;
+    let complete item =
+      match item with
+      | env, _, plans, finish ->
+        match finish resolve with
+        | view, changes -> (env, view, plans, changes)
+    in
+    let completed = List.map complete files in
+    resolved.* <- Some resolve;
+    List.iter (discharge resolve) (List.rev deferred.*);
+    let refine file =
+      match file with
+      | env, view, plans, changes ->
+        Inline.finish changes;
+        (* Tests and benchmarks can refine the same weak cell. Freeze both
+           only after checking all of them in declaration order. *)
+        let tests = Ptr.make [] in
+        let benchmarks = Ptr.make [] in
+        let check item =
+          match item with
+          | Binding _ | External (_, _) -> ()
+          | Test (scope, name, span, body) ->
+            let test = Infer.expect_test (local scope) name span body in
+            tests.* <- Cons (Box.make (test, tests.*))
+          | Bench (scope, name, span, parameter, body) ->
+            let bench = Infer.benchmark (local scope) name span parameter body in
+            benchmarks.* <- Cons (Box.make (bench, benchmarks.*))
+        in
+        List.iter check plans;
+        (env, view, plans, List.rev tests.*, List.rev benchmarks.*)
+    in
+    let refined = List.map refine completed in
+    (* A shared weak cell outside a provider must not be specialised to
+       a provider's parameter, even behind a private nominal wrapper. *)
+    let register index (n : Node.t) =
+      let own = n.scope.modules.globals in
+      let add map id =
+        Core.Map.add Names.Binder.compare map id own.identity
+      in
+      match S.variables own with
+      | [] -> index
+      | params ->
+        let declare map (d : S.declaration) = add map d.id in
+        List.fold_left
+          declare
+          (List.fold_left add index params)
+          own.declarations
+    in
+    let owners = List.fold_left register Core.Map.empty nodes in
+    (match Core.Map.is_empty owners with
+     | true -> ()
+     | false ->
+       let check (node : Node.t) =
+         let visit ty =
+           match Types.Ty.view ty with
+           | Types.Ty.Named (id, _) ->
+             (match Core.Map.find Names.Binder.compare owners id with
+              | None -> ()
+              | Some owner ->
+                match S.same owner node.scope.modules.globals.identity with
+                | true -> ()
+                | false ->
+                  Solver.fail
+                    node.source.binding_span
+                    "escaping-type"
+                    "A provider type escapes its scope")
+           | _ -> ()
+         in
+         Types.Ty.iter
+           visit
+           (Solver.apply s (force node).scheme.body)
+       in
+       List.iter check nodes);
+    let publish file =
+      match file with
+      | env, view, plans, tests, benchmarks ->
+        let public = view.Imports.api in
+        let validate (b : E.binding) =
+          match (b.name, Group_inference.weak b.scheme) with
+          | Some _, true ->
+            Solver.fail
+              b.binding_span
+              "weak-type"
+              "This value has an unresolved monomorphic type"
+          | _ -> ()
+        in
+        let freeze = Freeze.expr s in
+        let test (t : Typed.Expect_test.t) = {t with body = freeze t.body} in
+        let benchmark (b : Typed.Benchmark.t) =
+          let parameter =
+            match b.parameter with
+            | None -> None
+            | Some (id, args) -> Some (id, List.map freeze args)
+          in
+          {b with parameter = parameter; body = freeze b.body}
+        in
+        let nonrec tests = List.map test tests in
+        let nonrec benchmarks = List.map benchmark benchmarks in
+        let emit (n : Node.t) =
+          let binding =
+            Freeze.binding s (Evidence.provide n.evidence (force n))
+          in
+          match n.prototype with
+          | true -> None
+          | false ->
+            validate binding;
+            Some (n.scope.modules.origin, binding)
+        in
+        let output item =
+          match item with
+          | Binding n -> emit n
+          | External (origin, binding) ->
+            Some (origin, Freeze.binding s binding)
+          | _ -> None
+        in
+        let sealed_out =
+          List.filter_map
+            (fun pair ->
+               match pair with
+               | owner, origin, b ->
+                 match List.equal String.equal owner env.Scope.file_owner with
+                 | true -> Some (origin, Freeze.binding s b)
+                 | false -> None)
+            (List.rev sealed_bindings.*)
+        in
+        let bindings = List.append (List.filter_map output plans) sealed_out in
+        let finish item =
+          let v = resolve item in
+          {v with scheme = Solver.export s v.scheme}
+        in
+        let keep x = x in
+        let export = Signature_map.apply keep keep finish in
+        let functors = Application_cache.export applications env.file_owner export in
+        (export public, bindings, tests, benchmarks, functors)
+    in
+    List.map publish refined

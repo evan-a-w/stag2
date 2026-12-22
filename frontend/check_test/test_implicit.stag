@@ -1,0 +1,710 @@
+module S = Types.Signature
+
+module L = Core.List
+
+let check source =
+  match Fixture.check "Main" [] source None with
+  | Ok _ -> print_endline "ok"
+  | Error ds -> L.iter (fun d -> print_endline (Source.Diagnostic.code d)) ds
+
+let%expect_test "unresolved implicit goals require evidence for the same variables" =
+  check "let hold {C : Copy with type t = 'a} (x : 'a) : 'a = copy x";
+  check "let hold {C : Copy with type t = 'a} (x : 'a) : (unit =[int]=> 'a)[_] = fun (_ : unit) => (yield 0; copy x)";
+  check "let hold {C : Copy with type t = 'a} (x : 'b) : 'b = copy x";
+  check "let hold {C : Copy with type t = int} (x : 'a) : 'a = copy x";
+  check "let hold (x : 'a) : 'a = copy x";
+  [%expect {|
+    ok
+    ok
+    missing-implicit
+    missing-implicit
+    missing-implicit
+  |}]
+
+let%expect_test "implicit evidence compares every unknown in member order" =
+  let prefix = {|
+    module type Rel = sig type a type b val f : a -> b -> int end
+    let call {R : Rel} (x : R.a) (y : R.b) = R.f x y
+  |} in
+  let run text = check (String.append prefix text) in
+  run "let use {R : Rel with type a = 'x with type b = 'y} (x : 'x) (y : 'y) = call x y";
+  run "let use {R : Rel with type a = 'y with type b = 'x} (x : 'x) (y : 'y) = call x y";
+  run "let use {R : Rel with type a = 'x with type b = 'x} (x : 'x) = call x x";
+  run "let use {R : Rel with type a = 'x with type b = 'x} (x : 'x) (y : 'y) = call x y";
+  run {|
+    implicit module Any ['a, 'b] : Rel with type a = 'a with type b = 'b = struct
+      type a = 'a
+      type b = 'b
+      let f (_ : a) (_ : b) = 1
+    end
+    let use (x : 'x) (y : 'y) = call x y
+  |};
+  [%expect {|
+    ok
+    missing-implicit
+    ok
+    missing-implicit
+    missing-implicit
+  |}]
+
+let%expect_test "registration depends on named signatures, including through aliases" =
+  check
+    "module type S = sig type t val v : t end module X = struct type t = int let v = 1 end implicit module Y = X";
+  check
+    "module type S = sig type t val v : t end module X : S with type t = int = struct type t = int let v = 1 end implicit module Y = X";
+  check
+    "module type S = sig type t val v : t end implicit module X : sig type t = int val v : t end = struct type t = int let v = 1 end";
+  check
+    "module type S = sig type t val v : t end module X : sig implicit module Y : S with type t = int end = struct module Y = struct type t = int let v = 1 end end";
+  check
+    "module type S = sig type t val v : t end module X : sig module Y : S with type t = int end = struct implicit module Y : S with type t = int = struct type t = int let v = 1 end end";
+  check
+    "module type S = sig type t val v : t end implicit module Y : S = struct type t = int let v = 1 end";
+  check
+    "module type S = sig type t val v : t end implicit module X : S with type t = int = struct type t = int let v = 1 end let n = X.v";
+  [%expect {|
+    unnamed-implicit
+    ok
+    unnamed-implicit
+    signature-implicit
+    ok
+    ok
+    ok
+  |}]
+
+let%expect_test "type and module constraints only descend into ordinary module specs" =
+  check
+    "module type C = sig type t end module P = struct type t = int end module type T = sig module M : sig implicit module I : C end end with module M = P";
+  check
+    "module type C = sig type t end module P = struct type t = int end module type T = sig implicit module I : C end with type I.t = int";
+  check
+    "module type C = sig type t end module P = struct type t = int end module type T = sig implicit module I : C end with module I = P";
+  [%expect {|
+    ok
+    refine-alias
+    missing-module
+  |}]
+
+let find name items =
+  match L.assoc String.equal name items with
+  | Some value -> value
+  | None -> raise (Failure name)
+
+let%expect_test "a hidden instance cannot be recovered by sealing again" =
+  check
+    "module type S = sig type t end module A : sig module I : S end = struct implicit module I : S = struct type t = int end end module B : sig implicit module I : S end = A";
+  check
+    "module type S = sig type t end module A : sig module type T = sig implicit module I : S end end = struct module type T = sig implicit module I : S [@@implicit.fallback] end end";
+  [%expect {|
+    signature-implicit
+    signature-implicit
+  |}]
+
+let%expect_test "nested contract references are fresh on each use" =
+  match
+    Fixture.check
+      "Main"
+      []
+      "module type T = sig module A : sig module type S = sig type t end end implicit module I : A.S end module M = struct module A = struct module type S = sig type t end end implicit module I : A.S = struct type t = int end end module X : T = M module Y : T = M"
+      None
+  with
+  | Error _ -> raise (Failure "invalid source")
+  | Ok body ->
+    let members key =
+      let container = S.view (find key (Typed.Body.exports body).modules) in
+      let a = S.view (find "A" container.modules) in
+      let spec = find "S" a.module_types in
+      let instance = S.view (find "I" container.modules) in
+      print_endline
+        (Core.Bool.to_string
+           (L.mem S.same spec.identity (S.contracts instance)));
+      spec.identity
+    in
+    let x = members "X" in
+    let y = members "Y" in
+    print_endline (Core.Bool.to_string (S.same x y));
+    [%expect {|
+      true
+      true
+      false
+    |}]
+
+let inspect (api : S.t) =
+  let show pair =
+    match pair with
+    | label, entry ->
+      let contracts = S.contracts (S.view entry) in
+      let priority =
+        match entry.priority with
+        | S.Ordinary -> "ordinary"
+        | S.Implicit -> "implicit"
+        | S.Fallback -> "fallback"
+      in
+      let belongs pair =
+        match pair with
+        | key, spec ->
+          match L.mem S.same spec.S.identity contracts with
+          | true -> Some key
+          | false -> None
+      in
+      print_endline
+        (String.concat
+           " "
+           (L.append [label; priority] (L.filter_map belongs api.module_types)))
+  in
+  L.iter show (L.rev api.modules)
+
+let%expect_test "aliases share a module, while each binding has its own priority" =
+  let source =
+    "module type S = sig type t end module type T = S module type Other = sig type t end module X : T = struct type t = int end implicit module Y = X [@@implicit.fallback] implicit module Z = Y"
+  in
+  match Fixture.check "Lib" [] source None with
+  | Error _ -> raise (Failure "invalid source")
+  | Ok lib ->
+    inspect (Typed.Body.exports lib);
+    [%expect {|
+      X ordinary T S
+      Y fallback T S
+      Z implicit T S
+    |}]
+
+let%expect_test "signature controls visibility, priority and fresh contract identities" =
+  let spec =
+    "module type S = sig type t end implicit module A : S implicit module B : S [@@implicit.fallback] module C : S"
+  in
+  let body =
+    "module type S = sig type t end implicit module A : S = struct type t = int end [@@implicit.fallback] implicit module B : S = A implicit module C = B implicit module Hidden = B"
+  in
+  match Fixture.check "Lib" [] body (Some spec) with
+  | Error _ -> raise (Failure "invalid source")
+  | Ok lib ->
+    inspect (Typed.Body.exports lib);
+    let use =
+      String.concat
+        ""
+        [
+          "module type T = sig ";
+          spec;
+          " end module X : T = Lib module Y : T = Lib";
+        ]
+    in
+    (match Fixture.check "Main" [lib] use None with
+     | Error _ -> raise (Failure "invalid use")
+     | Ok client ->
+       let entry key = S.view (find key (Typed.Body.exports client).modules) in
+       let contract key = (find "S" (entry key).module_types).identity in
+       inspect (entry "X");
+       print_endline
+         (Core.Bool.to_string (S.same (contract "X") (contract "Y"))));
+    [%expect {|
+      A implicit S
+      B fallback S
+      C ordinary S
+      A implicit S
+      B fallback S
+      C ordinary S
+      false
+    |}]
+
+let%expect_test "implicit arguments are solved from the whole application" =
+  let run s =
+    check
+      (String.append
+         "module type Show = sig type t val show : t -> string end implicit module Print : Show with type t = int = struct type t = int let show = Int.to_string end let f {M : Show} (x : M.t) = M.show x "
+         s)
+  in
+  run "let n = let module Alias = Print in f {Alias} 1";
+  run "let n = let implicit module Alias = Print in f 1";
+  run "let n = let module Print = Print in Print.show 1";
+  run "let n = f 1";
+  run "let n = f {Print} 1";
+  run "let n = f true";
+  run "let g = f";
+  run "let g x = f x";
+  run "let g {M : Show} (x : M.t) = f x";
+  run "let g {M : Show} (x : M.t) = f {M} x";
+  run "let g {M : Show with type t = 'a} {N : Show with type t = 'a} (x : 'a) = f x";
+  run "let g {M : Show with type t = 'a} (x : 'a) = let module Local = struct implicit module A = M implicit module B = M let result = f x end in Local.result";
+  run "let g (x : 'a) = (f x, Int.add x 1)";
+  run "let bad {M : Show} = M.show 1";
+  run "let g {M : Show} n (x : M.t) = M.show x let y = g true 1";
+  run "implicit module Other = Print let y = f 1";
+  run "implicit module Other = Print [@@implicit.fallback] let y = f 1";
+  run "let y = f {Print} true";
+  run "let g {M : Show} (x : M.t) = fun _ -> M.show x let y = g 1 true";
+  [%expect {|
+    ok
+    ok
+    ok
+    ok
+    ok
+    missing-implicit
+    missing-implicit
+    missing-implicit
+    ok
+    ok
+    ok
+    ambiguous-implicit
+    ok
+    type-mismatch
+    ok
+    ambiguous-implicit
+    ok
+    type-mismatch
+    ok
+    |}]
+
+let%expect_test "anonymous parameters cannot use a smaller inherited dictionary" =
+  check
+    "module type S = sig val x : int end implicit module I : S = struct let x = 1 end let f {M : sig include S val y : int end} n = M.y let v = f 0";
+  check
+    "module type S = sig val x : int end implicit module I : S = struct let x = 1 end let f {M : sig include S val x : bool end} n = M.x let v = f 0";
+  [%expect {|
+    unsupported-implicit
+    unsupported-implicit
+    |}]
+
+let%expect_test "implicit abstraction respects captured mutable cells" =
+  let run s =
+    check
+      (String.append
+         "module type S = sig type t end module I = struct type t = int end module B = struct type t = bool end "
+         s)
+  in
+  run
+    "let bad _ = let p = Ptr.make [] in let swap {M : S} (x : M.t) = let old = p.* in p.* <- [x]; old in let _ = swap {I} 1 in swap {B} true";
+  run "let p = Ptr.make [] let swap {M : S} (x : M.t) = p.* <- [x]";
+  run "let good {M : S} (x : M.t) = let p = Ptr.make [] in p.* <- [x]; p.*";
+  [%expect {|
+    escaping-type
+    escaping-type
+    ok
+  |}]
+
+let%expect_test "imported method type variables belong to the defining solver" =
+  let fillers =
+    L.init
+      32
+      (fun i -> String.concat "" ["val f"; Int.to_string i; " : 'a -> 'a "])
+  in
+  let source =
+    String.concat
+      ""
+      [
+        "module type F = sig ";
+        String.concat "" fillers;
+        "end module type S = sig val id : 'b -> 'b end";
+      ]
+  in
+  match Fixture.check "Lib" [] source None with
+  | Error _ -> raise (Failure "Bad library")
+  | Ok lib ->
+    Fixture.show
+      (Fixture.check
+         "Main"
+         [lib]
+         "let f {M : Lib.S} x = M.id x, M.id true"
+         None);
+    [%expect {| f : (evidence S[] -> ('0 -> ('0 * bool))) |}]
+
+let%expect_test "local seals constrain aliases and keep abstract types local" =
+  let run s =
+    check
+      (String.append
+         "module type S = sig type t val v : t end module A = struct type t = int let v = 42 let hidden = 0 end let get {M : S} = M.v "
+         s)
+  in
+  run "let f _ = let module X : S = A in X.v";
+  run "let f _ = let module X : S = A in fun (x : X.t) -> x";
+  run "let f _ = let p = Ptr.make [] in let module X : S = A in p.* <- [X.v]";
+  run "let f _ = let implicit module X : S with type t = int = A in X.v";
+  run
+    "let f _ = let implicit module X : S with type t = int = A in (get : int)";
+  run "let f _ = let module X : S = A in X.hidden";
+  run "let f _ = let module X : S with type t = bool = A in ()";
+  [%expect {|
+    escaping-type
+    escaping-type
+    escaping-type
+    ok
+    ok
+    unbound-value
+    type-mismatch
+  |}]
+
+let%expect_test "recursive argument types can reveal private types late" =
+  check "module type S = sig type t val v : t end module I = struct type t = int let v = 1 end let f {M : S} x = let _ = f {I} M.v in let _ = (x : M.t) in ()";
+  [%expect {| type-mismatch |}]
+
+let%expect_test "recursive calls choose witnesses but share ordinary unknowns" =
+  let run s =
+    check
+      (String.append
+         "module type Show = sig type t val show : t -> string end implicit module Print : Show with type t = int = struct type t = int let show = Int.to_string end let f {M : Show} (x : M.t) = M.show x "
+         s)
+  in
+  run "let loop {M : Show} (x : M.t) = loop {M} x";
+  run "let loop {M : Show} (x : M.t) = loop x";
+  run
+    "let loop {M : Show} (x : M.t) = match true with true -> x | false -> loop x let n : int = loop 1";
+  run
+    "let even {M : Show} (x : M.t) : string = odd x let odd {M : Show} (x : M.t) : string = even x";
+  run
+    "let main = let go {M : Show} (x : M.t) = match true with true -> x | false -> go x in go 42";
+  run
+    "let loop {M : Show} (x : M.t) y = match true with true -> loop x 0 | false -> loop x true";
+  run
+    "let loop {M : Show} (x : M.t) = match true with true -> x | false -> Int.add (loop x) 0";
+  [%expect {|
+    ok
+    ok
+    ok
+    ok
+    ok
+    type-mismatch
+    type-mismatch
+  |}]
+
+let%expect_test "deferred implicits settle from later arguments, branches, and monomorphic lets" =
+  let prelude = "module L = Core.List module S = Core.Set " in
+  check
+    (String.append
+       prelude
+       "let merged = L.fold_left (fun acc x -> S.union acc (S.of_list x)) (S.empty ()) [[1]; [2]]");
+  check
+    (String.append
+       prelude
+       "let with_outer base loops = let _ = (base : S.t[int]) in L.fold_left (fun acc entry -> match entry with | oid, (oself, ofvs) -> match S.mem acc oid with | true -> S.union (S.remove acc oid) (S.add (S.of_list ofvs) oself) | false -> acc) base loops");
+  check
+    (String.append
+       prelude
+       "let sets = L.map (fun x -> S.of_list x) [[1]; [2]]");
+  check
+    (String.append
+       prelude
+       "let items = [S.empty (); S.singleton 1]");
+  check
+    (String.append
+       prelude
+       "let pick b = match b with true -> S.empty () | false -> S.singleton 1");
+  check
+    (String.append
+       prelude
+       "let mono _ = let s = S.empty () in S.add s 1");
+  check
+    "let f x = let _ = free x in Int.add x 1";
+  check
+    "let xs = Core.List.map (fun x -> let g _ = show x in g ()) [1; 2]";
+  check
+    "let bad _ = let g x = show x in g 1";
+  check
+    (String.append
+       prelude
+       "let unresolved _ = let s = S.empty () in S.is_empty s");
+  [%expect {|
+    ok
+    ok
+    ok
+    ok
+    ok
+    ok
+    ok
+    ok
+    missing-implicit
+    missing-implicit
+  |}]
+
+let%expect_test "deferred implicits enforce closure-capture modes and tail-call locality" =
+  check {|
+    module type S = sig type t val show : t -> string end
+    let show_it {M : S} (x : M.t) = M.show x
+    let bad _ =
+      let mut count = 0 in
+      let implicit module M : S with type t = int = struct
+        type t = int
+        let show _ = count <- Int.add count 1; "ok"
+      end in
+      let g (_ : unit) @ portable =
+        Core.List.map (fun x -> show_it x) [1; 2]
+      in
+      g ()
+  |};
+  check {|
+    module type S = sig type t val show : t -> string end
+    let show_it {M : S} (x : M.t) = M.show x
+    let bad (local_ref : box[int] @ local) =
+      let implicit module M : S with type t = int = struct
+        type t = int
+        let show _ = Int.to_string local_ref.*
+      end in
+      let g (_ : unit) @ global =
+        Core.List.map (fun x -> show_it x) [1; 2]
+      in
+      g
+  |};
+  check {|
+    module type S = sig type t val show : t -> string end
+    let show_it {M : S} (x : M.t) = M.show x
+    let good _ =
+      let mut count = 0 in
+      let implicit module M : S with type t = int = struct
+        type t = int
+        let show _ = count <- Int.add count 1; "ok"
+      end in
+      let g (_ : unit) =
+        Core.List.map (fun x -> show_it x) [1; 2]
+      in
+      g ()
+  |};
+  [%expect {|
+    mode-mismatch
+    mode-mismatch
+    ok
+  |}]
+
+let%expect_test "deferred implicits respect local abstract type boundaries" =
+  check {|
+    module type S = sig type t type out val make : t -> out end
+    let make {M : S} (x : M.t) = M.make x
+    let bad _ =
+      let r = Ptr.make None in
+      let f x =
+        let implicit module M : S with type t = int = struct
+          type t = int
+          type out = int
+          let make n = n
+        end in
+        r.* <- Some (make x)
+      in
+      f 1
+  |};
+  check {|
+    module type S = sig type t type out val make : t -> out end
+    let make {M : S} (x : M.t) = M.make x
+    let bad _ =
+      let r = Ptr.make None in
+      let _ =
+        Core.List.map
+          (fun x ->
+             let implicit module M : S with type t = int = struct
+               type t = int
+               type out = int
+               let make n = n
+             end in
+             r.* <- Some (make x))
+          [1]
+      in
+      ()
+  |};
+  [%expect {|
+    escaping-type
+    escaping-type
+  |}]
+
+let%expect_test "deferred implicits handle associated-type consumers, fixpoint chains, and coroutines" =
+  check {|
+    type msg = { v : int }
+    let run _ =
+      let mut c = fun (n : int) => let _ = yield { v = n } in () in
+      match resume &c 42 with
+      | Yield y -> y.v
+      | Return _ -> 0
+  |};
+  check {|
+    module type A = sig type t type mid val step : t -> mid end
+    module type B = sig type t val finish : t -> string end
+    implicit module A_int : A with type t = int with type mid = bool = struct
+      type t = int
+      type mid = bool
+      let step n = Int.equal n 0
+    end
+    implicit module B_bool : B with type t = bool = struct
+      type t = bool
+      let finish b = match b with true -> "yes" | false -> "no"
+    end
+    let step {M : A} (x : M.t) = M.step x
+    let finish {M : B} (x : M.t) = M.finish x
+    let chain = Core.List.map (fun x -> finish (step x)) [0; 1]
+  |};
+  check {|
+    let make_coro _ =
+      let mut c = fun xs => let s = Core.Set.of_list xs in yield (Core.Set.cardinal s) in
+      let unify (co : (list[int] =[int]=> 'r)['k]) = co in
+      let _ = unify c in
+      match resume &c [1; 2; 1] with
+      | Yield n -> n
+      | Return _ -> 0
+  |};
+  check {|
+    let inside_coro _ =
+      let mut c = fun (_ : unit) =>
+        let merged = Core.List.fold_left (fun acc x -> Core.Set.union acc (Core.Set.of_list x)) (Core.Set.empty ()) [[1]; [2]] in
+        yield (Core.Set.cardinal merged)
+      in
+      let r = resume &c () in
+      r
+  |};
+  check {|
+    let explicit_prereq =
+      Core.List.map (fun xs -> equal {List_eq} xs [1; 2]) [[1; 2]; [3]]
+  |};
+  [%expect {|
+    ok
+    ok
+    ok
+    ok
+    ok
+  |}]
+
+let%expect_test "bubbled implicits keep local bindings monomorphic so portable and local escapes are rejected" =
+  check {|
+    module type S = sig type t val show : t -> string end
+    let show_it {M : S} (x : M.t) = M.show x
+    let bad y =
+      let mut count = 0 in
+      let implicit module M : S with type t = int = struct
+        type t = int
+        let show _ = count <- Int.add count 1; "ok"
+      end in
+      let f (x : string) = String.append x (show_it y) in
+      let g : (string -> string) @ portable = f in
+      let _ = Int.add y 1 in
+      g
+  |};
+  check {|
+    module type S = sig type t val show : t -> string end
+    let show_it {M : S} (x : M.t) = M.show x
+    let bad y =
+      region_ (
+        let r = stack_ (Box.make 1) in
+        let implicit module M : S with type t = int = struct
+          type t = int
+          let show _ = Int.to_string r.*
+        end in
+        let f (x : string) = String.append x (show_it y) in
+        let g : (string -> string) @ global = f in
+        let _ = Int.add y 1 in
+        let _ = g in
+        ()
+      )
+  |};
+  [%expect {|
+    mode-mismatch
+    mode-mismatch
+  |}]
+
+let%expect_test "rigid abstract types of implicit parameters cannot escape via bubbled obligations" =
+  check {|
+    module type Assoc = sig type key type out val make : key -> out end
+    let make {A : Assoc} (k : A.key) : A.out = A.make k
+    module Dummy : Assoc with type key = int = struct
+      type key = int
+      type out = int
+      let make n = n
+    end
+    let leak (_ : unit) =
+      let mut slot = None in
+      let g x =
+        let f {M : Assoc with type key = int} (_ : unit) = slot <- Some (make x) in
+        let _ = Int.add x 1 in
+        f {Dummy} ()
+      in
+      let _ = g 1 in
+      slot
+  |};
+  check {|
+    module type Show = sig type t val show : t -> string end
+    implicit module Int_show : Show with type t = int = struct
+      type t = int
+      let show = Int.to_string
+    end
+    let show_it {M : Show} (x : M.t) = M.show x
+    let good x =
+      let f {M : Show} (y : M.t) = String.append (M.show y) (show_it x) in
+      let _ = Int.add x 1 in
+      f 42
+  |};
+  [%expect {|
+    escaping-type
+    ok
+  |}]
+
+let%expect_test "deferred implicit back-edges preserve Tarjan SCC checks for mutable and uninitialised recursion" =
+  check {|
+    module type S = sig type t val show : t -> string end
+    let show_it {M : S} (x : M.t) = M.show x
+    let mut bad = let _ = a 1 in 0
+    let a x =
+      let _ = show_it x in
+      Int.add x 1
+    implicit module Int_show : S with type t = int = struct
+      type t = int
+      let show _ = Int.to_string bad
+    end
+  |};
+  check {|
+    module type S = sig type t val show : t -> string end
+    let show_it {M : S} (x : M.t) = M.show x
+    let bad = let _ = a 1 in 0
+    let a x =
+      let _ = show_it x in
+      Int.add x 1
+    implicit module Int_show : S with type t = int = struct
+      type t = int
+      let show _ = Int.to_string bad
+    end
+  |};
+  [%expect {|
+    initialisation
+    initialisation
+  |}]
+
+let%expect_test "settle_for_var is scoped to inspected variable and triggers on deref, poly record, tuple, and packages" =
+  check {|
+    module type Convert = sig type src type dst val convert : src -> dst end
+    implicit module Int_str : Convert with type src = int with type dst = string = struct
+      type src = int
+      type dst = string
+      let convert = Int.to_string
+    end
+    module Custom = struct
+      type t = Tag of int
+      implicit module Int_custom : Convert with type src = int with type dst = t = struct
+        type src = int
+        type dst = t
+        let convert n = Tag n
+      end
+    end
+    let convert {C : Convert} (x : C.src) : C.dst = C.convert x
+    let ok_scoped y =
+      let x = convert 1 in
+      let _ = match y with true -> 1 | false -> 2 in
+      let z : Custom.t = x in
+      z
+  |};
+  check {|
+    module type Box_of = sig type k type v val make : k -> v end
+    implicit module Int_box : Box_of with type k = int with type v = box[int] = struct
+      type k = int
+      type v = box[int]
+      let make n = Box.make n
+    end
+    let make_box {B : Box_of} (x : B.k) : B.v = B.make x
+    let deref_trigger _ = (make_box 1).*
+  |};
+  check {|
+    module type Rec = sig type k type v val make : k -> v end
+    implicit module Int_rec : Rec with type k = int with type v = {`a : int; `b : bool} = struct
+      type k = int
+      type v = {`a : int; `b : bool}
+      let make n = {`a = n; `b = true}
+    end
+    let make_rec {R : Rec} (x : R.k) : R.v = R.make x
+    let update_trigger _ = {make_rec 1 with `a = 2}
+    let restrict_trigger _ = (make_rec 1) \ `a
+  |};
+  [%expect {|
+    ok
+    ok
+    ok
+  |}]

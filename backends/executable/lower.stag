@@ -1,0 +1,872 @@
+module E = Typed.Expr
+
+module P = Typed.Pattern
+
+module B = Block
+
+module L = Core.List
+
+module Registers = struct
+  type slots = Core.Map.t[Names.Binder.t, int, gc]
+  type global = Slot of int | External of Types.Foreign.t[Names.Binder.t]
+
+  type frame_context = {
+    layout : Types.Ty.frame;
+    held : array[Types.Ty.slot];
+    actions : Core.Map.t[int, int, gc];
+    captured : list[B.frame_slot];
+  }
+
+  type t = {
+    storage : Storage.t;
+    sizes : list[int * Storage.dictionary];
+    pattern_variables : ptr[Core.Map.t[int, list[int], gc]];
+    staging : bool;
+    loops : list[Names.Binder.t * int];
+    frame : option[frame_context];
+    next : ptr[int];
+    labels : ptr[Core.Map.t[string, int, gc]];
+    ids : ptr[slots];
+    tags : ptr[slots];
+    globals : Core.Map.t[Names.Binder.t, global, gc];
+  }
+
+  let create staging storage globals = {
+    storage = storage; sizes = [];
+    pattern_variables = Ptr.make Core.Map.empty;
+    staging = staging;
+    loops = [];
+    frame = None;
+    next = Ptr.make 0;
+    labels = Ptr.make Core.Map.empty;
+    ids = Ptr.make Core.Map.empty;
+    tags = Ptr.make Core.Map.empty;
+    globals = globals;
+  }
+
+  let fresh (t : t) =
+    let id = t.next.* in
+    t.next.* <- Core.Int.succ id;
+    id
+
+  let find entries name = Core.Map.find Names.Binder.compare entries name
+
+  let bind (t : t) name slot =
+    t.ids.* <- Core.Map.add Names.Binder.compare t.ids.* name slot
+
+  let intern (t : t) slots compare key =
+    match Core.Map.find compare slots.* key with
+    | Some slot -> slot
+    | None ->
+      let slot = fresh t in
+      slots.* <- Core.Map.add compare slots.* key slot;
+      slot
+
+  let resolve (t : t) name = intern t t.ids Names.Binder.compare name
+
+  let poly_tag (t : t) label = intern t t.labels String.compare label
+
+  let tag (t : t) (name : Names.Binder.t) =
+    match Int.lt name.slot 0 with
+    | true -> name.slot
+    | false -> intern t t.tags Names.Binder.compare name
+
+  let param t name =
+    match name with
+    | None -> fresh t
+    | Some n -> resolve t n
+end
+
+module Builder = struct
+  type t = {regs : Registers.t; ops : ptr[list[int * B.op]]}
+
+  let create regs = {regs = regs; ops = Ptr.make []}
+
+  let emit (t : t) op =
+    let id = Registers.fresh t.regs in
+    t.ops.* <- Cons (Box.make ((id, op), t.ops.*));
+    id
+
+  let splice (t : t) (block : B.t) =
+    match block with
+    | B.Return r -> r
+    | B.Let (id, op, tail) ->
+      t.ops.* <- Cons (Box.make ((id, op), t.ops.*));
+      splice t tail.*
+
+  let finish (t : t) output =
+    L.fold_left
+      (fun tail step ->
+         match step with reg, op -> B.Let (reg, op, Box.make tail))
+      (B.Return output)
+      t.ops.*
+end
+
+let pattern_register (regs : Registers.t) (p : P.t) name =
+  let id = Registers.resolve regs name in
+  (match regs.sizes with
+   | [] -> ()
+   | _ ->
+     regs.pattern_variables.* <-
+       Core.Map.add Int.compare regs.pattern_variables.* id (Types.Ty.variables p.ty));
+  id
+
+let pattern regs (p : P.t) : list[B.test] =
+  let field i child =
+    match pattern regs child with
+    | [] -> []
+    | tests -> [B.Field (i, tests)]
+  in
+  let fields children =
+    L.concat (L.mapi (fun i x -> field (Types.Step.Index i) x) children)
+  in
+  match p.desc.* with
+  | P.Wildcard -> []
+  | P.Variable (name, _) -> [B.Bind (pattern_register regs p name)]
+  | P.Literal l -> [B.Check (B.Equals l)]
+  | P.Member (_, sub) -> pattern regs sub
+  | P.Deref sub -> [B.Deref (pattern regs sub)]
+  | P.Array (ps, open_tail) ->
+    Cons (Box.make (B.Check (B.Length (L.length ps, open_tail)), fields ps))
+  | P.Tuple ps -> fields ps
+  | P.Poly_record (items, rest) ->
+    (let child pair =
+       match pair with name, x -> field (Types.Step.Label name) x
+     in
+     let tests = L.concat_map child items in
+     match rest with
+     | None -> tests
+     | Some x ->
+       let labels = L.map (fun pair -> match pair with k, _ -> k) items in
+       match x.desc.* with
+       | P.Variable (id, _) ->
+         L.append tests [B.Rest (labels, pattern_register regs x id)]
+       | _ -> raise (Failure "Invalid record remainder"))
+  | P.Poly_variant (label, child) ->
+    Cons
+      (Box.make
+         (B.Check (B.Tag (B.Static (Registers.poly_tag regs label))),
+          fields [child]))
+  | P.Construct (P.Static name, ps) ->
+    Cons
+      (Box.make
+         (B.Check (B.Tag (B.Static (Registers.tag regs name))), fields ps))
+  | P.Construct (P.Dynamic name, ps) ->
+    Cons
+      (Box.make
+         (B.Check (B.Tag (B.Dynamic (Registers.resolve regs name))), fields ps))
+  | P.Or (a, b) -> [B.Either (pattern regs a, pattern regs b)]
+
+let slot_of regs (ctx : Registers.frame_context) idx =
+  let item = ctx.held.[idx] in
+  let mutable_ =
+    match item.storage with
+    | Types.Ty.Cell _ -> true
+    | Types.Ty.Value _ | Types.Ty.Shared_cell | Types.Ty.Instance -> false
+  in
+  {
+    B.reg = Registers.resolve regs item.binder;
+    action = Core.Map.find Int.compare ctx.actions idx;
+    mutable_ = mutable_;
+  }
+
+let expr (b : Builder.t) (e : E.t) =
+  let regs = b.regs in
+  let emit op = Builder.emit b op in
+  let sub x = expr b x in
+  (* A residual quote can reuse its defining binders at several depths.
+     Values are lexical, constructor tags belong to the entire program. *)
+  let scope _ = {b with regs = {regs with ids = Ptr.make regs.ids.*}} in
+  let nested x =
+    let child = Builder.create regs in
+    let output = expr child x in
+    Builder.finish child output
+  in
+  let branch (arm : E.arm) =
+    let tests = pattern regs arm.pattern in
+    {B.tests = tests; body = nested arm.body}
+  in
+  let fetch name =
+    (match Registers.find regs.globals name with
+     | Some (Registers.Slot index) -> emit (B.Global index)
+     | Some (Registers.External item) ->
+       emit (B.Foreign (Types.Foreign.relocate (Registers.tag regs) item))
+     | None -> Registers.resolve regs name)
+  in
+  match e.desc.* with
+  | E.Var name -> Storage.specialise regs.storage emit regs.sizes name e.ty (fetch name)
+  | E.Size_of ->
+    let arg = Registers.fresh regs in
+    let child = Builder.create regs in
+    let result = Storage.size regs.storage (Builder.emit child) regs.sizes e.ty in
+    let code = Builder.finish child result in
+    emit (B.Closure (None,arg,Capture.closure None arg code,Box.make code))
+  | E.Reference (id, payload) ->
+    let value = sub payload in
+    (match regs.staging with
+     | true -> emit (B.Reference (id, value))
+     | false -> value)
+  | E.Residual inner -> sub inner
+  | E.Describe ->
+    (match regs.staging with
+     | true -> emit B.Describe
+     | false ->
+       let inner = Builder.create regs in
+       let put = Builder.emit inner in
+       let arg = Registers.fresh regs in
+       let message = put (B.Literal (Syntax.Literal.String "Stag.Type.decl requires compile-time evaluation")) in
+       let exn = put (B.Construct (B.Static Names.Binder.failure.slot, Some Names.Binder.failure.name, [message])) in
+       let fail = put (B.Primitive Types.Primitive.Raise) in
+       let result = put (B.Call (fail, exn)) in
+       emit (B.Closure (None, arg, [], Box.make (Builder.finish inner result))))
+  | E.Code (id, q, syntax) ->
+    let thunk =
+      match q.slot, regs.staging, q.thunk with
+      | Typed.Template.Published _, false, Some fn -> sub fn
+      | _ -> emit (B.Template (Typed.Template.map sub q))
+    in
+    let child = scope () in
+    Registers.bind child.regs id thunk;
+    let erased = expr child syntax in
+    emit (B.Tuple (Typed.Template.pack_code thunk erased))
+  | E.Hole _ -> raise (Failure "Unfilled splice hole")
+  | E.Deferred _ -> raise (Failure "Unresolved implicit at lowering")
+  | E.Expect marker -> emit (B.Expect marker)
+  | E.Offset path -> emit (B.Offset path)
+  | E.Readonly_cell id ->
+    let base = fetch id in
+    let box = emit (B.Primitive Types.Primitive.Box_make) in
+    emit (B.Call (box, base))
+  | E.Literal l -> emit (B.Literal l)
+  | E.Foreign item ->
+    emit (B.Foreign (Types.Foreign.relocate (Registers.tag regs) item))
+  | E.Coroutine (_, param, body) ->
+    let layout =
+      match Types.Ty.view e.ty with
+      | Types.Ty.Coroutine c ->
+        (match Types.Ty.view c.frame with
+         | Types.Ty.Frame (_, f) -> f
+         | _ -> raise (Failure "Expected a concrete coroutine frame"))
+      | _ -> raise (Failure "Expected a coroutine type")
+    in
+    let held = Array.of_list layout.held in
+    let actions =
+      let add acc pair =
+        match pair with
+        | action_idx, (held_idx, _) ->
+          Core.Map.add Int.compare acc held_idx action_idx
+      in
+      L.fold_left
+        add
+        Core.Map.empty
+        (L.mapi (fun i p -> (i, p)) (Types.Frame_member.managed layout))
+    in
+    let base_ctx = {
+      Registers.layout = layout;
+      held = held;
+      actions = actions;
+      captured = [];
+    } in
+    let captured = L.map (slot_of regs base_ctx) layout.captures in
+    let ctx = {base_ctx with captured = captured} in
+    let input = Registers.fresh regs in
+    let body_regs = {regs with
+      ids = Ptr.make regs.ids.*;
+      loops = [];
+      frame = Some ctx;
+    } in
+    let tests = pattern body_regs param in
+    let child = Builder.create body_regs in
+    let output = expr child body in
+    let branch = {B.tests = tests; body = Builder.finish child output} in
+    let wrapper = Builder.create regs in
+    let result = Builder.emit wrapper (B.Select (input, [branch])) in
+    let fresh _ = Registers.fresh regs in
+    let code =
+      Suspension.convert fresh captured (Builder.finish wrapper result)
+    in
+    let step_op =
+      B.Closure (None, input, Capture.closure None input code, Box.make code)
+    in
+    Builder.splice b (Suspension.bundle fresh captured step_op)
+  | E.Suspension (key, susp) ->
+    let ctx =
+      match regs.frame with
+      | Some c -> c
+      | None -> raise (Failure "Suspension outside a coroutine")
+    in
+    let live_indices =
+      match L.assoc Names.Binder.equal key ctx.layout.live with
+      | Some xs -> xs
+      | None -> raise (Failure "Missing coroutine suspension state")
+    in
+    let slots = L.append ctx.captured (L.map (slot_of regs ctx) live_indices) in
+    (match susp with
+     | E.Suspend_yield item ->
+       emit (B.Suspend (B.Yield (slots, sub item)))
+     | E.Suspend_forward (child_id, initial, resume_opt) ->
+       let pointer = fetch child_id in
+       let arg = sub initial in
+       let method_opt = Core.Option.map fetch resume_opt in
+       emit (B.Suspend (B.Forward (slots, method_opt, pointer, arg))))
+  | E.Suspend_loop (loop_id, params, rhs, init_exprs) ->
+    let init_args = L.map sub init_exprs in
+    let loop_reg = Registers.fresh regs in
+    let loop_regs = {regs with
+      ids = Ptr.make regs.ids.*;
+      loops = Cons (Box.make ((loop_id, loop_reg), regs.loops));
+    } in
+    let param_regs =
+      L.map
+        (fun (p : E.loop_param) -> Registers.param loop_regs p.param_name)
+        params
+    in
+    let child = Builder.create loop_regs in
+    let output = expr child rhs in
+    let loop_body = Builder.finish child output in
+    emit (B.Suspend (B.Loop (loop_reg, param_regs, Box.make loop_body, init_args)))
+  | E.Suspend_jump (loop_id, args) ->
+    (match L.assoc Names.Binder.equal loop_id regs.loops with
+     | Some loop_reg ->
+       emit (B.Suspend (B.Jump (loop_reg, L.map sub args)))
+     | None -> raise (Failure "Unknown suspending loop target"))
+  | E.Yield _ | E.Yield_from (_, _, _, _) ->
+    raise (Failure "Unnormalised suspension")
+  | E.Primitive Types.Primitive.Coroutine_resume ->
+    emit (Suspension.resume (fun _ -> Registers.fresh regs))
+  | E.Primitive Types.Primitive.Code_run ->
+    let inner = Builder.create regs in
+    let code = Registers.fresh regs in
+    let project = B.Project (code, Typed.Template.field Typed.Template.Callable) in
+    let thunk = Builder.emit inner project in
+    let context = Builder.emit inner (B.Poly_record (None, [], [])) in
+    let result = Builder.emit inner (B.Call (thunk, context)) in
+    emit (B.Closure (None, code, [], Box.make (Builder.finish inner result)))
+  | E.Primitive p -> emit (B.Primitive p)
+  | E.Deref value | E.Load value -> emit (B.Load (sub value))
+  | E.Store (pointer, value) ->
+    let cell = sub pointer in
+    let item = sub value in
+    emit (B.Store (cell, item))
+  | E.Array_cell (array, index) ->
+    let base = sub array in
+    let offset = sub index in
+    emit (B.Array_cell (base, offset))
+  | E.Field_cell (pointer, index) -> emit (B.Field_cell (sub pointer, index))
+  | E.Index_set (array, index, value) ->
+    let base = sub array in
+    let offset = sub index in
+    let item = sub value in
+    (* Array assignment takes the element address after evaluating the RHS,
+       which can grow the array and replace its backing storage. *)
+    let cell = emit (B.Array_cell (base, offset)) in
+    emit (B.Store (cell, item))
+  | E.Array items -> emit (B.Array (L.map sub items))
+  | E.Index (array, index) ->
+    let base = sub array in
+    let offset = sub index in
+    emit (B.Index (base, offset))
+  | E.Field (record, index) -> emit (B.Project (sub record, index))
+  | E.Record (base, E.Structural removed, fields) ->
+    (let original _ =
+       match base with
+       | None -> None
+       | Some x -> Some (sub x)
+     in
+     let field pair =
+       match pair with
+       | Types.Step.Label key, x -> (key, sub x)
+       | _ -> raise (Failure "Expected a structural field")
+     in
+     (* Extension evaluates its fields before the base. Updates evaluate the base first. *)
+     match removed with
+     | [] ->
+       let patch = L.map field fields in
+       emit (B.Poly_record (original (), patch, []))
+     | Cons _ ->
+       let root = original () in
+       emit (B.Poly_record (root, L.map field fields, removed)))
+  | E.Record (base, E.Nominal count, fields) ->
+    let original =
+      match base with
+      | None -> None
+      | Some value -> Some (sub value)
+    in
+    let slots = Array.init count (fun _ -> None) in
+    L.iter
+      (fun pair ->
+         match pair with
+         | Types.Step.Index index, field -> slots.[index] <- Some (sub field)
+         | _ -> raise (Failure "Expected a nominal field"))
+      fields;
+    let field i =
+      match (slots.[i], original) with
+      | Some r, _ -> r
+      | None, Some r -> emit (B.Project (r, Types.Step.Index i))
+      | None, None -> raise (Failure "incomplete typed record")
+    in
+    emit (B.Tuple (L.init count field))
+  | E.Tuple args -> emit (B.Tuple (L.map sub args))
+  | E.Poly_variant (label, value) ->
+    emit
+      (B.Construct (B.Static (Registers.poly_tag regs label), None, [sub value]))
+  | E.Fresh_tag name ->
+    let label =
+      String.concat "." (L.append (Names.Binder.path name) [name.name])
+    in
+    emit (B.Fresh_tag (Some label))
+  | E.Construct (P.Static name, args) ->
+    let label =
+      match Types.Ty.view e.ty with
+      | Types.Ty.Exn ->
+        Some (String.concat "." (L.append (Names.Binder.path name) [name.name]))
+      | _ -> None
+    in
+    emit (B.Construct (B.Static (Registers.tag regs name), label, L.map sub args))
+  | E.Construct (P.Dynamic name, args) ->
+    let label =
+      String.concat "." (L.append (Names.Binder.path name) [name.name])
+    in
+    emit
+      (B.Construct
+         (B.Dynamic (Registers.resolve regs name), Some label, L.map sub args))
+  | E.Apply (f, arg) ->
+    let fn = sub f in
+    let x = sub arg in
+    emit (B.Call (fn, x))
+  | E.Seq (a, z) ->
+    let _ = sub a in
+    sub z
+  | E.Let (binding, body) ->
+    let child = scope () in
+    lower_binding child binding;
+    expr child body
+  | E.Fun (params, body) ->
+    emit (function_op {regs with loops = []; frame = None} None params body)
+  | E.Match (x, arms) ->
+    let scrutinee = sub x in
+    emit (B.Select (scrutinee, L.map branch arms))
+  | E.Handle (subject, values, raised) ->
+    let protected = nested subject in
+    let normal = L.map branch values in
+    let handlers = L.map branch raised in
+    emit (B.Handle (Box.make protected, normal, handlers))
+
+let function_op regs self params body =
+  match params with
+  | [] -> raise (Failure "empty parameter list")
+  | Cons cell ->
+    match cell.* with
+    | param, rest ->
+      let arg = Registers.param regs param in
+      let child = Builder.create regs in
+      let r =
+        match rest with
+        | [] -> expr child body
+        | _ -> Builder.emit child (function_op regs None rest body)
+      in
+      let code = Builder.finish child r in
+      B.Closure (self, arg, Capture.closure self arg code, Box.make code)
+
+(* A nonexpansive binding evaluates once, even when its result needs
+   several dictionaries. Pattern tests can observe the value's shape but
+   cannot call its polymorphic leaves. Materialise that shape on demand at
+   unit, and rebind the selected pattern against each real specialisation.
+   Global reads and the chosen arm's eager work stay outside the factory. *)
+let abstract_layout (outer : Builder.t) self keys args code =
+  let specialised id =
+    match Core.Map.find Int.compare outer.regs.pattern_variables.* id with
+    | None -> false
+    | Some vars -> L.exists (fun k -> L.mem Int.equal k vars) keys
+  in
+  (* An or-pattern can bind a name at different paths. Choose its
+     projection at binding time. A name occurs only once per alternative,
+     so separate names never multiply the number of paths. *)
+  let decisions tests =
+    let decision test =
+      match test with
+      | B.Check _ -> Some test
+      | B.Bind _ | B.Rest (_, _) -> None
+      | B.Field (step, xs) -> Some (B.Field (step, decisions xs))
+      | B.Deref xs -> Some (B.Deref (decisions xs))
+      | B.Either (a, b) -> Some (B.Either (decisions a, decisions b))
+    in
+    L.filter_map decision tests
+  in
+  let paths id output tests =
+    let lift make pair =
+      match pair with
+      | original, projected -> ([make original], [make projected])
+    in
+    let one test =
+      match test with
+      | B.Check (B.Tag _) | B.Check (B.Length (_, _)) ->
+        (* The tag or length also identifies the field representation. *)
+        [([test], [test])]
+      | _ ->
+        match L.mem Int.equal id (B.bound [test]) with
+        | false -> [([test], [])]
+        | true ->
+          match test with
+          | B.Field (step, children) ->
+            L.map (lift (fun xs -> B.Field (step, xs))) (paths id output children)
+          | B.Deref children -> L.map (lift (fun xs -> B.Deref xs)) (paths id output children)
+          | B.Either (left, right) -> L.append (paths id output left) (paths id output right)
+          | B.Bind _ -> [([test], [B.Bind output])]
+          | B.Rest (labels, _) -> [([test], [B.Rest (labels, output)])]
+          | B.Check _ -> [([test], [])]
+    in
+    match tests with
+    | [] -> [([], [])]
+    | Cons *(test, more) ->
+      let tails = paths id output more in
+      let extend head =
+        let combine tail =
+          match head, tail with
+          | (xs, ps), (ys, qs) -> (L.append xs ys, L.append ps qs)
+        in
+        L.map combine tails
+      in
+      L.concat_map extend (one test)
+  in
+  let project (here : Builder.t) subject tests id =
+    (* The arm binding is local to the select. Reusing the destination
+       register would shadow it when the arm assigns the result. *)
+    let output = Registers.fresh here.regs in
+    let extract projections =
+      let arm = {B.tests = projections; body = B.Return output} in
+      B.Select (subject, [arm])
+    in
+    match paths id output tests with
+    | [(_, projections)] -> extract projections
+    | alternatives ->
+      let choice pair =
+        match pair with
+        | original, projections ->
+          let local = Builder.create here.regs in
+          let out = Registers.fresh here.regs in
+          let code = B.Let (out, extract projections, Box.make (B.Return out)) in
+          let captures = Capture.closure None subject code in
+          let fn = Builder.emit local (B.Closure (None, subject, captures, Box.make code)) in
+          {B.tests = decisions original; body = Builder.finish local fn}
+      in
+      let fn = Builder.emit here (B.Select (subject, L.map choice alternatives)) in
+      B.Call (fn, subject)
+  in
+  let put (b : Builder.t) r op =
+    b.ops.* <- Cons (Box.make ((r, op), b.ops.*))
+  in
+  let delay env id action =
+    let done_ = Ptr.make false in
+    let force _ =
+      match done_.* with
+      | true -> ()
+      | false -> action (); done_.* <- true
+    in
+    Core.Map.add Int.compare env id force
+  in
+  let force env id =
+    match Core.Map.find Int.compare env id with
+    | None -> ()
+    | Some run -> run ()
+  in
+  let pending env id = Core.Map.mem Int.compare env id in
+  let split (eager : Builder.t) env block =
+    match block with
+    | B.Return _ -> block
+    | B.Let (r, op, rest) ->
+      let inputs = L.filter (pending env) (Core.Set.to_list (Capture.inputs op)) in
+      let later operation =
+        let sample _ =
+          L.iter (force env) inputs;
+          put eager r operation
+        in
+        let tail = split eager (delay env r sample) rest.* in
+        B.Let (r, operation, Box.make tail)
+      in
+      match inputs, op with
+      | [], _ ->
+        put eager r op;
+        split eager env rest.*
+      | _, B.Select (subject, arms) ->
+        force env subject;
+        let branch (arm : B.arm) =
+          L.iter (force env) (B.test_inputs arm.tests);
+          let here = Builder.create eager.regs in
+          let ids =
+            match pending env subject with
+            | false -> []
+            | true -> L.filter specialised (B.bound arm.tests)
+          in
+          let inner =
+            L.fold_left (fun m id -> delay m id (fun _ -> ())) env ids
+          in
+          let bind id = (id, project here subject arm.tests id) in
+          let bindings = L.map bind ids in
+          let body = split here inner arm.body in
+          let add tail pair =
+            match pair with
+            | id, operation -> B.Let (id, operation, Box.make tail)
+          in
+          let result = L.fold_left add body bindings in
+          let param = Registers.fresh eager.regs in
+          let unpack tail pair =
+            match pair with
+            | i, id -> B.Let (id, B.Project (param, Types.Step.Index i), Box.make tail)
+          in
+          let indexed = L.mapi (fun i id -> (i, id)) inputs in
+          let body_code = L.fold_left unpack result (L.rev indexed) in
+          let captures = Capture.closure None param body_code in
+          let fn = Builder.emit here (B.Closure (None, param, captures, Box.make body_code)) in
+          {arm with body = Builder.finish here fn}
+        in
+        let fn = Builder.emit eager (B.Select (subject, L.map branch arms)) in
+        let tuple = Registers.fresh eager.regs in
+        let pack = B.Tuple inputs in
+        let call = B.Call (fn, tuple) in
+        let sample _ =
+          L.iter (force env) inputs;
+          put eager tuple pack;
+          put eager r call
+        in
+        let tail = split eager (delay env r sample) rest.* in
+        B.Let (tuple, pack, Box.make (B.Let (r, call, Box.make tail)))
+      | _ -> later op
+  in
+  let dictionary env arg =
+    delay env arg (fun _ -> put outer arg (Storage.unit_dictionary (Builder.emit outer)))
+  in
+  let env = L.fold_left dictionary Core.Map.empty args in
+  let bound =
+    match self with
+    | None -> env
+    | Some id -> delay env id (fun _ -> raise (Failure "eager recursive layout use"))
+  in
+  split outer bound code
+
+let initialise (b : Builder.t) (binding : E.binding) =
+  let wrap self keys =
+    match keys with
+    | [] -> expr b binding.value
+    | _ ->
+      let args = L.map (fun _ -> Registers.fresh b.regs) keys in
+      let add sizes pair =
+        match pair with
+        | key, arg -> Cons (Box.make ((key, Storage.Parameter arg), sizes))
+      in
+      let sizes = L.fold_left add b.regs.sizes (L.zip_exn keys args) in
+      let child = Builder.create {b.regs with sizes = sizes} in
+      let out = expr child binding.value in
+      let code = abstract_layout b self keys args (Builder.finish child out) in
+      let curry (builder : Builder.t) recursive params =
+        match params with
+        | [] -> raise (Failure "missing layout parameter")
+        | Cons *(arg, rest) ->
+          let body =
+            match rest with
+            | [] -> code
+            | _ ->
+              let inner = Builder.create builder.regs in
+              let result = curry inner None rest in
+              Builder.finish inner result
+          in
+          let captures = Capture.closure recursive arg body in
+          Builder.emit builder (B.Closure (recursive, arg, captures, Box.make body))
+      in
+      curry b self args
+  in
+  let self =
+    match binding.kind,binding.name with
+    | Syntax.Ast.Expr.Recursive,Some id ->
+      (match Registers.find b.regs.globals id with
+       | None -> Some (Registers.resolve b.regs id)
+       | Some _ -> None)
+    | _ -> None
+  in
+  let value =
+    match binding.name with
+    | Some _ -> wrap self (Storage.parameters b.regs.storage binding)
+    | None ->
+      (* A discarded value has no callers to supply layout arguments.
+         Generalised RHSs are nonexpansive, so layout queries can only
+         observe these parameters inside a callable that is never used.
+         Instantiate its own quantifiers at unit and evaluate the RHS now,
+         preserving global reads and any enclosing layout parameters. *)
+      let discard sizes (p : Types.Scheme.parameter) =
+        Cons (Box.make ((p.id, Storage.Discarded), sizes))
+      in
+      let sizes = L.fold_left discard b.regs.sizes binding.scheme.quantified in
+      expr {b with regs = {b.regs with sizes = sizes}} binding.value
+  in
+  match binding.kind with
+  | Syntax.Ast.Expr.Mutable -> Builder.emit b (B.Cell value)
+  | Syntax.Ast.Expr.Recursive | Syntax.Ast.Expr.Nonrecursive -> value
+
+let lower_binding (b : Builder.t) (binding : E.binding) =
+  let result =
+    match (binding.kind, binding.name, binding.value.desc.*,Storage.parameters b.regs.storage binding) with
+    | (Syntax.Ast.Expr.Recursive | Syntax.Ast.Expr.Nonrecursive), Some name, E.Fun (params, body), [] ->
+      let self = match binding.kind with Syntax.Ast.Expr.Recursive -> Some (Registers.resolve b.regs name) | _ -> None in
+      Builder.emit b (function_op {b.regs with loops = []; frame = None} self params body)
+    | _ -> initialise b binding
+  in
+  match binding.name with
+  | None -> ()
+  | Some name -> Registers.bind b.regs name result
+
+let prepare_bindings staging tables extra bindings =
+  let storage = Storage.analyse tables bindings extra in
+  let slots = Ptr.make Core.Map.empty in
+  let next = Ptr.make 0 in
+  let bind name slot =
+    slots.* <- Core.Map.add Names.Binder.compare slots.* name slot
+  in
+  let register (binding : E.binding) =
+    match (binding.name, binding.value.desc.*) with
+    | Some name, E.Foreign item ->
+      bind name (Registers.External item);
+      false
+    | name, _ ->
+      (match name with
+       | None -> ()
+       | Some id -> bind id (Registers.Slot next.*));
+      next.* <- Core.Int.succ next.*;
+      true
+  in
+  let nonrec bindings = L.filter register bindings in
+  let regs = Registers.create staging storage slots.* in
+  let lower (binding : E.binding) =
+    let init = Builder.create regs in
+    let output = initialise init binding in
+    Builder.finish init output
+  in
+  (regs, L.map lower bindings)
+
+let prepare bodies extra =
+  match prepare_bindings false (Typed.Body.layouts bodies) extra (Typed.Body.linked_bindings bodies) with
+  | regs, globals ->
+    let b = Builder.create regs in
+    L.iteri (fun i _ -> let _ = Builder.emit b (B.Global i) in ()) globals;
+    let result = Builder.emit b (B.Literal Syntax.Literal.Unit) in
+    (regs, Program.verify_with_globals globals (Builder.finish b result))
+
+let fragment_inner table bindings count body =
+  match prepare_bindings true [table] [body] bindings with
+  | regs, globals ->
+    match Program.verify_stage_globals globals with
+    | Error message -> Error message
+    | Ok setup ->
+    let b = Builder.create regs in
+    let output = expr b body in
+    let classify (binding : E.binding) =
+      let register id policy =
+        match Registers.find regs.globals id with
+        | Some (Registers.Slot i) -> Some (i, policy)
+        | _ -> raise (Failure "Missing stage global") in
+      match binding.kind, binding.name, Types.Ty.view binding.scheme.body with
+      | Syntax.Ast.Expr.Mutable, Some id, _ -> register id Program.Runtime_only
+      | _, Some id, Types.Ty.Code _ -> register id (Program.Code id)
+      | _ -> None
+    in
+    let access = L.filter_map classify bindings in
+    match Program.verify_fragment setup access count (Builder.finish b output) with
+    | Error message -> Error message
+    | Ok fragment ->
+      let lower item =
+        let builder = Builder.create regs in
+        let out = expr builder item in
+        Program.verify_fragment setup access 0 (Builder.finish builder out)
+      in
+      Ok (fragment, Registers.tag regs, lower)
+
+let protect f =
+  match f () with
+  | result -> result
+  | exception Storage.Unsupported msg -> Error msg
+
+let fragment table bindings count body = protect (fun _ -> fragment_inner table bindings count body)
+let program bodies = protect (fun _ -> match prepare bodies [] with _, result -> result)
+
+let ends_in_match (e : E.t) =
+  match e.desc.* with
+  | E.Match (_, _) | E.Handle (_, _, _) -> true
+  | E.Let (_, tail) | E.Seq (_, tail) -> ends_in_match tail
+  | _ -> false
+
+let suites_inner bodies groups =
+  let extra = L.map (fun (item : Typed.Expect_test.t) -> item.body) (L.concat groups) in
+  match prepare bodies extra with
+  | _, Error message -> Error message
+  | regs, Ok setup ->
+    let lower (test : Typed.Expect_test.t) =
+      let b = Builder.create regs in
+      let id = expr b test.body in
+      {
+        Program.name = test.name;
+        body_span = test.body.span;
+        ends_in_match = ends_in_match test.body;
+        code = Builder.finish b id;
+      }
+    in
+    let loop acc pending =
+      match pending with
+      | [] -> Ok (L.rev acc)
+      | Cons *(tests, rest) ->
+        match Program.verify_suite setup (L.map lower tests) with
+        | Error msg -> Error msg
+        | Ok suite -> loop (Cons (Box.make (suite, acc))) rest
+    in
+    (* Even a target with no selected tests executes its initialisers. *)
+    loop
+      []
+      (match groups with
+       | [] -> [[]]
+       | _ -> groups)
+
+(* Use the compiled label convention. Selection needs a stable label
+   before an argument runs, even when evaluating it has effects. *)
+let argument_label span =
+  let text = Source.Span.text span in
+  let at i =
+    match String.get text i with
+    | '\r' | '\n' | '\t' -> ' '
+    | c -> c
+  in
+  let words =
+    Core.String.split_on_char ' ' (Core.String.init (String.length text) at)
+  in
+  let nonempty word = Int.gt (String.length word) 0 in
+  let label = String.concat " " (L.filter nonempty words) in
+  match Int.gt (String.length label) 40 with
+  | true -> String.append (String.sub label 0 37) "..."
+  | false -> label
+
+let suites bodies groups = protect (fun _ -> suites_inner bodies groups)
+let benchmarks_inner bodies selected =
+  let extra = L.map (fun (item : Typed.Benchmark.t) -> item.body) selected in
+  match prepare bodies extra with
+  | _, Error msg -> Error msg
+  | regs, Ok setup ->
+    let block item =
+      let b = Builder.create regs in
+      let output = expr b item in
+      Builder.finish b output
+    in
+    let lower (test : Typed.Benchmark.t) =
+      let name = test.name.text in
+      let entries =
+        match test.parameter with
+        | None -> Program.Single name
+        | Some (binder, args) ->
+          let id = Registers.resolve regs binder in
+          let one (arg : E.t) =
+            let label = String.concat "" [name; "/"; argument_label arg.span] in
+            (label, block arg)
+          in
+          Program.Arguments (id, L.map one args)
+      in
+      {Program.entries = entries; iteration = block test.body}
+    in
+    Program.verify_series setup (L.map lower selected)
+
+let benchmarks bodies selected = protect (fun _ -> benchmarks_inner bodies selected)

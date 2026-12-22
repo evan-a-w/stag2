@@ -1,0 +1,1017 @@
+module T = Types.Ty
+module E = Typed.Expr
+module S = Types.Signature
+module L = Core.List
+
+let check source =
+  match Fixture.check "Main" [] source None with
+  | Error ds -> Fixture.show (Error ds)
+  | Ok body ->
+    let print (b : E.binding) =
+      let report (expr : E.t) =
+        match T.view expr.ty with
+        | T.Coroutine c ->
+          (match T.view c.frame with
+           | T.Frame (_, f) ->
+             let describe n =
+               let v = L.nth_exn f.held n in
+               match v.storage with
+               | T.Value ty -> String.concat "" [v.binder.name; " "; Fixture.ty ty]
+               | T.Cell ty -> String.concat "" ["cell "; v.binder.name; " "; Fixture.ty ty]
+               | T.Shared_cell -> String.concat "" ["shared_cell "; v.binder.name]
+               | T.Instance -> String.concat "" ["instance "; v.binder.name]
+             in
+             let show ns =
+               print_endline
+                 (String.concat "" ["["; String.concat ", " (L.map describe ns); "]"])
+             in
+             show f.captures;
+             L.iter (fun pair -> match pair with _, ns -> show ns) f.live
+           | _ -> ())
+        | _ -> ()
+      in
+      match b.value.desc.* with
+      | E.Fun (_, rhs) -> report rhs
+      | _ -> report b.value
+    in
+    L.iter print (Typed.Body.bindings body)
+
+let check_codes source =
+  match Fixture.check "Main" [] source None with
+  | Ok _ -> print_endline "ok"
+  | Error ds -> L.iter (fun d -> print_endline (Source.Diagnostic.code d)) ds
+
+let%expect_test "frame captures are independent of suspension slots and specialise at every use" =
+  check "let make x = fun (n : int) => let _ = yield n in let _ = yield n in x let a = make 42 let b = make true";
+  [%expect {|
+    [x '0]
+    [n int]
+    []
+    [x int]
+    [n int]
+    []
+    [x bool]
+    [n int]
+    []
+    |}]
+
+let%expect_test "a value held through successive yields is retained in both states" =
+  check "let f = fun (n : int) => let z = Int.add n 1 in let _ = yield n in let _ = yield 0 in z";
+  [%expect {|
+    []
+    [z int]
+    [z int]
+    |}]
+
+let%expect_test "curried multi-argument primitive calls hoist scalar operands rather than partial closures" =
+  check "let f = fun (n : int) => Int.add (Int.add n 1) (yield n)";
+  check_codes "let f = fun (n : int) => Int.add (Int.add n 1) (yield n) let g = copy f";
+  [%expect {|
+    []
+    [ int]
+    ok
+    |}]
+
+let%expect_test "readonly address of a parameter across yield retains the parameter value, not a local pointer" =
+  check "let f = fun (p : int) => let _ = yield 0 in (&p).*";
+  check_codes "let f = fun (p : int) => let _ = yield 0 in (&p).* let g = copy f";
+  [%expect {|
+    []
+    [p int]
+    ok
+    |}]
+
+let%expect_test "polymorphic bindings are excluded from frame held slots" =
+  check "let id x = x let make _ = let local_id y = y in fun (n : int) => let _ = yield n in Int.add (id n) (local_id n)";
+  check_codes "let id x = x let make _ = let local_id y = y in fun (n : int) => let _ = yield n in Int.add (id n) (local_id n) let c = copy (make ())";
+  [%expect {|
+    []
+    [n int]
+    ok
+    |}]
+
+let%expect_test "local suspending loop enforces global region on values read before yield and looped" =
+  check_codes {|
+    let bad = fun (x : box[int] @ local) =>
+      let loop n =
+        let _ = x.* in
+        let _ = yield n in
+        loop (Int.add n 1)
+      in
+      loop 0
+  |};
+  check_codes {|
+    let ok_loop = fun (first : int) =>
+      let loop n =
+        match Int.lt n 3 with
+        | true -> let d = yield n in loop (Int.add n d)
+        | false -> n
+      in
+      Int.add 1 (loop first)
+    let copied = copy ok_loop
+  |};
+  [%expect {|
+    mode-mismatch
+    ok
+    |}]
+
+let%expect_test "left operand of a tuple or call is live across a later yield" =
+  check_codes {|
+    let bad = fun (x : box[int] @ local) => (x, yield 0)
+  |};
+  check "let f = fun (x : int) => (x, yield 0)";
+  [%expect {|
+    mode-mismatch
+    []
+    [x int]
+    |}]
+
+let%expect_test "outer captured let mut refuses Copy but allows Free" =
+  check_codes {|
+    let bad _ =
+      let mut n = 0 in
+      let co = fun (_ : unit) => n <- Int.add n 1; let _ = yield n in 0 in
+      copy co
+  |};
+  check_codes {|
+    let ok_free _ =
+      let mut n = 0 in
+      let co = fun (_ : unit) => n <- Int.add n 1; let _ = yield n in 0 in
+      free co
+  |};
+  check_codes {|
+    let ok_local_mut =
+      let co = fun (_ : int) =>
+        let mut n = 0 in
+        let d = yield n in
+        n <- Int.add n d;
+        n
+      in
+      let c = copy co in
+      free c
+  |};
+  [%expect {|
+    missing-implicit
+    ok
+    ok
+    |}]
+
+let%expect_test "inline frame cycles still require indirection" =
+  check_codes {|
+    let left (_ : unit) =
+      fun (_ : unit) =>
+        let child = right () in
+        yield 1;
+        let _ = child in ()
+    let right (_ : unit) =
+      fun (_ : unit) =>
+        let child = left () in
+        yield 2;
+        let _ = child in ()
+  |};
+  check_codes {|
+    let loop (_ : unit) =
+      fun (_ : unit) =>
+        let child = (Box.make (loop ()), loop ()) in
+        yield 1;
+        let _ = child in ()
+  |};
+  [%expect {|
+    occurs-check
+    occurs-check
+  |}]
+
+let%expect_test "recursive coroutine frame Copy and Free settle once frame is known, and reject unresolved frames" =
+  check_codes {|
+    let make n =
+      match Int.equal n 0 with
+      | true -> fun (_ : unit) => yield 0; 0
+      | false ->
+        let c = make (Int.sub n 1) in
+        let _ = copy c in
+        c
+  |};
+  check_codes {|
+    let make n =
+      match Int.equal n 0 with
+      | true -> fun (_ : unit) => yield 0; 0
+      | false ->
+        let c = make (Int.sub n 1) in
+        let _ = free c in
+        c
+  |};
+  check_codes {|
+    let make n =
+      let c = make (Int.sub n 1) in
+      let _ = copy c in
+      c
+  |};
+  check_codes {|
+    let make n =
+      let c = make (Int.sub n 1) in
+      let _ = free c in
+      c
+  |};
+  [%expect {|
+    ok
+    ok
+    missing-implicit
+    missing-implicit
+    |}]
+
+let%expect_test "unsized inline frame slot is rejected while indirect cell is allowed" =
+  check_codes {|
+    module type S = sig
+      type k : unsized
+      val mut x : k
+      val use : ptr[k] -> int
+    end
+    let ok_indirect (p : (module S)) =
+      let module M = (val p) in
+      let co = fun (_ : unit) => let _ = yield 0 in M.use (&M.x) in
+      let _ = free co in
+      ()
+  |};
+  check_codes {|
+    module type S = sig
+      type k : unsized
+      val item : box[k]
+    end
+    let make (b : box['a]) =
+      fun (_ : unit) =>
+        match b with
+        | *(x) -> let _ = yield 0 in let _ = x in 0
+    let bad_inline (p : (module S)) =
+      let module M = (val p) in
+      let _ = make M.item in
+      ()
+  |};
+  [%expect {|
+    ok
+    unsized-value
+    |}]
+
+let%expect_test "local suspending functions are not generalised: local values cannot escape across yield" =
+  check_codes {|
+    let bad_loop = fun (loc : box[int] @ local) =>
+      let loop x = let _ = yield 0 in loop x in
+      loop loc
+  |};
+  check_codes {|
+    let bad_nonrec = fun (loc : box[int] @ local) =>
+      let f x = let y = x in let _ = yield 0 in y in
+      f loc
+  |};
+  check_codes {|
+    let bad_transitive = fun (loc : box[int] @ local) =>
+      let g a = let _ = yield 0 in a in
+      let f x = g x in
+      f loc
+  |};
+  check {|
+    let concrete_poly = fun (_ : unit) =>
+      let f x = let y = (x, x) in let _ = yield 0 in y in
+      f 1
+  |};
+  check_codes {|
+    let size_of_val (_ : 'a) : int = Stag.Layout.size_of (type 'a : Stag.Type.t['a])
+    let concrete_poly = fun (_ : unit) =>
+      let f x = let y = (x, x) in let _ = yield 0 in y in
+      f 1
+    let c = copy concrete_poly
+    let _ = free c
+    let sz = size_of_val concrete_poly
+  |};
+  [%expect {|
+    mode-mismatch
+    mode-mismatch
+    mode-mismatch
+    []
+    [y (int * int)]
+    ok
+    |}]
+
+let%expect_test "yield_from with local Coroutine instance enforces locality and Copy" =
+  check_codes {|
+    type counter = {value : int}
+    let bad_local_inner = fun (loc : box[int] @ local) =>
+      let implicit module Local_coro : Coroutine with type t = counter with type arg = unit with type yield = int with type ret = int = struct
+        type t = counter
+        type arg = unit
+        type yield = int
+        type ret = int
+        let resume (c : ptr[counter] @ local) (_ : unit) =
+          let _ = loc.* in
+          Return c.*.value
+      end in
+      let mut c = {value = 0} in
+      yield_from (&c) ()
+  |};
+  check_codes {|
+    type counter = {value : int}
+    let bad_local_outer (loc : box[int] @ local) =
+      let implicit module Local_coro : Coroutine with type t = counter with type arg = unit with type yield = int with type ret = int = struct
+        type t = counter
+        type arg = unit
+        type yield = int
+        type ret = int
+        let resume (c : ptr[counter] @ local) (_ : unit) =
+          let _ = loc.* in
+          Return c.*.value
+      end in
+      fun (_ : unit) =>
+        let mut c = {value = 0} in
+        yield_from (&c) ()
+  |};
+  check_codes {|
+    type counter = {value : int}
+    implicit module Counter_copy : Copy with type t = counter = struct
+      type t = counter
+      let free (_ : t @ local) = ()
+      let copy (c : t) = {value = c.value}
+    end
+    let bad_copy_mut _ =
+      let mut n = 0 in
+      let implicit module Local_coro : Coroutine with type t = counter with type arg = unit with type yield = int with type ret = int = struct
+        type t = counter
+        type arg = unit
+        type yield = int
+        type ret = int
+        let resume (c : ptr[counter] @ local) (_ : unit) =
+          n <- Int.add n 1;
+          Return c.*.value
+      end in
+      let co = fun (_ : unit) =>
+        let mut c = {value = 0} in
+        yield_from (&c) ()
+      in
+      copy co
+  |};
+  [%expect {|
+    mode-mismatch
+    mode-mismatch
+    missing-implicit
+    |}]
+
+let%expect_test "polymorphic bindings capturing state or values are never treated as zero-capture static" =
+  check_codes {|
+    let bad_outer_poly_mut _ =
+      let mut n = 0 in
+      let poly x = n <- Int.add n 1; x in
+      let co = fun (_ : unit) => let _ = yield 0 in poly 1 in
+      copy co
+  |};
+  check_codes {|
+    let bad_local_poly_mut _ =
+      let co = fun (_ : unit) =>
+        let mut n = 0 in
+        let poly x = n <- Int.add n 1; x in
+        let _ = yield 0 in
+        poly 1
+      in
+      copy co
+  |};
+  check_codes {|
+    let bad_outer_poly_ptr _ =
+      let p = Ptr.make 1 in
+      let pair = ([], p) in
+      let co = fun (_ : unit) =>
+        let _ = yield 0 in
+        match pair with _, r -> r.*
+      in
+      copy co
+  |};
+  check_codes {|
+    let bad_local_poly_ptr _ =
+      let co = fun (_ : unit) =>
+        let pair = ([], Ptr.make 1) in
+        let _ = yield 0 in
+        match pair with _, r -> r.*
+      in
+      copy co
+  |};
+  check {|
+    let outer_pair (x : int) =
+      let pair = ([], x) in
+      fun (_ : unit) =>
+        let _ = yield 0 in
+        match pair with _, v -> v
+  |};
+  [%expect {|
+    missing-implicit
+    missing-implicit
+    missing-implicit
+    missing-implicit
+    [pair (list[unit] * int)]
+    []
+    |}]
+
+let%expect_test "implicit parameter value fields are not exempt from Copy, Free, or sizedness" =
+  check_codes {|
+    module type S = sig
+      val p : ptr[int]
+    end
+    let bad_ptr {M : S} (_ : unit) =
+      let co = fun (_ : unit) => let _ = yield 0 in M.p.* in
+      copy co
+  |};
+  check_codes {|
+    module type S = sig
+      type t : unsized
+      val x : t
+      val use : ptr[t] @ local read_only -> int
+    end
+    let bad_unsized {M : S} (_ : unit) =
+      fun (_ : unit) => let _ = yield 0 in M.use (&M.x)
+  |};
+  check_codes {|
+    let ok_copy_method {C : Copy} (x : C.t) =
+      fun (_ : unit) => let _ = yield 0 in let y = C.copy x in C.free y; 0
+    let c = copy (ok_copy_method 1)
+    let ok_free_method {F : Free} (x : F.t) =
+      fun (_ : unit) => let _ = yield 0 in F.free x; 0
+    let _ = free (ok_free_method 1)
+  |};
+  [%expect {|
+    missing-implicit
+    unsized-value
+    ok
+    |}]
+
+let%expect_test "indirect recursive suspending calls and handler subjects must be in tail position" =
+  check_codes {|
+    let bad_arith = fun (n : int) =>
+      let outer k =
+        let helper m = outer m in
+        match Int.gt k 0 with
+        | true -> let _ = yield k in Int.add 1 (helper (Int.sub k 1))
+        | false -> 0
+      in
+      outer n
+  |};
+  check_codes {|
+    exception Boom
+    let bad_handler = fun (n : int) =>
+      let outer k =
+        let helper m = outer m in
+        match Int.gt k 0 with
+        | true ->
+          let _ = yield k in
+          (match helper (Int.sub k 1) with
+           | x -> x
+           | exception Boom -> 0)
+        | false -> 0
+      in
+      outer n
+  |};
+  check_codes {|
+    let ok_tail = fun (n : int) =>
+      let outer k =
+        let helper m = outer m in
+        match Int.gt k 0 with
+        | true -> let _ = yield k in helper (Int.sub k 1)
+        | false -> 0
+      in
+      outer n
+  |};
+  [%expect {|
+    recursive-suspension
+    recursive-suspension
+    ok
+    |}]
+
+let%expect_test "local module suspending bindings propagate to enclosing coroutine" =
+  check_codes {|
+    let bad_poly = fun (_ : unit) =>
+      let module M = struct
+        let f (_ : unit) = yield 0
+      end in
+      let g x = let y = x in let _ = M.f () in y in
+      (g 1, g "hi")
+  |};
+  check_codes {|
+    let bad_local = fun (loc : box[int] @ local) =>
+      let module M = struct
+        let f (_ : unit) = yield 0
+      end in
+      let g x = let _ = M.f () in x in
+      g loc
+  |};
+  [%expect {|
+    type-mismatch
+    mode-mismatch
+    |}]
+
+let%expect_test "type alias arrows work in suspending loops and local functions" =
+  check_codes {|
+    type step = int -> int
+    let ok_alias = fun (n : int) =>
+      let f : step = fun m ->
+        match Int.gt m 0 with
+        | true -> let _ = yield m in f (Int.sub m 1)
+        | false -> 0
+      in
+      f n
+    let c = copy ok_alias
+    let _ = free c
+  |};
+  [%expect {|
+    ok
+    |}]
+
+let%expect_test "yield_from with implicit Coroutine parameter uses Instance without arrow payload" =
+  check {|
+    let fwd {C : Coroutine with type arg = unit with type yield = int with type ret = int} (p : ptr[C.t]) =
+      fun (_ : unit) => yield_from p ()
+  |};
+  check_codes {|
+    let fwd {C : Coroutine with type arg = unit with type yield = int with type ret = int} (p : ptr[C.t]) =
+      fun (_ : unit) => yield_from p ()
+    let ok_copy {C : Coroutine with type arg = unit with type yield = int with type ret = int} {Cp : Copy with type t = ptr[C.t]} (p : ptr[C.t]) =
+      copy (fwd p)
+  |};
+  check_codes {|
+    module type Read = sig
+      val get : unit -> int
+    end
+    let make {R : Read} (_ : unit) =
+      fun (_ : unit) => let _ = yield 0 in R.get ()
+    let bad_local_impl (loc : box[int] @ local) =
+      let implicit module L : Read = struct
+        let get (_ : unit) = loc.*
+      end in
+      make ()
+  |};
+  [%expect {|
+    [instance resume, p ptr['0]]
+    []
+    ok
+    mode-mismatch
+    |}]
+
+let%expect_test "local suspending function with implicit parameter abstracts provider types cleanly" =
+  check {|
+    module type Default = sig
+      type t
+      val default : t
+    end
+    implicit module Int_default : Default with type t = int = struct
+      type t = int
+      let default = 42
+    end
+    let co = fun (_ : unit) =>
+      let f {D : Default} (_ : unit) =
+        let x = D.default in
+        let _ = yield 0 in
+        x
+      in
+      (f () : int)
+  |};
+  check_codes {|
+    module type Default = sig
+      type t
+      val default : t
+    end
+    implicit module Int_default : Default with type t = int = struct
+      type t = int
+      let default = 42
+    end
+    let size_of_val (_ : 'a) : int = Stag.Layout.size_of (type 'a : Stag.Type.t['a])
+    let co = fun (_ : unit) =>
+      let f {D : Default} (_ : unit) =
+        let x = D.default in
+        let _ = yield 0 in
+        x
+      in
+      (f () : int)
+    let c = copy co
+    let _ = free c
+    let sz = size_of_val co
+  |};
+  check_codes {|
+    let co = fun (_ : unit) =>
+      let f {C : Copy} (x : C.t) =
+        let _ = yield 0 in
+        C.copy x
+      in
+      f 1
+    let c = copy co
+    let _ = free c
+  |};
+  [%expect {|
+    []
+    [x int]
+    ok
+    ok
+    |}]
+
+let%expect_test "Solver.ground handles open rows, context joins, and polymorphic inner coroutines" =
+  check_codes {|
+    let ok_open_row (x : int) =
+      let pair = ((fun (r : {`a : int; ..'r}) -> r.`a), x) in
+      fun (_ : unit) =>
+        let _ = yield 0 in
+        match pair with f, v -> Int.add (f {`a = v}) 1
+  |};
+  check_codes {|
+    let ok_context_join (x : int) =
+      let pair = ((fun a b -> .< Int.add .~a .~b >.), x) in
+      fun (_ : unit) =>
+        let _ = yield 0 in
+        match pair with _, v -> v
+  |};
+  check {|
+    type big = {a : int; b : int; c : int; d : int}
+    let outer_closed (_ : unit) =
+      let inner = fun (x : 'a) => let _ = yield () in x in
+      fun (_ : unit) =>
+        let _ = yield () in
+        let mut c : (big =[unit]=> big)[_] = inner in
+        let _ = resume &c {a = 1; b = 2; c = 3; d = 4} in
+        resume &c {a = 1; b = 2; c = 3; d = 4}
+    let outer_capturing (t : int) =
+      let inner = fun (x : 'a) => let _ = yield () in (x, t) in
+      fun (_ : unit) =>
+        let _ = yield () in
+        let mut c : (big =[unit]=> big * int)[_] = inner in
+        let _ = resume &c {a = 1; b = 2; c = 3; d = 4} in
+        resume &c {a = 1; b = 2; c = 3; d = 4}
+  |};
+  [%expect {|
+    ok
+    ok
+    [inner (Main.big[] =[unit]=> Main.big[])[frame]]
+    []
+    [inner (Main.big[] =[unit]=> (Main.big[] * int))[frame]]
+    []
+    |}]
+
+let%expect_test "local function capturing Size_of layout dictionary is not static" =
+  check {|
+    let outer (_ : 'a) =
+      let sz (_ : unit) = Stag.Layout.size_of (type 'a : Stag.Type.t['a]) in
+      fun (_ : unit) => let _ = yield 0 in sz ()
+  |};
+  check_codes {|
+    let outer (_ : 'a) =
+      let sz (_ : unit) = Stag.Layout.size_of (type 'a : Stag.Type.t['a]) in
+      fun (_ : unit) => let _ = yield 0 in sz ()
+    let bad = copy (outer 1)
+  |};
+  check {|
+    let sz (_ : 'a) = Stag.Layout.size_of (type 'a : Stag.Type.t['a])
+    let outer (x : 'a) =
+      let f (y : 'a) = sz y in
+      fun (_ : unit) => let _ = yield 0 in f x
+    let outer_id (_ : unit) =
+      let id x = x in
+      fun (_ : unit) => let _ = yield 0 in id 1
+  |};
+  check_codes {|
+    let sz (_ : 'a) = Stag.Layout.size_of (type 'a : Stag.Type.t['a])
+    let outer (x : 'a) =
+      let f (y : 'a) = sz y in
+      fun (_ : unit) => let _ = yield 0 in f x
+    let bad = copy (outer 1)
+  |};
+  check_codes {|
+    let outer_id (_ : unit) =
+      let id x = x in
+      fun (_ : unit) => let _ = yield 0 in id 1
+    let c = copy (outer_id ())
+    let _ = free c
+  |};
+  [%expect {|
+    [sz (unit -> int)]
+    []
+    missing-implicit
+    [x '0, f ('0 -> int)]
+    []
+    []
+    []
+    missing-implicit
+    ok
+    |}]
+
+let%expect_test "closed coroutines are never static and @ local closed functions cannot cross yield" =
+  check_codes {|
+    module Noncopy : sig
+      type t
+      val make : unit -> t
+      implicit module F : Free with type t = t
+    end = struct
+      type t = int
+      let make (_ : unit) = 42
+      implicit module F : Free with type t = t = struct
+        type nonrec t = t
+        let free (_ : t @ local) = ()
+      end
+    end
+    let make (_ : unit) =
+      let c = fun (_ : unit) =>
+        let r = Noncopy.make () in
+        let _ = yield 1 in
+        r
+      in
+      fun (_ : unit) => let _ = yield 0 in c
+    let bad = copy (make ())
+  |};
+  check_codes {|
+    module Noncopy : sig
+      type t
+      val make : unit -> t
+      implicit module F : Free with type t = t
+    end = struct
+      type t = int
+      let make (_ : unit) = 42
+      implicit module F : Free with type t = t = struct
+        type nonrec t = t
+        let free (_ : t @ local) = ()
+      end
+    end
+    let outer = fun (_ : unit) =>
+      let c = fun (_ : unit) =>
+        let r = Noncopy.make () in
+        let _ = yield 1 in
+        r
+      in
+      let _ = yield 0 in
+      c
+    let bad = copy outer
+  |};
+  check_codes {|
+    let bad = fun (_ : unit) =>
+      let f : (int -> int) @ local = fun x -> x in
+      let _ = yield 0 in
+      f
+  |};
+  check_codes {|
+    let bad = fun (_ : unit) =>
+      let f : (int -> int) @ local = fun x -> x in
+      let g y = f y in
+      let _ = yield 0 in
+      g 1
+  |};
+  check_codes {|
+    let ok_before = fun (_ : unit) =>
+      let f : (int -> int) @ local = fun x -> x in
+      let a = f 1 in
+      let _ = yield 0 in
+      a
+    let c = copy ok_before
+    let _ = free c
+  |};
+  [%expect {|
+    missing-implicit
+    missing-implicit
+    mode-mismatch
+    mode-mismatch
+    ok
+    |}]
+
+let%expect_test "unused yielding helper inside non-active or anonymous fun is rejected" =
+  check_codes {|
+    let c = fun (_ : unit) =>
+      let f = fun (_ : unit) ->
+        let helper (_ : unit) = yield 1 in
+        0
+      in
+      let _ = f in
+      0
+  |};
+  check_codes {|
+    let c = fun (_ : unit) =>
+      let _ = (fun (_ : unit) -> let helper (_ : unit) = yield 1 in 0) in
+      0
+  |};
+  check_codes {|
+    let c = fun (_ : unit) =>
+      let f (_ : unit) =
+        let helper (_ : unit) = yield 1 in
+        0
+      in
+      f ()
+  |};
+  [%expect {|
+    escaping-suspension
+    escaping-suspension
+    escaping-suspension
+    |}]
+
+let%expect_test "Evidence.abstract_expr refreshes local polymorphic schemes without leaking private types" =
+  check_codes {|
+    module type S = sig
+      type t
+    end
+    implicit module Int_s : S with type t = int = struct
+      type t = int
+    end
+    let f {M : S} (x : M.t) =
+      let g a =
+        let pair b = (a, b) in
+        let _ = (a : M.t) in
+        pair
+      in
+      g x
+    let p = f 1 "ok"
+  |};
+  check_codes {|
+    module type S = sig
+      type t
+    end
+    implicit module Int_s : S with type t = int = struct
+      type t = int
+    end
+    let co = fun (_ : unit) =>
+      let f {M : S} (x : M.t) =
+        let g a =
+          let pair b = (a, b) in
+          let _ = (a : M.t) in
+          pair
+        in
+        let _ = yield 0 in
+        g x 2
+      in
+      f 1
+    let c = copy co
+    let _ = free c
+  |};
+  [%expect {|
+    ok
+    ok
+    |}]
+
+let%expect_test "Solver.ground handles polymorphically recursive nominal types with permuted row params" =
+  check_codes {|
+    type alt['a, 'b] = {f : 'a; next : list[alt['b, 'a]]}
+    let ok_poly_rec (x : int) =
+      let pair = (([] : list[alt[{`x : int; ..'r}, {`y : int; ..'s}]]), x) in
+      fun (_ : unit) =>
+        let _ = yield 0 in
+        match pair with _, v -> v
+    let c = copy (ok_poly_rec 1)
+    let _ = free c
+  |};
+  (* Directly exercise Solver.ground on a nominal type whose own parameters
+     are permuted across a polymorphic recursion edge:
+     type alt['r, 's] = { f : { `x : int; ..'r }; next : list[alt['s, 'r]] } *)
+  let layouts = Check.Layout.empty () in
+  let solver = Check.Solver.create ["Main"] layouts in
+  let p_r = Check.Solver.fresh_id solver in
+  let p_s = Check.Solver.fresh_id solver in
+  let r_ty = Check.Solver.make solver (T.Var p_r) in
+  let s_ty = Check.Solver.make solver (T.Var p_s) in
+  let int_ty = Check.Solver.make solver T.Int in
+  let alt_id = {
+    Names.Binder.scope = Names.Binder.Ordinary;
+    owner = ["Main"];
+    nested = [];
+    slot = 1;
+    name = "alt";
+  } in
+  let f_ty =
+    Check.Solver.make solver (T.Poly_record ([("x", int_ty)], Some r_ty))
+  in
+  let next_ty =
+    Check.Solver.make
+      solver
+      (T.List (Check.Solver.make solver (T.Named (alt_id, [s_ty; r_ty]))))
+  in
+  let field name ty = {S.label = name; field_ty = ty; modality = S.Fixed []} in
+  let decl =
+    Check.Layout.describe
+      layouts
+      alt_id
+      [p_r; p_s]
+      (S.Record [field "f" f_ty; field "next" next_ty])
+  in
+  Check.Layout.register layouts decl;
+  let a = Check.Solver.fresh solver in
+  let b = Check.Solver.fresh solver in
+  let scheme =
+    Check.Solver.generalise
+      solver
+      []
+      (Check.Solver.make solver (T.Named (alt_id, [a; b])))
+  in
+  let grounded = Check.Solver.ground solver scheme in
+  let kind_of arg =
+    match T.view arg with
+    | T.Row ([], None) -> "empty-row"
+    | T.Unit -> "unit"
+    | _ -> "other"
+  in
+  (match T.view grounded with
+   | T.Named (_, [g1; g2]) ->
+     print_endline (String.concat " " [kind_of g1; kind_of g2])
+   | _ -> print_endline "unexpected");
+  [%expect {|
+    ok
+    empty-row empty-row
+    |}]
+
+let%expect_test "deferred implicits inside coroutines finalise frame captures and local mode checks after settlement" =
+  check {|
+    module type S = sig type t val show : t -> string end
+    let show_it {M : S} (x : M.t) = M.show x
+    let broken (tag : string) =
+      let implicit module M : S with type t = int = struct
+        type t = int
+        let show n = String.append tag (Int.to_string n)
+      end in
+      let c = fun x =>
+        let _ = yield () in
+        show_it x
+      in
+      let _ = (c : (int =[unit]=> string)['k]) in
+      c
+  |};
+  check_codes {|
+    module type S = sig type t val show : t -> string end
+    let show_it {M : S} (x : M.t) = M.show x
+    let bad_local _ =
+      let c = fun (p : box[int] @ local) =>
+        let implicit module M : S with type t = int = struct
+          type t = int
+          let show _ = Int.to_string p.*
+        end in
+        let f x = show_it x in
+        let _ = yield () in
+        f 1
+      in
+      c
+  |};
+  check_codes {|
+    module type S = sig type t val show : t -> string end
+    let show_it {M : S} (x : M.t) = M.show x
+    let bad_bubbled_local _ =
+      region_ (
+        let r = stack_ (Box.make 1) in
+        let implicit module M : S with type t = int = struct
+          type t = int
+          let show _ = Int.to_string r.*
+        end in
+        let c = fun x =>
+          let _ = yield () in
+          show_it x
+        in
+        let _ = (c : (int =[unit]=> string)['k]) in
+        let g : (int =[unit]=> string)['k] @ global = c in
+        let _ = g in
+        ()
+      )
+  |};
+  check_codes {|
+    module type S = sig type t val show : t -> string end
+    let show_it {M : S} (x : M.t) = M.show x
+    let reject_copy_closure (tag : string) =
+      let implicit module M : S with type t = int = struct
+        type t = int
+        let show n = String.append tag (Int.to_string n)
+      end in
+      let c = fun x =>
+        let _ = yield () in
+        show_it x
+      in
+      let _ = (c : (int =[unit]=> string)['k]) in
+      copy c
+  |};
+  check_codes {|
+    module type S = sig type t val show : t -> string end
+    let show_it {M : S} (x : M.t) = M.show x
+    let ok_free_closure (tag : string) =
+      let implicit module M : S with type t = int = struct
+        type t = int
+        let show n = String.append tag (Int.to_string n)
+      end in
+      let c = fun x =>
+        let _ = yield () in
+        show_it x
+      in
+      let _ = (c : (int =[unit]=> string)['k]) in
+      free c
+  |};
+  check_codes {|
+    module type S = sig type t val show : t -> string end
+    implicit module Int_show : S with type t = int = struct
+      type t = int
+      let show n = Int.to_string n
+    end
+    let show_it {M : S} (x : M.t) = M.show x
+    let ok_copy_top (_ : unit) =
+      let c = fun x =>
+        let _ = yield () in
+        show_it x
+      in
+      let _ = (c : (int =[unit]=> string)['k]) in
+      copy c
+  |};
+  [%expect {|
+    [show (int -> string)]
+    [x int]
+    mode-mismatch
+    mode-mismatch
+    missing-implicit
+    ok
+    ok
+  |}]

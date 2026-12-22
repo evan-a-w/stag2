@@ -1,0 +1,194 @@
+module H = Core.Hashtbl
+module L = Core.List
+module S = Core.String
+module Bin = Source.Binary
+module W = Bin.Writer
+module T = Project.Target
+module P = Project.Plan
+
+module Flags = struct
+  type t = {
+    kind : Project.Stanza.Kind.t;
+    compiled_only : bool;
+    runtime_codegen : bool;
+    compile_time_c_calls : bool;
+  }
+
+  let default : t = {
+    kind = Project.Stanza.Kind.Executable;
+    compiled_only = false;
+    runtime_codegen = false;
+    compile_time_c_calls = false;
+  }
+
+  let of_stanza (s : Project.Stanza.t) : t = {
+    kind = s.kind;
+    compiled_only = s.compiled_only;
+    runtime_codegen = s.runtime_codegen;
+    compile_time_c_calls = s.compile_time_c_calls;
+  }
+
+  let kind_code (k : Project.Stanza.Kind.t @ local read_only) =
+    match k with
+    | Project.Stanza.Kind.Library -> 0
+    | Project.Stanza.Kind.Executable -> 1
+    | Project.Stanza.Kind.Test -> 2
+
+  let bool_code (b : bool) =
+    match b with
+    | false -> 0
+    | true -> 1
+
+  let equal (a : t @ local read_only) (b : t @ local read_only) =
+    match Int.equal (kind_code a.kind) (kind_code b.kind) with
+    | false -> false
+    | true ->
+      match Int.equal (bool_code a.compiled_only) (bool_code b.compiled_only) with
+      | false -> false
+      | true ->
+        match
+          Int.equal (bool_code a.runtime_codegen) (bool_code b.runtime_codegen)
+        with
+        | false -> false
+        | true ->
+          Int.equal
+            (bool_code a.compile_time_c_calls)
+            (bool_code b.compile_time_c_calls)
+
+  let compare (a : t) (b : t) =
+    match Int.compare (kind_code a.kind) (kind_code b.kind) with
+    | 0 ->
+      (match Int.compare (bool_code a.compiled_only) (bool_code b.compiled_only) with
+       | 0 ->
+         (match
+            Int.compare
+              (bool_code a.runtime_codegen)
+              (bool_code b.runtime_codegen)
+          with
+          | 0 ->
+            Int.compare
+              (bool_code a.compile_time_c_calls)
+              (bool_code b.compile_time_c_calls)
+          | order -> order)
+       | order -> order)
+    | order -> order
+
+  let hash (x : t @ local read_only) =
+    let h0 = hash_combine 13 (kind_code x.kind) in
+    let h1 = hash_combine h0 (bool_code x.compiled_only) in
+    let h2 = hash_combine h1 (bool_code x.runtime_codegen) in
+    hash_combine h2 (bool_code x.compile_time_c_calls)
+end
+
+module Unit_entry = struct
+  type t = {
+    name : string;
+    impl_path : string;
+    impl_digest : string;
+    api : option[string * string];
+  }
+end
+
+let group_key
+    (digest : string -> string)
+    (tool_id : string)
+    (prelude_key : string)
+    (namespace : list[string])
+    (flags : Flags.t)
+    (units : list[Unit_entry.t])
+    (dep_keys : list[string]) =
+  let w = W.create () in
+  W.string w "stag2-tier1-group-v1";
+  W.u32le w Bin.format_version;
+  W.string w tool_id;
+  W.string w prelude_key;
+  W.list w W.string namespace;
+  W.u8 w (Flags.kind_code flags.kind);
+  W.bool w flags.compiled_only;
+  W.bool w flags.runtime_codegen;
+  W.bool w flags.compile_time_c_calls;
+  (* library_interface: explicit 0x00 Absent *)
+  W.u8 w 0;
+  (* Preserve exact input order of [units] (F.project supplies canonically sorted
+     units from Project.Target, while F.check preserves caller init order). *)
+  W.list
+    w
+    (fun w (u : Unit_entry.t) ->
+       W.string w u.name;
+       W.string w u.impl_path;
+       W.string w u.impl_digest;
+       match u.api with
+       | None -> W.u8 w 0
+       | Some (api_path, api_digest) ->
+         W.u8 w 1;
+         W.string w api_path;
+         W.string w api_digest)
+    units;
+  W.list w W.string dep_keys;
+  digest (W.finish w)
+
+let plan_key
+    (digest : string -> string)
+    (tool_id : string)
+    (prelude_key : string)
+    (file_digest : string -> string)
+    (plan : P.t) =
+  let targets = P.targets plan in
+  let target_keys : H.t[string, string] = H.create 16 in
+  let compute_target target =
+    let stanza = T.stanza target in
+    match (T.library_interface target, stanza.compile_time_c_calls) with
+    | Some _, _ | _, true -> None
+    | None, false ->
+      let namespace =
+        match stanza.kind with
+        | Project.Stanza.Kind.Library -> [S.capitalize stanza.name.text]
+        | _ -> []
+      in
+      let flags = Flags.of_stanza stanza in
+      let unit_entries =
+        L.map
+          (fun (u : T.Unit.t) ->
+             let impl_path = Source.File_id.path u.implementation in
+             let api =
+               match u.interface_file with
+               | None -> None
+               | Some api_id ->
+                 let api_path = Source.File_id.path api_id in
+                 Some (api_path, file_digest api_path)
+             in
+             {
+               Unit_entry.name = u.name;
+               impl_path = impl_path;
+               impl_digest = file_digest impl_path;
+               api = api;
+             })
+          (T.units target)
+      in
+      let dep_keys =
+        L.map
+          (fun dep -> H.find_exn target_keys (T.name dep))
+          (P.dependencies plan target)
+      in
+      let k =
+        group_key digest tool_id prelude_key namespace flags unit_entries dep_keys
+      in
+      H.set target_keys (T.name target) k;
+      Some k
+  in
+  let loop rest acc =
+    match rest with
+    | [] ->
+      let w = W.create () in
+      W.string w "stag2-plan-v1";
+      W.u32le w Bin.format_version;
+      W.string w tool_id;
+      W.string w prelude_key;
+      W.list w W.string (L.rev acc);
+      Some (digest (W.finish w))
+    | Cons *(target, tail) ->
+      match compute_target target with
+      | None -> None
+      | Some k -> loop tail (Cons (Box.make (k, acc)))
+  in
+  loop targets []

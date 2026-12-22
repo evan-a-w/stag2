@@ -1,0 +1,168 @@
+module F = Workspace.Files
+module L = Core.List
+
+let file path = Source.File_id.create "test" path
+let disk path text = F.Disk (path, Some text)
+
+let fixture name paths =
+  let stanza path text = Source.Snapshot.create (file path) text in
+  let lib = stanza "lib/stag" (String.concat "" ["(library (name "; name; "))"]) in
+  let app = stanza "app/stag"
+    (String.concat "" ["(executable (name main) (libraries "; name; "))"])
+  in
+  let get result =
+    match result with
+    | Ok x -> x
+    | Error _ -> raise (Failure "invalid test project")
+  in
+  let manifest =
+    get (Project.Manifest.load [lib; app] (L.map file (Cons (Box.make ("app/main.stag", paths)))))
+  in
+  let origin = Source.Origin.direct (Source.Span.create app 0 0) in
+  let plan = get (Project.Plan.create manifest {Project.Stanza.Name.text = "main"; origin = origin}) in
+  (F.create "test", plan)
+
+let settle t =
+  match F.advance t 100 with
+  | F.Paused -> settle t
+  | F.Stable -> ()
+
+let report sub =
+  match F.observe sub with
+  | F.Current (_, F.Checked _) -> "ok"
+  | F.Current (_, F.Rejected ds) -> String.concat "," (L.map Source.Diagnostic.code ds)
+  | F.Current (_, F.Missing id) -> Source.File_id.path id
+  | _ -> raise (Failure "expected a stable result")
+
+let%expect_test "a dependency interface hides implementation errors and edits" =
+  match fixture "math" ["lib/ops.stag"; "lib/ops.stagi"] with
+  | t, plan ->
+    let separate = F.against_interfaces t plan in
+    let whole = F.project t plan in
+    let step changes =
+      F.apply t changes;
+      settle t;
+      print_endline (String.concat " / " [report separate; report whole])
+    in
+    let api text = disk "lib/ops.stagi" text in
+    let impl text = disk "lib/ops.stag" text in
+    let main text = disk "app/main.stag" text in
+    step [api "val n : int"; impl "let n = true"; main "let n : int = Math.Ops.n"];
+    step [impl "let n = 1"];
+    step [api "val n : bool"];
+    step [api "val n : int"; main "let n = .~(let _ = Math.Ops.n in .<1>.)"];
+    step [F.Disk ("lib/ops.stag", None); main "let n = Math.Ops.n"];
+    F.close separate;
+    F.close whole;
+    [%expect {|
+      ok / type-mismatch
+      ok / ok
+      type-mismatch / type-mismatch
+      interface-only / ok
+      ok / lib/ops.stag
+    |}]
+
+let%expect_test "library signatures preserve abstraction and hide undeclared members" =
+  match fixture "math" ["lib/math.stagi"; "lib/ops.stag"] with
+  | t, plan ->
+    let sub = F.against_interfaces t plan in
+    F.apply t [disk "lib/math.stagi" {|
+      module Ops : sig type t val make : int -> t val get : t -> int end
+    |}; disk "lib/ops.stag" "let broken = ("];
+    let run text =
+      F.apply t [disk "app/main.stag" text];
+      settle t;
+      print_endline (report sub)
+    in
+    run "let n = Math.Ops.get (Math.Ops.make 3)";
+    let before = F.stats t in
+    F.apply t [disk "lib/ops.stag" "let broken = true"];
+    settle t;
+    let after = F.stats t in
+    print_endline (Int.to_string (Int.sub after.checked_groups before.checked_groups));
+    run "let n = .~(.< Math.Ops.get (Math.Ops.make 3) >.)";
+    run "let n : Math.Ops.t = 1";
+    run "let n = Math.Ops.secret";
+    run "let n = .~(let _ = Math.Ops.make 1 in .<1>.)";
+    F.close sub;
+    [%expect {|
+      ok
+      0
+      ok
+      type-mismatch
+      unbound-value
+      interface-only
+    |}]
+
+let%expect_test "a mixed library checks unsealed siblings and blocks transitive splice calls" =
+  match fixture "math" ["lib/a.stag"; "lib/a.stagi"; "lib/b.stag"] with
+  | t, plan ->
+    let sub = F.against_interfaces t plan in
+    F.apply t [
+      disk "lib/a.stagi" "type t val make : int -> t";
+      disk "lib/b.stag" "let make n = A.make n";
+    ];
+    let run text =
+      F.apply t [disk "app/main.stag" text];
+      settle t;
+      print_endline (report sub)
+    in
+    run "let x : Math.A.t = Math.B.make 1";
+    run "let x = .~(let _ = Math.B.make 1 in .<1>.)";
+    F.apply t [disk "lib/b.stag" "let make (n : int) : bool = n"];
+    run "let x = 1";
+    F.close sub;
+    [%expect {|
+      ok
+      interface-only
+      type-mismatch
+    |}]
+
+let%expect_test "functor views and sealed frames cross library boundaries" =
+  match fixture "math" ["lib/api.stag"; "lib/api.stagi"] with
+  | t, plan ->
+    let sub = F.against_interfaces t plan in
+    F.apply t [disk "lib/api.stagi" {|
+      module Make (X : sig type t end) : sig
+        type elt = X.t
+        type t
+        val add : elt -> t -> t
+        val empty : t
+      end
+      val left : unit -> (unit =[int]=> int)[_ : Copy]
+      val right : unit -> (unit =[int]=> int)[_]
+    |}];
+    let run text =
+      F.apply t [disk "app/main.stag" text];
+      settle t;
+      print_endline (report sub)
+    in
+    let prefix = "module I = struct type t = int end module M = Math.Api.Make(I) " in
+    run (String.append prefix "let x : M.t = M.add 1 M.empty");
+    run (String.append prefix "let x : M.t = 1");
+    run (String.append prefix "let x = .~(let _ = M.empty in .<1>.)");
+    run "let c = copy (Math.Api.left ())";
+    run "let c = copy (Math.Api.right ())";
+    run "let f b = match b with true -> Math.Api.left () | false -> Math.Api.right ()";
+    F.close sub;
+    [%expect {|
+      ok
+      type-mismatch
+      interface-only
+      ok
+      missing-implicit
+      type-mismatch
+    |}]
+
+let%expect_test "a local Core view shadows the prelude without changing rooted references" =
+  match fixture "math" ["lib/ops.stag"; "lib/ops.stagi"] with
+  | t, plan ->
+    let sub = F.against_interfaces t plan in
+    F.apply t [
+      disk "lib/ops.stagi" "module Core : sig val n : int end";
+      disk "app/main.stag" "module Core = Math.Ops.Core let x = Int.add Core.n (.Core.List.length [1; 2])";
+    ];
+    settle t;
+    print_endline (report sub);
+    F.close sub;
+    [%expect {| ok |}]

@@ -1,0 +1,1273 @@
+module I = Sink.Incr
+
+module H = Core.Hashtbl
+
+module M = Core.Map
+
+module L = Core.List
+
+module Stanza_flags = Cache_key.Flags
+
+type edit = Disk of string * option[string] | Overlay of string * option[string]
+type progress = Stable | Paused
+type observation['a] = Pending | Current of int * 'a | Closed
+type kind = Implementation | Interface
+
+type outcome['a] =
+  | Missing of Source.File_id.t
+  | Rejected of list[Source.Diagnostic.t]
+  | Checked of 'a
+
+type checked = outcome[Session.Compiler.t]
+type failure = Missing_file of Source.File_id.t | Diagnostics of list[Source.Diagnostic.t]
+type group_error = Origin of failure | Blocked
+type report = result[Session.Compiler.t, list[string * group_error]]
+
+type stats = {
+  parsed : int;
+  checked_groups : int;
+  cache_hits : int;
+  cache_misses : int;
+  cache_invalid : int;
+}
+
+module Limits = struct
+  type t = {
+    visible : int;
+    implementations : int;
+    interfaces : int;
+    groups : int;
+  }
+
+  let default : t = {
+    visible = 16384;
+    implementations = 8192;
+    interfaces = 8192;
+    groups = 4096;
+  }
+end
+
+module Store = struct
+  type t = {
+    tool_id : string;
+    digest : string -> string;
+    read : string -> option[string];
+    write : string -> string -> unit;
+  }
+
+  let none : t = {
+    tool_id = "";
+    digest = (fun _ -> "");
+    read = (fun _ -> None);
+    write = (fun _ _ -> ());
+  }
+end
+
+module Entry = struct
+  type t = {disk : I.Var.t[option[string]]; overlay : I.Var.t[option[string]]}
+
+  let create st =
+    let make (_ : unit) =
+      I.Var.create_with_cutoff
+        st
+        (I.Cutoff.equal : I.Cutoff.t[option[string]])
+        None
+    in
+    {disk = make (); overlay = make ()}
+end
+
+module Group_spec = struct
+  type t = {
+    namespace : list[string];
+    flags : Stanza_flags.t;
+    units : list[Project.Target.Unit.t];
+    dep_ids : list[int];
+  }
+
+  let list_equal
+      (eq : 'a @ local read_only -> 'a @ local read_only -> bool)
+      (xs : list['a] @ local read_only)
+      (ys : list['a] @ local read_only) =
+    match (xs, ys) with
+    | Nil, Nil -> true
+    | Cons *(a, at), Cons *(b, bt) ->
+      (match eq a b with
+       | true -> list_equal eq at bt
+       | false -> false)
+    | _ -> false
+
+  let option_equal
+      (eq : 'a @ local read_only -> 'a @ local read_only -> bool)
+      (a : option['a] @ local read_only)
+      (b : option['a] @ local read_only) =
+    match (a, b) with
+    | None, None -> true
+    | Some x, Some y -> eq x y
+    | _ -> false
+
+  let unit_equal
+      (a : Project.Target.Unit.t @ local read_only)
+      (b : Project.Target.Unit.t @ local read_only) =
+    match String.equal a.name b.name with
+    | false -> false
+    | true ->
+      match Source.File_id.equal a.implementation b.implementation with
+      | false -> false
+      | true ->
+        option_equal Source.File_id.equal a.interface_file b.interface_file
+
+  let equal (a : t @ local read_only) (b : t @ local read_only) =
+    match Stanza_flags.equal a.flags b.flags with
+    | false -> false
+    | true ->
+      match list_equal String_hash.equal a.namespace b.namespace with
+      | false -> false
+      | true ->
+        match list_equal Int_hash.equal a.dep_ids b.dep_ids with
+        | false -> false
+        | true -> list_equal unit_equal a.units b.units
+
+  let option_compare
+      (cmp : 'a -> 'a -> int)
+      (a : option['a])
+      (b : option['a]) =
+    match (a, b) with
+    | None, None -> 0
+    | None, Some _ -> -1
+    | Some _, None -> 1
+    | Some x, Some y -> cmp x y
+
+  let unit_compare (a : Project.Target.Unit.t) (b : Project.Target.Unit.t) =
+    match String.compare a.name b.name with
+    | 0 ->
+      (match Source.File_id.compare a.implementation b.implementation with
+       | 0 ->
+         option_compare
+           (fun x y -> Source.File_id.compare x y)
+           a.interface_file
+           b.interface_file
+       | order -> order)
+    | order -> order
+
+  let compare_key (a : t) (b : t) =
+    match Core.List.compare String.compare a.namespace b.namespace with
+    | 0 ->
+      (match Stanza_flags.compare a.flags b.flags with
+       | 0 -> Core.List.compare unit_compare a.units b.units
+       | order -> order)
+    | order -> order
+
+  let list_hash
+      (elem : 'a @ local read_only -> int)
+      (init : int)
+      (xs : list['a] @ local read_only) =
+    match xs with
+    | Nil -> init
+    | Cons *(x, rest) -> list_hash elem (hash_combine init (elem x)) rest
+
+  let unit_hash (u : Project.Target.Unit.t @ local read_only) =
+    let h =
+      hash_combine
+        (String_hash.hash u.name)
+        (Source.File_id.hash u.implementation)
+    in
+    match u.interface_file with
+    | None -> hash_combine h 0
+    | Some f -> hash_combine h (hash_combine 1 (Source.File_id.hash f))
+
+  let hash (x : t @ local read_only) =
+    let h0 = Stanza_flags.hash x.flags in
+    let h1 = list_hash String_hash.hash (hash_combine h0 17) x.namespace in
+    let h2 = list_hash Int_hash.hash (hash_combine h1 31) x.dep_ids in
+    list_hash unit_hash (hash_combine h2 47) x.units
+
+  implicit module Hash : Hash with type t = t = struct
+    type nonrec t = t
+
+    let nonrec equal = equal
+    let nonrec hash = hash
+  end
+end
+
+type visible_file = {
+  vf_snapshot : Source.Snapshot.t;
+  vf_digest : string;
+  vf_from_overlay : bool;
+}
+
+type visible_node = Shared.t[option[visible_file]]
+type parsed_file = Shared.t[option[Syntax.Parser.t]]
+
+type group_output = {
+  group : Session.Compiler.group;
+  key : string;
+  cacheable : bool;
+  from_overlay : bool;
+  snapshots : M.t[string, Source.Snapshot.t, gc];
+}
+
+type group_result = Shared.t[result[group_output, group_error]]
+
+module Unit_nodes = struct
+  type t = {
+    name : string;
+    implementation_id : Source.File_id.t;
+    implementation_visible : option[I.t[visible_node]];
+    implementation_parsed : option[I.t[parsed_file]];
+    interface_file
+      : option[Source.File_id.t * option[I.t[visible_node]] * option[I.t[parsed_file]]];
+  }
+end
+
+module Cache_ctx = struct
+  type t = {
+    store : option[Store.t];
+    prelude_key : string;
+    checked_groups_count : Shared.t[int];
+    cache_hits_count : Shared.t[int];
+    cache_misses_count : Shared.t[int];
+    cache_invalid_count : Shared.t[int];
+  }
+end
+
+module Group_action = struct
+  type t =
+    | Check of list[string] * Stanza_flags.t * Cache_ctx.t
+    | Reject_library_interface of Source.Origin.t
+end
+
+(* Topologically-closed cache of checked library/target groups.
+   Invariant: whenever an entry is cached, every dependency in [dep_ids]
+   is also cached with the exact same Sink node, and every active
+   subscription pins the full transitive closure of its plan. *)
+module Group_cache = struct
+  type entry = {
+    id : int;
+    spec : Group_spec.t;
+    node : I.t[group_result];
+    dep_ids : list[int];
+    dependents : ptr[list[int]];
+    pins : ptr[int];
+    last_used : ptr[int];
+  }
+
+  type t = {
+    warm : int;
+    next_id : ptr[int];
+    clock : ptr[int];
+    by_spec : H.t[Group_spec.t, entry];
+    by_id : H.t[int, entry];
+    idle_count : ptr[int];
+  }
+
+  let create warm = {
+    warm = warm;
+    next_id = Ptr.make 0;
+    clock = Ptr.make 0;
+    by_spec = H.create {Group_spec.Hash} 16;
+    by_id = H.create 16;
+    idle_count = Ptr.make 0;
+  }
+
+  let tick (t : t) =
+    let n = Int.add t.clock.* 1 in
+    t.clock.* <- n;
+    n
+
+  let get_or_create
+      (t : t)
+      (spec : Group_spec.t)
+      (dep_entries : list[entry])
+      (make_node : array[I.t[group_result]] -> I.t[group_result]) =
+    match H.find t.by_spec spec with
+    | Some e ->
+      e.last_used.* <- tick t;
+      e
+    | None ->
+      let id = t.next_id.* in
+      t.next_id.* <- Int.add id 1;
+      let dep_nodes =
+        Array.of_list (Core.List.map (fun (d : entry) -> d.node) dep_entries)
+      in
+      let node = make_node dep_nodes in
+      let e = {
+        id = id;
+        spec = spec;
+        node = node;
+        dep_ids = spec.dep_ids;
+        dependents = Ptr.make [];
+        pins = Ptr.make 0;
+        last_used = Ptr.make (tick t);
+      } in
+      H.set t.by_spec spec e;
+      H.set t.by_id id e;
+      t.idle_count.* <- Int.add t.idle_count.* 1;
+      Core.List.iter
+        (fun (d : entry) ->
+           d.dependents.* <- Cons (Box.make (id, d.dependents.*)))
+        dep_entries;
+      e
+
+  let pin (t : t) (e : entry) =
+    e.last_used.* <- tick t;
+    let prev = e.pins.* in
+    e.pins.* <- Int.add prev 1;
+    match Int.equal prev 0 with
+    | true -> t.idle_count.* <- Int.sub t.idle_count.* 1
+    | false -> ()
+
+  let remove_id target xs =
+    Core.List.filter (fun x -> Core.Bool.not (Int.equal x target)) xs
+
+  let is_idle_leaf (e : entry) =
+    match (Int.equal e.pins.* 0, e.dependents.*) with
+    | true, Nil -> true
+    | _ -> false
+
+  let evict_leaf (t : t) (e : entry) =
+    H.remove t.by_spec e.spec;
+    H.remove t.by_id e.id;
+    t.idle_count.* <- Int.sub t.idle_count.* 1;
+    Core.List.iter
+      (fun dep_id ->
+         match H.find t.by_id dep_id with
+         | None -> ()
+         | Some dep ->
+           dep.dependents.* <- remove_id e.id dep.dependents.*)
+      e.dep_ids
+
+  let trim (t : t) =
+    let step (_ : unit) =
+      match Int.gt t.idle_count.* t.warm with
+      | false -> ()
+      | true ->
+        let oldest : ptr[option[entry]] = Ptr.make None in
+        H.iter
+          (fun _ (e : entry) ->
+             match is_idle_leaf e with
+             | false -> ()
+             | true ->
+               match oldest.* with
+               | None -> oldest.* <- Some e
+               | Some best ->
+                 match Int.lt e.last_used.* best.last_used.* with
+                 | true -> oldest.* <- Some e
+                 | false -> ())
+          t.by_id;
+        match oldest.* with
+        | None -> ()
+        | Some victim ->
+          evict_leaf t victim;
+          step ()
+    in
+    step ()
+
+  let unpin_all (t : t) (entries : list[entry]) =
+    let now = tick t in
+    Core.List.iter
+      (fun (e : entry) ->
+         e.last_used.* <- now;
+         let next = Int.sub e.pins.* 1 in
+         e.pins.* <- next;
+         match Int.equal next 0 with
+         | true -> t.idle_count.* <- Int.add t.idle_count.* 1
+         | false -> ())
+      entries;
+    trim t
+end
+
+module Resolved = struct
+  type t =
+    | Cached of Group_cache.entry
+    | Uncached of I.t[group_result]
+
+  let node r =
+    match r with
+    | Cached e -> e.node
+    | Uncached n -> n
+end
+
+type t = {
+  root : string;
+  state : I.State.t;
+  files : H.t[string, Entry.t];
+  visible : Sink.Memo.t[string, visible_node];
+  implementations : Sink.Memo.t[string, parsed_file];
+  interfaces : Sink.Memo.t[string, parsed_file];
+  groups : Group_cache.t;
+  cache_ctx : Cache_ctx.t;
+  parsed_count : Shared.t[int];
+  revision : ptr[int];
+  pending : ptr[bool];
+}
+
+type subscription['a] = {
+  owner : t;
+  observer : ptr[option[I.Observer.t['a]]];
+  pinned : list[Group_cache.entry];
+}
+
+let bump (counter : Shared.t[int]) =
+  Shared.set counter (Int.add (Shared.get counter) 1)
+
+let ensure_entry files state path =
+  H.find_or_add files path (fun (_ : unit) -> Entry.create state)
+
+let resolve_file root files state table id =
+  match String.equal (Source.File_id.root id) root with
+  | false -> None
+  | true ->
+    let path = Source.File_id.path id in
+    let _ = ensure_entry files state path in
+    Some (Sink.Memo.get table path)
+
+let resolve_units root files state visible implementations interfaces units =
+  let one (u : Project.Target.Unit.t) =
+    let impl_vis = resolve_file root files state visible u.implementation in
+    let impl_parsed =
+      resolve_file root files state implementations u.implementation
+    in
+    let api =
+      match u.interface_file with
+      | None -> None
+      | Some id ->
+        Some
+          (id,
+           resolve_file root files state visible id,
+           resolve_file root files state interfaces id)
+    in
+    {
+      Unit_nodes.name = u.name;
+      implementation_id = u.implementation;
+      implementation_visible = impl_vis;
+      implementation_parsed = impl_parsed;
+      interface_file = api;
+    }
+  in
+  Array.of_list (Core.List.map one units)
+
+let merge_snapshots base extra =
+  M.fold (fun k v acc -> M.add String.compare acc k v) extra base
+
+type dep_acc = {
+  da_groups : list[Session.Compiler.group];
+  da_keys : list[string];
+  da_cacheable : bool;
+  da_overlay : bool;
+  da_snaps : M.t[string, Source.Snapshot.t, gc];
+}
+
+type vis_acc = {
+  va_units : list[Cache_key.Unit_entry.t];
+  va_overlay : bool;
+  va_snaps : M.t[string, Source.Snapshot.t, gc];
+}
+
+let group_body
+    (dep_nodes : array[I.t[group_result]])
+    (unit_nodes : array[Unit_nodes.t])
+    (action : Group_action.t) =
+  let shared_deps = Shared.make dep_nodes in
+  let shared_units = Shared.make unit_nodes in
+  let shared_action = Shared.make action in
+  fun (reader : I.Reader.t) =>
+    (* Phase 1: read dependency groups *)
+    let read_deps
+        (i : int)
+        (acc : Shared.t[dep_acc]) : Shared.t[result[dep_acc, group_error]] =
+      let deps = Shared.get shared_deps in
+      match Int.lt i (Array.length deps) with
+      | false ->
+        let d = Shared.get acc in
+        Shared.make
+          (Ok
+             {d with
+               da_groups = L.rev d.da_groups;
+               da_keys = L.rev d.da_keys;
+             })
+      | true ->
+        let res = yield_from (I.read deps.[i]) reader in
+        match Shared.get res with
+        | Error _ -> Shared.make (Error Blocked)
+        | Ok out ->
+          let prev = Shared.get acc in
+          let next = {
+            da_groups = Cons (Box.make (out.group, prev.da_groups));
+            da_keys = Cons (Box.make (out.key, prev.da_keys));
+            da_cacheable =
+              (match prev.da_cacheable with
+               | true -> out.cacheable
+               | false -> false);
+            da_overlay =
+              (match prev.da_overlay with
+               | true -> true
+               | false -> out.from_overlay);
+            da_snaps = merge_snapshots prev.da_snaps out.snapshots;
+          } in
+          read_deps (Int.add i 1) (Shared.make next)
+    in
+    let init_dep = {
+      da_groups = [];
+      da_keys = [];
+      da_cacheable = true;
+      da_overlay = false;
+      da_snaps = M.empty;
+    } in
+    let deps_res = read_deps 0 (Shared.make init_dep) in
+    match Shared.get deps_res with
+    | Error problem -> Shared.make (Error problem)
+    | Ok dep_info ->
+      let shared_dep = Shared.make dep_info in
+      (* Phase 2: read visible snapshots & digests ONLY (NOT *_parsed) *)
+      let read_visible
+          (i : int)
+          (acc : Shared.t[vis_acc]) : Shared.t[result[vis_acc, failure]] =
+        let units = Shared.get shared_units in
+        match Int.lt i (Array.length units) with
+        | false ->
+          let v = Shared.get acc in
+          Shared.make (Ok {v with va_units = L.rev v.va_units})
+        | true ->
+          let impl_id = units.[i].implementation_id in
+          match units.[i].implementation_visible with
+          | None -> Shared.make (Error (Missing_file impl_id))
+          | Some impl_vis_node ->
+            let impl_vis_res = yield_from (I.read impl_vis_node) reader in
+            match Shared.get impl_vis_res with
+            | None -> Shared.make (Error (Missing_file impl_id))
+            | Some impl_vf ->
+              let u = (Shared.get shared_units).[i] in
+              let impl_path = Source.File_id.path impl_id in
+              let prev = Shared.get acc in
+              let snaps1 = M.add String.compare prev.va_snaps impl_path impl_vf.vf_snapshot in
+              let ov1 =
+                match prev.va_overlay with
+                | true -> true
+                | false -> impl_vf.vf_from_overlay
+              in
+              match u.interface_file with
+              | None ->
+                let entry = {
+                  Cache_key.Unit_entry.name = u.name;
+                  impl_path = impl_path;
+                  impl_digest = impl_vf.vf_digest;
+                  api = None;
+                } in
+                read_visible
+                  (Int.add i 1)
+                  (Shared.make
+                     {
+                       va_units = Cons (Box.make (entry, prev.va_units));
+                       va_overlay = ov1;
+                       va_snaps = snaps1;
+                     })
+              | Some (api_id, None, _) -> Shared.make (Error (Missing_file api_id))
+              | Some (api_id, Some api_vis_node, _) ->
+                let shared_impl_digest = Shared.make impl_vf.vf_digest in
+                let shared_snaps1 = Shared.make snaps1 in
+                let api_vis_res = yield_from (I.read api_vis_node) reader in
+                match Shared.get api_vis_res with
+                | None -> Shared.make (Error (Missing_file api_id))
+                | Some api_vf ->
+                  let u2 = (Shared.get shared_units).[i] in
+                  let api_path = Source.File_id.path api_id in
+                  let snaps2 =
+                    M.add String.compare (Shared.get shared_snaps1) api_path api_vf.vf_snapshot
+                  in
+                  let ov2 =
+                    match ov1 with
+                    | true -> true
+                    | false -> api_vf.vf_from_overlay
+                  in
+                  let entry = {
+                    Cache_key.Unit_entry.name = u2.name;
+                    impl_path = impl_path;
+                    impl_digest = Shared.get shared_impl_digest;
+                    api = Some (api_path, api_vf.vf_digest);
+                  } in
+                  read_visible
+                    (Int.add i 1)
+                    (Shared.make
+                       {
+                         va_units = Cons (Box.make (entry, (Shared.get acc).va_units));
+                         va_overlay = ov2;
+                         va_snaps = snaps2;
+                       })
+      in
+      let init_vis = {
+        va_units = [];
+        va_overlay = dep_info.da_overlay;
+        va_snaps = dep_info.da_snaps;
+      } in
+      let vis_res = read_visible 0 (Shared.make init_vis) in
+      match Shared.get vis_res with
+      | Error problem -> Shared.make (Error (Origin problem))
+      | Ok vis_info ->
+        (* Phase 3: attempt Tier 1 store lookup without reading *_parsed *)
+        let d_info = Shared.get shared_dep in
+        let cache_probe =
+          match Shared.get shared_action with
+          | Group_action.Reject_library_interface _ -> (None, "", false)
+          | Group_action.Check (namespace, flags, ctx) ->
+            match
+              (ctx.store,
+               Core.Bool.not flags.compile_time_c_calls,
+               d_info.da_cacheable)
+            with
+            | Some store, true, true ->
+              let key =
+                Cache_key.group_key
+                  store.digest
+                  store.tool_id
+                  ctx.prelude_key
+                  namespace
+                  flags
+                  vis_info.va_units
+                  d_info.da_keys
+              in
+              let expected_paths =
+                L.map
+                  (fun (u : Cache_key.Unit_entry.t) -> L.append namespace [u.name])
+                  vis_info.va_units
+              in
+              let snap_lookup path = M.find String.compare vis_info.va_snaps path in
+              let hit =
+                match store.read key with
+                | None ->
+                  bump ctx.cache_misses_count;
+                  None
+                | Some bytes ->
+                  match
+                    Session.Compiler.decode_group
+                      store.digest
+                      snap_lookup
+                      d_info.da_groups
+                      expected_paths
+                      bytes
+                  with
+                  | Ok group ->
+                    bump ctx.cache_hits_count;
+                    Some
+                      {
+                        group = group;
+                        key = key;
+                        cacheable = true;
+                        from_overlay = vis_info.va_overlay;
+                        snapshots = vis_info.va_snaps;
+                      }
+                  | Error _ ->
+                    bump ctx.cache_invalid_count;
+                    None
+              in
+              (hit, key, true)
+            | _ -> (None, "", false)
+        in
+        match cache_probe with
+        | Some hit, _, _ -> Shared.make (Ok hit)
+        | None, group_key, cacheable ->
+          let shared_vis = Shared.make vis_info in
+          let shared_key = Shared.make group_key in
+          (* Phase 4: miss / invalid / uncacheable — now read *_parsed *)
+          let read_units
+              (i : int)
+              (acc : Shared.t[list[Session.Input.t]]) : group_result =
+            let units = Shared.get shared_units in
+            match Int.lt i (Array.length units) with
+            | false ->
+              Shared.make
+                (match Shared.get shared_action with
+                 | Group_action.Reject_library_interface origin ->
+                   Error
+                     (Origin (Diagnostics
+                        [
+                          Source.Diagnostic.error
+                            "library-interface"
+                            origin
+                            "Library interfaces are not supported yet";
+                        ]))
+                 | Group_action.Check (namespace, _, ctx) ->
+                   bump ctx.checked_groups_count;
+                   let d_final = Shared.get shared_dep in
+                   let v_final = Shared.get shared_vis in
+                   match
+                     Session.Compiler.check_group
+                       namespace
+                       d_final.da_groups
+                       (L.rev (Shared.get acc))
+                   with
+                   | Error problems -> Error (Origin (Diagnostics problems))
+                   | Ok group ->
+                     let key_final = Shared.get shared_key in
+                     (match (ctx.store, cacheable, v_final.va_overlay) with
+                      | Some store, true, false ->
+                        store.write
+                          key_final
+                          (Session.Compiler.encode_group
+                             store.digest
+                             d_final.da_groups
+                             group)
+                      | _ -> ());
+                     Ok
+                       {
+                         group = group;
+                         key = key_final;
+                         cacheable = cacheable;
+                         from_overlay = v_final.va_overlay;
+                         snapshots = v_final.va_snaps;
+                       })
+            | true ->
+              let impl_id = units.[i].implementation_id in
+              match units.[i].implementation_parsed with
+              | None -> Shared.make (Error (Origin (Missing_file impl_id)))
+              | Some impl_node ->
+                let impl_res = yield_from (I.read impl_node) reader in
+                match Shared.get impl_res with
+                | None -> Shared.make (Error (Origin (Missing_file impl_id)))
+                | Some source ->
+                  let u = (Shared.get shared_units).[i] in
+                  let name = u.name in
+                  match u.interface_file with
+                  | None ->
+                    let input = {
+                      Session.Input.name = name;
+                      implementation = source;
+                      interface_file = None;
+                    } in
+                    read_units
+                      (Int.add i 1)
+                      (Shared.make (Cons (Box.make (input, Shared.get acc))))
+                  | Some (api_id, _, None) -> Shared.make (Error (Origin (Missing_file api_id)))
+                  | Some (api_id, _, Some api_node) ->
+                    let shared_source = Shared.make source in
+                    let api_res = yield_from (I.read api_node) reader in
+                    match Shared.get api_res with
+                    | None -> Shared.make (Error (Origin (Missing_file api_id)))
+                    | Some signature_file ->
+                      let input = {
+                        Session.Input.name = name;
+                        implementation = Shared.get shared_source;
+                        interface_file = Some signature_file;
+                      } in
+                      read_units
+                        (Int.add i 1)
+                        (Shared.make (Cons (Box.make (input, Shared.get acc))))
+          in
+          read_units 0 (Shared.make [])
+
+(* Deterministic canonical topological order over a target's dependencies,
+   breaking ties by [(namespace, flags, units)] rather than interning history. *)
+let canonical_deps (deps : list[Group_cache.entry]) =
+  let member : H.t[int, unit] = H.create 16 in
+  Core.List.iter (fun (e : Group_cache.entry) -> H.set member e.id ()) deps;
+  let in_deg : H.t[int, int] = H.create 16 in
+  let children : H.t[int, list[int]] = H.create 16 in
+  let by_id : H.t[int, Group_cache.entry] = H.create 16 in
+  Core.List.iter
+    (fun (e : Group_cache.entry) ->
+       H.set by_id e.id e;
+       let count = Ptr.make 0 in
+       Core.List.iter
+         (fun dep_id ->
+            match H.mem member dep_id with
+            | false -> ()
+            | true ->
+              count.* <- Int.add count.* 1;
+              let prev =
+                match H.find children dep_id with
+                | None -> []
+                | Some xs -> xs
+              in
+              H.set children dep_id (Cons (Box.make (e.id, prev))))
+         e.dep_ids;
+       H.set in_deg e.id count.*)
+    deps;
+  let pick_min (ready : list[Group_cache.entry]) =
+    let loop (best : Group_cache.entry) (rest : list[Group_cache.entry]) =
+      match rest with
+      | Nil -> best
+      | Cons *(e, tail) ->
+        let next =
+          match Int.lt (Group_spec.compare_key e.spec best.spec) 0 with
+          | true -> e
+          | false -> best
+        in
+        loop next tail
+    in
+    match ready with
+    | Nil -> None
+    | Cons *(first, tail) -> Some (loop first tail)
+  in
+  let initial_ready =
+    Core.List.filter
+      (fun (e : Group_cache.entry) -> Int.equal (H.find_exn in_deg e.id) 0)
+      deps
+  in
+  let loop ready acc =
+    match pick_min ready with
+    | None -> Core.List.rev acc
+    | Some chosen ->
+      let remaining =
+        Core.List.filter
+          (fun (e : Group_cache.entry) ->
+             Core.Bool.not (Int.equal e.id chosen.id))
+          ready
+      in
+      let unlocked =
+        match H.find children chosen.id with
+        | None -> remaining
+        | Some child_ids ->
+          Core.List.fold_left
+            (fun acc_ready child_id ->
+               let next_deg = Int.sub (H.find_exn in_deg child_id) 1 in
+               H.set in_deg child_id next_deg;
+               match Int.equal next_deg 0 with
+               | true ->
+                 Cons (Box.make (H.find_exn by_id child_id, acc_ready))
+               | false -> acc_ready)
+            remaining
+            child_ids
+      in
+      loop unlocked (Cons (Box.make (chosen, acc)))
+  in
+  loop initial_ready []
+
+let create_with_store (limits : Limits.t) (store : Store.t) (root : string) =
+  let state = I.State.create () in
+  let files : H.t[string, Entry.t] = H.create 16 in
+  let parsed_count = Shared.make 0 in
+  let checked_groups_count = Shared.make 0 in
+  let cache_hits_count = Shared.make 0 in
+  let cache_misses_count = Shared.make 0 in
+  let cache_invalid_count = Shared.make 0 in
+  let enabled_store =
+    match String.equal store.tool_id "" with
+    | true -> None
+    | false -> Some store
+  in
+  let prelude_key =
+    match enabled_store with
+    | None -> ""
+    | Some s -> Session.Compiler.prelude_digest s.digest
+  in
+  let cache_ctx : Cache_ctx.t = {
+    store = enabled_store;
+    prelude_key = prelude_key;
+    checked_groups_count = checked_groups_count;
+    cache_hits_count = cache_hits_count;
+    cache_misses_count = cache_misses_count;
+    cache_invalid_count = cache_invalid_count;
+  } in
+  let shared_store = Shared.make enabled_store in
+  let visible =
+    Sink.Memo.create
+      state
+      {Sink.Memo.Config.warm = limits.visible}
+      (fun (path : string) ->
+         let entry : Entry.t = H.find_exn files path in
+         let overlay = I.Var.watch entry.overlay in
+         let disk = I.Var.watch entry.disk in
+         let id = Source.File_id.create root path in
+         fun (reader : I.Reader.t) =>
+           let current = yield_from (I.read overlay) reader in
+           match
+             (match current with
+              | Some _ -> (true, current)
+              | None -> (false, yield_from (I.read disk) reader))
+           with
+           | from_overlay, contents ->
+             Shared.make
+               (match contents with
+                | None -> None
+                | Some bytes ->
+                  let d =
+                    match Shared.get shared_store with
+                    | None -> ""
+                    | Some s -> s.digest bytes
+                  in
+                  Some
+                    {
+                      vf_snapshot = Source.Snapshot.create id bytes;
+                      vf_digest = d;
+                      vf_from_overlay = from_overlay;
+                    }))
+  in
+  let parsed warm kind =
+    Sink.Memo.create
+      state
+      {Sink.Memo.Config.warm = warm}
+      (fun (path : string) ->
+         let node = Sink.Memo.get visible path in
+         fun (reader : I.Reader.t) =>
+           let vis = yield_from (I.read node) reader in
+           Shared.make
+             (match Shared.get vis with
+              | None -> None
+              | Some vf ->
+                bump parsed_count;
+                match kind with
+                | Implementation -> Some (Syntax.Parser.parse vf.vf_snapshot)
+                | Interface -> Some (Syntax.Parser.parse_interface vf.vf_snapshot)))
+  in
+  {
+    root = root;
+    state = state;
+    files = files;
+    visible = visible;
+    implementations = parsed limits.implementations Implementation;
+    interfaces = parsed limits.interfaces Interface;
+    groups = Group_cache.create limits.groups;
+    cache_ctx = cache_ctx;
+    parsed_count = parsed_count;
+    revision = Ptr.make 0;
+    pending = Ptr.make false;
+  }
+
+let create_with_limits (limits : Limits.t) (root : string) =
+  create_with_store limits Store.none root
+
+let create (root : string) = create_with_limits Limits.default root
+
+let entry (t : t) path = ensure_entry t.files t.state path
+
+let apply (t : t) edits =
+  I.State.cancel t.state;
+  Core.List.iter
+    (fun edit ->
+       match edit with
+       | Disk (path, bytes) -> I.Var.set (entry t path).disk bytes
+       | Overlay (path, bytes) -> I.Var.set (entry t path).overlay bytes)
+    edits;
+  t.revision.* <- Int.add t.revision.* 1;
+  t.pending.* <- true
+
+let observe_node (t : t) pinned node =
+  t.pending.* <- true;
+  {owner = t; observer = Ptr.make (Some (I.Observer.create node)); pinned = pinned}
+
+let subscribe (t : t) path =
+  let _ = entry t path in
+  observe_node
+    t
+    []
+    (I.map
+       (Sink.Memo.get t.visible path)
+       (fun v ->
+          match Shared.get v with
+          | None -> None
+          | Some vf -> Some vf.vf_snapshot))
+
+let parse (t : t) kind path =
+  let memo =
+    match kind with
+    | Implementation -> t.implementations
+    | Interface -> t.interfaces
+  in
+  let _ = entry t path in
+  observe_node t [] (I.map (Sink.Memo.get memo path) Shared.get)
+
+let check (t : t) units =
+  let unit_nodes =
+    resolve_units
+      t.root
+      t.files
+      t.state
+      t.visible
+      t.implementations
+      t.interfaces
+      units
+  in
+  let group_node =
+    I.node
+      t.state
+      (group_body
+         [||]
+         unit_nodes
+         (Group_action.Check ([], Stanza_flags.default, t.cache_ctx)))
+  in
+  let node =
+    I.map
+      group_node
+      (fun res ->
+         match Shared.get res with
+         | Error (Origin (Missing_file id)) -> Missing id
+         | Error (Origin (Diagnostics ds)) -> Rejected ds
+         | Error Blocked -> raise (Failure "standalone group has no dependencies")
+         | Ok out -> Checked (Session.Compiler.assemble [out.group]))
+  in
+  observe_node t [] node
+
+let namespace target =
+  let stanza = Project.Target.stanza target in
+  match stanza.kind with
+  | Project.Stanza.Kind.Library -> [Core.String.capitalize stanza.name.text]
+  | _ -> []
+
+(* Inspection nodes share file parsers with normal project builds. They
+   deliberately have no edge to an implementation hidden by a signature. *)
+let map_checked node f =
+  I.map node (fun result ->
+    match result with
+    | Missing id -> Missing id
+    | Rejected ds -> Rejected ds
+    | Checked x -> Checked (f x))
+
+let combine left right f =
+  I.map2 left right (fun a b ->
+    match a with
+    | Missing id -> Missing id
+    | Rejected ds -> Rejected ds
+    | Checked x ->
+      match b with
+      | Missing id -> Missing id
+      | Rejected ds -> Rejected ds
+      | Checked y -> f x y)
+
+let collect state nodes =
+  L.fold_left
+    (fun rest next -> combine next rest (fun x xs -> Checked (Cons (Box.make (x, xs)))))
+    (I.return state (Checked []))
+    (L.rev nodes)
+
+let against_interfaces (t : t) plan =
+  let targets = Project.Plan.targets plan in
+  let root = Project.Target.name (L.hd_exn (L.rev targets)) in
+  let resolved = H.create 16 in
+  let find target = H.find_exn resolved (Project.Target.name target) in
+  let parsed table id =
+    match resolve_file t.root t.files t.state table id with
+    | None -> I.return t.state (Missing id)
+    | Some node ->
+      I.map node (fun data ->
+        match Shared.get data with
+        | None -> Missing id
+        | Some tree -> Checked tree)
+  in
+  let signature name id =
+    map_checked (parsed t.interfaces id) (fun tree -> Session.Input.Signature (name, tree))
+  in
+  let unit_source dependency (u : Project.Target.Unit.t) =
+    match (dependency, u.interface_file) with
+    | true, Some id -> signature u.name id
+    | _ ->
+      let api =
+        match u.interface_file with
+        | None -> I.return t.state (Checked None)
+        | Some id ->
+          map_checked (parsed t.interfaces id) (fun tree -> Some tree)
+      in
+      combine (parsed t.implementations u.implementation) api
+        (fun tree spec ->
+           Checked (Session.Input.Body {
+             name = u.name;
+             implementation = tree;
+             interface_file = spec;
+           }))
+  in
+  let wire target =
+    let name = Project.Target.name target in
+    let dependency = Core.Bool.not (String.equal root name) in
+    let deps = collect t.state (L.map find (Project.Plan.dependencies plan target)) in
+    let inspect path inputs =
+      combine deps (collect t.state inputs) (fun groups sources ->
+        bump t.cache_ctx.checked_groups_count;
+        match Session.Compiler.inspect path groups sources with
+        | Error ds -> Rejected ds
+        | Ok group -> Checked group)
+    in
+    let node =
+      match (dependency, Project.Target.library_interface target) with
+      | true, Some id -> inspect [] [signature (Core.String.capitalize name) id]
+      | false, Some _ ->
+        let stanza = Project.Target.stanza target in
+        I.return t.state (Rejected [
+          Source.Diagnostic.error "library-interface" stanza.name.origin
+            "Checking the implementation of a library interface is not supported yet";
+        ])
+      | _, None ->
+        inspect (namespace target) (L.map (unit_source dependency) (Project.Target.units target))
+    in
+    H.set resolved name node
+  in
+  L.iter wire targets;
+  observe_node t [] (map_checked (H.find_exn resolved root) (fun _ -> ()))
+
+let project_node (t : t) plan collect_all =
+  let resolved : H.t[string, Resolved.t] = H.create 16 in
+  let pinned : ptr[list[Group_cache.entry]] = Ptr.make [] in
+  let wire target =
+    let stanza = Project.Target.stanza target in
+    let flags = Stanza_flags.of_stanza stanza in
+    let nonrec namespace = namespace target in
+    let dep_targets = Project.Plan.dependencies plan target in
+    let dep_resolved =
+      Core.List.map
+        (fun dep -> H.find_exn resolved (Project.Target.name dep))
+        dep_targets
+    in
+    let collect_cached rest acc =
+      match rest with
+      | Nil -> Ok (canonical_deps acc)
+      | Cons *(Resolved.Cached e, tail) ->
+        collect_cached tail (Cons (Box.make (e, acc)))
+      | Cons *(Resolved.Uncached _, _) -> Error ()
+    in
+    let entry_node =
+      match
+        (Project.Target.library_interface target, collect_cached dep_resolved [])
+      with
+      | None, Ok dep_entries ->
+        let units = Project.Target.units target in
+        let dep_ids =
+          Core.List.map (fun (d : Group_cache.entry) -> d.id) dep_entries
+        in
+        let spec = {
+          Group_spec.namespace = namespace;
+          flags = flags;
+          units = units;
+          dep_ids = dep_ids;
+        } in
+        let e =
+          Group_cache.get_or_create
+            t.groups
+            spec
+            dep_entries
+            (fun dep_nodes ->
+               let unit_nodes =
+                 resolve_units
+                   t.root
+                   t.files
+                   t.state
+                   t.visible
+                   t.implementations
+                   t.interfaces
+                   units
+               in
+               I.node
+                 t.state
+                 (group_body
+                    dep_nodes
+                    unit_nodes
+                    (Group_action.Check (namespace, flags, t.cache_ctx))))
+        in
+        Group_cache.pin t.groups e;
+        pinned.* <- Cons (Box.make (e, pinned.*));
+        Resolved.Cached e
+      | Some _, _ ->
+        let dep_nodes = Array.of_list (Core.List.map Resolved.node dep_resolved) in
+        let unit_nodes =
+          resolve_units
+            t.root
+            t.files
+            t.state
+            t.visible
+            t.implementations
+            t.interfaces
+            (Project.Target.units target)
+        in
+        Resolved.Uncached
+          (I.node
+             t.state
+             (group_body
+                dep_nodes
+                unit_nodes
+                (Group_action.Reject_library_interface stanza.name.origin)))
+      | None, Error () ->
+        (* An uncached group is either an unsupported library interface or
+           already blocked by one. Its dependants cannot be checked. *)
+        Resolved.Uncached (I.return t.state (Shared.make (Error Blocked)))
+    in
+    H.set resolved (Project.Target.name target) entry_node
+  in
+  let targets = Project.Plan.targets plan in
+  Core.List.iter wire targets;
+  let target_nodes =
+    Array.of_list
+      (Core.List.map
+         (fun target ->
+            let name = Project.Target.name target in
+            (name, Resolved.node (H.find_exn resolved name)))
+         targets)
+  in
+  let shared_nodes = Shared.make target_nodes in
+  let result =
+    I.node
+      t.state
+      (fun (reader : I.Reader.t) =>
+         let loop (i : int) (acc : Shared.t[list[Session.Compiler.group]])
+             (errors : Shared.t[list[string * group_error]]) =
+           let nodes = Shared.get shared_nodes in
+           match Int.lt i (Array.length nodes) with
+           | false ->
+             (match Shared.get errors with
+              | [] -> Ok (Session.Compiler.assemble (L.rev (Shared.get acc)))
+              | failures -> Error (L.rev failures))
+           | true ->
+             match nodes.[i] with
+             | name, node ->
+               let res = yield_from (I.read node) reader in
+               let next = Int.add i 1 in
+               match Shared.get res with
+               | Ok out ->
+                 loop next (Shared.make (Cons (Box.make (out.group, Shared.get acc)))) errors
+               | Error problem ->
+                 let item = (name, problem) in
+                 match problem, Shared.get errors, collect_all with
+                 | Blocked, [], _ -> raise (Failure "blocked group has no earlier failure")
+                 | _, _, false -> Error [item]
+                 | _, previous, true ->
+                   loop next acc (Shared.make (Cons (Box.make (item, previous))))
+         in
+         loop 0 (Shared.make []) (Shared.make []))
+  in
+  (pinned.*, result)
+
+let project_report t plan =
+  match project_node t plan true with
+  | pins, result -> observe_node t pins result
+
+let project t plan =
+  let first result =
+    match result with
+    | Ok program -> Checked program
+    | Error failures ->
+      match L.hd_exn failures with
+      | _, Origin (Missing_file id) -> Missing id
+      | _, Origin (Diagnostics ds) -> Rejected ds
+      | _, Blocked -> raise (Failure "first group error cannot be blocked")
+  in
+  match project_node t plan false with
+  | pins, result -> observe_node t pins (I.map result first)
+
+let advance (t : t) fuel =
+  match I.State.stabilize_with_fuel t.state fuel with
+  | I.State.Outcome.Done ->
+    t.pending.* <- false;
+    Stable
+  | I.State.Outcome.Cancelled -> Paused
+  | I.State.Outcome.Incomplete -> Paused
+
+let observe (s : subscription['a]) =
+  match s.observer.* with
+  | None -> Closed
+  | Some o ->
+    match s.owner.pending.* with
+    | true -> Pending
+    | false -> Current (s.owner.revision.*, I.Observer.value_exn o)
+
+let close (s : subscription['a]) =
+  match s.observer.* with
+  | None -> ()
+  | Some o ->
+    I.Observer.disallow_future_use o;
+    s.observer.* <- None;
+    match s.pinned with
+    | [] -> ()
+    | entries -> Group_cache.unpin_all s.owner.groups entries
+
+let stats (t : t) = {
+  parsed = Shared.get t.parsed_count;
+  checked_groups = Shared.get t.cache_ctx.checked_groups_count;
+  cache_hits = Shared.get t.cache_ctx.cache_hits_count;
+  cache_misses = Shared.get t.cache_ctx.cache_misses_count;
+  cache_invalid = Shared.get t.cache_ctx.cache_invalid_count;
+}

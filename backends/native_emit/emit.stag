@@ -1,0 +1,1308 @@
+module B = Executable.Block
+
+module L = Core.List
+
+module P = Types.Primitive
+
+module U = Types.Unsafe_int
+
+module A = Syntax.Literal
+
+module IR = Llvm_ir
+
+exception Unsupported of string
+
+(* Keep a known partial as its argument and entry points. Only an escape
+   requires allocating a closure. The primitive body is shared by the
+   direct call and the closure trampoline. *)
+module Register = struct
+  type binary = {trampoline : string; direct : string}
+
+  type t =
+    | Word of IR.operand
+    | Binary of IR.operand * binary
+    | Partial of binary * IR.operand
+end
+
+module R = Register
+
+(* Buffers instructions with root-save markers, then validates all blocks via
+   Llvm_ir.Builder independently of whether root saves are retained. *)
+module Body = struct
+  type item =
+    | Label of string
+    | Instr of bool * IR.instr
+    | Term of IR.terminator
+
+  type t = {items : array[item]}
+
+  let create _ = {items = [||]}
+  let label b name = Array.push b.items (Label name)
+  let instr b ins = Array.push b.items (Instr (false, ins))
+  let root_instr b ins = Array.push b.items (Instr (true, ins))
+  let term b t = Array.push b.items (Term t)
+
+  let replay items prologue keep_roots =
+    let builder = IR.Builder.create () in
+    L.iter
+      (fun item ->
+         match item with
+         | Label name -> IR.Builder.label builder name
+         | Instr (true, ins) ->
+           (match keep_roots with
+            | true -> IR.Builder.instr builder ins
+            | false -> ())
+         | Instr (false, ins) -> IR.Builder.instr builder ins
+         | Term t -> IR.Builder.term builder t)
+      items;
+    IR.Builder.finish builder prologue
+
+  let finish b prologue keep_roots =
+    let items = Array.to_list b.items in
+    match keep_roots with
+    | true -> replay items prologue true
+    | false ->
+      let _ = replay items prologue true in
+      replay items prologue false
+end
+
+(* Dynamic exception tags start at 2^60, disjoint from small static
+   constructor tags (including negative builtin tags) and above canonical
+   48-/57-bit user-space heap addresses so conservative GC scanning never
+   mistakes a tag for a heap pointer. *)
+let dynamic_tag_base = 1152921504606846976
+let bind env id value = Core.Map.add Int.compare env id value
+
+let get env id =
+  match Core.Map.find Int.compare env id with
+  | Some value -> value
+  | None -> raise (Failure "Missing verified register")
+
+let comparison op =
+  match op with
+  | P.Equal -> IR.Eq
+  | P.Lt -> IR.Slt
+  | P.Le -> IR.Sle
+  | P.Gt -> IR.Sgt
+  | P.Ge -> IR.Sge
+  | P.Ult -> IR.Ult
+  | P.Ule -> IR.Ule
+  | P.Ugt -> IR.Ugt
+  | P.Uge -> IR.Uge
+
+let unsafe_binop op =
+  match op with
+  | U.Lsl -> IR.Shl
+  | U.Lsr -> IR.Lshr
+  | U.Asr -> IR.Ashr
+  | U.Udiv -> IR.Udiv
+  | U.Urem -> IR.Urem
+  | U.Sdiv -> IR.Sdiv
+  | U.Srem -> IR.Srem
+
+module P_prog = Executable.Program
+
+let lower verified cases =
+  let self_op = IR.Local "self" in
+  let arg_op = IR.Local "arg" in
+  let zero = IR.Int 0 in
+  let one = IR.Int 1 in
+  let labels =
+    Ptr.make
+      (bind
+         Core.Map.empty
+         Names.Binder.division_by_zero.slot
+         Names.Binder.division_by_zero.name)
+  in
+  let markers = [||] in
+  let event marker =
+    let id = Array.length markers in
+    Array.push markers marker;
+    IR.Int id
+  in
+  let definitions = [||] in
+  let define item = Array.push definitions item in
+  let counter = Ptr.make 0 in
+  let fresh prefix =
+    counter.* <- Core.Int.succ counter.*;
+    String.append prefix (Int.to_string counter.*)
+  in
+  let emit b ins = Body.instr b ins in
+  let mark b label = Body.label b label in
+  let jump b label = Body.term b (IR.br label) in
+  let branch b cond yes no = Body.term b (IR.cond_br cond yes no) in
+  let ret b value = Body.term b (IR.ret IR.I64 value) in
+  let send b id =
+    emit b (IR.call_void (IR.Global "stag2_checkpoint") [(IR.I64, id)])
+  in
+  let literal x =
+    match x with
+    | A.Int n -> IR.Int n
+    | A.Char c -> IR.Int (Core.Char.code c)
+    | A.Unit | A.Bool false -> zero
+    | A.Bool true -> one
+    | A.String s ->
+      let name = fresh "bytes" in
+      let n = String.length s in
+      let bytes_ty = IR.array n IR.I8 in
+      define
+        (IR.global_const
+           IR.Private
+           name
+           (IR.Struct [IR.I64; bytes_ty])
+           (IR.Struct_const [(IR.I64, IR.Int n); (bytes_ty, IR.Cstring s)]));
+      IR.ptr_to_int_const (IR.Global name) IR.I64
+  in
+  let function_body name generate =
+    let b = Body.create () in
+    generate b;
+    define
+      (IR.define
+         IR.Internal
+         IR.I64
+         name
+         [(IR.I64, "self"); (IR.I64, "arg")]
+         (Body.finish b [] true))
+  in
+  let temp b mk =
+    let v = fresh "v" in
+    emit b (mk v);
+    IR.Local v
+  in
+  let address b base index =
+    let p = temp b (fun v -> IR.int_to_ptr v IR.I64 base) in
+    temp b (fun v -> IR.gep v IR.I64 p [(IR.I64, IR.Int index)])
+  in
+  let load b base index =
+    temp b (fun v -> IR.load v IR.I64 (address b base index))
+  in
+  let store b slot v = emit b (IR.store IR.I64 v slot) in
+  let pack b values =
+    let size = Int.mul 8 (L.length values) in
+    let base =
+      temp
+        b
+        (fun v -> IR.call v IR.I64 (IR.Global "allocate") [(IR.I64, IR.Int size)])
+    in
+    let put index v =
+      store b (address b base index) v;
+      Core.Int.succ index
+    in
+    let _ = L.fold_left put 0 values in
+    base
+  in
+  let aggregate b header fields = pack b [header; pack b fields] in
+  let field b base index = load b (load b base 1) index in
+  let pointer b base =
+    pack b [base; IR.ptr_to_int_const (IR.Global "empty_path") IR.I64]
+  in
+  let keys = Ptr.make Core.Map.empty in
+  let key label =
+    match Core.Map.find String.compare keys.* label with
+    | Some id -> IR.Int id
+    | None ->
+      let id = Int.sub (-1) (Core.Map.cardinal keys.*) in
+      keys.* <- Core.Map.add String.compare keys.* label id;
+      IR.Int id
+  in
+  let step item =
+    match item with
+    | Types.Step.Index i -> IR.Int i
+    | Types.Step.Label s -> key s
+  in
+  let lookup b base item =
+    match item with
+    | Types.Step.Index i -> field b base i
+    | Types.Step.Label label ->
+      let index =
+        temp
+          b
+          (fun v ->
+             IR.call
+               v
+               IR.I64
+               (IR.Global "field_index")
+               [(IR.Ptr, address b base 0); (IR.I64, key label)])
+      in
+      let data = address b (load b base 1) 0 in
+      let slot = temp b (fun v -> IR.gep v IR.I64 data [(IR.I64, index)]) in
+      temp b (fun v -> IR.load v IR.I64 slot)
+  in
+  let restrict b base names =
+    L.fold_left
+      (fun obj name ->
+         temp
+           b
+           (fun v ->
+              IR.call
+                v
+                IR.I64
+                (IR.Global "without")
+                [(IR.I64, obj); (IR.I64, key name)]))
+      base
+      names
+  in
+  let offset b fields =
+    pack
+      b
+      (Cons (Box.make (IR.Int (Int.mul 8 (L.length fields)), L.map step fields)))
+  in
+  let append b x y =
+    temp
+      b
+      (fun v -> IR.call v IR.I64 (IR.Global "append") [(IR.I64, x); (IR.I64, y)])
+  in
+  let project b base path =
+    pack b [load b base 0; append b (load b base 1) path]
+  in
+  let resolve b ref writable =
+    temp
+      b
+      (fun v ->
+         IR.call
+           v
+           IR.Ptr
+           (IR.Global "resolve")
+           [(IR.I64, ref); (IR.I1, IR.Bool writable)])
+  in
+  let deref b ref = temp b (fun v -> IR.load v IR.I64 (resolve b ref false)) in
+  let closure b name args =
+    let code = IR.ptr_to_int_const (IR.Global name) IR.I64 in
+    match args with
+    | [] ->
+      let slot = fresh "closed" in
+      define (IR.global_const IR.Private slot IR.I64 code);
+      IR.ptr_to_int_const (IR.Global slot) IR.I64
+    | _ -> pack b (Cons (Box.make (code, args)))
+  in
+  let require b cond failed =
+    let ok = fresh "ok" in
+    branch b cond ok failed;
+    mark b ok
+  in
+  let text s = literal (A.String s) in
+  (* A null raised value is a runtime fault, outside guest handlers. *)
+  let fault b message =
+    emit b (IR.store IR.I64 (text message) (IR.Global "fault_message"));
+    emit b (IR.store IR.I1 (IR.Bool true) (IR.Global "raised"));
+    ret b zero
+  in
+  let decimal b n =
+    temp b (fun v -> IR.call v IR.I64 (IR.Global "decimal") [(IR.I64, n)])
+  in
+  let guard b valid message =
+    let ok = fresh "valid" in
+    let failed = fresh "invalid" in
+    branch b valid ok failed;
+    mark b failed;
+    let error = L.fold_left (append b) (text "") (message ()) in
+    emit b (IR.store IR.I1 (IR.Bool true) (IR.Global "raised"));
+    ret b (aggregate b (IR.Int Names.Binder.invalid_argument.slot) [error]);
+    mark b ok
+  in
+  let array_cell b propagate base key =
+    let size = load b base 0 in
+    let ok = fresh "valid" in
+    let failed = fresh "bounds" in
+    branch b (temp b (fun v -> IR.icmp v IR.Ult IR.I64 key size)) ok failed;
+    mark b failed;
+    emit b (IR.store IR.I1 (IR.Bool true) (IR.Global "raised"));
+    propagate
+      (aggregate
+         b
+         (IR.Int Names.Binder.invalid_argument.slot)
+         [text "index out of bounds"]);
+    mark b ok;
+    let first = address b (load b base 1) 0 in
+    temp b (fun v -> IR.gep v IR.I64 first [(IR.I64, key)])
+  in
+  let buffer b length =
+    let n = temp b (fun v -> IR.add v IR.I64 length (IR.Int 8)) in
+    let s =
+      temp b (fun v -> IR.call v IR.I64 (IR.Global "allocate") [(IR.I64, n)])
+    in
+    store b (address b s 0) length;
+    s
+  in
+  let byte b s i =
+    temp b (fun v -> IR.gep v IR.I8 (address b s 1) [(IR.I64, i)])
+  in
+  let copy b target source count =
+    emit
+      b
+      (IR.call_discard
+         IR.Ptr
+         (IR.Global "memcpy")
+         [(IR.Ptr, target); (IR.Ptr, source); (IR.I64, count)])
+  in
+  let concat b separator =
+    let t mk = temp b mk in
+    let cursor = t (fun v -> IR.alloca v IR.I64) in
+    let total = t (fun v -> IR.alloca v IR.I64) in
+    let sep_len = load b separator 0 in
+    let pass destination =
+      let loop = fresh "loop" in
+      let more = fresh "cons" in
+      let done_label = fresh "nil" in
+      store b cursor arg_op;
+      store b total zero;
+      jump b loop;
+      mark b loop;
+      let xs = t (fun v -> IR.load v IR.I64 cursor) in
+      let tag = load b xs 0 in
+      branch
+        b
+        (t (fun v -> IR.icmp v IR.Eq IR.I64 tag (IR.Int Names.Binder.cons.slot)))
+        more
+        done_label;
+      mark b more;
+      let pair = deref b (field b xs 0) in
+      let head = field b pair 0 in
+      let len = load b head 0 in
+      let first = t (fun v -> IR.icmp v IR.Eq IR.I64 xs arg_op) in
+      let prefix = t (fun v -> IR.select v first IR.I64 zero sep_len) in
+      let pos = t (fun v -> IR.load v IR.I64 total) in
+      let start = t (fun v -> IR.add v IR.I64 pos prefix) in
+      (match destination with
+       | None -> ()
+       | Some dest ->
+         copy b (byte b dest pos) (address b separator 1) prefix;
+         copy b (byte b dest start) (address b head 1) len);
+      store b total (t (fun v -> IR.add v IR.I64 start len));
+      store b cursor (field b pair 1);
+      jump b loop;
+      mark b done_label
+    in
+    pass None;
+    let result = buffer b (t (fun v -> IR.load v IR.I64 total)) in
+    pass (Some result);
+    result
+  in
+  let primitive outer p =
+    let name = fresh "primitive" in
+    let binary_entry = Ptr.make None in
+    let binary second =
+      let more = fresh "second" in
+      let direct = fresh "binary" in
+      binary_entry.* <- Some {R.trampoline = more; direct = direct};
+      function_body name (fun b -> ret b (closure b more [arg_op]));
+      function_body direct (fun b -> ret b (second b self_op));
+      function_body
+        more
+        (fun b ->
+           let x = load b self_op 1 in
+           Body.term
+             b
+             (IR.musttail_ret
+                (fresh "v")
+                IR.I64
+                (IR.Global direct)
+                [(IR.I64, x); (IR.I64, arg_op)]))
+    in
+    let unary first = function_body name (fun b -> ret b (first b)) in
+    (match p with
+     | P.Int_binary op ->
+       binary
+         (fun b x ->
+            let t mk = temp b mk in
+            let simple opcode = t (fun v -> IR.binop v opcode IR.I64 x arg_op) in
+            match op with
+            | P.Add -> simple IR.Add
+            | P.Sub -> simple IR.Sub
+            | P.Mul -> simple IR.Mul
+            | P.Band -> simple IR.And
+            | P.Bor -> simple IR.Or
+            | P.Bxor -> simple IR.Xor
+            | P.Unsafe op ->
+              let guard condition =
+                let valid =
+                  match condition with
+                  | U.Shift ->
+                    t (fun v -> IR.icmp v IR.Ult IR.I64 arg_op (IR.Int 64))
+                  | U.Nonzero -> t (fun v -> IR.icmp v IR.Ne IR.I64 arg_op zero)
+                  | U.Representable ->
+                    let other =
+                      t
+                        (fun v ->
+                           IR.icmp v IR.Ne IR.I64 x (IR.Int Core.Int.min_value))
+                    in
+                    let divisor =
+                      t (fun v -> IR.icmp v IR.Ne IR.I64 arg_op (IR.Int (-1)))
+                    in
+                    t (fun v -> IR.or_ v IR.I1 other divisor)
+                in
+                let bad = fresh "invalid" in
+                let ok = fresh "valid" in
+                branch b valid ok bad;
+                mark b bad;
+                fault b (U.message op condition);
+                mark b ok
+              in
+              L.iter guard (U.conditions op);
+              simple (unsafe_binop op)
+            | P.Compare ->
+              let lt = t (fun v -> IR.icmp v IR.Slt IR.I64 x arg_op) in
+              let gt = t (fun v -> IR.icmp v IR.Sgt IR.I64 x arg_op) in
+              let pos = t (fun v -> IR.zext v IR.I1 gt IR.I64) in
+              t (fun v -> IR.select v lt IR.I64 (IR.Int (-1)) pos)
+            | P.Div | P.Rem ->
+              let zero_lbl = fresh "zero" in
+              let ok = fresh "divide" in
+              branch
+                b
+                (t (fun v -> IR.icmp v IR.Eq IR.I64 arg_op zero))
+                zero_lbl
+                ok;
+              mark b zero_lbl;
+              emit b (IR.store IR.I1 (IR.Bool true) (IR.Global "raised"));
+              ret
+                b
+                (aggregate b (IR.Int Names.Binder.division_by_zero.slot) []);
+              mark b ok;
+              (* LLVM signed division and remainder overflow on min_int / -1.
+                 Divide by 1 there and use wrapping negation for the quotient. *)
+              let neg =
+                t (fun v -> IR.icmp v IR.Eq IR.I64 arg_op (IR.Int (-1)))
+              in
+              let safe = t (fun v -> IR.select v neg IR.I64 one arg_op) in
+              match op with
+              | P.Div ->
+                let quotient = t (fun v -> IR.binop v IR.Sdiv IR.I64 x safe) in
+                let opposite = t (fun v -> IR.sub v IR.I64 zero x) in
+                t (fun v -> IR.select v neg IR.I64 opposite quotient)
+              | _ -> t (fun v -> IR.binop v IR.Srem IR.I64 x safe))
+     | P.Int_predicate _ | P.Scalar_equal (P.Bool | P.Char) ->
+       let pred =
+         match p with
+         | P.Int_predicate test -> comparison test
+         | _ -> IR.Eq
+       in
+       binary
+         (fun b x ->
+            let cond = temp b (fun v -> IR.icmp v pred IR.I64 x arg_op) in
+            temp b (fun v -> IR.zext v IR.I1 cond IR.I64))
+     | P.Bool_not -> unary (fun b -> temp b (fun v -> IR.xor_ v IR.I64 arg_op one))
+     | P.Int_unary P.Neg ->
+       unary (fun b -> temp b (fun v -> IR.sub v IR.I64 zero arg_op))
+     | P.Int_unary P.Bnot ->
+       unary (fun b -> temp b (fun v -> IR.xor_ v IR.I64 arg_op (IR.Int (-1))))
+     | P.Char_code -> unary (fun _ -> arg_op)
+     | P.Print_char ->
+       unary
+         (fun b ->
+            let c = temp b (fun v -> IR.trunc v IR.I64 arg_op IR.I32) in
+            emit b (IR.call_discard IR.I32 (IR.Global "putchar") [(IR.I32, c)]);
+            zero)
+     | P.Int_to_string -> unary (fun b -> decimal b arg_op)
+     | P.Print_string | P.Print_endline | P.Print_int ->
+       unary
+         (fun b ->
+            let s =
+              match p with
+              | P.Print_int -> decimal b arg_op
+              | _ -> arg_op
+            in
+            emit b (IR.call_void (IR.Global "print") [(IR.I64, s)]);
+            (match p with
+             | P.Print_endline ->
+               emit
+                 b
+                 (IR.call_discard
+                    IR.I32
+                    (IR.Global "putchar")
+                    [(IR.I32, IR.Int 10)])
+             | _ -> ());
+            zero)
+     | P.String_length | P.Array_length -> unary (fun b -> load b arg_op 0)
+     | P.Box_make | P.Ptr_make ->
+       unary (fun b -> pointer b (pack b [arg_op]))
+     | P.Raise ->
+       unary
+         (fun b ->
+            emit b (IR.store IR.I1 (IR.Bool true) (IR.Global "raised"));
+            arg_op)
+     | P.Coroutine_resume | P.Code_run ->
+       raise (Unsupported "unlowered code invocation")
+     | P.Flush ->
+       unary
+         (fun b ->
+            emit b (IR.call_discard IR.I32 (IR.Global "fflush") [(IR.Ptr, IR.Null)]);
+            zero)
+     | P.Prerr_endline | P.Exit | P.Read_file | P.Write_file | P.Argv | P.Read_line ->
+       raise (Unsupported "host I/O primitive")
+     | P.Array_capacity -> unary (fun b -> load b arg_op 2)
+     | P.Array_clear ->
+       unary (fun b -> store b (address b arg_op 0) zero; zero)
+     | P.Array_drop ->
+       unary
+         (fun b ->
+            let n = load b arg_op 0 in
+            let empty = temp b (fun v -> IR.icmp v IR.Eq IR.I64 n zero) in
+            let pred = temp b (fun v -> IR.sub v IR.I64 n one) in
+            let used = temp b (fun v -> IR.select v empty IR.I64 zero pred) in
+            store b (address b arg_op 0) used;
+            zero)
+     | P.Array_get ->
+       binary
+         (fun b base ->
+            let cell = array_cell b (ret b) base arg_op in
+            temp b (fun v -> IR.load v IR.I64 cell))
+     | P.Array_set ->
+       let last = fresh "array_set" in
+       binary (fun b base -> closure b last [base; arg_op]);
+       function_body
+         last
+         (fun b ->
+            let base = load b self_op 1 in
+            let key = load b self_op 2 in
+            let cell = array_cell b (ret b) base key in
+            store b cell arg_op;
+            ret b zero)
+     | P.Array_make ->
+       binary
+         (fun b n ->
+            guard
+              b
+              (temp
+                 b
+                 (fun v ->
+                    IR.icmp
+                      v
+                      IR.Ule
+                      IR.I64
+                      n
+                      (IR.Int Executable.Array_growth.maximum)))
+              (fun _ -> [text "Array.make"]);
+            let bytes = temp b (fun v -> IR.mul v IR.I64 n (IR.Int 8)) in
+            let data =
+              temp
+                b
+                (fun v -> IR.call v IR.I64 (IR.Global "allocate") [(IR.I64, bytes)])
+            in
+            let array = pack b [zero; data; n] in
+            jump b "fill";
+            mark b "fill";
+            let used = load b array 0 in
+            branch
+              b
+              (temp b (fun v -> IR.icmp v IR.Eq IR.I64 used n))
+              "done"
+              "add";
+            mark b "add";
+            emit
+              b
+              (IR.call_void
+                 (IR.Global "push")
+                 [(IR.I64, array); (IR.I64, arg_op)]);
+            jump b "fill";
+            mark b "done";
+            array)
+     | P.Array_push ->
+       binary
+         (fun b x ->
+            guard
+              b
+              (temp
+                 b
+                 (fun v ->
+                    IR.icmp
+                      v
+                      IR.Ult
+                      IR.I64
+                      (load b x 0)
+                      (IR.Int Executable.Array_growth.maximum)))
+              (fun _ -> [text "Array.push"]);
+            emit
+              b
+              (IR.call_void
+                 (IR.Global "push")
+                 [(IR.I64, x); (IR.I64, arg_op)]);
+            zero)
+     | P.Offset (P.Ptr_at | P.Box_at) ->
+       binary (fun b base -> project b base arg_op)
+     | P.Offset P.Compose -> binary (fun b x -> append b x arg_op)
+     | P.Char_of_code ->
+       unary
+         (fun b ->
+            guard
+              b
+              (temp b (fun v -> IR.icmp v IR.Ult IR.I64 arg_op (IR.Int 256)))
+              (fun _ ->
+                 [
+                   text "Char.of_code: invalid character code ";
+                   decimal b arg_op;
+                 ]);
+            arg_op)
+     | P.Char_to_string ->
+       unary
+         (fun b ->
+            let s = buffer b one in
+            let c = temp b (fun v -> IR.trunc v IR.I64 arg_op IR.I8) in
+            emit b (IR.store IR.I8 c (address b s 1));
+            s)
+     | P.String_compare | P.Scalar_equal P.String ->
+       binary
+         (fun b x ->
+            let sign =
+              temp
+                b
+                (fun v ->
+                   IR.call
+                     v
+                     IR.I64
+                     (IR.Global "compare")
+                     [(IR.I64, x); (IR.I64, arg_op)])
+            in
+            match p with
+            | P.String_compare -> sign
+            | _ ->
+              let equal = temp b (fun v -> IR.icmp v IR.Eq IR.I64 sign zero) in
+              temp b (fun v -> IR.zext v IR.I1 equal IR.I64))
+     | P.String_append -> binary (fun b x -> append b x arg_op)
+     | P.String_concat -> binary concat
+     | P.String_get ->
+       binary
+         (fun b s ->
+            let n = load b s 0 in
+            guard
+              b
+              (temp b (fun v -> IR.icmp v IR.Ult IR.I64 arg_op n))
+              (fun _ ->
+                 [
+                   text "String.get: index ";
+                   decimal b arg_op;
+                   text " out of bounds of a string of length ";
+                   decimal b n;
+                 ]);
+            let c = temp b (fun v -> IR.load v IR.I8 (byte b s arg_op)) in
+            temp b (fun v -> IR.zext v IR.I8 c IR.I64))
+     | P.String_sub ->
+       let last = fresh "substring" in
+       binary (fun b s -> closure b last [s; arg_op]);
+       function_body
+         last
+         (fun b ->
+            let t mk = temp b mk in
+            let s = load b self_op 1 in
+            let n = load b s 0 in
+            let pos = load b self_op 2 in
+            let remaining = t (fun v -> IR.sub v IR.I64 n pos) in
+            let start_ok = t (fun v -> IR.icmp v IR.Ule IR.I64 pos n) in
+            let fits = t (fun v -> IR.icmp v IR.Ule IR.I64 arg_op remaining) in
+            guard
+              b
+              (t (fun v -> IR.and_ v IR.I1 start_ok fits))
+              (fun _ ->
+                 [
+                   text "String.sub: invalid substring (position ";
+                   decimal b pos;
+                   text ", length ";
+                   decimal b arg_op;
+                   text ") of a string of length ";
+                   decimal b n;
+                 ]);
+            let dst = buffer b arg_op in
+            copy b (address b dst 1) (byte b s pos) arg_op;
+            ret b dst));
+    let value = closure outer name [] in
+    match binary_entry.* with
+    | None -> R.Word value
+    | Some entry -> R.Binary (value, entry)
+  in
+  let tests b reg slots failed root items =
+    let check condition =
+      let parts =
+        match condition with
+        | B.Equals (A.String s) ->
+          (temp
+             b
+             (fun v ->
+                IR.call
+                  v
+                  IR.I64
+                  (IR.Global "compare")
+                  [(IR.I64, root); (IR.I64, literal (A.String s))]),
+           IR.Eq,
+           zero)
+        | B.Equals x -> (root, IR.Eq, literal x)
+        | B.Tag (B.Static tag) -> (load b root 0, IR.Eq, IR.Int tag)
+        | B.Tag (B.Dynamic r) -> (load b root 0, IR.Eq, reg r)
+        | B.Length (n, minimum) ->
+          (load b root 0,
+           (match minimum with
+            | true -> IR.Uge
+            | false -> IR.Eq),
+           IR.Int n)
+      in
+      match parts with
+      | actual, pred, expected ->
+        require b (temp b (fun v -> IR.icmp v pred IR.I64 actual expected)) failed
+    in
+    L.iter
+      (fun test ->
+         match test with
+         | B.Check c -> check c
+         | B.Bind id -> store b (get slots id) root
+         | B.Field (index, nested) ->
+           tests b reg slots failed (lookup b root index) nested
+         | B.Rest (names, id) -> store b (get slots id) (restrict b root names)
+         | B.Deref nested -> tests b reg slots failed (deref b root) nested
+         | B.Either (left, right) ->
+           let other = fresh "right" in
+           let done_label = fresh "matched" in
+           tests b reg slots other root left;
+           jump b done_label;
+           mark b other;
+           tests b reg slots failed root right;
+           jump b done_label;
+           mark b done_label)
+      items
+  in
+  (* SSA registers have one definition and guest loops are tail calls.
+     Each activation therefore needs at most one slot per definition.
+     Link a fully initialised frame only while a guest call is pending. *)
+  let managed name generate =
+    let b = Body.create () in
+    let count = Ptr.make 2 in
+    let needed = Ptr.make false in
+    let save value =
+      let i = Int.add count.* 2 in
+      count.* <- Core.Int.succ count.*;
+      let slot = fresh "v" in
+      Body.root_instr
+        b
+        (IR.gep slot IR.I64 (IR.Local "frame") [(IR.I64, IR.Int i)]);
+      Body.root_instr b (IR.store IR.I64 value (IR.Local slot))
+    in
+    let invoke spec =
+      needed.* <- true;
+      emit b (IR.store IR.Ptr (IR.Local "frame") (IR.Global "frames"));
+      let dst = fresh "v" in
+      emit b (IR.Call (Some dst, spec));
+      emit b (IR.store IR.Ptr (IR.Local "parent") (IR.Global "frames"));
+      IR.Local dst
+    in
+    generate b (save, invoke);
+    let prologue = [||] in
+    let pro ins = Array.push prologue ins in
+    pro
+      (IR.call_void
+         (IR.Global "poll")
+         [(IR.I64, self_op); (IR.I64, arg_op)]);
+    (match needed.* with
+     | false -> ()
+     | true ->
+       let frame_ty = IR.array (Int.add count.* 2) IR.I64 in
+       pro (IR.alloca "frame" frame_ty);
+       pro (IR.store frame_ty IR.Zeroinitializer (IR.Local "frame"));
+       pro (IR.load "parent" IR.Ptr (IR.Global "frames"));
+       pro (IR.store IR.Ptr (IR.Local "parent") (IR.Local "frame"));
+       let put i value =
+         let slot = fresh "v" in
+         pro (IR.gep slot IR.I64 (IR.Local "frame") [(IR.I64, IR.Int i)]);
+         pro (IR.store IR.I64 value (IR.Local slot))
+       in
+       put 1 (IR.Int count.*);
+       put 2 self_op;
+       put 3 arg_op);
+    define
+      (IR.define
+         IR.Internal
+         IR.I64
+         name
+         [(IR.I64, "self"); (IR.I64, "arg")]
+         (Body.finish b (Array.to_list prologue) needed.*))
+  in
+  let global index = String.append "global" (Int.to_string index) in
+  let block b frame env handler destination (code : B.t) =
+    let save value = match frame with f, _ -> f value in
+    let invoke spec = match frame with _, f -> f spec in
+    let t mk = temp b mk in
+    let reg id =
+      match get env id with
+      | R.Word value | R.Binary (value, _) -> value
+      | R.Partial (entry, x) -> closure b entry.trampoline [x]
+    in
+    let finish target value =
+      match target with
+      | None -> ret b value
+      | Some (slot, label) ->
+        store b slot value;
+        jump b label
+    in
+    let propagate value = finish handler value in
+    let checked value =
+      let failed = fresh "raised" in
+      let ok = fresh "resume" in
+      branch b (t (fun v -> IR.load v IR.I1 (IR.Global "raised"))) failed ok;
+      mark b failed;
+      propagate value;
+      mark b ok;
+      value
+    in
+    let dispatch target subject values exceptions =
+      let arms root branches =
+        L.iter
+          (fun (arm : B.arm) ->
+             let failed = fresh "miss" in
+             let ids = B.bound arm.tests in
+             let slots =
+               L.fold_left
+                 (fun m id -> bind m id (t (fun v -> IR.alloca v IR.I64)))
+                 Core.Map.empty
+                 ids
+             in
+             tests b reg slots failed root arm.tests;
+             let extend m id =
+               let v = t (fun name -> IR.load name IR.I64 (get slots id)) in
+               save v;
+               bind m id (R.Word v)
+             in
+             let inner = L.fold_left extend env ids in
+             block b frame inner handler target arm.body;
+             mark b failed)
+          branches
+      in
+      (* A null raised result denotes an uncatchable match failure. *)
+      let miss _ =
+        emit b (IR.store IR.I1 (IR.Bool true) (IR.Global "raised"));
+        ret b zero
+      in
+      match exceptions with
+      | None ->
+        arms subject values;
+        miss ()
+      | Some (caught, label, raised) ->
+        arms subject values;
+        miss ();
+        mark b label;
+        let error = t (fun v -> IR.load v IR.I64 caught) in
+        let fatal = fresh "fatal" in
+        require b (t (fun v -> IR.icmp v IR.Eq IR.I64 error zero)) fatal;
+        ret b zero;
+        mark b fatal;
+        emit b (IR.store IR.I1 (IR.Bool false) (IR.Global "raised"));
+        arms error raised;
+        emit b (IR.store IR.I1 (IR.Bool true) (IR.Global "raised"));
+        propagate error
+    in
+    match code with
+    | B.Return id -> finish destination (reg id)
+    | B.Let (id, op, rest) ->
+      let result =
+        match rest.* with
+        | B.Return result -> Int.equal result id
+        | B.Let (_, _, _) -> false
+      in
+      let resume register =
+        block b frame (bind env id register) handler destination rest.*
+      in
+      let continue value =
+        save value;
+        resume (R.Word value)
+      in
+      let control lower =
+        match result with
+        | true -> lower destination
+        | false ->
+          let slot = t (fun v -> IR.alloca v IR.I64) in
+          let join = fresh "join" in
+          lower (Some (slot, join));
+          mark b join;
+          continue (t (fun v -> IR.load v IR.I64 slot))
+      in
+      match op with
+      | B.Call (fn, arg) ->
+        (let argument = reg arg in
+         let apply callee self =
+           let args = [(IR.I64, self); (IR.I64, argument)] in
+           match (result, handler, destination) with
+           | true, None, None ->
+             Body.term b (IR.musttail_ret (fresh "v") IR.I64 callee args)
+           | _ -> continue (checked (invoke (IR.call_spec IR.I64 callee args)))
+         in
+         match get env fn with
+         | R.Binary (_, entry) ->
+           save argument;
+           resume (R.Partial (entry, argument))
+         | R.Partial (entry, x) -> apply (IR.Global entry.direct) x
+         | R.Word f ->
+           apply (t (fun v -> IR.int_to_ptr v IR.I64 (load b f 0))) f)
+      | B.Select (root, arms) ->
+        control (fun dest -> dispatch dest (reg root) arms None)
+      | B.Handle (body, arms, raised) ->
+        control
+          (fun dest ->
+             let caught = t (fun v -> IR.alloca v IR.I64) in
+             let label = fresh "catch" in
+             let subject = t (fun v -> IR.alloca v IR.I64) in
+             let done_label = fresh "normal" in
+             block
+               b
+               frame
+               env
+               (Some (caught, label))
+               (Some (subject, done_label))
+               body.*;
+             mark b done_label;
+             dispatch
+               dest
+               (t (fun v -> IR.load v IR.I64 subject))
+               arms
+               (Some (caught, label, raised)))
+      | B.Layout (n, _) -> continue (literal (Syntax.Literal.Int n))
+      | B.Literal x -> continue (literal x)
+      | B.Primitive p -> resume (primitive b p)
+      | B.Global i ->
+        continue
+          (checked
+             (invoke
+                (IR.call_spec
+                   IR.I64
+                   (IR.Global (global i))
+                   [(IR.I64, zero); (IR.I64, zero)])))
+      | B.Project (base, index) -> continue (lookup b (reg base) index)
+      | B.Poly_record (base, fields, removed) ->
+        let put acc pair =
+          match pair with label, id -> L.append [key label; reg id] acc
+        in
+        let entries = L.fold_left put [] fields in
+        let count = IR.Int (L.length entries) in
+        continue
+          (match base with
+           | None -> aggregate b count entries
+           | Some id ->
+             let old = restrict b (reg id) removed in
+             let n = load b old 0 in
+             let length = t (fun v -> IR.add v IR.I64 count n) in
+             let size = t (fun v -> IR.mul v IR.I64 length (IR.Int 8)) in
+             let data =
+               t
+                 (fun v ->
+                    IR.call v IR.I64 (IR.Global "allocate") [(IR.I64, size)])
+             in
+             let put i v =
+               store b (address b data i) v;
+               Core.Int.succ i
+             in
+             let end_ = L.fold_left put 0 entries in
+             let bytes = t (fun v -> IR.mul v IR.I64 n (IR.Int 8)) in
+             copy b (address b data end_) (address b (load b old 1) 0) bytes;
+             pack b [length; data])
+      | B.Tuple args ->
+        continue (aggregate b (IR.Int (L.length args)) (L.map reg args))
+      | B.Array args ->
+        let n = IR.Int (L.length args) in
+        continue (pack b [n; pack b (L.map reg args); n])
+      | B.Fresh_tag _ ->
+        let current = t (fun v -> IR.load v IR.I64 (IR.Global "next_exn_tag")) in
+        let next_val = t (fun v -> IR.add v IR.I64 current one) in
+        emit b (IR.store IR.I64 next_val (IR.Global "next_exn_tag"));
+        continue current
+      | B.Construct (tag, label, args) ->
+        continue
+          (match tag with
+           | B.Static n ->
+             (match label with
+              | None -> ()
+              | Some name -> labels.* <- bind labels.* n name);
+             aggregate b (IR.Int n) (L.map reg args)
+           | B.Dynamic r ->
+             let message =
+               match (cases, label) with
+               | Some _, Some name ->
+                 text (String.append "Uncaught exception " name)
+               | _ -> zero
+             in
+             pack b [reg r; pack b (L.map reg args); message])
+      | B.Cell x -> continue (pointer b (pack b [reg x]))
+      | B.Load x -> continue (deref b (reg x))
+      | B.Store (base, x) ->
+        store b (resolve b (reg base) true) (reg x);
+        continue zero
+      | B.Index (base, key) | B.Array_cell (base, key) ->
+        continue
+          (let cell = array_cell b propagate (reg base) (reg key) in
+           match op with
+           | B.Index (_, _) -> t (fun v -> IR.load v IR.I64 cell)
+           | _ -> pointer b (t (fun v -> IR.ptr_to_int v cell IR.I64)))
+      | B.Closure (self, arg, captures, body) ->
+        let name = fresh "fn" in
+        managed
+          name
+          (fun inner inner_frame ->
+             let scope = bind Core.Map.empty arg (R.Word arg_op) in
+             let nonrec scope =
+               match self with
+               | None -> scope
+               | Some key -> bind scope key (R.Word self_op)
+             in
+             let capture pair key =
+               match pair with
+               | index, m ->
+                 (Core.Int.succ index,
+                  bind m key (R.Word (load inner self_op index)))
+             in
+             match L.fold_left capture (1, scope) captures with
+             | _, local -> block inner inner_frame local None None body.*);
+        continue (closure b name (L.map reg captures))
+      | B.Offset fields -> continue (offset b fields)
+      | B.Field_cell (base, index) ->
+        continue (project b (reg base) (offset b [index]))
+      | B.Suspend _ | B.Transfer (_, _) ->
+        raise (Unsupported "Unconverted suspension")
+      | B.Reference (_, _) | B.Describe | B.Template _ ->
+        raise (Unsupported "compile-time template")
+      | B.Expect marker ->
+        send b (event (P_prog.Hit marker));
+        continue zero
+      | B.Foreign _ -> raise (Unsupported "external declaration")
+  in
+  let globals = Executable.Program.globals verified in
+  let size = L.length globals in
+  let initialise i body =
+    let state = fresh "state" in
+    let slot = IR.gep_const IR.I64 (IR.Global "slots") [(IR.I64, IR.Int i)] in
+    define (IR.global_var IR.Internal state IR.I8 zero);
+    managed
+      (global i)
+      (fun b frame ->
+         let current = temp b (fun v -> IR.load v IR.I8 (IR.Global state)) in
+         Body.term
+           b
+           (IR.switch
+              IR.I8
+              current
+              "cycle"
+              [(0, "init"); (2, "ready"); (3, "error")]);
+         mark b "cycle";
+         fault b "Cyclic global initialisation";
+         mark b "init";
+         emit b (IR.store IR.I8 one (IR.Global state));
+         block
+           b
+           frame
+           Core.Map.empty
+           (Some (slot, "failed"))
+           (Some (slot, "success"))
+           body;
+         mark b "success";
+         emit b (IR.store IR.I8 (IR.Int 2) (IR.Global state));
+         jump b "ready";
+         mark b "failed";
+         emit b (IR.store IR.I8 (IR.Int 3) (IR.Global state));
+         jump b "error";
+         mark b "error";
+         emit b (IR.store IR.I1 (IR.Bool true) (IR.Global "raised"));
+         jump b "ready";
+         mark b "ready";
+         ret b (temp b (fun v -> IR.load v IR.I64 slot)));
+    Core.Int.succ i
+  in
+  L.iter define Runtime.items;
+  define
+    (IR.global_var
+       IR.Internal
+       "next_exn_tag"
+       IR.I64
+       (IR.Int dynamic_tag_base));
+  define
+    (IR.global_var
+       IR.Internal
+       "slots"
+       (IR.array size IR.I64)
+       IR.Zeroinitializer);
+  define
+    (IR.define
+       IR.Internal
+       IR.Void
+       "mark_globals"
+       [(IR.Ptr, "index"); (IR.I64, "count")]
+       [
+         IR.block
+           "entry"
+           [
+             IR.call_void
+               (IR.Global "scan")
+               [
+                 (IR.Ptr, IR.Local "index");
+                 (IR.I64, IR.Local "count");
+                 (IR.Ptr, IR.Global "slots");
+                 (IR.I64, IR.Int size);
+               ];
+           ]
+           IR.ret_void;
+       ]);
+  let _ = L.fold_left initialise 0 globals in
+  let entry name body =
+    managed name (fun b frame -> block b frame Core.Map.empty None None body)
+  in
+  (match cases with
+   | None -> entry "body" (Executable.Program.body verified)
+   | Some tests ->
+     define (IR.declare "stag2_checkpoint" IR.Void [IR.I64]);
+     entry "setup" (Executable.Program.body verified);
+     let test (item : Executable.Program.case) =
+       let name = fresh "test" in
+       entry name item.code;
+       name
+     in
+     let names = L.map test tests in
+     function_body
+       "describe"
+       (fun b ->
+          let tagged = fresh "tagged" in
+          branch
+            b
+            (temp b (fun v -> IR.icmp v IR.Eq IR.I64 arg_op zero))
+            "missing"
+            tagged;
+          mark b "missing";
+          let fault_msg =
+            temp b (fun v -> IR.load v IR.I64 (IR.Global "fault_message"))
+          in
+          let empty =
+            temp b (fun v -> IR.icmp v IR.Eq IR.I64 fault_msg zero)
+          in
+          ret
+            b
+            (temp
+               b
+               (fun v ->
+                  IR.select v empty IR.I64 (text "Match failure") fault_msg));
+          mark b tagged;
+          let tag = load b arg_op 0 in
+          let dynamic = fresh "dynamic" in
+          let static = fresh "static" in
+          branch
+            b
+            (temp
+               b
+               (fun v ->
+                  IR.icmp v IR.Sge IR.I64 tag (IR.Int dynamic_tag_base)))
+            dynamic
+            static;
+          mark b dynamic;
+          let message = load b arg_op 2 in
+          let unnamed =
+            temp b (fun v -> IR.icmp v IR.Eq IR.I64 message zero)
+          in
+          ret
+            b
+            (temp
+               b
+               (fun v ->
+                  IR.select
+                    v
+                    unnamed
+                    IR.I64
+                    (text "Uncaught exception")
+                    message));
+          mark b static;
+          let test id value =
+            let more = fresh "more" in
+            require
+              b
+              (temp b (fun v -> IR.icmp v IR.Eq IR.I64 tag (IR.Int id)))
+              more;
+            ret b (value ());
+            mark b more
+          in
+          L.iter
+            (fun id -> test id (fun _ -> field b arg_op 0))
+            Names.Binder.message_tags;
+          L.iter
+            (fun pair ->
+               match pair with
+               | id, name ->
+                 test
+                   id
+                   (fun _ -> text (String.append "Uncaught exception " name)))
+            (Core.Map.to_list labels.*);
+          ret b (text "Uncaught exception"));
+     function_body
+       "body"
+       (fun b ->
+          let failure value =
+            send b (event P_prog.Failed);
+            let message =
+              temp
+                b
+                (fun v ->
+                   IR.call
+                     v
+                     IR.I64
+                     (IR.Global "describe")
+                     [(IR.I64, zero); (IR.I64, value)])
+            in
+            emit
+              b
+              (IR.call_void (IR.Global "print") [(IR.I64, message)]);
+            send b (event P_prog.Diagnostic);
+            emit b (IR.store IR.I64 zero (IR.Global "fault_message"));
+            emit b (IR.store IR.I1 (IR.Bool false) (IR.Global "raised"))
+          in
+          let setup =
+            temp
+              b
+              (fun v ->
+                 IR.call
+                   v
+                   IR.I64
+                   (IR.Global "setup")
+                   [(IR.I64, zero); (IR.I64, zero)])
+          in
+          let failed = temp b (fun v -> IR.load v IR.I1 (IR.Global "raised")) in
+          branch b failed "abort" "start";
+          mark b "abort";
+          failure setup;
+          jump b "end";
+          mark b "start";
+          send b (event P_prog.Initialised);
+          let finished = event P_prog.Completed in
+          let execute name =
+            let value =
+              temp
+                b
+                (fun v ->
+                   IR.call
+                     v
+                     IR.I64
+                     (IR.Global name)
+                     [(IR.I64, zero); (IR.I64, zero)])
+            in
+            let error = fresh "error" in
+            let success = fresh "success" in
+            let done_label = fresh "done" in
+            branch
+              b
+              (temp b (fun v -> IR.load v IR.I1 (IR.Global "raised")))
+              error
+              success;
+            mark b error;
+            failure value;
+            jump b done_label;
+            mark b success;
+            send b finished;
+            jump b done_label;
+            mark b done_label
+          in
+          L.iter execute names;
+          jump b "end";
+          mark b "end";
+          ret b zero));
+  (Print.program (Array.to_list definitions), markers)
+
+let program verified =
+  match lower verified None with
+  | exception Unsupported feature ->
+    Error (String.append "LLVM does not support " feature)
+  | source, _ -> Ok source
+
+let suite item =
+  match
+    lower (Executable.Program.setup item) (Some (Executable.Program.cases item))
+  with
+  | exception Unsupported feature ->
+    Error (String.append "LLVM does not support " feature)
+  | compiled -> Ok compiled

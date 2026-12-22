@@ -1,0 +1,865 @@
+type frame_locals = {
+  instances : list[Names.Binder.t];
+  suspending : list[Names.Binder.t];
+  static_functions : list[Names.Binder.t];
+}
+
+let empty_frame_locals = {
+  instances = [];
+  suspending = [];
+  static_functions = [];
+}
+
+type services = {
+  solver : Solver.t;
+  publication : Publication.t;
+  package_checks : Package_checks.t;
+  evaluator : option[Typed.Splice.evaluator];
+  applications : Application_cache.t;
+  defer : option[Seal_core.defer];
+}
+
+type options = {
+  in_prelude : bool;
+  library_paths : list[list[string] * list[string]];
+  in_expect_test : bool;
+}
+
+type peer = Preparing of Types.Signature.t | Ready of Types.Signature.t
+
+type reservation = Projection | File_implementation
+
+type module_env = {
+  implementations : Typed.Body.file_capture;
+  scc_peers : list[list[string]];
+  prepare_peer : list[string] -> option[peer];
+  imports : list[Imports.t];
+  globals : Types.Signature.t;
+  parents : list[Types.Signature.t];
+  layouts : Layout.t;
+  file_view : Types.Signature.t -> Types.Signature.t;
+  nested : list[string];
+  origin : Names.Binder.scope;
+  next : ptr[int];
+  reservation : option[reservation * Types.Signature.t];
+  arguments_in_scope : list[Types.Signature.t * Types.Signature.t];
+  generating : option[Types.Signature.identity];
+  viewpoints : list[Names.Binder.t];
+}
+
+type lexical_env['scope] = {
+  locals : list[Types.Signature.value];
+  module_locals : list[Types.Signature.value];
+  local_exceptions : list[Types.Signature.value];
+  frame_locals : frame_locals;
+  package_cells : list[Names.Binder.t * Mode.Value.t];
+  supplied : list[Names.Binder.t * Provider_view.slot];
+  closure : Closure.t;
+  components : Components.env;
+  annotations : Annotation.t;
+  coroutine : option[Types.Ty.coroutine];
+  implicits : Pending_implicits.t['scope];
+}
+
+type stage_context['scope] = {
+  quote : option['scope -> Syntax.Ast.Expr.t -> Typed.Expr.t];
+  hole :
+    option['scope ->
+           Source.Span.t ->
+           Syntax.Ast.Expr.t ->
+           option[list[Types.Signature.value]] ->
+           Typed.Expr.t];
+  stage_locals : list[Typed.Expr.binding * Syntax.Ast.Expr.binding];
+  forgotten : list[string];
+  replay_target : option[box['scope]];
+  code_parameter : option[Types.Signature.value];
+  observe_global : option[Names.Binder.t -> unit];
+  free_names : option[Syntax.Name.t -> Names.Binder.t * Types.Ty.t];
+}
+
+type resolution = {
+  demand : Types.Signature.value -> option[Types.Signature.value];
+  pending : unit -> list[Types.Signature.value];
+  completed : option[Source.Span.t] -> (Names.Binder.t -> option[Typed.Expr.binding]);
+}
+
+type t = {
+  file_owner : list[string];
+  services : services;
+  options : options;
+  modules : module_env;
+  lexical : lexical_env[t];
+  stage : stage_context[t];
+  resolution : resolution;
+}
+
+let empty_stage : stage_context[t] = {
+  quote = None;
+  hole = None;
+  stage_locals = [];
+  forgotten = [];
+  replay_target = None;
+  code_parameter = None;
+  observe_global = None;
+  free_names = None;
+}
+
+let with_closure (env : t) closure =
+  {env with lexical = {env.lexical with closure = closure}}
+
+let with_components (env : t) components =
+  {env with lexical = {env.lexical with components = components}}
+
+let with_implicits (env : t) implicits =
+  {env with lexical = {env.lexical with implicits = implicits}}
+
+let with_layouts (env : t) layouts =
+  {env with modules = {env.modules with layouts = layouts}}
+
+let with_globals (env : t) globals =
+  {env with modules = {env.modules with globals = globals}}
+
+let with_modules (env : t) f = {env with modules = f env.modules}
+
+let with_lexical (env : t) f = {env with lexical = f env.lexical}
+
+let supplied (env : t) id =
+  Core.List.assoc Names.Binder.equal id env.lexical.supplied
+
+let with_stage (env : t) f = {env with stage = f env.stage}
+
+let with_resolution (env : t) f = {env with resolution = f env.resolution}
+
+module List = Core.List
+
+module S = Types.Signature
+
+module T = Types.Ty
+
+module D = Syntax.Ast.Declaration
+
+let export (env : t) access (id : Names.Binder.t) scheme span =
+  match
+    List.exists
+      (fun (v : S.value) -> String.equal v.binder.name id.name)
+      env.modules.globals.values
+  with
+  | true -> Solver.fail span "duplicate-value" "Duplicate value"
+  | false ->
+    let values =
+      Cons
+        (Box.make
+           ({
+              S.access = access;
+              binder = id;
+              scheme = scheme;
+              sealed_frames = [];
+            },
+            env.modules.globals.values))
+    in
+    with_globals env {env.modules.globals with values = values}
+
+let empty key = {
+  S.identity = key;
+  arrow = None;
+  application = S.Ordinary_module;
+  provider_params = [];
+  provider_witnesses = [];
+  prerequisites = [];
+  direct = None;
+  contract_origin = None;
+  package_origin = None;
+  inherited = [];
+  sealed_at = None;
+  values = [];
+  declarations = [];
+  exceptions = [];
+  modules = [];
+  module_types = [];
+}
+
+let file (env : t) = env.modules.file_view env.modules.globals
+
+(* Peer schemes stay public. Interpret references back to this file only
+   after instantiation, inside its own implementation. *)
+let local_types (env : t) =
+  let entries = Typed.Body.file_bindings env.modules.implementations in
+  match Core.Map.is_empty entries with
+  | true -> None
+  | false ->
+    let owner = (file env).identity in
+    let find (id : Names.Binder.t) =
+      match S.same owner (S.File id.owner) with
+      | false -> None
+      | true ->
+        match Core.Map.find Names.Binder.compare entries id with
+        | None -> None
+        | Some (span, actual) ->
+          Core.Option.map (fun d -> (span, d)) (Layout.declaration env.modules.layouts actual)
+    in
+    let solver = env.services.solver in
+    Some (Alias_expansion.implementation solver find)
+
+let local_type (env : t) ty =
+  match local_types env with
+  | None -> ty
+  | Some resolve -> Solver.reveal env.services.solver resolve ty
+
+let included (env : t) =
+  with_modules env (fun m -> {m with
+    file_view = fun _ -> file env;
+    globals = empty m.globals.identity;
+    parents = Cons (Box.make (m.globals, m.parents));
+  })
+
+let child (env : t) (name : Syntax.Name.t) =
+  let id = binder env name in
+  with_modules env (fun m -> {m with
+    file_view = fun _ -> file env;
+    nested = List.append m.nested [name.text];
+    globals = empty (S.Module id);
+    reservation = None;
+    parents = Cons (Box.make (m.globals, m.parents));
+  })
+
+(* Projecting a type path allocates its nominal identities, but no values.
+   A later executable instance claims those identities before elaboration. *)
+let reserve (env : t) (prior : S.t) =
+  with_modules env (fun m -> {m with
+    reservation = Some (Projection, prior);
+    globals = {m.globals with
+      identity =
+        match (m.globals.identity, prior.identity) with
+        | S.Module fresh, S.Module template ->
+          S.Module (Names.Binder.member fresh template)
+        | _ -> prior.identity;
+    };
+  })
+
+(* A peer may pass a public nominal type back into its defining file.
+   Its implementation shares only concrete type identities. Keep module
+   views and abstract representations private. *)
+let reserve_file env api =
+  with_modules env (fun m -> {m with reservation = Some (File_implementation, api)})
+
+let member (env : t) (name : Syntax.Name.t) =
+  let local = child env name in
+  match env.modules.reservation with
+  | None -> local
+  | Some (kind, api) ->
+    match (kind, List.assoc String.equal name.text api.modules) with
+    | _, None -> local
+    | Projection, Some entry -> reserve local entry.api
+    | File_implementation, Some entry ->
+      match entry.sharing with
+      | S.Alias_of -> local
+      | S.View -> reserve_file local entry.api
+
+let provider_parameters (env : t) (name : Syntax.Name.t) parameters =
+  let seen = Ptr.make Core.Map.empty in
+  let local =
+    with_modules env (fun m -> {m with nested = List.append m.nested [name.text]})
+  in
+  let bind (p : D.type_parameter) =
+    let n = p.parameter in
+    match p.kind with
+    | D.Mode ->
+      Solver.fail
+        n.span
+        "unsupported-implicit"
+        "Mode parameters on implicit modules are not supported yet"
+    | D.Sized | D.Unsized ->
+      match Core.Map.mem String.compare seen.* n.text with
+      | true ->
+        Solver.fail
+          n.span
+          "duplicate-type-parameter"
+          "Duplicate provider parameter"
+      | false ->
+        seen.* <- Core.Map.add String.compare seen.* n.text ();
+        let id = binder local n in
+        Layout.parameter local.modules.layouts id;
+        id
+  in
+  List.map bind parameters
+
+let with_parameters (env : t) ids =
+  let frame = {(empty (S.Module (symbol env ""))) with provider_params = ids} in
+  with_modules env (fun m -> {m with parents = Cons (Box.make (frame, m.parents))})
+
+let provider (env : t) name ids =
+  let local = member env name in
+  with_globals local {local.modules.globals with provider_params = ids}
+
+(* A rooted path can pass through structures still being checked. Rebuild
+   their file view from the current bindings, before sealing each module. *)
+let structure_scope (env : t) (name : Syntax.Name.t) ids =
+  let local = provider env name ids in
+  let file_view api =
+    let entry = {S.sharing = S.View; priority = S.Ordinary; api = api} in
+    let modules =
+      Cons (Box.make ((name.text, entry), env.modules.globals.modules))
+    in
+    env.modules.file_view {env.modules.globals with modules = modules}
+  in
+  with_modules local (fun m -> {m with file_view = file_view})
+
+let insert (name : Syntax.Name.t) api items =
+  match List.assoc String.equal name.text items with
+  | Some _ ->
+    Solver.fail name.span "duplicate-module" "Duplicate module declaration"
+  | None -> Cons (Box.make ((name.text, api), items))
+
+let define (env : t) (name : Syntax.Name.t) (api : S.child) =
+  (match (api.priority, S.contracts api.api) with
+   | S.Ordinary, _ | _, Cons _ -> ()
+   | _, [] ->
+     Solver.fail
+       name.span
+       "unnamed-implicit"
+       "An implicit module needs a named signature");
+  with_modules env (fun m -> {m with
+    layouts =
+      (match (api.sharing, api.api.identity, m.scc_peers) with
+       | S.Alias_of, S.File _, Cons _ -> Layout.headers m.layouts api.api
+       | _ -> Layout.expose m.layouts api.api);
+    globals = {m.globals with modules = insert name api m.globals.modules};
+  })
+
+let define_type (env : t) name api =
+  with_globals
+    env
+    {env.modules.globals with
+      module_types = insert name api env.modules.globals.module_types;
+    }
+
+let never = {
+  S.id = Names.Binder.never;
+  parameters = [];
+  parameter_names = [];
+  mode_parameters = [];
+  by_value = [];
+  has_pointers = false;
+  definition = S.Variant [];
+  written = None;
+}
+
+let import_layouts solver imports =
+  List.fold_left
+    (fun index (body : Imports.t) -> Layout.expose index body.api)
+    (Solver.layouts solver)
+    imports
+
+let create owner imports =
+  let base_with_syntax = Layout.add (Layout.empty ()) never in
+  let solver = Solver.create owner base_with_syntax in
+  let closure = Closure.create imports in
+  let nonrec imports = List.map (Imports.load solver) imports in
+  let layouts = import_layouts solver imports in
+  {
+    file_owner = owner;
+    services = {
+      solver = solver;
+      publication = Publication.create ();
+      package_checks = Package_checks.create ();
+      evaluator = None;
+      applications = Application_cache.empty ();
+      defer = None;
+    };
+    options = {
+      in_prelude = false;
+      library_paths = [];
+      in_expect_test = false;
+    };
+    modules = {
+      implementations = Typed.Body.Live (Ptr.make Core.Map.empty);
+      scc_peers = [];
+      prepare_peer = fun _ -> None;
+      imports = imports;
+      globals = empty (S.File owner);
+      parents = [];
+      layouts = layouts;
+      file_view = fun api -> api;
+      nested = [];
+      origin = Names.Binder.Ordinary;
+      next = Ptr.make 0;
+      reservation = None;
+      arguments_in_scope = [];
+      generating = None;
+      viewpoints = [Names.Binder.public_code];
+    };
+    lexical = {
+      locals = [];
+      module_locals = [];
+      local_exceptions = [];
+      frame_locals = empty_frame_locals;
+      package_cells = [];
+      supplied = [];
+      closure = closure;
+      components = Components.empty ();
+      annotations = Annotation.create ();
+      coroutine = None;
+      implicits = Pending_implicits.create (Solver.queue_ids solver);
+    };
+    stage = empty_stage;
+    resolution = {
+      demand = fun v -> Some v;
+      pending = fun _ -> [];
+      completed = fun _ _ -> None;
+    };
+  }
+
+(* Peers share solver, closure and publication state, but each file
+   allocates its own binders and has its own root namespace. *)
+let for_file (env : t) owner paths =
+  let peers = List.filter (fun p -> Core.Bool.not (List.equal String.equal p owner)) paths in
+  {env with
+    file_owner = owner;
+    modules = {env.modules with
+      implementations = Typed.Body.Live (Ptr.make Core.Map.empty);
+      scc_peers = peers;
+      globals = empty (S.File owner);
+      next = Ptr.make 0;
+    };
+    lexical = {env.lexical with
+      annotations = Annotation.create ();
+      implicits = Pending_implicits.create (Solver.queue_ids env.services.solver);
+    };
+  }
+
+let peer_view (env : t) api = {
+  Imports.path = env.file_owner;
+  api = api;
+  functors = {Typed.Body.definitions = []; instances = []};
+}
+
+let install_peers expose (env : t) imports =
+  match env.modules.scc_peers with
+  | [] -> env
+  | _ ->
+    let peer (item : Imports.t) =
+      List.mem (List.equal String.equal) item.path env.modules.scc_peers
+    in
+    let add layouts (item : Imports.t) = expose layouts item.api in
+    let views = List.filter peer imports in
+    with_modules env (fun m -> {m with
+      imports = List.append views (List.filter (fun b -> Core.Bool.not (peer b)) m.imports);
+      layouts = List.fold_left add m.layouts views;
+    })
+
+let with_peers (env : t) imports =
+  match env.modules.scc_peers with
+  | [] -> env
+  | _ ->
+    (* Preserve a functor's definition-time import set when refreshing
+       the provisional views captured in its plans. *)
+    let find path =
+      let same (entry : Imports.t) = List.equal String.equal entry.path path in
+      List.find same imports
+    in
+    let prepare path = Core.Option.map (fun (v : Imports.t) -> Ready v.api) (find path) in
+    let refresh (entry : Imports.t) =
+      match find entry.path with None -> entry | Some view -> view
+    in
+    let views = List.map refresh env.modules.imports in
+    let expose layouts (entry : Imports.t) = Layout.expose layouts entry.api in
+    with_modules env (fun m -> {m with
+      imports = views;
+      layouts = List.fold_left expose m.layouts views;
+      prepare_peer = prepare;
+    })
+let with_peer_headers env imports =
+  let scope = install_peers Layout.headers env imports in
+  let public path =
+    let same (entry : Imports.t) = List.equal String.equal entry.path path in
+    Core.Option.map (fun (entry : Imports.t) -> Ready entry.api) (List.find same imports)
+  in
+  with_modules scope (fun m -> {m with prepare_peer = public})
+
+let symbol (env : t) text =
+  let id = env.modules.next.* in
+  env.modules.next.* <- Core.Int.succ id;
+  {
+    Names.Binder.owner = env.file_owner;
+    scope = env.modules.origin;
+    nested = env.modules.nested;
+    slot = id;
+    name = text;
+  }
+
+let binder (env : t) (name : Syntax.Name.t) = symbol env name.text
+
+let type_binder (env : t) (name : Syntax.Name.t) kinds =
+  match env.modules.reservation with
+  | None -> binder env name
+  | Some (kind, api) ->
+    let same (d : S.declaration) = String.equal name.text d.id.name in
+    let fresh = binder env name in
+    match List.find same api.declarations with
+    | None -> fresh
+    | Some d ->
+      (match kind with
+       | Projection -> ()
+       | File_implementation ->
+         match List.equal Core.Bool.equal kinds (S.kinds d) with
+         | true -> ()
+         | false ->
+           Solver.fail name.span "signature-type" "Type declaration does not match signature");
+      match (kind, d.definition) with
+      | Projection, _ | File_implementation, (S.Record _ | S.Variant _) ->
+        Names.Binder.member fresh d.id
+      | File_implementation, _ ->
+        (* Register the identity before any declaration splice runs. The
+           lexical layout determines whether its definition is visible. *)
+        match env.modules.implementations with
+        | Typed.Body.Frozen _ -> raise (Failure "Cannot reserve an imported file")
+        | Typed.Body.Live entries ->
+          entries.* <- Core.Map.add Names.Binder.compare entries.* d.id (name.span, fresh);
+          fresh
+
+let sealed (env : t) =
+  let key = symbol env "" in
+  with_modules env (fun m -> {m with viewpoints = Cons (Box.make (key, m.viewpoints))})
+
+let require_pointer_free (env : t) span ty =
+  Solver.require_pointer_free env.services.solver span ty
+
+let add (env : t) access id scheme =
+  let entry =
+    {S.access = access; binder = id; scheme = scheme; sealed_frames = []}
+  in
+  with_lexical env (fun l -> {l with locals = Cons (Box.make (entry, l.locals))})
+
+let prefix (path : Syntax.Path.t) =
+  List.map (fun (n : Syntax.Name.t) -> n.text) path.modules
+
+let lexical (env : t) =
+  let merge (inner : S.t) (outer : S.t) = {
+    S.identity = inner.identity;
+    arrow = inner.arrow;
+    application = inner.application;
+    provider_params = inner.provider_params;
+    provider_witnesses = inner.provider_witnesses;
+    prerequisites = inner.prerequisites;
+    direct = inner.direct;
+    contract_origin = inner.contract_origin;
+    package_origin = inner.package_origin;
+    inherited = inner.inherited;
+    sealed_at = inner.sealed_at;
+    values = List.append inner.values outer.values;
+    exceptions = List.append inner.exceptions outer.exceptions;
+    declarations = List.append inner.declarations outer.declarations;
+    modules = List.append inner.modules outer.modules;
+    module_types = List.append inner.module_types outer.module_types;
+  } in
+  List.fold_left merge env.modules.globals env.modules.parents
+
+let descend_with view (api : S.t) names =
+  match names with
+  | [] -> Some api
+  | Cons *(name, rest) ->
+    let%apply.Macros.Bind.some nested =
+      List.assoc String.equal name api.modules
+    in
+    let%apply.Macros.Bind.some step = view rest nested in
+    descend_with view step rest
+
+let descend api names = descend_with (fun _ item -> Some (S.view item)) api names
+
+let foundation (env : t) =
+  let base (api : S.t) =
+    match api.identity with
+    | S.File [] -> true
+    | _ -> false
+  in
+  let local = file env in
+  match base local with
+  | true -> Some local
+  | false -> List.find base env.modules.parents
+
+(* A later declaration may be forced to generate a splice. Falling past
+   that splice's lexical frame could silently select a name that the splice
+   itself will shadow. Rooted paths and resolved references bypass lookup. *)
+let absent (env : t) (path : Syntax.Path.t) (api : S.t) =
+  match env.modules.generating, path.root, path.reference with
+  | Some boundary, false, None ->
+    (match S.same boundary api.identity with
+     | true ->
+       Solver.fail path.span "declaration-splice-cycle"
+         "This name may be defined by the declaration splice being evaluated"
+     | false -> ())
+  | _ -> ()
+
+let visible (env : t) (path : Syntax.Path.t) contains =
+  match env.modules.generating, path.modules, path.root, path.reference with
+  | Some _, [], false, None ->
+    let check (api : S.t) =
+      match contains api with
+      | true -> true
+      | false -> absent env path api; false
+    in
+    let _ =
+      List.exists
+        check
+        (Cons (Box.make (env.modules.globals, env.modules.parents)))
+    in
+    ()
+  | _ -> ()
+
+let imported_view (env : t) owner =
+  let matches (entry : Imports.t) =
+    match List.equal String.equal entry.path owner with
+    | true -> Some entry.api
+    | false -> None
+  in
+  List.find_map matches env.modules.imports
+
+let prepared (env : t) owner =
+  match env.modules.prepare_peer owner with
+  | Some (Preparing api) | Some (Ready api) -> Some api
+  | None -> None
+
+let public_view env owner =
+  match prepared env owner with
+  | Some api -> Some api
+  | None -> imported_view env owner
+
+type demand = Identity | Members
+
+let find_path_using demand resolve (env : t) (path : Syntax.Path.t) =
+  (* Intermediate segments need a namespace. Only the last segment of
+     an alias binding can be used without looking inside it. *)
+  let view rest entry =
+    match (demand, rest) with
+    | Identity, [] -> Some (S.view entry)
+    | _ -> resolve entry
+  in
+  let descend = descend_with view in
+  let imported missing =
+    let nonrec file = file env in
+    let owner =
+      match file.identity with
+      | S.File path -> path
+      | S.Module _ -> raise (Failure "Expected a file scope")
+    in
+    match Module_lookup.find_prefix owner file path (imported_view env) with
+    | Some (api, suffix) ->
+      (match (demand, suffix, api.identity) with
+       | Identity, [], _ -> Some api
+       | _, _, S.File id ->
+         (match List.equal String.equal owner id with
+          | true -> descend api suffix
+          | false ->
+            match prepared env id with
+            | None -> descend api suffix
+            | Some ready -> descend ready suffix)
+       | _ -> descend api suffix)
+    | None -> missing ()
+  in
+  match (path.root, prefix path) with
+  | true, [] ->
+    (match foundation env with
+     | Some api -> Some api
+     | None -> Some (empty env.modules.globals.identity))
+  | false, [] -> Some (lexical env)
+  | true, modules ->
+    imported
+      (fun _ ->
+         let%apply.Macros.Bind.some base = foundation env in
+         descend base modules)
+  | false, Cons *(name, rest) ->
+    (* A declaration splice may introduce a relative reference that was
+       absent during forward collection. Search each live structure at its
+       lexical depth, using the file view to recognise its own binding. *)
+    let frame (api : S.t) =
+      match List.assoc String.equal name api.modules with
+      | Some entry -> Some (view rest entry)
+      | None ->
+        match api.identity with
+        | S.File _ -> None
+        | S.Module id ->
+          match String.equal name id.name with
+          | false -> None
+          | true ->
+            let path = List.append id.nested [id.name] in
+            let%apply.Macros.Bind.some active = descend (file env) path in
+            match S.same active.identity api.identity with
+            | true -> Some (Some active)
+            | false -> None
+    in
+    let visit api =
+      match frame api with
+      | Some view -> Some view
+      | None -> absent env path api; None
+    in
+    match
+      List.find_map
+        visit
+        (Cons (Box.make (env.modules.globals, env.modules.parents)))
+    with
+    | Some (Some api) -> descend api rest
+    | Some None -> None
+    | None ->
+      match List.assoc String.equal name (file env).modules with
+      | Some current ->
+        (let%apply.Macros.Bind.some api = view rest current in
+         descend api rest)
+      | None -> imported (fun _ -> None)
+
+(* Follow a nested alias to the defining public view. Search only
+   structural children so a path can revisit an alias without expanding
+   the cycle or passing through a more permissive alias. *)
+let member_view identity (parent : S.t) =
+  let child pair =
+    match pair with
+    | _, entry ->
+      let item : S.child = entry in
+      match item.sharing with
+      | S.Alias_of -> None
+      | S.View ->
+        match S.same item.api.identity identity with
+        | true -> Some item.api
+        | false -> member_view identity item.api
+  in
+  List.find_map child parent.modules
+
+let resolve_child (env : t) (entry : S.child) =
+  let api = entry.api in
+  match (entry.sharing, api.identity) with
+  | S.View, _ -> api
+  | S.Alias_of, S.File owner ->
+    (match public_view env owner with Some ready -> ready | None -> api)
+  | S.Alias_of, S.Module id ->
+    match public_view env id.owner with
+    | None -> api
+    | Some parent ->
+      match member_view api.identity parent with None -> api | Some current -> current
+
+(* Only an application needs an executable functor. An alias can already
+   refer to its public identity while the defining file is being checked. *)
+let callee (env : t) span (api : S.t) =
+  match (api.identity, api.arrow, env.modules.scc_peers) with
+  | S.Module id, Some {S.implementation = None}, Cons _ ->
+    (match env.modules.prepare_peer id.owner with
+     | None -> api
+     | Some peer ->
+       let root = match peer with Preparing v | Ready v -> v in
+       match (peer, member_view api.identity root) with
+       | Preparing _, Some {S.arrow = Some {S.implementation = None}} ->
+         Solver.fail span "recursive-application" "A recursive functor application requires an unfinished definition"
+       | _, Some current -> current
+       | _, None -> api)
+  | _ -> api
+
+let find_path_with view env path = find_path_using Members view env path
+
+let find_path env path =
+  find_path_with (fun child -> Some (resolve_child env child)) env path
+
+let checked_path (path : Syntax.Path.t) (api : S.t) =
+  (match api.application with
+   | S.Deferred _ ->
+     Solver.fail
+       path.span
+       "recursive-application"
+       "Demanding this member requires another recursive functor instance"
+   | _ -> ());
+  api
+
+let lookup_path (env : t) path = Core.Option.map (checked_path path) (find_path env path)
+
+let signature (env : t) (path : Syntax.Path.t) =
+  let%apply.Macros.Bind.some api = lookup_path env path in
+  match (path.modules, S.parameterised api) with
+  | Cons _, true ->
+    Solver.fail
+      path.span
+      "unspecialised-provider"
+      "An implicit provider needs type arguments"
+  | _ -> Some api
+
+let resolve (env : t) (path : Syntax.Path.t) =
+  match lookup_path env (Syntax.Path.as_module path) with
+  | Some api -> api
+  | None -> Solver.fail path.span "unbound-module" "Unknown module"
+
+(* A plain alias to a file records the identity of the file. Demanding
+   its members goes through public_view, so binding the alias need not
+   start checking a peer in the middle of the current declaration list. *)
+let alias_target (env : t) path =
+  let view child = Some (resolve_child env child) in
+  match find_path_using Identity view env (Syntax.Path.as_module path) with
+  | Some api -> checked_path path api
+  | None -> Solver.fail path.span "unbound-module" "Unknown module"
+
+let projection (env : t) (expr : D.module_expr) =
+  match expr.expr_desc.* with
+  | D.Module_path path -> resolve env path
+  | D.Apply (fn, args) ->
+    (let callee = projection env fn in
+     let actuals = List.map (projection env) args in
+     let key = Application_cache.key callee actuals in
+     match Application_cache.lookup env.services.applications key with
+     | Some api -> api
+     | None ->
+       let defer =
+         match env.services.defer with
+         | Some schedule -> schedule
+         | None -> Solver.fail expr.expr_span "unbound-application" "Unknown functor application"
+       in
+       let api = Applications.project defer env expr.expr_span callee actuals in
+       let instance = {api with application = S.Projected key} in
+       Application_cache.register env.services.applications instance;
+       instance)
+  | D.Select (base, n) ->
+    (match List.assoc String.equal n.text (projection env base).modules with
+     | Some child -> resolve_child env child
+     | None -> Solver.fail n.span "unbound-module" "Unknown module")
+  | _ ->
+    Solver.fail expr.expr_span "unsupported-module" "Expected a module path"
+
+let lookup_type (env : t) (path : Syntax.Path.t) =
+  visible
+    env
+    path
+    (fun api ->
+       Core.Option.is_some (List.assoc String.equal path.name.text api.module_types));
+  let missing (_ : unit) =
+    Solver.fail path.span "unbound-module-type" "Unknown module type"
+  in
+  match signature env path with
+  | None -> missing ()
+  | Some api ->
+    match List.assoc String.equal path.name.text api.module_types with
+    | None -> missing ()
+    | Some found -> found
+
+let declaration (env : t) id = Layout.declaration env.modules.layouts id
+
+let add_declaration (env : t) d =
+  with_modules env (fun m -> {m with
+    globals = {m.globals with
+      declarations = Cons (Box.make (d, m.globals.declarations));
+    };
+    layouts = Layout.add m.layouts d;
+  })
+
+let tag_named name (c : S.constructor) = String.equal c.tag.name name
+
+let variant_tag name (d : S.declaration) =
+  match d.definition with
+  | S.Variant cs ->
+    (match List.find (tag_named name) cs with
+     | None -> None
+     | Some c -> Some (c, Some d))
+  | _ -> None
+
+let find_tag name (api : S.t) =
+  match List.find (tag_named name) api.exceptions with
+  | Some c -> Some (c, None)
+  | None -> List.find_map (variant_tag name) api.declarations
+
+let local_exception (env : t) id =
+  List.find
+    (fun (v : S.value) -> Names.Binder.equal v.binder id)
+    env.lexical.local_exceptions

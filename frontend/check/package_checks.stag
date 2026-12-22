@@ -1,0 +1,121 @@
+module S = Types.Signature
+
+module M = Core.Map
+
+module L = Core.List
+
+(* A package type can be used in a declaration before the named signature
+   has been elaborated. Validate against the finished view once available. *)
+type validation = {run : Layout.t -> S.t -> unit}
+
+type source = Forward | Available of (unit -> S.t) | Resolving
+
+type state = Pending of source * list[validation] | Complete of S.t
+
+type t = ptr[M.t[S.identity, state, gc]]
+
+let create (_ : unit) : t = Ptr.make M.empty
+let reserve (pending : t) id = pending.* <- M.add S.compare pending.* id (Pending (Forward, []))
+
+let is_pending (pending : t) id =
+  match M.find S.compare pending.* id with
+  | Some (Pending (_, _)) -> true
+  | _ -> false
+
+let completed (pending : t) id =
+  match M.find S.compare pending.* id with
+  | Some (Complete api) -> Some api
+  | _ -> None
+
+let member (api : S.t) span label =
+  let named (d : S.declaration) = String.equal d.id.name label in
+  match L.find named api.declarations with
+  | Some d ->
+    (match (d.parameters, d.definition) with
+     | [], (S.Abstract | S.Unsized) -> d
+     | _ ->
+       Solver.fail span "defined-type" "Expected an abstract package member")
+  | None -> Solver.fail span "unbound-type" "Unknown type in package"
+
+(* After existential elimination even a sized type supplied by the
+   implementation has a layout unknown to the caller. Manifest equations
+   are applied first and retain their concrete layouts. *)
+let existential (d : S.declaration) =
+  match d.definition with
+  | S.Abstract -> {d with definition = S.Unsized}
+  | _ -> d
+
+let validate layouts span (api : S.t) fields =
+  let lookup id =
+    let compare (d : S.declaration) = Names.Binder.equal d.id id in
+    match L.find compare api.declarations with
+    | Some d -> Some (existential d)
+    | None -> Layout.resolved layouts id
+  in
+  let equation pair =
+    match pair with label, ty -> ((member api span label).id, ty)
+  in
+  let subst = L.map equation fields in
+  let existential_frames =
+    L.concat_map
+      (fun (v : S.value) ->
+         L.map (fun (sf : S.sealed_frame) -> sf.frame_id) v.sealed_frames)
+      api.values
+  in
+  let check (v : S.value) =
+    match Sized.invalid_arrows lookup subst existential_frames v.scheme.body with
+    | true ->
+      Solver.fail
+        span
+        "unsized-value"
+        "This unsized type cannot be used by value"
+    | false -> ()
+  in
+  L.iter check api.values
+
+let when_pending (pending : t) id check =
+  match M.find S.compare pending.* id with
+  | None | Some (Complete _) -> false
+  | Some (Pending (source, uses)) ->
+    pending.* <- M.add S.compare pending.* id (Pending (source, Cons (Box.make (check, uses))));
+    true
+
+let check (pending : t) layouts span (api : S.t) fields =
+  let finish current template = validate current span template fields in
+  match when_pending pending api.identity {run = finish} with
+  | true -> ()
+  | false -> finish layouts api
+
+let complete (pending : t) layouts id api =
+  match M.find S.compare pending.* id with
+  | None | Some (Complete _) -> ()
+  | Some (Pending (_, uses)) ->
+    pending.* <- M.add S.compare pending.* id (Complete api);
+    L.iter (fun validation -> validation.run layouts api) (L.rev uses)
+
+let supply (pending : t) id build =
+  match M.find S.compare pending.* id with
+  | Some (Pending (Forward, uses)) ->
+    pending.* <- M.add S.compare pending.* id (Pending (Available build, uses))
+  | _ -> ()
+
+let declare (pending : t) layouts span id build =
+  match M.find S.compare pending.* id with
+  | Some (Complete api) -> api
+  | Some (Pending (Resolving, _)) ->
+    Solver.fail span "module-cycle" "Recursive module type"
+  | Some (Pending (_, uses)) ->
+    pending.* <- M.add S.compare pending.* id (Pending (Resolving, uses));
+    let api = build () in
+    complete pending layouts id api;
+    api
+  | None -> build ()
+
+let resolve (pending : t) layouts span (header : S.t) =
+  match M.find S.compare pending.* header.identity with
+  | None | Some (Pending (Forward, _)) -> header
+  | Some (Complete api) -> api
+  | Some (Pending (Available build, _)) ->
+    declare pending layouts span header.identity build
+  | Some (Pending (Resolving, _)) ->
+    Solver.fail span "module-cycle" "Recursive module type"

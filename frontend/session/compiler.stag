@@ -1,0 +1,187 @@
+type t = list[Typed.Body.t]
+
+type group = list[Typed.Body.t]
+
+type prelude_store = {
+  tool_id : string;
+  digest : string -> string;
+  read : string -> option[string];
+  write : string -> string -> unit;
+}
+
+let set_prelude_store (store : option[prelude_store]) =
+  match store with
+  | None -> Check.Checker.set_prelude_store None
+  | Some s ->
+    Check.Checker.set_prelude_store
+      (Some
+         {
+           Check.Checker.tool_id = s.tool_id;
+           digest = s.digest;
+           read = s.read;
+           write = s.write;
+         })
+
+let prelude_digest digest = Check.Checker.prelude_digest digest
+let snapshot_resolver ws = Check.Checker.snapshot_resolver ws
+
+let encode_group digest dep_groups group =
+  Typed.Codec.encode_group digest (Core.List.concat dep_groups) group
+
+let decode_group digest ws dep_groups expected_paths bytes =
+  let env = {
+    Typed.Codec.digest = digest;
+    prelude = (fun (_ : unit) -> Some (Check.Checker.prelude ()));
+    core = Check.Checker.ensure_core_component;
+    deps = Core.List.concat dep_groups;
+    snapshots = Check.Checker.snapshot_resolver ws;
+  } in
+  Typed.Codec.decode_group env expected_paths bytes
+
+let evaluate (request : Typed.Splice.t) =
+  let%apply.Macros.Bind.ok fragment =
+    Executable.Lower.fragment
+      request.layouts
+      request.bindings
+      request.templates
+      request.expression
+  in
+  match fragment with
+  | block, tag, lower ->
+    let describe id = lower (request.describe id) in
+    let cache = Ptr.make Core.Map.empty in
+    let constructor modules id =
+      let compare = Core.List.compare String.compare in
+      let table =
+        match Core.Map.find compare cache.* modules with
+        | Some table -> table
+        | None ->
+          let register acc (binder : Names.Binder.t) =
+            Core.Map.add Int.compare acc (tag binder) binder.name
+          in
+          let table = Core.List.fold_left register Core.Map.empty (request.constructors modules) in
+          cache.* <- Core.Map.add compare cache.* modules table;
+          table
+      in
+      Core.Map.find Int.compare table id
+    in
+    Interpreter.Run.splice 1000000 request.target request.span constructor describe block
+
+(* An inspection may contain signatures without implementations. Keep it
+   distinct from an executable group and out of the compiled-group cache. *)
+type inspection = {
+  bodies : list[Typed.Body.t];
+  unavailable : list[list[string]];
+}
+
+let inspect namespace dependencies inputs =
+  let imports = Core.List.concat_map (fun (dep : inspection) -> dep.bodies) dependencies in
+  let hidden = Core.List.concat_map (fun (dep : inspection) -> dep.unavailable) dependencies in
+  let loop bodies unavailable remaining =
+    match remaining with
+    | [] -> Ok {bodies = Core.List.rev bodies; unavailable = unavailable}
+    | Cons *(group, rest) ->
+      let source item =
+        let owner = Core.List.append namespace [Input.name item] in
+        match item with
+        | Input.Body unit_ ->
+          {Check.Checker.checking = Check.Checker.Implementation;
+           owner = owner; tree = unit_.implementation; interface_file = unit_.interface_file}
+        | Input.Signature (_, tree) ->
+          {Check.Checker.checking = Check.Checker.Signature;
+           owner = owner; tree = tree; interface_file = None}
+      in
+      let files = Core.List.map source group in
+      let missing acc (file : Check.Checker.source) =
+        match file.checking with
+        | Check.Checker.Implementation -> acc
+        | Check.Checker.Signature -> Cons (Box.make (file.owner, acc))
+      in
+      let absent = Core.List.fold_left missing unavailable files in
+      let%apply.Macros.Bind.ok checked =
+        Check.Checker.check_scc_with (Core.List.append absent hidden)
+          evaluate (Core.List.append bodies imports) files
+      in
+      loop (Core.List.rev_append checked bodies) absent rest
+  in
+  let%apply.Macros.Bind.ok ordered = Order.sources namespace imports inputs in
+  loop [] [] ordered
+
+let check_group namespace dependencies inputs =
+  let full bodies = {bodies = bodies; unavailable = []} in
+  let%apply.Macros.Bind.ok result =
+    inspect namespace (Core.List.map full dependencies)
+      (Core.List.map (fun unit_ -> Input.Body unit_) inputs)
+  in
+  Ok result.bodies
+
+let check inputs = check_group [] [] inputs
+let assemble groups = Core.List.concat groups
+
+let lower bodies =
+  match Typed.Body.validate bodies with
+  | false -> Error "Missing or stale checked dependency"
+  | true -> Executable.Lower.program bodies
+
+let tests bodies files =
+  let requested : Core.Set.t[Source.File_id.t] =
+    Core.List.fold_left Core.Set.add (Core.Set.empty ()) files
+  in
+  let seen : ptr[Core.Set.t[Source.File_id.t]] = Ptr.make (Core.Set.empty ()) in
+  let duplicate = Ptr.make None in
+  let select body =
+    match Typed.Body.tests body with
+    | [] -> None
+    | Cons *(first, _) ->
+      let id = Source.Snapshot.file (Source.Span.snapshot first.span) in
+      match Core.Set.mem requested id with
+      | false -> None
+      | true ->
+        (match Core.Set.mem seen.* id with
+         | true -> duplicate.* <- Some first.span
+         | false -> seen.* <- Core.Set.add seen.* id);
+        Some (Typed.Body.tests body)
+  in
+  let groups = Core.List.filter_map select bodies in
+  let origin body =
+    match Typed.Body.bindings body with
+    | Cons *(first, _) -> Some first.binding_span
+    | [] -> None
+  in
+  let fail where_ message =
+    Error
+      (Source.Diagnostic.error
+         "test-lowering"
+         (Source.Origin.direct where_)
+         message)
+  in
+  let first =
+    match Core.List.find_map origin bodies with
+    | Some span -> Some span
+    | None ->
+      match groups with
+      | Cons *(Cons *(test, _), _) -> Some test.span
+      | _ -> None
+  in
+  match (duplicate.*, first) with
+  | Some location, _ ->
+    fail location "More than one compilation unit uses this test file"
+  | _, None -> Ok None
+  | None, Some location ->
+    match Typed.Body.validate bodies with
+    | false -> fail location "Missing or stale checked dependency"
+    | true ->
+      match Executable.Lower.suites bodies groups with
+      | Ok prepared -> Ok (Some (location, prepared))
+      | Error message -> fail location message
+
+let benchmarks bodies files =
+  let selected (test : Typed.Benchmark.t) =
+    let id = Source.Snapshot.file (Source.Span.snapshot test.span) in
+    Core.List.mem Source.File_id.equal id files
+  in
+  match Typed.Body.validate bodies with
+  | false -> Error "Missing or stale checked dependency"
+  | true ->
+    let all = Core.List.concat_map Typed.Body.benchmarks bodies in
+    Executable.Lower.benchmarks bodies (Core.List.filter selected all)

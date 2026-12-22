@@ -1,0 +1,443 @@
+module S = Types.Signature
+
+module T = Types.Ty
+
+module V = Syntax_value
+
+module E = Typed.Expr
+
+module F = Typed.Reflection
+
+module R = Names.Reference
+
+module A = Syntax.Ast.Type_expr
+
+module L = Core.List
+
+module M = Syntax.Mode
+
+let text (env : Scope.t) span str =
+  let s = env.services.solver in
+  Flow.expr s span (E.Literal (Syntax.Literal.String str)) (Solver.make s T.String)
+
+let form env span = V.construct env span ["Type_expr"]
+
+let arg env span kind value =
+  V.construct env span ["Type_expr"; "Arg"] kind [value]
+
+let apply env span reference args =
+  let ref_ = Reference.make env span reference in
+  let path = V.construct env span ["Path"] "Ref" [ref_] in
+  let values = V.list env span (V.named env ["Type_expr"; "Arg"]) args in
+  form env span "Con" [path; values]
+
+let con env span reference args =
+  apply env span reference (L.map (arg env span "Ty") args)
+
+let tuple env span items =
+  form env span "Tuple" [V.list env span (V.named env ["Type_expr"]) items]
+
+let packed env span tag args =
+  form env span tag [V.ptr env span (V.tuple env span args)]
+
+let row env span tag fields tail =
+  let ctor = V.construct env span ["Type_expr"; "Row"] in
+  let base =
+    match tail with
+    | None -> ctor "Empty" []
+    | Some name -> ctor "Var" [text env span name]
+  in
+  let add rest pair =
+    match pair with
+    | label, item ->
+      let cell = V.tuple env span [text env span label; item; rest] in
+      ctor "Extend" [V.ptr env span cell]
+  in
+  form env span tag [L.fold_left add base (L.rev fields)]
+
+let unsupported span =
+  Solver.fail span "unsupported-reflection" "Cannot reflect this type yet"
+
+let atom env span p =
+  let same pair =
+    match pair with _, a -> Mode.Axis.same p (Annotation_mode.point a)
+  in
+  match L.find same M.constructors with
+  | Some (name, _) -> V.construct env span ["Mode_expr"; "Atom"] name []
+  | None -> unsupported span
+
+let fixed env span points =
+  let items =
+    V.list
+      env
+      span
+      (V.named env ["Mode_expr"; "Atom"])
+      (L.map (atom env span) points)
+  in
+  V.construct env span ["Mode_expr"] "Atoms" [items]
+
+let variable env span opt =
+  let payload =
+    match opt with
+    | Some name ->
+      V.construct
+        env
+        span
+        ["Mode_expr"; "Var_name"]
+        "Named"
+        [text env span name]
+    | None -> V.construct env span ["Mode_expr"; "Var_name"] "Anonymous" []
+  in
+  V.construct env span ["Mode_expr"] "Var" [payload]
+
+let mode env (m : M.t) =
+  match m.desc.* with
+  | M.Atoms atoms -> fixed env m.span (L.map Annotation_mode.point atoms)
+  | M.Var (M.Named n, []) -> variable env m.span (Some n.text)
+  | M.Var (M.Anonymous, []) -> variable env m.span None
+  | M.Exclave inner ->
+    V.construct
+      env
+      m.span
+      ["Mode_expr"]
+      "Exclave"
+      [V.ptr env m.span (mode env inner)]
+  | _ -> unsupported m.span
+
+let modality env span params item spec =
+  let wrap m = packed env span "Modality" [item; m] in
+  match spec with
+  | S.Fixed [] -> item
+  | S.Fixed points -> wrap (fixed env span points)
+  | S.Parameter index ->
+    wrap (variable env span (Some (L.nth_exn params index)))
+
+let cell (env : Scope.t) span vars modes (c : T.cell) =
+  let declared pair =
+    match pair with
+    | key, ty ->
+      let other = Solver.mode_cell ty in
+      match
+        (Mode.Graph.same c.stage other.stage,
+         Mode.Graph.same c.provenance other.provenance)
+      with
+      | true, true -> Some (L.assoc_exn Core.Int.equal key vars)
+      | _ -> None
+  in
+  match L.find_map declared modes with
+  | Some name -> variable env span (Some name)
+  | None ->
+    let graph = Solver.graph env.services.solver in
+    let exact node =
+      let lo = Mode.Graph.lower graph node in
+      match Mode.Axis.same lo (Mode.Graph.upper graph node) with
+      | true -> lo
+      | false -> unsupported span
+    in
+    fixed env span [exact c.stage; exact c.provenance]
+
+let reflected (env : Scope.t) span vars modes ty =
+  let recur = reflected env span vars modes in
+  let held c = cell env span vars modes c in
+  let content inner c default =
+    let value = recur inner in
+    match Interface_modes.default_cell (Solver.graph env.services.solver) c default with
+    | true -> value
+    | false -> packed env span "Modality" [value; held c]
+  in
+  let builtin name xs = con env span (R.Builtin name) xs in
+  let field pair = match pair with name, t -> (name, recur t) in
+  let variable key =
+    match L.assoc Core.Int.equal key vars with
+    | Some n -> n
+    | None -> unsupported span
+  in
+  let tail rest =
+    match rest with
+    | None -> None
+    | Some t ->
+      match T.view t with
+      | T.Var key -> Some (variable key)
+      | _ -> unsupported span
+  in
+  match T.declared ty with
+  | T.Int -> builtin "int" []
+  | T.Bool -> builtin "bool" []
+  | T.Char -> builtin "char" []
+  | T.String -> builtin "string" []
+  | T.Unit -> builtin "unit" []
+  | T.Exn -> builtin "exn" []
+  | T.Array t -> builtin "array" [recur t]
+  | T.List t -> builtin "list" [recur t]
+  | T.Box t -> builtin "box" [recur t]
+  | T.Ptr (t, c) -> builtin "ptr" [content t c Mode.Axis.Gc]
+  | T.Offset (a, b, c) ->
+    builtin "offset" [recur a; content b c Mode.Axis.External]
+  | T.Named (id, args) ->
+    let argument x =
+      match T.view x with
+      | T.Mode_argument c -> arg env span "Mode" (held c)
+      | _ -> arg env span "Ty" (recur x)
+    in
+    apply env span (R.Declared id) (L.map argument args)
+  | T.Tuple fields -> tuple env span (L.map recur fields)
+  | T.Var key -> form env span "Var" [text env span (variable key)]
+  | T.Arrow (pair, _) ->
+    (match pair.* with a, b -> packed env span "Arrow" [recur a; recur b])
+  | T.Coroutine c ->
+    let frame =
+      match T.declared c.frame with
+      | T.Sealed_frame sf ->
+        let ability_name =
+          match sf.ability with
+          | T.Opaque -> "Opaque"
+          | T.Freeable -> "Free"
+          | T.Copyable -> "Copy"
+        in
+        let ability =
+          V.construct env span ["Type_expr"; "Frame_ability"] ability_name []
+        in
+        Some (V.construct env span ["Type_expr"; "Frame"] "Wildcard" [ability])
+      | T.Frame (_, _) -> None
+      | _ -> Some (V.construct env span ["Type_expr"; "Frame"] "Type" [recur c.frame])
+    in
+    let fields =
+      V.record
+        env
+        span
+        [
+          ("arg", recur c.arg_ty);
+          ("yield", recur c.yield_ty);
+          ("ret", recur c.ret_ty);
+          ("frame",
+           V.optional env span (V.named env ["Type_expr"; "Frame"]) frame);
+        ]
+    in
+    form env span "Coroutine" [V.ptr env span fields]
+  | T.Variant (fields, rest) ->
+    row env span "Variant" (L.map field fields) (tail rest)
+  | T.Poly_record (fields, rest) ->
+    row env span "Record" (L.map field fields) (tail rest)
+  | _ -> unsupported span
+
+(* Keep the named head even when elaboration expands an alias. *)
+type resolution = Written | Resolved
+
+let source resolution env (item : A.t) =
+  let span = item.span in
+  let recur = source resolution env in
+  let label (n : Syntax.Name.t) = n.text in
+  let frame (f : A.frame) =
+    match f.frame_desc with
+    | A.Wildcard a ->
+      let ability_name =
+        match a with
+        | A.Opaque -> "Opaque"
+        | A.Freeable -> "Free"
+        | A.Copyable -> "Copy"
+      in
+      let ability =
+        V.construct env f.frame_span ["Type_expr"; "Frame_ability"] ability_name []
+      in
+      V.construct env f.frame_span ["Type_expr"; "Frame"] "Wildcard" [ability]
+    | A.Concrete t ->
+      V.construct env f.frame_span ["Type_expr"; "Frame"] "Type" [recur t]
+  in
+  match item.desc.* with
+  | A.Variable n -> form env span "Var" [text env span n.text]
+  | A.Infer -> form env span "Wildcard" []
+  | A.Named (p, args) ->
+    (match resolution with
+     | Written ->
+       let argument (x : A.t) =
+         match x.desc.* with
+         | A.Mode_argument m -> arg env span "Mode" (mode env m)
+         | _ -> arg env span "Ty" (recur x)
+       in
+       let path =
+         match p.reference with
+         | None -> V.construct env span ["Path"] "Name" [text env span (Syntax.Path.syntax_name p)]
+         | Some r -> V.construct env span ["Path"] "Ref" [Reference.make env span r]
+       in
+       form env span "Con" [path; V.list env span (V.named env ["Type_expr"; "Arg"]) (L.map argument args)]
+     | Resolved ->
+     match Type_elaboration.path_declaration env p with
+     | None -> con env span (R.Builtin p.name.text) (L.map recur args)
+     | Some d ->
+       let argument pair =
+         match pair with
+         | true, item ->
+           arg env span "Mode" (mode env (Annotation.mode_argument item))
+         | false, item -> arg env span "Ty" (recur item)
+       in
+       apply
+         env
+         span
+         (R.Declared d.id)
+         (L.map argument (L.zip_exn (S.kinds d) args)))
+  | A.Modality (item, m) -> packed env span "Modality" [recur item; mode env m]
+  | A.Moded (Some item, m) -> packed env span "Moded" [recur item; mode env m]
+  | A.Maybe_present (name, item) ->
+    packed env span "Maybe_present" [text env span name.text; recur item]
+  | A.Tuple items -> tuple env span (L.map recur items)
+  | A.Arrow (a, b) -> packed env span "Arrow" [recur a; recur b]
+  | A.Coroutine (arg, yielded, ret, f) ->
+    let fields =
+      V.record
+        env
+        span
+        [
+          ("arg", recur arg);
+          ("yield", recur yielded);
+          ("ret", recur ret);
+          ("frame",
+           V.optional
+             env
+             span
+             (V.named env ["Type_expr"; "Frame"])
+             (Core.Option.map frame f));
+        ]
+    in
+    form env span "Coroutine" [V.ptr env span fields]
+  | A.Unboxed_arrow (arg, ret, f) ->
+    let fields =
+      V.record
+        env
+        span
+        [
+          ("arg", recur arg);
+          ("ret", recur ret);
+          ("frame",
+           V.optional
+             env
+             span
+             (V.named env ["Type_expr"; "Frame"])
+             (Core.Option.map frame f));
+        ]
+    in
+    form env span "Unboxed_arrow" [V.ptr env span fields]
+  | A.Poly_record fields ->
+    let field pair = match pair with name, value -> (label name, recur value) in
+    row
+      env
+      span
+      "Record"
+      (L.map field fields.fields)
+      (Core.Option.map label fields.tail)
+  | A.Poly_variant (fields, tail) ->
+    let field pair =
+      match pair with
+      | name, None -> (label name, con env span (R.Builtin "unit") [])
+      | name, Some value -> (label name, recur value)
+    in
+    row env span "Variant" (L.map field fields) (Core.Option.map label tail)
+  | _ -> unsupported span
+
+let written env item = source Written env item
+
+let annotation env span (source : option[A.t]) =
+  let parts =
+    match source with
+    | None -> (None, None)
+    | Some item ->
+      match item.desc.* with
+      | A.Moded (ty, m) -> (ty, Some m)
+      | _ -> (Some item, None)
+  in
+  match parts with
+  | ty, m ->
+    let field group value = V.optional env span (V.named env [group]) value in
+    V.record env span [
+      ("ty", field "Type_expr" (Core.Option.map (written env) ty));
+      ("mode", field "Mode_expr" (Core.Option.map (mode env) m))
+    ]
+
+let witness (env : Scope.t) span item =
+  let s = env.services.solver in
+  match Annotation.binding env (Annotation.child env.lexical.annotations) item with
+  | ty, _ ->
+    let id = (Syntax_value.declaration env ["Type"]).id in
+    let result = Solver.make s (T.Named (id, [ty])) in
+    let fields = F.pack F.Witness (fun _ -> source Resolved env item) in
+    Flow.expr s span (E.Tuple fields) result
+
+let declaration (env : Scope.t) span (d : S.declaration) def =
+  let s = env.services.solver in
+  let vars = L.zip_exn d.parameters d.parameter_names in
+  let ty = reflected env span vars d.mode_parameters in
+  let item = V.named env ["Type_expr"] in
+  let param pair =
+    match pair with
+    | key, name ->
+      let tag =
+        match S.mode_parameter d key with
+        | true -> "Mode"
+        | false -> "Ty"
+      in
+      V.construct env span ["Type_decl"; "Param"] tag [text env span name]
+  in
+  let params =
+    V.list env span (V.named env ["Type_decl"; "Param"]) (L.map param vars)
+  in
+  let kind tag payload = V.construct env span ["Type"; "Kind"] tag [payload] in
+  let entries group payload items =
+    let fields =
+      Solver.make s (T.Tuple [V.named env [group]; payload])
+    in
+    V.list env span fields items
+  in
+  let body =
+    match def with
+    | S.Abstract | S.Unsized -> raise (Failure "Abstract declaration")
+    | S.Alias rhs -> kind "Alias" (ty rhs)
+    | S.Record fields ->
+      let member (f : S.field) =
+        let reference = Reference.make env span (R.Field (d.id, f.label)) in
+        let payload =
+          modality env span d.parameter_names (ty f.field_ty) f.modality
+        in
+        V.tuple env span [reference; payload]
+      in
+      kind "Record" (entries "Field_ref" item (L.map member fields))
+    | S.Variant cs ->
+      let case (c : S.constructor) =
+        let reference = Reference.make env span (R.Constructor (d.id, c.tag)) in
+        let member (a : S.argument) =
+          modality env span d.parameter_names (ty a.argument_ty) a.argument_mode
+        in
+        V.tuple
+          env
+          span
+          [reference; V.list env span item (L.map member c.fields)]
+      in
+      let args = Solver.make s (T.List item) in
+      kind "Variant" (entries "Constructor_ref" args (L.map case cs))
+  in
+  let decl = Syntax_value.declaration env ["Type"; "Decl"] in
+  let field index (f : S.field) =
+    let value =
+      L.assoc_exn String.equal f.label [("params", params); ("kind", body)]
+    in
+    Solver.unify s span f.field_ty value.ty;
+    (Types.Step.Index index, value)
+  in
+  match decl.definition with
+  | S.Record fields ->
+    let record =
+      E.Record (None, E.Nominal (L.length fields), L.mapi field fields)
+    in
+    Flow.expr s span record (V.named env ["Type"; "Decl"])
+  | _ -> raise (Failure "Expected Stag.Type.Decl.t record")
+
+let describe env span reference =
+  let build = V.optional env span (V.named env ["Type"; "Decl"]) in
+  match reference with
+  | R.Builtin _ -> build None
+  | R.Declared id ->
+    (match Scope.declaration env id with
+     | None -> build None
+     | Some d ->
+       match S.declared d with
+       | S.Abstract | S.Unsized -> build None
+       | def -> build (Some (declaration env span d def)))
+  | _ -> Solver.fail span "invalid-reflection" "Expected a type reference"

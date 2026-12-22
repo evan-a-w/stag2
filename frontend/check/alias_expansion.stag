@@ -1,0 +1,175 @@
+type resolver = Names.Binder.t -> list[Types.Ty.t] -> option[Types.Ty.t]
+
+module B = Names.Binder
+
+module L = Core.List
+
+module M = Core.Map
+
+module S = Types.Signature
+
+module T = Types.Ty
+
+let same a b =
+  match (T.view a, T.view b) with
+  | T.Var x, T.Var y -> Core.Int.equal x y
+  | T.Mode_argument x, T.Mode_argument y ->
+    (match Mode.Graph.same x.stage y.stage with
+     | false -> false
+     | true -> Mode.Graph.same x.provenance y.provenance)
+  | _ -> T.same_node a b
+
+(* A back edge is left nominal until its own declaration is closed. This
+   lets substitutions on intervening aliases reach its actual arguments. *)
+let resolver solver lookup fallback =
+  let cache = Ptr.make M.empty in
+  let resolve ancestors id args =
+    match lookup id with
+    | None -> fallback id args
+    | Some (span, d) ->
+      let nonrec d : S.declaration = d in
+      match (d.definition, M.mem B.compare ancestors id) with
+      | S.Alias body, false ->
+        let closed =
+          match M.find B.compare cache.* id with
+          | Some ty -> ty
+          | None ->
+            let inner = M.add B.compare ancestors id () in
+            let expanded = Solver.reveal solver (resolve inner) body in
+            let binder = Solver.make solver T.Self in
+            let used = Ptr.make false in
+            let open_ = Ptr.make false in
+            let close key actual =
+              match B.equal key id with
+              | false ->
+                (match M.mem B.compare ancestors key with
+                 | true -> open_.* <- true
+                 | false -> ());
+                None
+              | true ->
+                match L.equal same (Solver.formal_args solver d) actual with
+                | false ->
+                  Solver.fail
+                    span
+                    "non-regular-alias"
+                    "Recursive abbreviation used with different arguments"
+                | true ->
+                  used.* <- true;
+                  Some binder
+            in
+            let rhs = Solver.reveal solver close expanded in
+            let result =
+              match used.* with
+              | true -> Solver.make solver (T.Fix (binder, rhs))
+              | false -> rhs
+            in
+            (match open_.* with
+             | false -> cache.* <- M.add B.compare cache.* id result
+             | true -> ());
+            result
+        in
+        Some (Solver.specialise_type solver d args closed)
+      | S.Alias _, true -> None
+      | _ ->
+        match B.equal id d.id with
+        | true -> None
+        | false -> Some (Solver.make solver (T.Named (d.id, args)))
+  in
+  resolve M.empty
+
+let create solver layouts headers =
+  let fallback id args =
+    match Layout.resolved layouts id with
+    | Some d ->
+      (match d.definition with
+       | S.Alias body -> Some (Solver.specialise_type solver d args body)
+       | _ -> None)
+    | None -> None
+  in
+  Solver.reveal solver (resolver solver (M.find B.compare headers) fallback)
+
+(* Only the defining file can open these public identities. A recursive
+   alias reached through a peer closes over the same fixpoint as a local
+   abbreviation, so repeated lookups cannot add another unfolding. *)
+let implementation solver lookup =
+  let resolve = resolver solver lookup (fun _ _ -> None) in
+  let checked id args =
+    match resolve id args with
+    | None -> None
+    | Some ty ->
+      (match lookup id with
+       | Some (span, _) -> validate (Solver.layouts solver) span ty
+       | None -> ());
+      Some ty
+  in
+  checked
+
+(* Recursion must pass both a structural constructor and an indirection.
+   Keep unguarded paths distinct so a pointer in one branch cannot
+   discharge an infinitely large value in another. *)
+type paths = {bare : bool; indirect : bool; structural : bool}
+
+let empty = {bare = false; indirect = false; structural = false}
+
+let either a b =
+  match a with
+  | true -> true
+  | false -> b
+
+let union x y = {
+  bare = either x.bare y.bare;
+  indirect = either x.indirect y.indirect;
+  structural = either x.structural y.structural;
+}
+
+let validate layouts span rhs =
+  let inspect item =
+    match T.view item with
+    | T.Fix (binder, body) ->
+      (let walk visit ty =
+         let branches items = L.fold_left union empty (L.map visit items) in
+         let structural p =
+           {empty with structural = either p.bare p.structural}
+         in
+         let indirect p = {empty with indirect = either p.bare p.indirect} in
+         match T.view ty with
+         | T.Self -> {empty with bare = T.same_node binder ty}
+         | T.Fix (_, inner) -> visit inner
+         | T.Array x | T.Box x | T.Ptr (x, _) -> indirect (visit x)
+         | T.Tuple items -> structural (branches items)
+         | T.Variant (fields, tail)
+         | T.Poly_record (fields, tail)
+         | T.Row (fields, tail) ->
+           structural (branches (T.row_types fields tail))
+         | T.Maybe_present (_, value) -> visit value
+         | T.Coroutine c -> structural (branches (T.channels c))
+         | T.Frame (_, f) -> structural (branches (T.frame_types f))
+         | T.Sealed_frame sf -> structural (branches sf.sealed_args)
+         | T.Code fn -> structural (visit fn)
+         | T.Arrow (pair, _) ->
+           (match pair.* with x, y -> structural (branches [x; y]))
+         | T.Named (id, args) ->
+           (match Layout.resolved layouts id with
+            | None -> raise (Failure "Missing declaration layout")
+            | Some d ->
+              let field arg =
+                match arg with
+                | true, x -> visit x
+                | false, _ -> empty
+              in
+              structural
+                (L.fold_left
+                   union
+                   empty
+                   (L.map field (L.zip_exn d.by_value args))))
+         | _ -> empty
+       in
+       let paths = T.memoise walk body in
+       match (paths.structural, paths.indirect, paths.bare) with
+       | true, _, _ ->
+         Solver.fail span "infinite-layout" "This type contains itself by value"
+       | _, false, false -> ()
+       | _ -> Solver.fail span "cyclic-alias" "Cyclic type abbreviation")
+    | _ -> ()
+  in
+  T.iter inspect rhs

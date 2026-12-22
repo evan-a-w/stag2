@@ -1,0 +1,160 @@
+module D = Source.Diagnostic
+
+type t = {
+  targets : list[Target.t];
+  dependencies : Core.Map.t[string, list[Target.t], gc];
+}
+
+let targets (t : t) = t.targets
+let files (t : t) = Core.List.concat_map Target.files t.targets
+
+let dependencies (t : t) target =
+  match Core.Map.find String.compare t.dependencies (Target.name target) with
+  | Some items -> items
+  | None -> raise (Invalid_argument "target outside plan")
+
+module Step = struct
+  type t = Enter of Target.t | Need_library of Stanza.Name.t | Leave of Target.t
+end
+
+module Status = struct
+  type t = Visiting | Finished
+end
+
+(* Pending leaves are exactly the path back to the root. *)
+let cycle (name : Stanza.Name.t) stack =
+  let walk rest path =
+    match rest with
+    | Nil -> path
+    | Cons *(Step.Need_library _, tail) | Cons *(Step.Enter _, tail) ->
+      walk tail path
+    | Cons *(Step.Leave target, tail) ->
+      let key = Target.name target in
+      let next = Cons (Box.make (key, path)) in
+      match String.equal key name.text with
+      | true -> next
+      | false -> walk tail next
+  in
+  D.error
+    "dependency-cycle"
+    name.origin
+    (String.append
+       "Dependency cycle between libraries: "
+       (String.concat " -> " (walk stack [name.text])))
+
+(* Targets arrive in dependency order. Track each target's visible libraries
+   separately so a sibling target's dependencies cannot shadow a local module. *)
+let check_modules order =
+  let dependencies = Ptr.make Core.Map.empty in
+  let visible = Ptr.make Core.Map.empty in
+  let errors = [||] in
+  let check target =
+    let stanza = Target.stanza target in
+    let include_dep names (dep : Stanza.Name.t) =
+      let inherited =
+        match Core.Map.find String.compare visible.* dep.text with
+        | Some modules -> modules
+        | None -> raise (Failure "dependency missing from validated plan")
+      in
+      let merge key library acc = Core.Map.add String.compare acc key library in
+      let all = Core.Map.fold merge inherited names in
+      Core.Map.add String.compare all (Core.String.capitalize dep.text) dep.text
+    in
+    let deps =
+      Core.List.fold_left include_dep Core.Map.empty stanza.libraries
+    in
+    let imported =
+      Core.List.filter
+        (fun library ->
+           let key = Target.name library in
+           match
+             Core.Map.find String.compare deps (Core.String.capitalize key)
+           with
+           | Some name -> String.equal name key
+           | None -> false)
+        order
+    in
+    dependencies.* <-
+      Core.Map.add String.compare dependencies.* (Target.name target) imported;
+    visible.* <-
+      Core.Map.add String.compare visible.* (Target.name target) deps;
+    Core.List.iter
+      (fun (u : Target.Unit.t) ->
+         match Core.Map.find String.compare deps u.name with
+         | None -> ()
+         | Some library ->
+           Array.push
+             errors
+             (D.error
+                "module-clash"
+                stanza.name.origin
+                (String.concat
+                   ""
+                   ["The module "; u.name; " is also the library "; library])))
+      (Target.units target)
+  in
+  Core.List.iter check order;
+  match Array.length errors with
+  | 0 -> Ok {targets = order; dependencies = dependencies.*}
+  | _ -> Error (Array.to_list errors)
+
+let create
+    (manifest : Manifest.t)
+    (root : Stanza.Name.t) : result[t, list[D.t]] =
+  let visit stack seen order errors =
+    match stack with
+    | Cons *(Step.Enter target, tail) ->
+      let next =
+        Core.List.fold_left
+          (fun rest dep -> Cons (Box.make (Step.Need_library dep, rest)))
+          (Cons (Box.make (Step.Leave target, tail)))
+          (Core.List.rev (Target.stanza target).libraries)
+      in
+      visit
+        next
+        (Core.Map.add String.compare seen (Target.name target) Status.Visiting)
+        order
+        errors
+    | Nil ->
+      (match errors with
+       | Nil -> check_modules (Core.List.rev order)
+       | Cons _ -> Error (Core.List.rev errors))
+    | Cons *(Step.Leave target, tail) ->
+      visit
+        tail
+        (Core.Map.add String.compare seen (Target.name target) Status.Finished)
+        (Cons (Box.make (target, order)))
+        errors
+    | Cons *(Step.Need_library name, tail) ->
+      let fail d = visit tail seen order (Cons (Box.make (d, errors))) in
+      match Manifest.find manifest name.text with
+      | None ->
+        fail
+          (D.error
+             "unknown-library"
+             name.origin
+             (String.append "Unknown library " name.text))
+      | Some target ->
+        match (Target.stanza target).kind with
+        | Stanza.Kind.Executable | Stanza.Kind.Test ->
+          fail
+            (D.error
+               "expected-library"
+               name.origin
+               (String.append "Expected a library: " name.text))
+        | Stanza.Kind.Library ->
+          match Core.Map.find String.compare seen name.text with
+          | Some Status.Finished -> visit tail seen order errors
+          | Some Status.Visiting -> fail (cycle name tail)
+          | None ->
+            visit (Cons (Box.make (Step.Enter target, tail))) seen order errors
+  in
+  match Manifest.find manifest root.text with
+  | None ->
+    Error [
+      D.error
+        "unknown-target"
+        root.origin
+        (String.append "Unknown target " root.text);
+    ]
+  | Some target -> visit [Step.Enter target] Core.Map.empty [] []

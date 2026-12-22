@@ -1,0 +1,269 @@
+module List = Core.List
+
+module A = Axis
+
+module H = Core.Hashtbl
+
+type owner = {id : int; token : exn; matches : exn -> bool}
+
+type node = {
+  owner : owner;
+  slot : int;
+  dimension : A.t;
+  source : option[box[node]];
+}
+
+type reason = {span : option[Source.Span.t]; message : string}
+type fact = {node : node; point : Axis.point}
+type clause = {needs : list[fact]; gives : option[fact]; why : reason}
+
+type evidence = {
+  cause : reason;
+  conclusion : option[fact];
+  premises : list[fact];
+  inputs : list[evidence];
+}
+
+let next_owner_id = Ptr.make 0
+
+let fresh_owner (_ : unit) =
+  let id = next_owner_id.* in
+  next_owner_id.* <- Core.Int.succ id;
+  let module Key =
+    struct
+      exception Token
+
+      let matches token =
+        match token with
+        | Token -> true
+        | _ -> false
+    end
+  in
+  {id = id; token = Key.Token; matches = Key.matches}
+
+let same_owner a b = a.matches b.token
+let owner_key (o : owner) = o.id
+
+let fresh_node owner slot dimension = {
+  owner = owner;
+  slot = slot;
+  dimension = dimension;
+  source = None;
+}
+
+let restore_node owner slot dimension source =
+  (match Int.lt slot 0 with
+   | true -> raise (Invalid_argument "Negative mode node slot")
+   | false -> ());
+  (match source with
+   | None -> ()
+   | Some src ->
+     match A.equal src.dimension dimension with
+     | true -> ()
+     | false -> raise (Invalid_argument "Incompatible proxy axis"));
+  {
+    owner = owner;
+    slot = slot;
+    dimension = dimension;
+    source = Core.Option.map Box.make source;
+  }
+
+let axis n = n.dimension
+let slot n = n.slot
+let node_owner n = n.owner
+let owned_by o n = same_owner o n.owner
+
+let same a b =
+  match Int.equal a.slot b.slot with
+  | false -> false
+  | true -> same_owner a.owner b.owner
+
+let node_source (n : node) =
+  match n.source with
+  | None -> None
+  | Some src -> Some src.*
+
+let has_source (n : node) = Core.Option.is_some n.source
+
+(* Proxies retain the defining graph's identity even along a chain of
+   module aliases. The graph's slot names the receiving solver only. *)
+let source n =
+  match n.source with
+  | None -> n
+  | Some x -> x.*
+
+let with_source n origin = {n with source = Some (Box.make origin)}
+
+(* Preserve a located premise when an inferred edge has no source. *)
+let located x y =
+  match (x.span, y.span) with
+  | None, Some _ -> y
+  | _ -> x
+
+let facts c =
+  match c.gives with
+  | None -> c.needs
+  | Some f -> Cons (Box.make (f, c.needs))
+
+let is_tautology c =
+  match c.gives with
+  | None -> false
+  | Some f ->
+    List.exists
+      (fun p ->
+         match same p.node f.node with
+         | false -> false
+         | true -> A.le f.point p.point)
+      c.needs
+
+let check_fact (f : fact) =
+  match A.equal (A.axis f.point) f.node.dimension with
+  | true -> ()
+  | false -> raise (Invalid_argument "Incompatible mode fact axis")
+
+let lower_clause n p why =
+  match A.same p (A.bottom n.dimension) with
+  | true -> None
+  | false -> Some {needs = []; gives = Some {node = n; point = p}; why = why}
+
+let upper_clause n p why =
+  match A.succ p with
+  | None -> None
+  | Some q -> Some {needs = [{node = n; point = q}]; gives = None; why = why}
+
+let make_evidence cause conclusion premises inputs = {
+  cause = cause;
+  conclusion = conclusion;
+  premises = premises;
+  inputs = inputs;
+}
+
+let evidence_conclusion e = e.conclusion
+
+(* A proof only contains strict raises in one solver history. A variable
+   can occur at several thresholds, but at each point at most once. *)
+let trace_map build evidence =
+  let visited : H.t[int, list[A.point]] = H.create 8 in
+  let seen f =
+    let points =
+      match H.find visited f.node.slot with
+      | None -> []
+      | Some ps -> ps
+    in
+    match List.mem A.same f.point points with
+    | true -> true
+    | false ->
+      H.set visited f.node.slot (Cons (Box.make (f.point, points)));
+      false
+  in
+  let loop work acc =
+    match work with
+    | [] -> List.rev acc
+    | Cons *(e, tail) ->
+      let skip =
+        match e.conclusion with
+        | None -> false
+        | Some f -> seen f
+      in
+      match skip with
+      | true -> loop tail acc
+      | false ->
+        let item = build e.cause e.conclusion e.premises in
+        loop (List.append e.inputs tail) (Cons (Box.make (item, acc)))
+  in
+  loop [evidence] []
+
+let find_located_cause e =
+  match e.cause.span with
+  | Some _ -> e.cause
+  | None ->
+    match
+      List.find
+        (fun (r : reason) ->
+           match r.span with
+           | Some _ -> true
+           | None -> false)
+        (trace_map (fun cause _ _ -> cause) e)
+    with
+    | Some r -> r
+    | None -> e.cause
+
+let hash_step h x = Int.bxor (Int.mul h 16777619) x
+
+(* Single-owner invariant: facts are keyed by node.slot only. *)
+let fact_equal_local (a : fact @ local read_only) (b : fact @ local read_only) =
+  match Int.equal a.node.slot b.node.slot with
+  | false -> false
+  | true -> A.same a.point b.point
+
+let facts_equal_local
+    (xs : list[fact] @ local read_only)
+    (ys : list[fact] @ local read_only) =
+  match (xs, ys) with
+  | [], [] -> true
+  | Cons *(x, xt), Cons *(y, yt) ->
+    (match fact_equal_local x y with
+     | false -> false
+     | true -> facts_equal_local xt yt)
+  | _ -> false
+
+let fact_hash_local h (f : fact @ local read_only) =
+  hash_step (hash_step h f.node.slot) (A.point_index f.point)
+
+let facts_hash_local h (xs : list[fact] @ local read_only) =
+  match xs with
+  | [] -> h
+  | Cons *(f, rest) -> facts_hash_local (fact_hash_local h f) rest
+
+module Clause_hash : Hash with type t = clause = struct
+  type t = clause
+
+  let equal (a : t @ local read_only) (b : t @ local read_only) : bool =
+    let gives_eq =
+      match (a.gives, b.gives) with
+      | None, None -> true
+      | Some x, Some y -> fact_equal_local x y
+      | _ -> false
+    in
+    match gives_eq with
+    | false -> false
+    | true -> facts_equal_local a.needs b.needs
+
+  let hash (c : t @ local read_only) : int =
+    let h0 =
+      match c.gives with
+      | None -> 5381
+      | Some f -> fact_hash_local 17 f
+    in
+    facts_hash_local h0 c.needs
+end
+
+module Seeds_hash : Hash with type t = list[fact] = struct
+  type t = list[fact]
+
+  let equal (a : t @ local read_only) (b : t @ local read_only) : bool =
+    facts_equal_local a b
+
+  let hash (xs : t @ local read_only) : int = facts_hash_local 5381 xs
+end
+
+module Int_list_hash : Hash with type t = list[int] = struct
+  type t = list[int]
+
+  let equal (xs : t @ local read_only) (ys : t @ local read_only) : bool =
+    match (xs, ys) with
+    | [], [] -> true
+    | Cons *(x, xt), Cons *(y, yt) ->
+      (match Int.equal x y with
+       | false -> false
+       | true -> equal xt yt)
+    | _ -> false
+
+  let hash (xs : t @ local read_only) : int =
+    let walk h (ys : list[int] @ local read_only) =
+      match ys with
+      | [] -> h
+      | Cons *(x, rest) -> walk (hash_step h x) rest
+    in
+    walk 5381 xs
+end

@@ -1,0 +1,646 @@
+module L = Core.List
+
+module T = Ast.Type_expr
+
+module E = Ast.Expr
+
+module P = Pattern
+
+module D = Ast.Declaration
+
+(* A later value specification replaces an earlier one. Only surviving
+   declarations contribute type dependencies or need elaboration. *)
+module Values = struct
+  type t['a] = ptr[list[string * 'a]]
+
+  let create _ = Ptr.make []
+  let add pending label v = pending.* <- Cons (Box.make ((label, v), pending.*))
+
+  let visible pending =
+    let seen = Ptr.make Core.Map.empty in
+    let select acc pair =
+      match pair with
+      | label, _ ->
+        match Core.Map.mem String.compare seen.* label with
+        | true -> acc
+        | false ->
+          seen.* <- Core.Map.add String.compare seen.* label ();
+          Cons (Box.make (pair, acc))
+    in
+    L.fold_left select [] pending.*
+end
+
+(* A signature include introduces the modules and module types of its
+   operand into the enclosing lexical scope. Keep both namespaces so a
+   later include can itself refer through an included signature. *)
+type scope_id = Local of string * list[int] | Imported of int
+type bindings = Direct of contents | Link of scope_id * ptr[contents]
+type contents = {
+  modules : Core.Map.t[string, bindings, gc];
+  signatures : Core.Map.t[string, bindings, gc];
+  values : list[string];
+}
+
+let blank = {modules = Core.Map.empty; signatures = Core.Map.empty; values = []}
+let empty = Direct blank
+let deref names = match names with Direct body -> body | Link (_, cell) -> cell.*
+
+let bindings modules signatures values =
+  let index items =
+    let add acc pair =
+      match pair with name, body -> Core.Map.add String.compare acc name body
+    in
+    L.fold_left add Core.Map.empty items
+  in
+  Direct {modules = index modules; signatures = index signatures; values = values}
+
+(* A module alias references a scope, not a copy of its contents. Keep
+   references stable as recursive includes are elaborated. Number child
+   scopes within their parent, independent of generated source locations. *)
+module M = Core.Map
+
+type namespaces = ptr[M.t[scope_id, ptr[contents], gc]]
+type snapshot = list[scope_id * contents]
+
+let namespaces _ : namespaces = Ptr.make M.empty
+
+let compare_scope a b =
+  match (a, b) with
+  | Imported x, Imported y -> Int.compare x y
+  | Imported _, Local (_, _) -> -1
+  | Local (_, _), Imported _ -> 1
+  | Local (x, xs), Local (y, ys) ->
+    match String.compare x y with
+    | 0 -> L.compare Int.compare xs ys
+    | n -> n
+
+let reserve (table : namespaces) key =
+  let cell =
+    match M.find compare_scope table.* key with
+    | Some cell -> cell
+    | None ->
+      let cell = Ptr.make blank in
+      table.* <- M.add compare_scope table.* key cell;
+      cell
+  in
+  (Link (key, cell), fun body -> cell.* <- deref body)
+
+let reserve_import table index = reserve table (Imported index)
+
+let publish table name path names =
+  match reserve table (Local (name, path)) with
+  | view, fill -> fill names; view
+
+(* Capture the edges of the namespace graph. Comparison stops at a
+   reference, so it terminates even for mutually recursive aliases. *)
+let snapshot (table : namespaces) : snapshot =
+  M.fold (fun k cell acc -> Cons (Box.make ((k, cell.*), acc))) table.* []
+
+let compare_bindings left right =
+  let member x y =
+    match (x, y) with
+    | (a, first), (b, second) ->
+      match String.compare a b with
+      | 0 -> compare_bindings first second
+      | n -> n
+  in
+  let compare x y = L.compare member (M.to_list x) (M.to_list y) in
+  match (left, right) with
+  | Link (a, _), Link (b, _) -> compare_scope a b
+  | Link (_, _), Direct _ -> 1
+  | Direct _, Link (_, _) -> -1
+  | Direct left, Direct right ->
+    match compare left.modules right.modules with
+    | 0 ->
+      (match compare left.signatures right.signatures with
+       | 0 -> L.compare String.compare left.values right.values
+       | n -> n)
+    | n -> n
+
+let compare_snapshots (left : snapshot) (right : snapshot) =
+  let compare x y =
+    match (x, y) with
+    | (a, first), (b, second) ->
+      match compare_scope a b with
+      | 0 -> compare_bindings (Direct first) (Direct second)
+      | n -> n
+  in
+  L.compare compare left right
+
+let module_ (n : Name.t) body =
+  Direct {blank with modules = Core.Map.singleton n.text body}
+
+let merge front rest =
+  let union left right =
+    Core.Map.fold
+      (fun key value acc -> Core.Map.add String.compare acc key value)
+      left
+      right
+  in
+  let nonrec front = deref front in
+  let nonrec rest = deref rest in
+  Direct {rest with
+    modules = union front.modules rest.modules;
+    signatures = union front.signatures rest.signatures;
+  }
+
+type demand = Dependency | Namespace
+
+type visitor = {
+  type_node : T.t -> unit;
+  reference : demand * Path.t -> bindings;
+  structure_scope : Name.t -> list[bindings] -> list[D.t] -> bindings;
+  scope : list[bindings] -> list[D.t] -> bindings;
+}
+
+let enter own outer = Cons (Box.make (own, outer))
+
+let lookup namespace locals (n : Name.t) =
+  L.find_map
+    (fun names -> Core.Map.find String.compare (namespace names) n.text)
+    locals
+
+let modules x = (deref x).modules
+let signatures x = (deref x).signatures
+
+let member namespace locals n =
+  match lookup namespace locals n with
+  | Some body -> body
+  | None -> empty
+
+let descend names suffix =
+  let step current label =
+    match Core.Map.find String.compare (modules current) label with
+    | None -> empty
+    | Some body -> body
+  in
+  L.fold_left step names suffix
+
+let resolve v locals demand (p : Path.t) =
+  match p.modules with
+  | [] -> empty
+  | Cons *(first, rest) ->
+    match (p.root, lookup modules locals first) with
+    | false, Some body ->
+      L.fold_left (fun names n -> member modules [names] n) body rest
+    | _ -> v.reference (demand, p)
+
+let path v locals p =
+  let _ = resolve v locals Dependency p in
+  ()
+
+let params v locals ps =
+  L.fold_left
+    (fun names (p : D.parameter) ->
+       let body = signature v names p.parameter_type in
+       enter (module_ p.parameter_name body) names)
+    locals
+    ps
+
+let module_expr v locals (m : D.module_expr) =
+  match m.expr_desc.* with
+  | D.Module_path p -> resolve v locals Namespace (Path.as_module p)
+  | D.Apply (f, args) ->
+    let result = module_expr v locals f in
+    L.iter (fun arg -> let _ = module_expr v locals arg in ()) args;
+    result
+  | D.Select (base, n) -> member modules [module_expr v locals base] n
+  | D.Unpack (value, annot) ->
+    expr v locals value;
+    seal v locals annot (fun _ -> empty)
+  | D.Constrained (body, spec) ->
+    seal v locals (Some spec) (fun _ -> module_expr v locals body)
+  | D.Structure items -> v.scope locals items
+  | D.Functor (ps, result, items) ->
+    let inner = params v locals ps in
+    seal v inner result (fun _ -> v.scope inner items)
+
+let signature v locals (m : D.module_type) =
+  match m.type_desc.* with
+  | D.Named ref ->
+    (match ref.expr_desc.* with
+     | D.Module_path p ->
+       let ns =
+         match (p.root, p.modules) with
+         | false, [] -> locals
+         | _ -> [resolve v locals Namespace p]
+       in
+       member signatures ns p.name
+     | _ -> module_expr v locals ref)
+  | D.Signature items -> v.scope locals items
+  | D.Functor_type (ps, result) -> signature v (params v locals ps) result
+  | D.With_type (base, _, _, body) ->
+    let names = signature v locals base in
+    ty v locals body;
+    names
+  | D.With_module (base, _, ref) ->
+    let names = signature v locals base in
+    let _ = module_expr v locals ref in
+    names
+
+let seal v locals opt body =
+  match opt with
+  | None -> body ()
+  | Some t ->
+    let visible = signature v locals t in
+    let _ = body () in
+    visible
+
+let children visit v locals items =
+  match items with
+  | [] -> ()
+  | Cons *(item, rest) ->
+    visit v locals item;
+    children visit v locals rest
+
+let row v locals (fields : T.row) =
+  L.iter
+    (fun pair -> match pair with _, value -> ty v locals value)
+    fields.fields
+
+let ty v locals (t : T.t) =
+  v.type_node t;
+  match t.desc.* with
+  | T.Coroutine (arg, yielded, result, frame) ->
+    ty v locals arg;
+    ty v locals yielded;
+    ty v locals result;
+    frame_type v locals frame
+  | T.Unboxed_arrow (arg, result, frame) ->
+    ty v locals arg;
+    ty v locals result;
+    frame_type v locals frame
+  | T.Mode_argument _ -> ()
+  | T.Splice e -> expr v locals e
+  | T.Maybe_present (_, inner) -> ty v locals inner
+  | T.Code (inner, fields) ->
+    ty v locals inner;
+    row v locals fields
+  | T.Poly_record fields -> row v locals fields
+  | T.Poly_variant (tags, _) ->
+    L.iter
+      (fun pair -> match pair with _, payload -> annotation v locals payload)
+      tags
+  | T.Package spec ->
+    let _ = signature v locals spec in
+    ()
+  | T.Infer | T.Variable _ -> ()
+  | T.Relations (body, _) -> ty v locals body
+  | T.Applied (base, _, args) ->
+    let _ = module_expr v locals base in
+    children ty v locals args
+  | T.Named (p, args) ->
+    path v locals p;
+    children ty v locals args
+  | T.Tuple args -> children ty v locals args
+  | T.Implicit_arrow (p, body) -> ty v (params v locals [p]) body
+  | T.Moded (None, _) -> ()
+  | T.Moded (Some t, _) | T.Modality (t, _) -> ty v locals t
+  | T.Arrow (a, b) | T.Curried_arrow (a, _, b) ->
+    ty v locals a;
+    ty v locals b
+
+let frame_type v locals (frame : option[T.frame]) =
+  match frame with
+  | None -> ()
+  | Some f ->
+    match f.frame_desc with
+    | T.Wildcard _ -> ()
+    | T.Concrete t -> ty v locals t
+
+let annotation v locals opt =
+  match opt with
+  | Some t -> ty v locals t
+  | None -> ()
+
+let parameters v locals params =
+  L.iter (fun (p : Ast.Parameter.t) -> annotation v locals p.annotation) params
+
+let pattern v locals (p : P.t) =
+  match p.desc.* with
+  | P.Wildcard | P.Literal _ | P.Variable _ -> ()
+  | P.Construct (name, args) ->
+    path v locals name;
+    children pattern v locals args
+  | P.Poly_variant (_, None) -> ()
+  | P.Poly_variant (_, Some payload) -> pattern v locals payload
+  | P.Poly_record (fields, _) ->
+    L.iter
+      (fun pair -> match pair with _, value -> pattern v locals value)
+      fields
+  | P.Record fields ->
+    L.iter
+      (fun pair ->
+         match pair with
+         | label, child ->
+           path v locals label;
+           pattern v locals child)
+      fields
+  | P.Exception child | P.Deref child -> pattern v locals child
+  | P.List args | P.Array (args, _) | P.Tuple args ->
+    children pattern v locals args
+  | P.Or (a, b) ->
+    pattern v locals a;
+    pattern v locals b
+
+let binding v locals (b : E.binding) =
+  let nonrec locals = params v locals b.implicit_params in
+  parameters v locals b.parameters;
+  annotation v locals b.annotation;
+  expr v locals b.value
+
+let macro v locals (m : Ast.Macro.t) =
+  match m.target with
+  | Ast.Macro.Path ref -> path v locals ref
+  | Ast.Macro.Expr e -> expr v locals e
+
+let poly_fields v locals fields =
+  L.iter (fun pair -> match pair with _, value -> expr v locals value) fields
+
+let expr v locals (e : E.t) =
+  match e.desc.* with
+  | E.Poly_variant (_, None) -> ()
+  | E.Poly_variant (_, Some payload) -> expr v locals payload
+  | E.Type_witness t -> ty v locals t
+  | E.Apply_macro (m, body) ->
+    macro v locals m;
+    expr v locals body
+  | E.Splice (body, substitutions) ->
+    (expr v locals body;
+     match substitutions with
+     | None -> ()
+     | Some items ->
+       L.iter
+         (fun pair ->
+            match pair with
+            | _, value ->
+              match value with
+              | None -> ()
+              | Some e -> expr v locals e)
+         items)
+  | E.Quote_structure items ->
+    let _ = v.scope locals items in
+    ()
+  | E.Implicit_fallback body -> expr v locals body
+  | E.Poly_record fields -> poly_fields v locals fields
+  | E.Poly_extend (fields, base) ->
+    poly_fields v locals fields;
+    expr v locals base
+  | E.Poly_update (base, fields) ->
+    expr v locals base;
+    poly_fields v locals fields
+  | E.Forget (_, body)
+  | E.Stack body
+  | E.Exclave body
+  | E.Region body
+  | E.Nontail body
+  | E.Poly_restrict (body, _)
+  | E.Poly_field (body, _)
+  | E.Quote body
+  | E.Yield body ->
+    expr v locals body
+  | E.Yield_from (co, arg) ->
+    expr v locals co;
+    expr v locals arg
+  | E.Coroutine c ->
+    pattern v locals c.arg;
+    annotation v locals c.arg_annotation;
+    annotation v locals c.return_annotation;
+    expr v locals c.coroutine_body
+  | E.Pack (body, annot) ->
+    let _ = seal v locals annot (fun _ -> module_expr v locals body) in
+    ()
+  | E.Offset steps ->
+    L.iter
+      (fun step ->
+         match step with
+         | Ast.Offset_step.Field label -> path v locals label
+         | Ast.Offset_step.Poly_field _ -> ())
+      steps
+  | E.Literal _ | E.Expect _ -> ()
+  | E.Var p -> path v locals p
+  | E.Construct (p, args) ->
+    path v locals p;
+    children expr v locals args
+  | E.Record (base, fields) ->
+    (match base with
+     | None -> ()
+     | Some original -> expr v locals original);
+    L.iter
+      (fun pair ->
+         match pair with
+         | label, child ->
+           path v locals label;
+           expr v locals child)
+      fields
+  | E.Field (root, label) ->
+    expr v locals root;
+    path v locals label
+  | E.Addr child | E.Deref child -> expr v locals child
+  | E.Assign (p, value) ->
+    path v locals p;
+    expr v locals value
+  | E.Index_set (root, index, value) ->
+    expr v locals root;
+    expr v locals index;
+    expr v locals value
+  | E.Store (root, index) | E.At_offset (root, index) | E.Index (root, index) ->
+    expr v locals root;
+    expr v locals index
+  | E.Array args | E.List args | E.Tuple args -> children expr v locals args
+  | E.Apply (a, b) | E.Seq (a, b) ->
+    expr v locals a;
+    expr v locals b
+  | E.Fun (ips, ps, body) ->
+    let inner = params v locals ips in
+    parameters v inner ps;
+    expr v inner body
+  | E.Implicit_apply (fn, arg) ->
+    expr v locals fn;
+    let _ = module_expr v locals arg in
+    ()
+  | E.Let_module (_, n, annot, rhs, body) ->
+    let nested = seal v locals annot (fun _ -> module_expr v locals rhs) in
+    expr v (enter (module_ n nested) locals) body
+  | E.Let (b, body) ->
+    binding v locals b;
+    expr v locals body
+  | E.Match (subject, arms) ->
+    expr v locals subject;
+    L.iter
+      (fun (arm : E.arm) ->
+         pattern v locals arm.pattern;
+         expr v locals arm.body)
+      arms
+  | E.Annotated (e, t) ->
+    expr v locals e;
+    ty v locals t
+
+let declaration v locals (d : D.t) =
+  let definition names n annot (rhs : D.module_expr) =
+    let body _ =
+      match rhs.expr_desc.* with
+      | D.Structure items -> v.structure_scope n names items
+      | _ -> module_expr v names rhs
+    in
+    module_ n (seal v names annot body)
+  in
+  match d.desc with
+  | D.Module (n, annot, rhs) -> definition locals n annot rhs
+  | D.Implicit_module (h, annot, rhs, _) ->
+    definition (params v locals h.implicit_params) h.module_name annot rhs
+  | D.Implicit_spec (h, t, _) ->
+    module_ h.module_name (signature v (params v locals h.implicit_params) t)
+  | D.Default_apply m | D.Apply_rest m ->
+    macro v locals m;
+    empty
+  | D.Include_apply (m, items) ->
+    macro v locals m;
+    v.scope locals items
+  | D.Generated (_, items) -> v.scope locals items
+  | D.Include_inline (e, items) ->
+    expr v locals e;
+    v.scope locals items
+  | D.Include_splice e ->
+    expr v locals e;
+    empty
+  | D.Apply_macro (m, inner) ->
+    macro v locals m;
+    declaration v locals inner.*
+  | D.Include t -> signature v locals t
+  | D.Module_spec (name, t) -> module_ name (signature v locals t)
+  | D.Module_type (name, t) ->
+    Direct {blank with
+      signatures = Core.Map.singleton name.text (signature v locals t);
+    }
+  | D.Error -> empty
+  | D.Bench (_, Some (_, args), body) ->
+    children expr v locals args;
+    expr v locals body;
+    empty
+  | D.Expect_test (_, body) | D.Bench (_, None, body) ->
+    expr v locals body;
+    empty
+  | D.Let b ->
+    binding v locals b;
+    empty
+  | D.Val (_, t) | D.Val_mut (_, t) ->
+    ty v locals t;
+    empty
+  | D.External x ->
+    ty v locals x.external_type;
+    empty
+  | D.Exception c ->
+    children ty v locals c.arguments;
+    empty
+  | D.Type (_, _, _, def) ->
+    (match def with
+     | D.Abstract | D.Abstract_unsized -> ()
+     | D.Alias t -> ty v locals t
+     | D.Record fields ->
+       L.iter (fun (f : D.field) -> ty v locals f.field_type) fields
+     | D.Variant constructors ->
+       L.iter
+         (fun (c : D.constructor) -> children ty v locals c.arguments)
+         constructors);
+    empty
+
+let interface_items declarations =
+  let expand (d : D.t) =
+    match d.desc with
+    | D.Generated (_, items) -> items
+    | _ -> [d]
+  in
+  L.concat_map expand declarations
+
+let collect_scopes record reference declarations =
+  let scope path view inherited items =
+    let ordinal = Ptr.make 0 in
+    let child project outer body =
+      let number = ordinal.* in
+      ordinal.* <- Int.add number 1;
+      scope (Cons (Box.make (number, path))) project outer body
+    in
+    let visitor own =
+      let resolve pair =
+        match pair with demand, p -> reference (view own, demand, p)
+      in
+      let nested n outer body =
+        let project child = view (merge (module_ n child) own) in
+        child project outer body
+      in
+      {
+        type_node = fun _ -> ();
+        reference = resolve;
+        scope = fun outer body -> child (fun _ -> view own) outer body;
+        structure_scope = nested;
+      }
+    in
+    (* Value groups and val specifications can refer forward. Aliases
+       and nested scopes inherit only preceding modules. *)
+    let later = [||] in
+    let pending = Values.create () in
+    let step own (d : D.t) =
+      let v = visitor own in
+      match d.desc with
+      | D.Apply_macro (m, inner) ->
+        macro v (enter own inherited) m;
+        step own inner.*
+      | D.Let _ | D.Expect_test (_, _) | D.Bench (_, _, _) ->
+        Array.push later d;
+        own
+      | D.Val (n, _) | D.Val_mut (n, _) ->
+        Values.add pending n.text (Some d);
+        own
+      | _ ->
+        let introduced = declaration v (enter own inherited) d in
+        L.iter (fun label -> Values.add pending label None) (deref introduced).values;
+        merge introduced own
+    in
+    let own = L.fold_left step empty items in
+    let v = visitor own in
+    let all = enter own inherited in
+    let visit d =
+      let _ = declaration v all d in
+      ()
+    in
+    L.iter visit (Array.to_list later);
+    let value pair =
+      match pair with
+      | label, None -> label
+      | label, Some d ->
+        visit d;
+        label
+    in
+    record path (Direct {(deref own) with values = L.map value (Values.visible pending)})
+  in
+  scope [] (fun names -> names) [] (interface_items declarations)
+
+let collect_with_root reference declarations =
+  collect_scopes (fun _ names -> names) reference declarations
+
+let collect_namespaces table name reference declarations =
+  collect_scopes (publish table name) reference declarations
+
+let collect reference declarations =
+  collect_with_root
+    (fun triple -> match triple with _, demand, p -> reference (demand, p))
+    declarations
+
+let inspect type_node reference visit item =
+  let scope _ items =
+    visit items;
+    empty
+  in
+  let v = {
+    type_node = type_node;
+    reference =
+      fun pair -> ((match pair with _, path -> reference path); empty);
+    scope = scope;
+    structure_scope = fun _ outer body -> scope outer body;
+  } in
+  let _ = declaration v [] item in
+  ()
+
+let iter_scopes visit item = inspect (fun _ -> ()) (fun _ -> ()) visit item
+let iter_types visit reference item = inspect visit reference (fun _ -> ()) item

@@ -1,0 +1,516 @@
+module E = Typed.Expr
+
+module T = Types.Ty
+
+module G = Mode.Graph
+
+module A = Mode.Axis
+
+module V = Mode.Value
+
+module L = Core.List
+
+let fresh s = V.fresh (Solver.graph s)
+
+let require s span message rules =
+  let reason = {Mode.Clause.span = Some span; message = message} in
+  let constraint_ rule = {G.rule = rule; reason = reason} in
+  match G.add (Solver.graph s) (L.map constraint_ rules) with
+  | Ok () -> ()
+  | Error evidence ->
+    let diagnostic =
+      Source.Diagnostic.error
+        "mode-mismatch"
+        (Source.Origin.direct span)
+        message
+    in
+    let note (step : G.step) =
+      match step.cause.span with
+      | None -> None
+      | Some loc ->
+        Some
+          {Source.Diagnostic.Related.span = loc; message = step.cause.message}
+    in
+    raise
+      (Solver.Failed
+         (Source.Diagnostic.with_related
+            diagnostic
+            (L.filter_map note (G.trace evidence))))
+
+let equal s span a b =
+  let rules =
+    L.map
+      (fun pair -> match pair with x, y -> G.Equal (x, y))
+      (L.zip_exn (V.nodes a) (V.nodes b))
+  in
+  require s span "These value modes must agree" rules
+
+let move s span region ty src dst =
+  require
+    s
+    span
+    "This value cannot cross the required boundary"
+    (V.flow region (Solver.crossing s ty) src dst)
+
+let annotate s span ty src annotation =
+  match annotation with
+  | None -> src
+  | Some dst ->
+    move s span V.Same ty src dst;
+    dst
+
+let lower v point = G.Lower (V.component v (A.axis point), point)
+let upper v point = G.Upper (V.component v (A.axis point), point)
+let le x y = G.Le (x, A.Identity, y)
+
+let fit s modality (value : E.t) =
+  match modality with
+  | [] -> ()
+  | _ ->
+    let part = fresh s in
+    move s value.span V.Same value.ty value.mode part;
+    let bound limit =
+      match limit with
+      | Types.Modality.Fixed p -> upper part p
+      | Types.Modality.Dynamic n -> le (V.component part (G.axis n)) n
+    in
+    require s value.span "Field modality" (L.map bound modality)
+
+let member s span modality src =
+  match modality with
+  | [] -> src
+  | _ ->
+    let dst = fresh s in
+    let read axis =
+      let applies p = A.equal axis (Types.Modality.axis p) in
+      let x = V.component src axis in
+      let y = V.component dst axis in
+      match L.find applies modality with
+      | None -> le x y
+      | Some (Types.Modality.Fixed p) -> G.Le (x, A.Meet_with p, y)
+      | Some (Types.Modality.Dynamic n) -> G.Meet (x, n, y)
+    in
+    require
+      s
+      span
+      "Field projection"
+      (Cons
+         (Box.make
+            (V.evaluate src dst,
+             L.map read [A.Stage; A.Provenance; A.Locality; A.Access])));
+    dst
+
+let global s span ty src =
+  let dst = fresh s in
+  move s span V.Same ty src dst;
+  require s span "Expected a global value" [upper dst A.Global]
+
+let parameter s span ty (arrow : T.arrow) annotation =
+  (match annotation with
+   | None -> ()
+   | Some mode -> equal s span arrow.domain mode);
+  let body = fresh s in
+  move s span V.Enter ty arrow.domain body;
+  require s span "A parameter may vary between calls" [lower body A.Portable];
+  body
+
+let returning s span message target (value : E.t) =
+  move s span V.Exit value.ty value.mode target;
+  require s span message [lower target A.Portable]
+
+let end_region s span target value =
+  returning s span "A region result is computed at runtime" target value
+
+let result s span (arrow : T.arrow) value =
+  returning s span "A call may vary between evaluations" arrow.result value
+
+(* Tail calls and exclaves evaluate their result in the caller's region.
+   Only locality bypasses the ordinary return path. *)
+let forward_result s span ty source target dst =
+  move s span V.Same ty source target;
+  let held axis = le (V.component source axis) (V.component dst axis) in
+  require
+    s
+    span
+    "Returning in the caller's region"
+    (L.map held [A.Stage; A.Provenance; A.Access])
+
+let node span desc ty mode = {
+  E.projection = E.Components;
+  desc = Box.make desc;
+  ty = ty;
+  span = span;
+  mode = mode;
+}
+
+let binding s span desc item held =
+  let ptr = fresh s in
+  let cell = {
+    T.stage = V.component held A.Stage;
+    provenance = V.component held A.Provenance;
+  } in
+  require s span "Using a binding cell" [lower ptr A.Nonportable];
+  node span desc (Solver.make s (T.Ptr (item, cell))) ptr
+
+(* Lexical access knows which binding owns the cell, so assignment and
+   reads share the binding's held mode even across nested functions. *)
+let transfer s span ty source region =
+  let result = fresh s in
+  move s span region ty source result;
+  result
+
+let cross s span ty source path = L.fold_left (transfer s span ty) source path
+
+let read s span desc item held path =
+  let ptr = binding s span desc item held in
+  let mode = cross s span item held (Cons (Box.make (V.Same, path))) in
+  require s span "Reading a mutable binding" [V.evaluate ptr.mode mode];
+  node span (E.Load ptr) item mode
+
+let assign s span desc item held path (value : E.t) =
+  let ptr = binding s span desc item held in
+  let stored = cross s value.span item value.mode path in
+  move s value.span V.Same item stored held;
+  let mode = fresh s in
+  require
+    s
+    span
+    "Assigning to a mutable binding"
+    [V.evaluate ptr.mode mode; V.evaluate value.mode mode];
+  node span (E.Store (ptr, value)) (Solver.make s T.Unit) mode
+
+let storable s span ty src =
+  let stored = fresh s in
+  move s span V.Same ty src stored;
+  require
+    s
+    span
+    "Pointer cells hold global, writable values"
+    [upper stored A.Global; upper stored A.Writable];
+  stored
+
+let array_store s span ty src =
+  let stored = storable s span ty src in
+  require s span "Array cells hold GC values" [upper stored A.Gc]
+
+let array_element s span array =
+  let element = fresh s in
+  require
+    s
+    span
+    "Array read"
+    [
+      lower element A.Nonportable;
+      lower element A.Gc;
+      le (V.component array A.Access) (V.component element A.Access);
+    ];
+  element
+
+let local_address s span (ptr : E.t) path =
+  require
+    s
+    span
+    "The address belongs to a local binding"
+    [lower ptr.mode A.Local];
+  {ptr with mode = cross s span ptr.ty ptr.mode path}
+
+let address s span desc item held path =
+  let _ = storable s span item held in
+  let ptr = binding s span desc item held in
+  require
+    s
+    span
+    "Address inherits binding access"
+    [le (V.component held A.Access) (V.component ptr.mode A.Access)];
+  local_address s span ptr path
+
+let immutable_address s span id item mode =
+  let content = fresh s in
+  move s span V.Same item mode content;
+  let ptr = binding s span (E.Readonly_cell id) item content in
+  require
+    s
+    span
+    "Immutable local addresses are read-only"
+    [lower ptr.mode A.Read_only; lower ptr.mode A.Gc; upper content A.Global];
+  local_address s span ptr []
+
+let signature s ty =
+  match Solver.view s ty with
+  | T.Arrow (pair, modes) -> (pair.*, modes)
+  | _ -> raise (Failure "Expected an arrow after application")
+
+let release held result =
+  let relate axis map =
+    G.Le (V.component held axis, map, V.component result axis)
+  in
+  [
+    relate A.Stage A.Identity;
+    relate A.Provenance A.Identity;
+    relate A.Locality A.Release;
+  ]
+
+let closure s span allocation =
+  let result = fresh s in
+  let access =
+    le (V.component allocation A.Access) (V.component result A.Access)
+  in
+  require
+    s
+    span
+    "A closure holds its captured values"
+    (L.append [V.allocation allocation; access] (release allocation result));
+  result
+
+let partial s span held input domain result =
+  let alloc = fresh s in
+  let hold src =
+    V.flow V.Same {V.physical = V.Never; permission = V.Never} src alloc
+  in
+  require
+    s
+    span
+    "A partial application holds the arguments supplied so far"
+    (L.concat
+       [
+         L.concat_map hold held;
+         V.flow V.Same (Solver.crossing s input) domain alloc;
+         [V.allocation alloc; lower alloc A.Portable];
+         release alloc result;
+       ]);
+  alloc
+
+let primitive s span op ty =
+  let receiver = match signature s ty with _, m -> m.domain in
+  let configure held remaining ty =
+    match signature s ty with
+    | pair, modes ->
+      match pair with
+      | input, output ->
+        let domain = modes.domain in
+        let result = modes.result in
+        let constrain = require s span "Primitive argument or result mode" in
+        (match Int.gt remaining 1 with
+         | true ->
+           let allocation = partial s span held input domain result in
+           configure [allocation] (Int.sub remaining 1) output
+         | false -> ());
+        match op with
+        | Types.Primitive.Coroutine_resume ->
+          (match (T.view input, remaining) with
+           | T.Ptr (target, _), 2 ->
+             (match T.view target with
+              | T.Coroutine c ->
+                (constrain [upper domain A.Writable];
+                 match signature s output with
+                 | _, next ->
+                   move s span V.Same c.arg_ty next.domain c.arg_mode;
+                   move s span V.Same c.yield_ty c.yield_mode next.result;
+                   move s span V.Same c.ret_ty c.ret_mode next.result;
+                   constrain [lower next.result A.Nonportable])
+              | _ -> raise (Failure "Expected coroutine frame"))
+           | _ -> ())
+        | Types.Primitive.Code_run ->
+          (match T.view input with
+           | T.Code fn ->
+             (match signature s fn with
+              | _, code ->
+                constrain [upper domain A.Global; lower result A.Nonportable];
+                move s span V.Same output code.result result)
+           | _ -> ())
+        | Types.Primitive.Box_make ->
+          move s span V.Same input domain result;
+          constrain [V.allocation result]
+        | Types.Primitive.Ptr_make ->
+          (let stored = storable s span input domain in
+           match T.view output with
+           | T.Ptr (_, held) ->
+             constrain
+               [
+                 lower result A.Nonportable;
+                 V.allocation result;
+                 le (V.component stored A.Stage) held.stage;
+                 le (V.component stored A.Provenance) held.provenance;
+               ]
+           | _ -> raise (Failure "Expected a pointer result"))
+        | Types.Primitive.Array_clear | Types.Primitive.Array_drop ->
+          constrain [upper domain A.Writable; lower result A.Nonportable]
+        | Types.Primitive.Array_get ->
+          (match remaining with
+           | 1 ->
+             move s span V.Same output (array_element s span receiver) result
+           | _ -> ())
+        | Types.Primitive.Array_set ->
+          (match remaining with
+           | 1 ->
+             array_store s span input domain;
+             constrain [upper receiver A.Writable; lower result A.Nonportable]
+           | _ -> ())
+        | Types.Primitive.Array_make ->
+          (match T.view output with
+           | T.Array _ ->
+             array_store s span input domain;
+             constrain [lower result A.Nonportable; V.allocation result]
+           | _ -> ())
+        | Types.Primitive.Array_push ->
+          (match T.view output with
+           | T.Arrow (_, _) -> constrain [upper domain A.Writable]
+           | _ ->
+             array_store s span input domain;
+             constrain [lower result A.Nonportable])
+        | Types.Primitive.Read_line ->
+          constrain [lower result A.Nonportable; V.allocation result]
+        | Types.Primitive.Flush -> constrain [lower result A.Nonportable]
+        | _ -> ()
+  in
+  configure [] (Types.Primitive.arity op) ty
+
+let reference s span desc ty mode =
+  (match desc with
+   | E.Primitive op -> primitive s span op ty
+   | _ -> ());
+  node span desc ty mode
+
+let build s span desc ty tail =
+  let dst = fresh s in
+  let check = require s span in
+  let evaluate (v : E.t) =
+    check "Evaluation depends on this value" [V.evaluate v.mode dst]
+  in
+  let hold (v : E.t) = move s v.span V.Same v.ty v.mode dst in
+  let project (v : E.t) = move s span V.Same ty v.mode dst in
+  let writable (v : E.t) =
+    check "Expected writable access" [upper v.mode A.Writable]
+  in
+  let arm (a : E.arm) = hold a.body in
+  let cell (v : E.t) =
+    match Solver.view s v.ty with
+    | T.Ptr (_, held) -> held
+    | _ -> raise (Failure "Expected a mutable cell")
+  in
+  (match desc with
+   | E.Readonly_cell _
+   | E.Foreign _
+   | E.Offset _
+   | E.Var _
+   | E.Hole _
+   | E.Deferred _
+   | E.Expect _
+   | E.Literal _
+   | E.Fun (_, _) ->
+     ()
+   | E.Primitive op -> primitive s span op ty
+   | E.Reference (_, x) -> hold x
+   | E.Size_of | E.Describe | E.Residual _ -> ()
+   | E.Fresh_tag _ ->
+     check "Local exception tag is allocated at runtime" [lower dst A.Portable]
+   | E.Coroutine (_, _, _) -> ()
+   | E.Suspension (_, E.Suspend_yield x) | E.Yield x -> evaluate x
+   | E.Suspension (_, E.Suspend_forward (_, arg, _)) -> evaluate arg
+   | E.Suspend_loop (_, _, body, args) ->
+     L.iter evaluate args;
+     hold body
+   | E.Suspend_jump (_, args) -> L.iter evaluate args
+   | E.Yield_from (child, _, arg, resume) ->
+     evaluate child;
+     evaluate arg;
+     evaluate resume
+   | E.Code (_, q, syntax) ->
+     L.iter evaluate (Typed.Template.inputs q);
+     evaluate syntax
+   | E.Poly_variant (_, payload) -> hold payload
+   | E.Tuple xs -> L.iter hold xs
+   | E.Construct (_, xs) ->
+     (match T.view ty with
+      | T.Exn ->
+        check "Exception payloads are heap allocated" [lower dst A.Gc];
+        L.iter (fun (x : E.t) -> global s x.span x.ty x.mode) xs
+      | _ -> ());
+     L.iter hold xs
+   | E.Array xs ->
+     check "Array allocation" [lower dst A.Nonportable; V.allocation dst];
+     L.iter (fun x -> evaluate x; array_store s x.span x.ty x.mode) xs
+   | E.Record (prev, _, fields) ->
+     (match prev with
+      | None -> ()
+      | Some v -> hold v);
+     L.iter (fun pair -> match pair with _, v -> hold v) fields
+   | E.Field (x, _) | E.Deref x -> project x
+   | E.Field_cell (x, _) -> hold x
+   | E.Index (x, i) ->
+     evaluate i;
+     evaluate x;
+     move s span V.Same ty (array_element s span x.mode) dst
+   | E.Array_cell (x, i) ->
+     evaluate i;
+     hold x
+   | E.Index_set (x, i, v) ->
+     writable x;
+     evaluate x;
+     evaluate i;
+     evaluate v;
+     array_store s span v.ty v.mode;
+     check "Array mutation" [lower dst A.Nonportable]
+   | E.Load p ->
+     let held = cell p in
+     let read = fresh s in
+     check
+       "Reading a mutable cell"
+       [
+         lower dst A.Portable;
+         le held.stage (V.component read A.Stage);
+         le held.provenance (V.component read A.Provenance);
+         le (V.component p.mode A.Access) (V.component read A.Access);
+       ];
+     move s span V.Same ty read dst
+   | E.Store (p, v) ->
+     let held = cell p in
+     writable p;
+     evaluate p;
+     evaluate v;
+     let stored = storable s v.span v.ty v.mode in
+     check
+       "This value cannot be stored in the cell"
+       [
+         le (V.component stored A.Stage) held.stage;
+         le (V.component stored A.Provenance) held.provenance;
+       ]
+   | E.Apply (fn, arg) ->
+     (match signature s fn.ty with
+      | _, m ->
+        evaluate fn;
+        evaluate arg;
+        move s arg.span V.Same arg.ty arg.mode m.domain;
+        (match tail with
+         | None -> move s span V.Same ty m.result dst
+         | Some target -> forward_result s span ty m.result target dst);
+        check "Application result" [lower dst A.Portable])
+   | E.Let (b, x) ->
+     evaluate b.value;
+     hold x
+   | E.Match (x, arms) ->
+     evaluate x;
+     L.iter arm arms
+   | E.Handle (x, arms, handlers) ->
+     evaluate x;
+     L.iter arm arms;
+     L.iter arm handlers
+   | E.Seq (x, y) ->
+     evaluate x;
+     hold y);
+  node span desc ty dst
+
+let expr s span desc ty = build s span desc ty None
+let application s span fn arg ty tail = build s span (E.Apply (fn, arg)) ty tail
+
+let stack s span (value : E.t) =
+  require
+    s
+    span
+    "This allocation is local to the region"
+    [lower value.mode A.Local]
+
+let forward s span target (value : E.t) =
+  let mode = fresh s in
+  forward_result s span value.ty value.mode target mode;
+  {value with mode = mode; span = span; projection = E.Whole}

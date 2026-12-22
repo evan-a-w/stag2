@@ -1,0 +1,604 @@
+module D = Syntax.Ast.Declaration
+
+module S = Types.Signature
+
+module T = Types.Ty
+
+module B = Names.Binder
+
+module List = Core.List
+
+(* A named signature is elaborated once in its lexical scope. Each use
+   binds its own nominal types, retaining references to external types. *)
+let instantiate (scope : Scope.t) span template =
+  let ids = Ptr.make [] in
+  let frames = Ptr.make [] in
+  let views = Ptr.make [] in
+  let contracts = Ptr.make Core.Map.empty in
+  let contract id =
+    match Core.Map.find S.compare contracts.* id with
+    | None -> id
+    | Some fresh -> fresh
+  in
+  let name text = {Syntax.Name.text = text; span = span} in
+  let copy env (id : B.t) =
+    let fresh = Scope.binder env (name id.name) in
+    ids.* <- Cons (Box.make ((id, fresh), ids.*));
+    fresh
+  in
+  let rename id =
+    match List.assoc B.equal id ids.* with
+    | None -> id
+    | Some fresh -> fresh
+  in
+  let s = scope.services.solver in
+  let named id args =
+    match List.assoc B.equal id ids.* with
+    | None -> None
+    | Some fresh -> Some (Solver.make s (T.Named (fresh, args)))
+  in
+  let sealed (sf : T.sealed_frame) args =
+    match List.assoc B.equal sf.id frames.* with
+    | None -> None
+    | Some fresh ->
+      Some
+        (Solver.make
+           s
+           (T.Sealed_frame
+              {
+                T.id = fresh.S.frame_id;
+                ability = fresh.ability;
+                sealed_args = args;
+                free = fresh.free;
+                copy = fresh.copy;
+              }))
+  in
+  let ty t =
+    Solver.reveal_sealed
+      s
+      sealed
+      (Correspondence.rewrite s named contract t)
+  in
+  let visit (env : Scope.t) (api : S.t) =
+    List.iter
+      (fun (d : S.declaration) ->
+         let fresh = Scope.type_binder env (name d.id.name) (S.kinds d) in
+         ids.* <- Cons (Box.make ((d.id, fresh), ids.*)))
+      api.declarations;
+    let freshen_sf (sf : S.sealed_frame) =
+      let fresh = {
+        S.frame_id = copy env sf.frame_id;
+        ability = sf.ability;
+        free = Core.Option.map (copy env) sf.free;
+        copy = Core.Option.map (copy env) sf.copy;
+      } in
+      frames.* <- Cons (Box.make ((sf.frame_id, fresh), frames.*))
+    in
+    List.iter
+      (fun (v : S.value) -> List.iter freshen_sf v.sealed_frames)
+      api.values;
+    let parameter id =
+      let fresh = copy env id in
+      Layout.parameter env.modules.layouts fresh;
+      fresh
+    in
+    let provider_params = List.map parameter api.provider_params in
+    let provider_witnesses = List.map parameter api.provider_witnesses in
+    let reserve pair =
+      match pair with
+      | label, inner ->
+        let local = Scope.child env (name label) in
+        contracts.* <-
+          Core.Map.add
+            S.compare
+            contracts.*
+            inner.S.identity
+            local.modules.globals.identity;
+        (label, local, inner)
+    in
+    let reserved = List.map reserve api.module_types in
+    let child pair =
+      match pair with
+      | label, entry ->
+        let t = S.view entry in
+        let bind fresh = (label, {entry with api = fresh}) in
+        match entry.sharing with
+        | S.View -> bind (visit (Scope.member env (name label)) t)
+        | S.Alias_of ->
+          match List.assoc S.same t.identity views.* with
+          | None -> bind t
+          | Some fresh -> bind fresh
+    in
+    let modules = List.rev (List.map child (List.rev api.modules)) in
+    let module_type pair =
+      match pair with label, local, t -> (label, visit local t)
+    in
+    let module_types = List.map module_type reserved in
+    let tag (c : S.constructor) =
+      S.map_arguments ty {c with tag = copy env c.tag}
+    in
+    let declaration (d : S.declaration) =
+      let mapped = S.map_declaration ty d in
+      let ctor (c : S.constructor) = {c with tag = copy env c.tag} in
+      let definition =
+        match mapped.definition with
+        | S.Variant cases -> S.Variant (List.map ctor cases)
+        | _ -> mapped.definition
+      in
+      let fresh = {mapped with id = rename d.id; definition = definition} in
+      Layout.register env.modules.layouts fresh;
+      fresh
+    in
+    let value (v : S.value) =
+      let scheme =
+        match v.access with
+        | S.Immutable | S.Read_only -> {v.scheme with body = ty v.scheme.body}
+        | S.Mutable | S.Read_only_mut ->
+          match Solver.freshen_template_cell s v.scheme with
+          | fresh, value -> Solver.mono_at value (ty fresh)
+      in
+      let remap_sf (sf : S.sealed_frame) =
+        match List.assoc B.equal sf.frame_id frames.* with
+        | None -> sf
+        | Some fresh -> fresh
+      in
+      {
+        S.access = v.access;
+        binder = copy env v.binder;
+        scheme = scheme;
+        sealed_frames = List.map remap_sf v.sealed_frames;
+      }
+    in
+    let result = {
+      S.identity = env.modules.globals.identity;
+      arrow =
+        match api.arrow with
+        | None -> None
+        | Some arrow ->
+          let fresh (domain : S.t) =
+            match domain.identity with
+            | S.Module id -> visit (Scope.child env (name id.name)) domain
+            | S.File _ -> raise (Failure "File as functor parameter")
+          in
+          let domains = List.map fresh arrow.domains in
+          Some
+            {arrow with
+              domains = domains;
+              result = Box.make (fresh arrow.result.*);
+            };
+      application = api.application;
+      provider_params = provider_params;
+      provider_witnesses = provider_witnesses;
+      prerequisites = List.map ty api.prerequisites;
+      contract_origin = Core.Option.map contract api.contract_origin;
+      package_origin =
+        match api.package_origin with
+        | None -> None
+        | Some id -> Some (contract id);
+      direct =
+        match api.direct with
+        | None -> None
+        | Some id -> Some (contract id);
+      inherited = List.map contract api.inherited;
+      sealed_at = None;
+      exceptions = List.map tag api.exceptions;
+      declarations = List.map declaration api.declarations;
+      values = List.map value api.values;
+      modules = modules;
+      module_types = module_types;
+    } in
+    views.* <- Cons (Box.make ((api.identity, result), views.*));
+    result
+  in
+  visit scope template
+
+let refine_package env (name : Syntax.Name.t) template fields =
+  let local = Scope.child env name in
+  let fresh = instantiate local name.span template in
+  Refine.package local fresh name.span fields
+
+let package env (name : Syntax.Name.t) id fields =
+  refine_package env name (Instances.package env name.span id) fields
+
+let unsupported span =
+  Solver.fail
+    span
+    "unsupported-module"
+    "This module expression is not supported"
+
+let alias env (expr : D.module_expr) =
+  match expr.expr_desc.* with
+  | D.Unpack (_, _) ->
+    Solver.fail
+      expr.expr_span
+      "unsupported-package"
+      "First-class modules are not supported yet"
+  | _ -> Scope.projection env expr
+
+let priority fallback =
+  match fallback with
+  | true -> S.Fallback
+  | false -> S.Implicit
+
+let elaborate_with enclosing env (spec : D.module_type) =
+  match spec.type_desc.* with
+  | D.Signature items -> signature env items
+  | D.Functor_type (params, result) ->
+    let bind scope (p : D.parameter) =
+      let api =
+        elaborate (Scope.child scope p.parameter_name) p.parameter_type
+      in
+      Scope.define
+        scope
+        p.parameter_name
+        {S.sharing = S.View; priority = S.Ordinary; api = api}
+    in
+    let parameters = List.fold_left bind env params in
+    let domains =
+      List.rev
+        (List.map
+           (fun pair -> match pair with _, entry -> S.view entry)
+           parameters.modules.globals.modules)
+    in
+    let result_scope =
+      match env.modules.globals.identity with
+      | S.Module id ->
+        Scope.child
+          parameters
+          {Syntax.Name.text = id.name; span = spec.type_span}
+      | S.File _ -> unsupported spec.type_span
+    in
+    let api = elaborate result_scope result in
+    {env.modules.globals with
+      arrow =
+        Some
+          {S.domains = domains; result = Box.make api; implementation = None};
+    }
+  | D.With_type (base, path, parameters, rhs) ->
+    let refined =
+      Refine.type_
+        env
+        enclosing
+        (elaborate_with enclosing env base)
+        path
+        parameters
+        rhs
+    in
+    {refined with package_origin = None}
+  | D.With_module (base, name, rhs) ->
+    let refined =
+      Refine.module_
+        env
+        (elaborate_with enclosing env base)
+        name
+        (alias env rhs)
+    in
+    {refined with package_origin = None}
+  | D.Named expr ->
+    match expr.expr_desc.* with
+    | D.Module_path path ->
+      let template = Package_checks.resolve env.services.package_checks
+        env.modules.layouts spec.type_span (Scope.lookup_type env path) in
+      let api = instantiate env spec.type_span template in
+      {api with
+        contract_origin = None;
+        direct = Some (S.contract_key template);
+        package_origin = Some (S.package_key template);
+        inherited = S.contracts api;
+      }
+    | _ -> unsupported spec.type_span
+
+let elaborate env spec = elaborate_with None env spec
+
+let elaborate_parameter env enclosing spec =
+  elaborate_with (Some enclosing) env spec
+
+let prerequisites (env : Scope.t) ids params =
+  let loop (local : Scope.t) rev ps =
+    match ps with
+    | [] ->
+      (Scope.with_modules local (fun m -> {m with
+         nested = env.modules.nested;
+         reservation = env.modules.reservation;
+       }),
+       List.rev rev)
+    | Cons *(p, rest) ->
+      let nonrec p : D.parameter = p in
+      let target = Scope.child local p.parameter_name in
+      let param_scope =
+        match ids with
+        | [] -> target
+        | _ -> Scope.with_parameters target ids
+      in
+      let api = elaborate param_scope p.parameter_type in
+      let evidence = Evidence.bind local p api in
+      loop (Evidence.scope evidence) (Cons (Box.make (evidence, rev))) rest
+  in
+  loop env [] params
+
+let validate_body (scope : Scope.t) declarations =
+  (match S.parameterised scope.modules.globals with
+   | false -> ()
+   | true ->
+     let provider_item (d : D.t) =
+       match d.desc with
+       | D.Type (_, _, _, _) | D.Let _ -> ()
+       | D.Module (_, None, expr) ->
+         (match expr.expr_desc.* with
+          | D.Apply (_, _) -> ()
+          | _ ->
+            Solver.fail
+              d.span
+              "unsupported-implicit"
+              "Expected a provider application")
+       | _ ->
+         Solver.fail
+           d.span
+           "unsupported-implicit"
+           "Expected a type, binding or provider application"
+     in
+     List.iter provider_item declarations)
+
+let provider_context env name parameters implicit_params annot (expr : D.module_expr) =
+  (match (parameters, implicit_params, annot, expr.expr_desc.*) with
+   | [], [], _, _ -> ()
+   | _, _, Some _, D.Structure _ -> ()
+   | _ ->
+     Solver.fail
+       name.Syntax.Name.span
+       "unsupported-implicit"
+       "A type provider requires a named signature and a structure");
+  let ids = Scope.provider_parameters env name parameters in
+  match prerequisites env ids implicit_params with
+  | outer, evidence -> (outer, ids, evidence)
+
+let require (api : S.t) evidence = {api with
+  provider_witnesses = List.concat_map Evidence.parameters evidence;
+  prerequisites = List.map Evidence.domain evidence;
+}
+
+let provider env name ids evidence (spec : D.module_type) =
+  let scope = Scope.provider env name ids in
+  let api = elaborate scope spec in
+  let required = require scope.modules.globals evidence in
+  let nonrec api = {api with prerequisites = required.prerequisites} in
+  match (S.variables required, evidence) with
+  | [], [] -> api
+  | ids, _ ->
+    let span = spec.type_span in
+    Evidence.flat span api;
+    let _ = Evidence.fields span api in
+    (* Erased providers may share code across instantiations. A fresh
+       nominal member would also need an identity indexed by the arguments. *)
+    let manifest (d : S.declaration) =
+      match d.definition with
+      | S.Alias _ -> ()
+      | S.Abstract | S.Unsized | S.Record _ | S.Variant _ ->
+        Solver.fail
+          span
+          "provider-type"
+          "A type provider must expose manifest aliases for all its types"
+    in
+    List.iter manifest api.declarations;
+    let key =
+      match api.direct with
+      | Some (S.Module id) -> id
+      | _ ->
+        Solver.fail
+          span
+          "unnamed-implicit"
+          "An implicit provider needs a named signature"
+    in
+    let formal = Instances.contract env span key in
+    let args = Instances.arguments env.services.solver span formal api in
+    let seen = Ptr.make Core.Map.empty in
+    let collect ty =
+      match T.view ty with
+      | T.Named (id, _) -> seen.* <- Core.Map.add B.compare seen.* id ()
+      | _ -> ()
+    in
+    List.iter (T.iter collect) args;
+    let check (id : B.t) =
+      match Core.Map.mem B.compare seen.* id with
+      | true -> ()
+      | false ->
+        Solver.fail
+          span
+          "undetermined-provider"
+          "A provider parameter is absent from the instance head"
+    in
+    List.iter check ids;
+    List.iter (Evidence.decreasing ids api) evidence;
+    {api with
+      provider_params = required.provider_params;
+      provider_witnesses = required.provider_witnesses;
+    }
+
+let bind env enclosing (p : D.parameter) =
+  let spec =
+    elaborate_parameter
+      (Scope.child env p.parameter_name)
+      enclosing
+      p.parameter_type
+  in
+  let param = Evidence.bind env p spec in
+  (Evidence.scope param, Evidence.domain param, Evidence.abstract param)
+
+(* A package can refer to a module type before its body is elaborated.
+   Complete the reserved identity in signatures and structures alike. *)
+let define_type (env : Scope.t) (headers : option[S.t]) (name : Syntax.Name.t) spec =
+  let local = Scope.child env name in
+  let reserved =
+    let%apply.Macros.Bind.some tree = headers in
+    List.assoc String.equal name.text tree.module_types
+  in
+  let owner =
+    match reserved with
+    | None -> local
+    | Some view ->
+      Scope.with_globals local {local.modules.globals with identity = view.identity}
+  in
+  let api =
+    Package_checks.declare env.services.package_checks env.modules.layouts name.span
+      owner.modules.globals.identity (fun _ -> elaborate owner spec)
+  in
+  Scope.define_type env name api
+
+let signature scope items = signature_with_headers scope None items
+
+let signature_with_headers (scope : Scope.t) (headers : option[S.t]) items =
+  (* Only the last specification of a value is visible. Elaborate it once
+     all structural items in the signature have entered scope. *)
+  let pending = Syntax.Traversal.Values.create () in
+  let queue = Syntax.Traversal.Values.add pending in
+  let written (name : Syntax.Name.t) access annot (env : Scope.t) =
+    match Annotation.signature env annot with
+    | ty, value, frames, non_type_vars ->
+      let nonrec access =
+        match access with
+        | S.Mutable ->
+          (Flow.require
+             env.services.solver
+             name.span
+             "A mutable binding is nonportable"
+             [
+               Mode.Graph.Lower
+                 (Mode.Value.component value Mode.Axis.Stage,
+                  Mode.Axis.Nonportable);
+             ];
+           match
+             Mode.Axis.same
+               (Mode.Graph.lower
+                  (Solver.graph env.services.solver)
+                  (Mode.Value.component value Mode.Axis.Access))
+               Mode.Axis.Read_only
+           with
+           | true -> S.Read_only_mut
+           | false -> S.Mutable)
+        | _ -> access
+      in
+      match Frame_seal.seal_val env name access frames non_type_vars ty with
+      | ty, sealed_frames ->
+        let scheme =
+          match access with
+          | S.Mutable | S.Read_only_mut ->
+            (match T.variables ty with
+             | [] -> Solver.mono_at value ty
+             | _ ->
+               Solver.fail
+                 name.span
+                 "mutable-scheme"
+                 "A mutable value must be monomorphic")
+          | _ -> Solver.generalise_at env.services.solver [] value ty
+        in
+        {
+          S.access = access;
+          binder = Scope.binder env name;
+          scheme = scheme;
+          sealed_frames = sealed_frames;
+        }
+  in
+  (* Distinct includes may agree on a shared, nullary manifest type.
+     An explicitly written declaration never participates in this rule. *)
+  let manifests = Ptr.make Core.Map.empty in
+  let include_ env (spec : D.module_type) =
+    let api : S.t = elaborate (Scope.included env) spec in
+    let keep (d : S.declaration) =
+      match (d.parameters, d.definition) with
+      | [], S.Alias rhs ->
+        (match Core.Map.find String.compare manifests.* d.id.name with
+         | None ->
+           manifests.* <- Core.Map.add String.compare manifests.* d.id.name rhs;
+           true
+         | Some earlier ->
+           let scheme = Solver.generalise scope.services.solver [] in
+           Solver.equivalent
+             scope.services.solver
+             spec.type_span
+             (scheme earlier)
+             (scheme rhs);
+           false)
+      | _ -> true
+    in
+    let declarations = List.filter keep api.declarations in
+    List.iter
+      (fun (v : S.value) -> queue v.binder.name (fun _ -> v))
+      (List.rev api.values);
+    Type_elaboration.include_items
+      env
+      spec.type_span
+      {api with declarations = declarations; values = []}
+  in
+  let item (env : Scope.t) (d : D.t) =
+    match d.desc with
+    | D.Apply_macro (_, _) | D.Include_apply (_, _) | D.Include_splice _ ->
+      Type_elaboration.fold_items true item env (Infer.signature_items env d)
+    | D.Include spec -> include_ env spec
+    | D.Val_mut (name, annot) ->
+      queue name.text (written name S.Mutable annot);
+      env
+    | D.Val (name, annot) ->
+      queue name.text (written name S.Immutable annot);
+      env
+    | D.Implicit_spec (h, spec, fallback) ->
+      let p = priority fallback in
+      let ids = Scope.provider_parameters env h.module_name h.type_params in
+      let api =
+        match prerequisites env ids h.implicit_params with
+        | outer, evidence -> provider outer h.module_name ids evidence spec
+      in
+      Evidence.reject_sealed spec.type_span api;
+      Scope.define
+        env
+        h.module_name
+        {S.sharing = S.View; priority = p; api = api}
+    | D.Exception c ->
+      (match Type_elaboration.declare_exception env c with
+       | next, _ -> next)
+    | D.Module_spec (name, spec) ->
+      let local = Scope.member env name in
+      let reserved =
+        let%apply.Macros.Bind.some tree = headers in
+        List.assoc String.equal name.text tree.modules
+      in
+      let nested =
+        match (reserved, spec.type_desc.*) with
+        | Some entry, D.Signature body ->
+          let api = S.view entry in
+          let owner = Scope.with_globals local {local.modules.globals with identity = api.identity} in
+          signature_with_headers owner (Some api) body
+        | Some entry, D.Named _ -> elaborate (Scope.reserve local (S.view entry)) spec
+        | _ -> elaborate local spec
+      in
+      Scope.define env name {S.sharing = S.View; priority = S.Ordinary; api = nested}
+    | D.Module_type (name, spec) ->
+      define_type env headers name spec
+    | D.Module (name, None, expr) ->
+      Scope.define
+        env
+        name
+        {S.sharing = S.Alias_of; priority = S.Ordinary; api = alias env expr}
+    | _ -> Solver.fail d.span "invalid-signature" "Invalid signature"
+  in
+  let expanded = Macro_block.expand items in
+  let final =
+    match headers with
+    | Some api ->
+      (match api.declarations with
+       | [] -> Type_elaboration.fold_items true item scope expanded
+       | _ ->
+         let enter env (d : D.t) =
+           match d.desc with
+           | D.Type (_, n, _, _) -> Type_elaboration.prepared env api n
+           | _ -> item env d
+         in
+         List.fold_left enter scope expanded)
+    | None -> Type_elaboration.fold_items true item scope expanded
+  in
+  let selected = Syntax.Traversal.Values.visible pending in
+  let append values pair =
+    match pair with _, build -> Cons (Box.make (build final, values))
+  in
+  {final.modules.globals with
+    values = List.fold_left append final.modules.globals.values selected;
+  }

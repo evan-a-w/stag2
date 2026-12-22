@@ -1,0 +1,314 @@
+module List = Core.List
+
+module S = Types.Signature
+
+module B = Typed.Body
+
+module D = Syntax.Ast.Declaration
+
+module M = Core.Map
+
+module Set = Core.Set
+
+module W = Source.Binary.Writer
+
+type tier0_hooks = {
+  load : string -> option[list[string] * B.t];
+  save : string -> list[string] -> B.t -> unit;
+}
+
+let foundation_snap_cell : ptr[option[Source.Snapshot.t]] = Ptr.make None
+let module_snaps : ptr[M.t[string, Source.Snapshot.t, gc]] = Ptr.make M.empty
+let parsed_foundation : ptr[option[Syntax.Parser.t]] = Ptr.make None
+
+let foundation_snapshot (_ : unit) =
+  match foundation_snap_cell.* with
+  | Some s -> s
+  | None ->
+    let id = Source.File_id.create "" "<prelude>" in
+    let s = Source.Snapshot.create id Prelude_source.foundation in
+    foundation_snap_cell.* <- Some s;
+    s
+
+let module_snapshot name =
+  match M.find String.compare module_snaps.* name with
+  | Some s -> Some s
+  | None ->
+    match List.assoc String.equal name Prelude_source.modules with
+    | None -> None
+    | Some src ->
+      let id = Source.File_id.create "" name in
+      let s = Source.Snapshot.create id src in
+      module_snaps.* <- M.add String.compare module_snaps.* name s;
+      Some s
+
+let parse_snapshot snap =
+  let p = Syntax.Parser.parse snap in
+  match p.diagnostics with
+  | Cons *(d, _) -> raise (Failure (Source.Diagnostic.message d))
+  | [] -> p
+
+let parsed (_ : unit) =
+  match parsed_foundation.* with
+  | Some p -> p
+  | None ->
+    let p = parse_snapshot (foundation_snapshot ()) in
+    parsed_foundation.* <- Some p;
+    p
+
+let content_digest digest =
+  let w = W.create () in
+  W.string w "stag2-prelude-source-v1";
+  W.string w Prelude_source.foundation;
+  W.list
+    w
+    (fun w pair ->
+       match pair with
+       | name, src ->
+         W.string w name;
+         W.string w src)
+    Prelude_source.modules;
+  digest (W.finish w)
+
+let references visit declarations =
+  let reference (pair : Syntax.Traversal.demand * Syntax.Path.t) =
+    match pair with
+    | _, p ->
+      visit (List.map (fun (n : Syntax.Name.t) -> n.text) p.modules);
+      Syntax.Traversal.empty
+  in
+  let _ = Syntax.Traversal.collect reference declarations in
+  ()
+
+type unit_ = {names : list[string]; body : B.t}
+type source = {tree : Syntax.Parser.t; dependencies : list[string]}
+
+let sources : ptr[M.t[string, source, gc]] = Ptr.make M.empty
+let cache : ptr[M.t[string, unit_, gc]] = Ptr.make M.empty
+let visiting : ptr[Set.t[string]] = Ptr.make (Set.empty ())
+
+let load_guarded (hooks : tier0_hooks) key =
+  match Set.mem visiting.* key with
+  | true -> None
+  | false ->
+    visiting.* <- Set.add visiting.* key;
+    match hooks.load key with
+    | res ->
+      visiting.* <- Set.remove visiting.* key;
+      res
+    | exception exn ->
+      visiting.* <- Set.remove visiting.* key;
+      raise exn
+
+let source name =
+  match M.find String.compare sources.* name with
+  | Some x -> x
+  | None ->
+    let snap =
+      match module_snapshot name with
+      | Some s -> s
+      | None -> raise (Failure (String.append "Unknown Core module " name))
+    in
+    let tree = parse_snapshot snap in
+    let dependencies = Ptr.make [] in
+    references
+      (fun path ->
+         match path with
+         | Cons *(key, _) ->
+           (match List.assoc String.equal key Prelude_source.modules with
+            | None -> ()
+            | Some _ -> dependencies.* <- Cons (Box.make (key, dependencies.*)))
+         | [] -> ())
+      tree.declarations;
+    let item =
+      {tree = tree; dependencies = List.dedup String.compare dependencies.*}
+    in
+    sources.* <- M.add String.compare sources.* name item;
+    item
+
+let bundle names =
+  let first = (source (List.hd_exn names)).tree in
+  let member name =
+    let tree = (source name).tree in
+    let span = (List.hd_exn tree.tokens).span in
+    let label = {Syntax.Name.text = name; span = span} in
+    let expr =
+      {D.expr_desc = Box.make (D.Structure tree.declarations); expr_span = span}
+    in
+    {D.desc = D.Module (label, None, expr); span = span}
+  in
+  match names with
+  | [_] -> first
+  | _ -> {first with declarations = List.map member names}
+
+let prefix names =
+  match names with
+  | [name] -> ["Core"; name]
+  | _ -> ["Core"]
+
+let location unit_ = (B.path unit_.body, prefix unit_.names)
+
+let all_names (_ : unit) =
+  List.map
+    (fun pair -> match pair with name, _ -> name)
+    Prelude_source.modules
+
+let valid_cached_core key names body =
+  let known = all_names () in
+  match names with
+  | [] -> false
+  | Cons *(head, _) ->
+    match
+      (String.equal head key,
+       Core.Option.is_some (B.Codec.prelude body),
+       List.for_all (fun n -> List.mem String.equal n known) names,
+       List.equal String.equal (B.path body) [""; "Core"; key])
+    with
+    | true, true, true, true -> true
+    | _ -> false
+
+let load_roots (hooks : tier0_hooks) check (roots : Set.t[string]) =
+  let names = all_names () in
+  let reach name =
+    let visit seen key =
+      match Set.mem seen key with
+      | true -> seen
+      | false ->
+        List.fold_left visit (Set.add seen key) (source key).dependencies
+    in
+    visit (Set.empty () : Set.t[string]) name
+  in
+  (* The pinned library is small. Partition by mutual reachability, checking
+     each component only after its dependencies. *)
+  let done_ = Ptr.make (Set.empty () : Set.t[string]) in
+  let loaded = Ptr.make [] in
+  let load name =
+    match Set.mem done_.* name with
+    | true -> ()
+    | false ->
+      let deps = reach name in
+      let same other =
+        match Set.mem deps other with
+        | true -> Set.mem (reach other) name
+        | false -> false
+      in
+      let group = List.filter same names in
+      List.iter (fun key -> done_.* <- Set.add done_.* key) group;
+      List.iter (fun key -> List.iter load (source key).dependencies) group;
+      let key = List.hd_exn group in
+      let unit_ =
+        let mem_hit =
+          match M.find String.compare cache.* key with
+          | Some item ->
+            (match List.equal String.equal item.names group with
+             | true -> Some item
+             | false -> None)
+          | None -> None
+        in
+        match mem_hit with
+        | Some item -> item
+        | None ->
+          let from_disk =
+            match load_guarded hooks key with
+            | Some (cached_names, body) ->
+              (match
+                 (List.equal String.equal cached_names group,
+                  valid_cached_core key cached_names body)
+               with
+               | true, true -> Some {names = cached_names; body = body}
+               | _ -> None)
+            | None -> None
+          in
+          let item =
+            match from_disk with
+            | Some hit -> hit
+            | None ->
+              let wanted item = List.exists (Set.mem deps) item.names in
+              let dependencies = List.rev (List.filter wanted loaded.*) in
+              let body =
+                check [""; "Core"; key] (prefix group) dependencies (bundle group)
+              in
+              hooks.save key group body;
+              {names = group; body = body}
+          in
+          cache.* <- M.add String.compare cache.* key item;
+          item
+      in
+      loaded.* <- Cons (Box.make (unit_, loaded.*))
+  in
+  List.iter load (List.filter (Set.mem roots) names);
+  List.rev loaded.*
+
+let select hooks check imports declarations =
+  let names = all_names () in
+  let roots = Ptr.make (Set.empty () : Set.t[string]) in
+  let request name =
+    match List.mem String.equal name names with
+    | true -> roots.* <- Set.add roots.* name
+    | false -> ()
+  in
+  let request_library (lib : B.t) =
+    match B.path lib with
+    | [""; "Core"; key] -> request key
+    | _ -> ()
+  in
+  List.iter
+    (fun (imp : B.t) -> List.iter request_library (B.Codec.libraries imp))
+    imports;
+  references
+    (fun path ->
+       match path with
+       | Cons *("Core", Cons *(name, _)) -> request name
+       | ["Core"] -> List.iter request names
+       | _ -> ())
+    declarations;
+  load_roots hooks check roots.*
+
+let ensure_component (hooks : tier0_hooks) check key =
+  match Set.mem visiting.* key with
+  | true -> None
+  | false ->
+    match M.find String.compare cache.* key with
+    | Some item -> Some item.body
+    | None ->
+      match List.assoc String.equal key Prelude_source.modules with
+      | None -> None
+      | Some _ ->
+        match load_guarded hooks key with
+        | Some (names, body) ->
+          (match valid_cached_core key names body with
+           | true ->
+             let item = {names = names; body = body} in
+             cache.* <- M.add String.compare cache.* key item;
+             Some body
+           | false ->
+             let _ = load_roots hooks check (Set.singleton key) in
+             match M.find String.compare cache.* key with
+             | Some item -> Some item.body
+             | None -> None)
+        | None ->
+          let _ = load_roots hooks check (Set.singleton key) in
+          match M.find String.compare cache.* key with
+          | Some item -> Some item.body
+          | None -> None
+
+let body unit_ = unit_.body
+
+let views solver foundation libraries inside =
+  let base = (Imports.load solver foundation).api in
+  let entries item =
+    let api = (Imports.load solver item.body).api in
+    match item.names with
+    | [name] -> [(name, {S.sharing = S.View; priority = S.Ordinary; api = api})]
+    | _ -> api.modules
+  in
+  let modules = List.concat_map entries libraries in
+  let attach (item : string * S.child) =
+    match item with
+    | "Core", child ->
+      ("Core", {child with api = {child.api with modules = modules}})
+    | other -> other
+  in
+  match inside with
+  | true -> [{base with modules = List.append modules base.modules}]
+  | false -> [{base with modules = List.map attach base.modules}]

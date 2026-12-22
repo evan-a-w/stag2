@@ -1,0 +1,230 @@
+module String = Core.String
+
+let source text =
+  Source.Snapshot.create (Source.File_id.create "." "example.stag") text
+
+let check name imports text api =
+  let interface =
+    match api with
+    | None -> None
+    | Some s -> Some (Syntax.Parser.parse_interface (source s))
+  in
+  Check.Checker.check
+    [name]
+    imports
+    (Syntax.Parser.parse (source text))
+    interface
+
+let show result =
+  match result with
+  | Ok _ -> print_endline "ok"
+  | Error issues ->
+    Core.List.iter (fun d -> print_endline (Source.Diagnostic.code d)) issues
+
+let run text = show (check "Main" [] text None)
+
+let%expect_test "checking a code-free exception visits declarations rather than paths" =
+  let text = {|
+    type leaf = Leaf of int
+    type branch = A of leaf | B of leaf
+    type tree = C of branch | D of branch
+    type forest = E of tree | F of tree
+    exception Payload of forest
+  |} in
+  (match check "Lib" [] text None with
+   | Error _ -> print_endline "fixture rejected"
+   | Ok body ->
+     let api = Typed.Body.exports body in
+     let scope = Check.Scope.create ["Main"] [body] in
+     let calls = Ptr.make 0 in
+     let lookup id =
+       calls.* <- Core.Int.succ calls.*;
+       Core.List.find
+         (fun (d : Types.Signature.declaration) -> Names.Binder.equal id d.id)
+         api.declarations
+     in
+     let span = Source.Span.create (source text) 0 0 in
+     match api.exceptions with
+     | [payload] ->
+       Check.Code_seal.check_exception scope lookup span payload;
+       print_int calls.*
+     | _ -> print_endline "expected one exception");
+  [%expect {| 4 |}]
+
+let views declarations first second arg =
+  let signature a =
+    String.concat
+      ""
+      ["sig type a"; a; " "; declarations; " exception E of "; arg; " end"]
+  in
+  String.concat
+    ""
+    [
+      "module M : sig module I : ";
+      signature first;
+      " module J : ";
+      signature second;
+      " end = struct module I = struct type a = int ";
+      declarations;
+      " exception E of ";
+      arg;
+      " end module J = I end";
+    ]
+
+let%expect_test "exception tag cannot convert an int to a hidden type" =
+  run
+    (String.append
+       (views "" "" " = int" "a")
+       " let forge n : M.I.a = match raise (M.J.E n) with x -> x | exception M.I.E x -> x");
+  [%expect {| exception-views-differ |}]
+
+let%expect_test "exception payload comparison descends into public types" =
+  let mismatch arg = run (views "" "" " = int" arg) in
+  Core.List.iter
+    mismatch
+    [
+      "list[array[a]]";
+      "box[ptr[a]]";
+      "bool * (int * a)";
+      "(a -> int)";
+      "(int -> a)";
+    ];
+  run (views "type t = {x : a}" "" " = int" "t");
+  run (views "type t = R of box[t] | V of a" "" " = int" "t");
+  run (views "type t['x] = A of 'x" "" " = int" "t[a]");
+  run (views "type t['x] = R of box[t['x]] | V of 'x" "" " = int" "t[string]");
+  run (views "type t = {x : int}" "" " = int" "t");
+  run (views "" " = int" " = int" "a");
+  run
+    (String.concat
+       ""
+       ["module Outer : sig end = struct "; views "" "" " = int" "a"; " end"]);
+  [%expect {|
+    exception-views-differ
+    exception-views-differ
+    exception-views-differ
+    exception-views-differ
+    exception-views-differ
+    exception-views-differ
+    exception-views-differ
+    exception-views-differ
+    ok
+    ok
+    ok
+    exception-views-differ
+    |}]
+
+let%expect_test "an unsealed original may coexist with sealed aliases" =
+  run
+    "module M = struct type a = int exception E of a end module N : sig type a exception E of a end = M module Alias = N let f e = match e with Alias.E v -> v | _ -> raise e";
+  run
+    "module W = struct module P = struct type a = int exception E of a end module Q : sig type a = int exception E of a end = P module R : sig type a exception E of a end = P end";
+  run
+    "module M = struct type a = int exception E of a end module N : sig type a exception E of a end = M let x = N.E 1";
+  run
+    "module M : sig type a exception E of a end = struct type a = int exception E of a end module N : sig type a = int exception E of a end = struct type a = int exception E of a end";
+  [%expect {|
+    ok
+    ok
+    type-mismatch
+    ok
+    |}]
+
+let%expect_test "seals across files and imported re-exports" =
+  let impl =
+    "module I = struct type a = int exception E of array[a] end module J = I"
+  in
+  let sig_i = "module I : sig type a = int exception E of array[a] end" in
+  show
+    (check
+       "Lib"
+       []
+       impl
+       (Some
+          (String.append
+             sig_i
+             " module J : sig type a exception E of array[a] end")));
+  let client api =
+    match check "Lib" [] impl api with
+    | Error ds -> show (Error ds)
+    | Ok lib ->
+      show
+        (check
+           "Client"
+           [lib]
+           "module Other : sig type a exception E of array[a] end = Lib.I"
+           None)
+  in
+  client (Some sig_i);
+  client None;
+  [%expect {|
+    exception-views-differ
+    exception-views-differ
+    ok
+    |}]
+
+let%expect_test "expected type selects constructors only for unqualified names" =
+  let prefix = "exception A module M = struct type t = A | B end " in
+  let sample text = run (String.append prefix text) in
+  sample
+    "let describe (v : M.t) = match v with A -> 1 | B -> 2 | exception A -> 3";
+  sample
+    "let f (g : unit -> M.t) = match g () with A -> 1 | B -> 2 | exception A -> 3";
+  sample "let v : M.t = A let w : M.t = B let e = A";
+  sample "let e = match M.A with A -> 0 | B -> 1 | exception M.A -> 2";
+  sample "module N = struct type t = A end let v : M.t = N.A";
+  sample "type u['a] = C of 'a let v : u[M.t] = C A";
+  sample "type u = C of M.t * int let v = C (B, 0)";
+  sample
+    "module N : sig type t end = struct type t = Hidden end let v : N.t = Hidden";
+  [%expect {|
+    ok
+    ok
+    ok
+    type-mismatch
+    type-mismatch
+    ok
+    ok
+    unbound-constructor
+    |}]
+
+let%expect_test "application results and earlier value cases guide constructors" =
+  let prefix = "exception A module M = struct type t = A | B end " in
+  let sample text = run (String.append prefix text) in
+  sample "let p : ptr[M.t] = Ptr.make A";
+  sample "let id x = x let v : M.t = id A";
+  sample "let f b = match b with true -> M.B | false -> A";
+  sample "let first = match () with () -> M.B | exception _ -> A";
+  sample "let second = match () with exception _ -> A | () -> M.B";
+  sample "module N = struct type t = A end let v : ptr[M.t] = Ptr.make N.A";
+  [%expect {|
+    ok
+    ok
+    ok
+    ok
+    ok
+    type-mismatch
+    |}]
+
+let%expect_test "shared payloads and separate abstract declarations" =
+  let expand n arg =
+    match n with
+    | 0 -> arg
+    | _ -> expand (Int.sub n 1) (String.concat "" ["pair["; arg; "]"])
+  in
+  run (views "type pair['x] = 'x * 'x" " = int" " = int" (expand 24 "a"));
+  run (views "" "" "" "a");
+  [%expect {|
+    ok
+    exception-views-differ
+    |}]
+
+let%expect_test "aliases may abstract their own nested declarations" =
+  run
+    "module M = struct module I = struct type t = int end exception E of I.t end module N : sig module I : sig type t end exception E of I.t end = M";
+  run
+    "type t = Nil | Cons of int let x : list[int] = Nil let f (v : list[int]) = match v with Nil -> 0 | Cons *(n,_) -> n";
+  [%expect {|
+    ok
+    ok
+    |}]
