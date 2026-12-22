@@ -7,6 +7,34 @@ source bootstrap/pins
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 export STAG_CACHE_DIR="$out/cache"
+
+# Compare effective V8 limits because they include more than old space.
+(
+  unset NODE_OPTIONS
+  probe='require("node:v8").getHeapStatistics().heap_size_limit'
+  expected=$(node --max-old-space-size=4096 -p "$probe")
+  actual=$("$host" -p "$probe")
+  test "$actual" = "$expected"
+  touch "$out/--max-old-space-size.cjs"
+  export NODE_OPTIONS="--require=\"$out/--max-old-space-size.cjs\""
+  actual=$("$host" -p "$probe")
+  test "$actual" = "$expected"
+  export NODE_OPTIONS="$NODE_OPTIONS \"--max-old-space-size=512\""
+  expected=$(node -p "$probe")
+  actual=$("$host" -p "$probe")
+  test "$actual" = "$expected"
+  check_child_heap() {
+    expected=$(node "$@" -p "$probe")
+    actual=$("$host" -e '
+      require("node:child_process").execFileSync(process.execPath,
+        process.argv.slice(1), {stdio: "inherit"})
+    ' -- "$@" -p "$probe")
+    test "$actual" = "$expected"
+  }
+  check_child_heap
+  check_child_heap --max-old-space-size=768
+)
+
 if [[ ! -f sink/sink/stag || ! -f stag-stdlib/stdlib/prelude/prelude.stag ]]; then
   echo 'Missing dependency sources. Run git submodule update --init --recursive' >&2
   exit 1

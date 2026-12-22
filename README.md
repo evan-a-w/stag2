@@ -50,7 +50,7 @@ bootstrap/node _build/stag2.mjs compile --target=js -o _build/example.mjs _build
 node _build/example.mjs
 ```
 
-[`bootstrap/node`](bootstrap/node) runs a JS-hosted tool with a deep stack: the hosted compiler recurses over syntax trees, and its JS frames overflow Node's default stack on inputs such as a 256-element list literal. Use it for `stag2.mjs` and `stag2_build.mjs`; generated programs run under plain `node`.
+[`bootstrap/node`](bootstrap/node) runs the JS-hosted tools with a deep stack and a default V8 old-space limit of 4096 MiB. Checking the compiler itself can exceed Node’s automatic limit on an 8 GB machine. The wrapper sets this per-process default through `NODE_OPTIONS`, so child Node processes such as JS test workers inherit it. Override it with `NODE_OPTIONS=--max-old-space-size=5120 make`. On memory-constrained machines, build serially with `make -j1`. Generated JS programs run under plain `node`.
 
 Use `run FILE... -- ARG...` or `exec NAME -- ARG...` to pass arguments to an interpreted program. Only arguments following the first `--` appear in `argv ()`. Both commands read standard input with `read_line ()`, which returns `None` at end of input.
 
