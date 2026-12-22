@@ -71,6 +71,25 @@ end
    48-/57-bit user-space heap addresses so conservative GC scanning never
    mistakes a tag for a heap pointer. *)
 let dynamic_tag_base = 1152921504606846976
+
+module Aggregate = struct
+  let header_slot = 0
+  let data_slot = Core.Int.succ header_slot
+  let prefix header data = [header; data]
+end
+
+module Constructor = struct
+  let header tag data size = L.append (Aggregate.prefix tag data) [size]
+  let arity_slot = L.length (Aggregate.prefix () ())
+  let message_slot = L.length (header () () ())
+
+  let words tag data size message =
+    let fields = header tag data size in
+    match message with
+    | None -> fields
+    | Some text -> L.append fields [text]
+end
+
 let bind env id value = Core.Map.add Int.compare env id value
 
 let get env id =
@@ -191,8 +210,16 @@ let lower verified cases =
     let _ = L.fold_left put 0 values in
     base
   in
-  let aggregate b header fields = pack b [header; pack b fields] in
-  let field b base index = load b (load b base 1) index in
+  let aggregate b header fields = pack b (Aggregate.prefix header (pack b fields)) in
+  (* Constructor tags occupy the word used for length on tuples and
+     arrays. Keep the payload arity before any dynamic exception message. *)
+  let constructor b tag fields message =
+    let data = pack b fields in
+    let size = IR.Int (L.length fields) in
+    pack b (Constructor.words tag data size message)
+  in
+  let read_tag b base = load b base Aggregate.header_slot in
+  let field b base index = load b (load b base Aggregate.data_slot) index in
   let pointer b base =
     pack b [base; IR.ptr_to_int_const (IR.Global "empty_path") IR.I64]
   in
@@ -210,10 +237,7 @@ let lower verified cases =
     | Types.Step.Index i -> IR.Int i
     | Types.Step.Label s -> key s
   in
-  let lookup b base item =
-    match item with
-    | Types.Step.Index i -> field b base i
-    | Types.Step.Label label ->
+  let labelled_field b base label =
       let index =
         temp
           b
@@ -297,7 +321,7 @@ let lower verified cases =
     mark b failed;
     let error = L.fold_left (append b) (text "") (message ()) in
     emit b (IR.store IR.I1 (IR.Bool true) (IR.Global "raised"));
-    ret b (aggregate b (IR.Int Names.Binder.invalid_argument.slot) [error]);
+    ret b (constructor b (IR.Int Names.Binder.invalid_argument.slot) [error] None);
     mark b ok
   in
   let array_cell b propagate base key =
@@ -308,10 +332,10 @@ let lower verified cases =
     mark b failed;
     emit b (IR.store IR.I1 (IR.Bool true) (IR.Global "raised"));
     propagate
-      (aggregate
+      (constructor
          b
          (IR.Int Names.Binder.invalid_argument.slot)
-         [text "index out of bounds"]);
+         [text "index out of bounds"] None);
     mark b ok;
     let first = address b (load b base 1) 0 in
     temp b (fun v -> IR.gep v IR.I64 first [(IR.I64, key)])
@@ -349,7 +373,7 @@ let lower verified cases =
       jump b loop;
       mark b loop;
       let xs = t (fun v -> IR.load v IR.I64 cursor) in
-      let tag = load b xs 0 in
+      let tag = read_tag b xs in
       branch
         b
         (t (fun v -> IR.icmp v IR.Eq IR.I64 tag (IR.Int Names.Binder.cons.slot)))
@@ -457,7 +481,7 @@ let lower verified cases =
               emit b (IR.store IR.I1 (IR.Bool true) (IR.Global "raised"));
               ret
                 b
-                (aggregate b (IR.Int Names.Binder.division_by_zero.slot) []);
+                (constructor b (IR.Int Names.Binder.division_by_zero.slot) [] None);
               mark b ok;
               (* LLVM signed division and remainder overflow on min_int / -1.
                  Divide by 1 there and use wrapping negation for the quotient. *)
@@ -709,6 +733,25 @@ let lower verified cases =
     | None -> R.Word value
     | Some entry -> R.Binary (value, entry)
   in
+  (* Typed lowering establishes the aggregate representation, including
+     for values returned by calls and imports. The verifier can check
+     local producers, but a raw native word has no runtime type tag. *)
+  let project_field b root projection =
+    let checked size_slot i =
+      let size = load b root size_slot in
+      let ok = fresh "in_bounds" in
+      let invalid = fresh "invalid_projection" in
+      branch b (temp b (fun v -> IR.icmp v IR.Ult IR.I64 (IR.Int i) size)) ok invalid;
+      mark b invalid;
+      fault b "Invalid pattern binding";
+      mark b ok;
+      field b root i
+    in
+    match projection with
+    | B.Element i | B.Product (Types.Step.Index i) -> checked Aggregate.header_slot i
+    | B.Payload i -> checked Constructor.arity_slot i
+    | B.Product (Types.Step.Label label) -> labelled_field b root label
+  in
   let tests b reg slots failed root items =
     let check condition =
       let parts =
@@ -725,10 +768,10 @@ let lower verified cases =
            IR.Eq,
            zero)
         | B.Equals x -> (root, IR.Eq, literal x)
-        | B.Tag (B.Static tag) -> (load b root 0, IR.Eq, IR.Int tag)
-        | B.Tag (B.Dynamic r) -> (load b root 0, IR.Eq, reg r)
+        | B.Tag (B.Static expected) -> (read_tag b root, IR.Eq, IR.Int expected)
+        | B.Tag (B.Dynamic r) -> (read_tag b root, IR.Eq, reg r)
         | B.Length (n, minimum) ->
-          (load b root 0,
+          (load b root Aggregate.header_slot,
            (match minimum with
             | true -> IR.Uge
             | false -> IR.Eq),
@@ -743,8 +786,8 @@ let lower verified cases =
          match test with
          | B.Check c -> check c
          | B.Bind id -> store b (get slots id) root
-         | B.Field (index, nested) ->
-           tests b reg slots failed (lookup b root index) nested
+         | B.Field (projection, nested) ->
+           tests b reg slots failed (project_field b root projection) nested
          | B.Rest (names, id) -> store b (get slots id) (restrict b root names)
          | B.Deref nested -> tests b reg slots failed (deref b root) nested
          | B.Either (left, right) ->
@@ -961,7 +1004,7 @@ let lower verified cases =
                    IR.I64
                    (IR.Global (global i))
                    [(IR.I64, zero); (IR.I64, zero)])))
-      | B.Project (base, index) -> continue (lookup b (reg base) index)
+      | B.Project (base, index) -> continue (project_field b (reg base) (B.Product index))
       | B.Poly_record (base, fields, removed) ->
         let put acc pair =
           match pair with label, id -> L.append [key label; reg id] acc
@@ -1006,7 +1049,7 @@ let lower verified cases =
              (match label with
               | None -> ()
               | Some name -> labels.* <- bind labels.* n name);
-             aggregate b (IR.Int n) (L.map reg args)
+             constructor b (IR.Int n) (L.map reg args) None
            | B.Dynamic r ->
              let message =
                match (cases, label) with
@@ -1014,7 +1057,7 @@ let lower verified cases =
                  text (String.append "Uncaught exception " name)
                | _ -> zero
              in
-             pack b [reg r; pack b (L.map reg args); message])
+             constructor b (reg r) (L.map reg args) (Some message))
       | B.Cell x -> continue (pointer b (pack b [reg x]))
       | B.Load x -> continue (deref b (reg x))
       | B.Store (base, x) ->
@@ -1026,7 +1069,8 @@ let lower verified cases =
            match op with
            | B.Index (_, _) -> t (fun v -> IR.load v IR.I64 cell)
            | _ -> pointer b (t (fun v -> IR.ptr_to_int v cell IR.I64)))
-      | B.Closure (self, arg, captures, body) ->
+      | B.Closure (self, input, captures, body) ->
+        let arg = input.register in
         let name = fresh "fn" in
         managed
           name
@@ -1171,7 +1215,7 @@ let lower verified cases =
                (fun v ->
                   IR.select v empty IR.I64 (text "Match failure") fault_msg));
           mark b tagged;
-          let tag = load b arg_op 0 in
+          let tag = read_tag b arg_op in
           let dynamic = fresh "dynamic" in
           let static = fresh "static" in
           branch
@@ -1183,7 +1227,7 @@ let lower verified cases =
             dynamic
             static;
           mark b dynamic;
-          let message = load b arg_op 2 in
+          let message = load b arg_op Constructor.message_slot in
           let unnamed =
             temp b (fun v -> IR.icmp v IR.Eq IR.I64 message zero)
           in

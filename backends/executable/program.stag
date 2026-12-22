@@ -15,15 +15,44 @@ let globals (t : t) = t.globals
 
 exception Invalid of string
 
-let bind (scope : S.t[int]) reg =
-  match S.mem scope reg with
-  | true -> raise (Invalid "duplicate register")
-  | false -> S.add scope reg
+(* Shapes known at a definition survive capture and pattern binding.
+   Calls and imports may have no local producer. Constructor arity
+   depends on the selected tag, and array lengths can change after binding. *)
+type width = Exact of int | Mixed of int
 
-let require (scope : S.t[int]) reg =
-  match S.mem scope reg with
-  | true -> ()
-  | false -> raise (Invalid "unbound register")
+let minimum width =
+  match width with Exact n | Mixed n -> n
+
+let join_width a b =
+  match a, b with
+  | Exact n, Exact m ->
+    (match Int.equal n m with true -> a | false -> Mixed (Core.Int.min n m))
+  | _ -> Mixed (Core.Int.min (minimum a) (minimum b))
+
+type shape =
+  | Unknown
+  | Conflict
+  | Scalar
+  | Record
+  | Tuples of width * Core.Map.t[int, array[shape], gc]
+  | Callable of B.representation
+  | Variant
+  | Array
+type scope = Core.Map.t[int, shape, gc]
+
+let define (scope : scope) reg value =
+  match Core.Map.mem Int.compare scope reg with
+  | true -> raise (Invalid "duplicate register")
+  | false -> Core.Map.add Int.compare scope reg value
+
+let bind scope reg = define scope reg Unknown
+
+let lookup (scope : scope) reg =
+  match Core.Map.find Int.compare scope reg with
+  | Some value -> value
+  | None -> raise (Invalid "unbound register")
+
+let require scope reg = let _ = lookup scope reg in ()
 
 let projection step =
   match step with
@@ -32,6 +61,75 @@ let projection step =
     match Int.lt i 0 with
     | true -> raise (Invalid "negative projection")
     | false -> ()
+
+(* Track the known producers of an alternative. An unknown branch adds
+   no evidence, but cannot cancel a restriction from another branch.
+   Join tuple fields only on projection so shared subtrees stay shared. *)
+let join_shapes a b =
+  match a, b with
+  | Unknown, other | other, Unknown -> other
+  | Scalar, Scalar | Record, Record | Variant, Variant | Array, Array -> a
+  | Tuples (n, left), Tuples (m, right) ->
+    let add id fields acc = Core.Map.add Int.compare acc id fields in
+    Tuples (join_width n m, Core.Map.fold add left right)
+  | Callable B.Opaque, Callable _ -> b
+  | Callable _, Callable B.Opaque -> a
+  | Callable B.Scalar, Callable B.Scalar
+  | Callable B.Record_fields, Callable B.Record_fields
+  | Callable B.Constructor, Callable B.Constructor
+  | Callable B.Elements, Callable B.Elements -> a
+  | Callable (B.Tuple_fields n), Callable (B.Tuple_fields m) ->
+    (match Int.equal n m with true -> a | false -> Conflict)
+  | _ -> Conflict
+
+let field_shape subject field =
+  projection (B.field_step field);
+  match subject, field with
+  | Unknown, _ | Record, B.Product (Types.Step.Label _)
+  | Variant, B.Payload _ | Array, B.Element _ -> Unknown
+  | Tuples (width, producers), B.Product (Types.Step.Index i) ->
+    let project _ fields acc = join_shapes acc fields.[i] in
+    (match Int.lt i (minimum width) with
+     | false -> raise (Invalid "tuple projection out of bounds")
+     | true -> Core.Map.fold project producers Unknown)
+  | _ -> raise (Invalid "incompatible pattern projection")
+
+(* A parameter constrains the tuple width without allocating fields from
+   a potentially untrusted encoded width. Local producers add field shapes. *)
+let parameter_shape representation =
+  match representation with
+  | B.Opaque -> Unknown
+  | B.Scalar -> Scalar
+  | B.Tuple_fields width ->
+    (match Int.lt width 0 with
+     | true -> raise (Invalid "negative tuple width")
+     | false -> Tuples (Exact width, Core.Map.empty))
+  | B.Record_fields -> Record
+  | B.Constructor -> Variant
+  | B.Elements -> Array
+
+let check_argument expected actual =
+  match expected, actual with
+  | B.Opaque, _ | _, Unknown -> ()
+  | _ ->
+    match join_shapes (parameter_shape expected) actual with
+    | Tuples (Mixed _, _) -> raise (Invalid "incompatible tuple argument width")
+    | Conflict -> raise (Invalid "incompatible argument representation")
+    | _ -> ()
+
+let shape next scope op =
+  match op with
+  | B.Tuple fields ->
+    let items = Array.of_list (L.map (lookup scope) fields) in
+    let id = next.* in
+    next.* <- Core.Int.succ id;
+    Tuples (Exact (Array.length items), Core.Map.singleton id items)
+  | B.Project (base, step) -> field_shape (lookup scope base) (B.Product step)
+  | B.Construct (_, _, _) -> Variant
+  | B.Array _ -> Array
+  | B.Poly_record (_, _, _) -> Record
+  | B.Literal _ | B.Layout (_, _) -> Scalar
+  | _ -> Unknown
 
 let unique labels =
   let add seen label =
@@ -42,38 +140,51 @@ let unique labels =
   let _ = L.fold_left add Core.Map.empty labels in
   ()
 
-let empty (_ : unit) : S.t[int] = S.empty ()
+let empty (_ : unit) : scope = Core.Map.empty
 
-let check_test outer scope test =
+let check_test outer subject scope test =
   match test with
   | B.Check (B.Tag (B.Dynamic reg)) ->
     require outer reg;
     scope
   | B.Check _ -> scope
-  | B.Bind id -> bind scope id
+  | B.Bind id -> define scope id subject
   | B.Rest (labels, id) ->
     unique labels;
-    bind scope id
-  | B.Deref tests -> L.fold_left (check_test outer) scope tests
+    (match subject with
+     | Unknown | Record -> define scope id Record
+     | _ -> raise (Invalid "record remainder on non-record"))
+  | B.Deref tests -> L.fold_left (check_test outer Unknown) scope tests
   | B.Field (index, tests) ->
-    projection index;
-    L.fold_left (check_test outer) scope tests
+    let child = field_shape subject index in
+    L.fold_left (check_test outer child) scope tests
   | B.Either (left, right) ->
-    let a = L.fold_left (check_test outer) scope left in
-    let b = L.fold_left (check_test outer) scope right in
-    match (S.subset a b, S.subset b a) with
-    | true, true -> a
-    | _ -> raise (Invalid "inconsistent alternative bindings")
+    (* Each branch produces only its bindings. Dynamic tag lookups
+       always use the scope from outside the pattern. *)
+    let branch items = L.fold_left (check_test outer subject) (empty ()) items in
+    let a = branch left in
+    let b = branch right in
+    let different _ = raise (Invalid "inconsistent alternative bindings") in
+    match Int.equal (Core.Map.cardinal a) (Core.Map.cardinal b) with
+    | false -> different ()
+    | true ->
+      let join id left_shape acc =
+        match Core.Map.find Int.compare b id with
+        | None -> different ()
+        | Some right_shape -> define acc id (join_shapes left_shape right_shape)
+      in
+      Core.Map.fold join a scope
 
 type context = Runtime | Test | Stage of int
 
-let check context count scope (block : B.t) =
+let check_block next context count scope (block : B.t) =
   match block with
-  | B.Return r -> require scope r
+  | B.Return r -> lookup scope r
   | B.Let (r, op, rest) ->
     L.iter (require scope) (B.inputs op);
-    let branch (arm : B.arm) =
-      check context count (L.fold_left (check_test scope) scope arm.tests) arm.body
+    let branch subject result (arm : B.arm) =
+      let local = L.fold_left (check_test scope subject) scope arm.tests in
+      join_shapes result (check_block next context count local arm.body)
     in
     (match op with
      | B.Primitive Types.Primitive.Code_run ->
@@ -114,23 +225,43 @@ let check context count scope (block : B.t) =
        unique (L.map (fun pair -> match pair with name, _ -> name) fields)
      | B.Offset [] -> raise (Invalid "empty offset")
      | B.Offset fields -> L.iter projection fields
-     | B.Project (_, index) | B.Field_cell (_, index) -> projection index
-     | B.Closure (self, arg, captures, code) ->
-       let local_scope = L.fold_left bind (empty ()) captures in
-       let params = bind local_scope arg in
-       let inner =
-         match self with
-         | Some id -> bind params id
-         | None -> params
-       in
-       check context count inner code.*
-     | B.Select (_, arms) -> L.iter branch arms
-     | B.Handle (subject, values, raised) ->
-       check context count scope subject.*;
-       L.iter branch values;
-       L.iter branch raised
+     | B.Field_cell (_, index) -> projection index
+     | B.Call (fn, arg) ->
+       (match lookup scope fn with
+        | Callable domain -> check_argument domain (lookup scope arg)
+        | Unknown -> ()
+        | _ -> raise (Invalid "incompatible call target"))
      | _ -> ());
-    check context count (bind scope r) rest.*
+    let result =
+      match op with
+      | B.Closure (self, arg, captures, code) ->
+        let capture local id = define local id (lookup scope id) in
+        let local_scope = L.fold_left capture (empty ()) captures in
+        let domain = parameter_shape arg.representation in
+        let callable = Callable arg.representation in
+        let params = define local_scope arg.register domain in
+        let inner =
+          match self with
+          | Some id -> define params id callable
+          | None -> params
+        in
+        let _ = check_block next context count inner code.* in
+        callable
+      | B.Select (root, arms) ->
+        L.fold_left (branch (lookup scope root)) Unknown arms
+      | B.Handle (subject, values, raised) ->
+        let value = check_block next context count scope subject.* in
+        let normal = L.fold_left (branch value) Unknown values in
+        L.fold_left (branch Unknown) normal raised
+      | _ -> shape next scope op
+    in
+    check_block next context count (define scope r result) rest.*
+
+(* Register names can repeat inside a closure. Producer identities are
+   unique across the whole block including its captured values. *)
+let check context count scope block =
+  let _ = check_block (Ptr.make 0) context count scope block in
+  ()
 
 let verify_with_globals items block =
   let validate = check Runtime (L.length items) (empty ()) in
@@ -170,7 +301,7 @@ let verify_fragment setup access size block =
       | _ -> raise (Invalid "unbound stage global")
   in
   match
-    (let _ = L.fold_left check_slot (empty ()) access in
+    (let _ = L.fold_left check_slot (S.empty ()) access in
      check (Stage size) count (empty ()) block)
   with
   | exception Invalid msg -> Error msg

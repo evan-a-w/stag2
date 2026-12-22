@@ -438,6 +438,24 @@ run_both() {
   run_compiled "$name"
 }
 run_parallel run_both exceptions places modes integers scalars implicits offsets variants records record_shadow arrays code structure contexts coroutines sealed_frames local_exceptions staging runtime_edge either wide collections shortlist longlist
+# A specialised projection may run without the original length test.
+cp arrays.mjs pattern_bounds.mjs
+cat >> pattern_bounds.mjs <<'JS'
+
+import {strict as checkBounds} from 'node:assert';
+const readElement = (a, i) => binding(patternElement(a, i));
+const probeArray = new StagArray([12n, 99n]);
+checkBounds.equal(readElement(probeArray, 1), 99n);
+arrayDrop(probeArray);
+checkBounds.throws(() => readElement(probeArray, 1), /Invalid pattern binding/);
+checkBounds.equal(readElement(probeArray, 0), 12n);
+arrayClear(probeArray);
+checkBounds.throws(() => readElement(probeArray, 0), /Invalid pattern binding/);
+checkBounds.throws(() => readElement(null, 0), /Invalid pattern binding/);
+JS
+"$host" pattern_bounds.mjs > pattern_bounds.actual
+cmp arrays.expected pattern_bounds.actual
+
 if (( $(wc -c < longlist.mjs) >= 3 * $(wc -c < shortlist.mjs) )); then
   echo 'Doubling list pattern length tripled the generated JS size' >&2
   exit 1

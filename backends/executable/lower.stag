@@ -102,6 +102,15 @@ module Builder = struct
       t.ops.*
 end
 
+let representation ty =
+  match Types.Ty.view ty with
+  | Types.Ty.Int | Types.Ty.Bool | Types.Ty.Char | Types.Ty.Unit | Types.Ty.String -> B.Scalar
+  | Types.Ty.Tuple fields -> B.Tuple_fields (L.length fields)
+  | Types.Ty.Poly_record (_, _) -> B.Record_fields
+  | Types.Ty.Variant (_, _) | Types.Ty.List _ | Types.Ty.Exn -> B.Constructor
+  | Types.Ty.Array _ -> B.Elements
+  | _ -> B.Opaque
+
 let pattern_register (regs : Registers.t) (p : P.t) name =
   let id = Registers.resolve regs name in
   (match regs.sizes with
@@ -117,9 +126,10 @@ let pattern regs (p : P.t) : list[B.test] =
     | [] -> []
     | tests -> [B.Field (i, tests)]
   in
-  let fields children =
-    L.concat (L.mapi (fun i x -> field (Types.Step.Index i) x) children)
+  let fields project children =
+    L.concat (L.mapi (fun i x -> field (project i) x) children)
   in
+  let payload i = B.Payload i in
   match p.desc.* with
   | P.Wildcard -> []
   | P.Variable (name, _) -> [B.Bind (pattern_register regs p name)]
@@ -127,11 +137,11 @@ let pattern regs (p : P.t) : list[B.test] =
   | P.Member (_, sub) -> pattern regs sub
   | P.Deref sub -> [B.Deref (pattern regs sub)]
   | P.Array (ps, open_tail) ->
-    Cons (Box.make (B.Check (B.Length (L.length ps, open_tail)), fields ps))
-  | P.Tuple ps -> fields ps
+    Cons (Box.make (B.Check (B.Length (L.length ps, open_tail)), fields (fun i -> B.Element i) ps))
+  | P.Tuple ps -> fields (fun i -> B.Product (Types.Step.Index i)) ps
   | P.Poly_record (items, rest) ->
     (let child pair =
-       match pair with name, x -> field (Types.Step.Label name) x
+       match pair with name, x -> field (B.Product (Types.Step.Label name)) x
      in
      let tests = L.concat_map child items in
      match rest with
@@ -146,15 +156,15 @@ let pattern regs (p : P.t) : list[B.test] =
     Cons
       (Box.make
          (B.Check (B.Tag (B.Static (Registers.poly_tag regs label))),
-          fields [child]))
+          fields payload [child]))
   | P.Construct (P.Static name, ps) ->
     Cons
       (Box.make
-         (B.Check (B.Tag (B.Static (Registers.tag regs name))), fields ps))
+         (B.Check (B.Tag (B.Static (Registers.tag regs name))), fields payload ps))
   | P.Construct (P.Dynamic name, ps) ->
     Cons
       (Box.make
-         (B.Check (B.Tag (B.Dynamic (Registers.resolve regs name))), fields ps))
+         (B.Check (B.Tag (B.Dynamic (Registers.resolve regs name))), fields payload ps))
   | P.Or (a, b) -> [B.Either (pattern regs a, pattern regs b)]
 
 let slot_of regs (ctx : Registers.frame_context) idx =
@@ -200,7 +210,7 @@ let expr (b : Builder.t) (e : E.t) =
     let child = Builder.create regs in
     let result = Storage.size regs.storage (Builder.emit child) regs.sizes e.ty in
     let code = Builder.finish child result in
-    emit (B.Closure (None,arg,Capture.closure None arg code,Box.make code))
+    emit (B.Closure (None, B.parameter arg,Capture.closure None arg code,Box.make code))
   | E.Reference (id, payload) ->
     let value = sub payload in
     (match regs.staging with
@@ -218,7 +228,7 @@ let expr (b : Builder.t) (e : E.t) =
        let exn = put (B.Construct (B.Static Names.Binder.failure.slot, Some Names.Binder.failure.name, [message])) in
        let fail = put (B.Primitive Types.Primitive.Raise) in
        let result = put (B.Call (fail, exn)) in
-       emit (B.Closure (None, arg, [], Box.make (Builder.finish inner result))))
+       emit (B.Closure (None, B.parameter arg, [], Box.make (Builder.finish inner result))))
   | E.Code (id, q, syntax) ->
     let thunk =
       match q.slot, regs.staging, q.thunk with
@@ -286,7 +296,7 @@ let expr (b : Builder.t) (e : E.t) =
       Suspension.convert fresh captured (Builder.finish wrapper result)
     in
     let step_op =
-      B.Closure (None, input, Capture.closure None input code, Box.make code)
+      B.Closure (None, B.parameter input, Capture.closure None input code, Box.make code)
     in
     Builder.splice b (Suspension.bundle fresh captured step_op)
   | E.Suspension (key, susp) ->
@@ -341,7 +351,7 @@ let expr (b : Builder.t) (e : E.t) =
     let thunk = Builder.emit inner project in
     let context = Builder.emit inner (B.Poly_record (None, [], [])) in
     let result = Builder.emit inner (B.Call (thunk, context)) in
-    emit (B.Closure (None, code, [], Box.make (Builder.finish inner result)))
+    emit (B.Closure (None, B.parameter code, [], Box.make (Builder.finish inner result)))
   | E.Primitive p -> emit (B.Primitive p)
   | E.Deref value | E.Load value -> emit (B.Load (sub value))
   | E.Store (pointer, value) ->
@@ -442,7 +452,7 @@ let expr (b : Builder.t) (e : E.t) =
     lower_binding child binding;
     expr child body
   | E.Fun (params, body) ->
-    emit (function_op {regs with loops = []; frame = None} None params body)
+    emit (function_op {regs with loops = []; frame = None} None (Some e.ty) params body)
   | E.Match (x, arms) ->
     let scrutinee = sub x in
     emit (B.Select (scrutinee, L.map branch arms))
@@ -452,21 +462,30 @@ let expr (b : Builder.t) (e : E.t) =
     let handlers = L.map branch raised in
     emit (B.Handle (Box.make protected, normal, handlers))
 
-let function_op regs self params body =
+let function_op regs self signature params body =
   match params with
   | [] -> raise (Failure "empty parameter list")
   | Cons cell ->
     match cell.* with
     | param, rest ->
       let arg = Registers.param regs param in
-      let child = Builder.create regs in
-      let r =
-        match rest with
-        | [] -> expr child body
-        | _ -> Builder.emit child (function_op regs None rest body)
+      let boundary =
+        match Core.Option.map Types.Ty.view signature with
+        | Some (Types.Ty.Arrow (pair, _)) ->
+          (match pair.* with domain, result -> (representation domain, Some result))
+        | _ -> (B.Opaque, None)
       in
-      let code = Builder.finish child r in
-      B.Closure (self, arg, Capture.closure self arg code, Box.make code)
+      match boundary with
+      | repr, result_ty ->
+        let parameter = {B.register = arg; representation = repr} in
+        let child = Builder.create regs in
+        let r =
+          match rest with
+          | [] -> expr child body
+          | _ -> Builder.emit child (function_op regs None result_ty rest body)
+        in
+        let code = Builder.finish child r in
+        B.Closure (self, parameter, Capture.closure self arg code, Box.make code)
 
 (* A nonexpansive binding evaluates once, even when its result needs
    several dictionaries. Pattern tests can observe the value's shape but
@@ -499,22 +518,17 @@ let abstract_layout (outer : Builder.t) self keys args code =
       | original, projected -> ([make original], [make projected])
     in
     let one test =
-      match test with
-      | B.Check (B.Tag _) | B.Check (B.Length (_, _)) ->
-        (* The tag or length also identifies the field representation. *)
-        [([test], [test])]
-      | _ ->
-        match L.mem Int.equal id (B.bound [test]) with
-        | false -> [([test], [])]
-        | true ->
-          match test with
-          | B.Field (step, children) ->
-            L.map (lift (fun xs -> B.Field (step, xs))) (paths id output children)
-          | B.Deref children -> L.map (lift (fun xs -> B.Deref xs)) (paths id output children)
-          | B.Either (left, right) -> L.append (paths id output left) (paths id output right)
-          | B.Bind _ -> [([test], [B.Bind output])]
-          | B.Rest (labels, _) -> [([test], [B.Rest (labels, output)])]
-          | B.Check _ -> [([test], [])]
+      match L.mem Int.equal id (B.bound [test]) with
+      | false -> [([test], [])]
+      | true ->
+        match test with
+        | B.Field (step, children) ->
+          L.map (lift (fun xs -> B.Field (step, xs))) (paths id output children)
+        | B.Deref children -> L.map (lift (fun xs -> B.Deref xs)) (paths id output children)
+        | B.Either (left, right) -> L.append (paths id output left) (paths id output right)
+        | B.Bind _ -> [([test], [B.Bind output])]
+        | B.Rest (labels, _) -> [([test], [B.Rest (labels, output)])]
+        | B.Check _ -> [([test], [])]
     in
     match tests with
     | [] -> [([], [])]
@@ -547,7 +561,7 @@ let abstract_layout (outer : Builder.t) self keys args code =
           let out = Registers.fresh here.regs in
           let code = B.Let (out, extract projections, Box.make (B.Return out)) in
           let captures = Capture.closure None subject code in
-          let fn = Builder.emit local (B.Closure (None, subject, captures, Box.make code)) in
+          let fn = Builder.emit local (B.Closure (None, B.parameter subject, captures, Box.make code)) in
           {B.tests = decisions original; body = Builder.finish local fn}
       in
       let fn = Builder.emit here (B.Select (subject, L.map choice alternatives)) in
@@ -610,14 +624,7 @@ let abstract_layout (outer : Builder.t) self keys args code =
           in
           let result = L.fold_left add body bindings in
           let param = Registers.fresh eager.regs in
-          let unpack tail pair =
-            match pair with
-            | i, id -> B.Let (id, B.Project (param, Types.Step.Index i), Box.make tail)
-          in
-          let indexed = L.mapi (fun i id -> (i, id)) inputs in
-          let body_code = L.fold_left unpack result (L.rev indexed) in
-          let captures = Capture.closure None param body_code in
-          let fn = Builder.emit here (B.Closure (None, param, captures, Box.make body_code)) in
+          let fn = Builder.emit here (Capture.tuple_closure None param inputs result) in
           {arm with body = Builder.finish here fn}
         in
         let fn = Builder.emit eager (B.Select (subject, L.map branch arms)) in
@@ -671,7 +678,7 @@ let initialise (b : Builder.t) (binding : E.binding) =
               Builder.finish inner result
           in
           let captures = Capture.closure recursive arg body in
-          Builder.emit builder (B.Closure (recursive, arg, captures, Box.make body))
+          Builder.emit builder (B.Closure (recursive, B.parameter arg, captures, Box.make body))
       in
       curry b self args
   in
@@ -707,7 +714,7 @@ let lower_binding (b : Builder.t) (binding : E.binding) =
     match (binding.kind, binding.name, binding.value.desc.*,Storage.parameters b.regs.storage binding) with
     | (Syntax.Ast.Expr.Recursive | Syntax.Ast.Expr.Nonrecursive), Some name, E.Fun (params, body), [] ->
       let self = match binding.kind with Syntax.Ast.Expr.Recursive -> Some (Registers.resolve b.regs name) | _ -> None in
-      Builder.emit b (function_op {b.regs with loops = []; frame = None} self params body)
+      Builder.emit b (function_op {b.regs with loops = []; frame = None} self (Some binding.value.ty) params body)
     | _ -> initialise b binding
   in
   match binding.name with
