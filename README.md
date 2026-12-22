@@ -159,7 +159,11 @@ Release Sink observers when the view closes and discard obsolete requests. Each 
 
 Use `bootstrap/node _build/stag2_build.mjs bench [FILTER ...]` in a Stag project. It selects `let%bench` cases by substring, evaluates each selected argument once and reports the median of five timed batches. The runner initialises targets with selected cases and discards program output during benchmarking. These timings measure the Stag 2 interpreter. See [the comparison harness](harness/bench/README.md) to compare the same workloads across interpreters, generated JS and LLVM.
 
+Stag checks the whole target, then lowers the selected cases and their argument expressions. A filter that matches nothing runs no initialisers. When cases are selected, observable top-level initialisers still run in source order. The cache distinguishes different filter lists.
+
 Parameter labels use the argument's source text with whitespace collapsed and a 40-byte limit, following the Stag 1 compiled convention. Stag 2 validates all labels in each target before filtering, so a duplicate can fail a target even when the filter excludes it. Stag 1 detects parameter collisions while preparing matching groups.
+
+A JavaScript external in a reachable function requires a JS target. The interpreter, JIT and native compiler report `unsupported-external` at its use site before starting the program. An unused function or an excluded benchmark argument can refer to a JS external without imposing that requirement on the selected code.
 
 ## LLVM JIT test host
 
