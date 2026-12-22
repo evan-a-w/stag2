@@ -1,4 +1,5 @@
 module A = Js_ast
+module D = Executable.Direct
 module B = Executable.Block
 module P = Types.Primitive
 module L = Core.List
@@ -91,117 +92,9 @@ let predicate add_stmt root tests =
 
 type dest = Tail | Assign of A.ident * A.ident
 
-type loop_ctx = {self : int; param : A.ident; label : A.ident}
-
-type use_counts = {total : M.t[int, int, gc]; callee : M.t[int, int, gc]}
+type loop_ctx = {slots : list[A.ident]; label : A.ident; used : ptr[bool]}
 
 type known_prim = {prim : P.t; rev_args : list[int]}
-
-let bump map id =
-  let count =
-    match M.find Int.compare map id with
-    | None -> 1
-    | Some n -> Int.add n 1
-  in
-  M.add Int.compare map id count
-
-let lookup_count map id =
-  match M.find Int.compare map id with
-  | None -> 0
-  | Some n -> n
-
-let count_uses (root_block : B.t) =
-  let total = Ptr.make M.empty in
-  let callee = Ptr.make M.empty in
-  let add_total id = total.* <- bump total.* id in
-  let add_callee id = callee.* <- bump callee.* id in
-  let walk (block : B.t) =
-    match block with
-    | B.Return r -> add_total r
-    | B.Let (_, op, next) ->
-      (match op with
-       | B.Call (fn, arg) ->
-         add_callee fn;
-         add_total fn;
-         add_total arg
-       | _ -> L.iter add_total (B.inputs op));
-      (match op with
-       | B.Select (_, arms) ->
-         L.iter
-           (fun (arm : B.arm) ->
-              L.iter add_total (B.test_inputs arm.tests);
-              walk arm.body)
-           arms
-       | B.Handle (subject, values, raised) ->
-         walk subject.*;
-         L.iter
-           (fun (arm : B.arm) ->
-              L.iter add_total (B.test_inputs arm.tests);
-              walk arm.body)
-           values;
-         L.iter
-           (fun (arm : B.arm) ->
-              L.iter add_total (B.test_inputs arm.tests);
-              walk arm.body)
-           raised
-       | _ -> ());
-      walk next.*
-  in
-  walk root_block;
-  {total = total.*; callee = callee.*}
-
-let callee_only (uses : use_counts) id =
-  let total = lookup_count uses.total id in
-  match Int.lt 0 total with
-  | false -> false
-  | true -> Int.equal total (lookup_count uses.callee id)
-
-let has_self_tail_call self (block : B.t) =
-  match block with
-  | B.Return _ -> false
-  | B.Let (id, op, next) ->
-    let is_tail =
-      match next.* with
-      | B.Return res -> Int.equal res id
-      | _ -> false
-    in
-    match is_tail with
-    | false -> has_self_tail_call self next.*
-    | true ->
-      match op with
-      | B.Call (fn, _) -> Int.equal fn self
-      | B.Select (_, arms) ->
-        L.exists (fun (arm : B.arm) -> has_self_tail_call self arm.body) arms
-      | B.Handle (_, values, raised) ->
-        (match L.exists (fun (arm : B.arm) -> has_self_tail_call self arm.body) values with
-         | true -> true
-         | false -> L.exists (fun (arm : B.arm) -> has_self_tail_call self arm.body) raised)
-      | _ -> false
-
-let param_captured param (block : B.t) =
-  let walk (b : B.t) =
-    match b with
-    | B.Return _ -> false
-    | B.Let (_, op, next) ->
-      let in_op =
-        match op with
-        | B.Closure (_, _, captures, _) -> L.exists (Int.equal param) captures
-        | B.Select (_, arms) ->
-          L.exists (fun (arm : B.arm) -> walk arm.body) arms
-        | B.Handle (subject, values, raised) ->
-          (match walk subject.* with
-           | true -> true
-           | false ->
-             match L.exists (fun (arm : B.arm) -> walk arm.body) values with
-             | true -> true
-             | false -> L.exists (fun (arm : B.arm) -> walk arm.body) raised)
-        | _ -> false
-      in
-      match in_op with
-      | true -> true
-      | false -> walk next.*
-  in
-  walk block
 
 let emit_return add dest expr =
   match dest with
@@ -210,31 +103,32 @@ let emit_return add dest expr =
     add (A.Expr_stmt (A.assign_var target expr));
     add (A.Break (Some label))
 
-let make_emitter on_expect =
+let make_emitter verified on_expect =
+  let base = D.create (Executable.Program.globals verified) in
   let next_id = Ptr.make 0 in
   let fresh prefix =
     let n = next_id.* in
     next_id.* <- Int.add n 1;
     String.append prefix (Int.to_string n)
   in
-  let emit_fn_body (root_body : B.t) (loop_ctx : option[loop_ctx]) =
-    let uses = count_uses root_body in
-    let emit_block dest lctx known (body : B.t) =
+  let emit_fn_body scope (root_body : B.t) (loop_ctx : option[loop_ctx]) =
+    let emit_block scope dest lctx known (body : B.t) =
+      let plan = D.analyse scope body in
       let out = [||] in
       let add s = Array.push out s in
-      let emit_arms_into emit_into d lc kn root arms fallback =
+      let emit_arms_into child emit_into d lc kn root arms fallback =
         L.iter
           (fun (arm : B.arm) ->
              let arm_stmts = [||] in
              let add_arm s = Array.push arm_stmts s in
              L.iter (fun r -> add_arm (A.Let_decl (reg r, None))) (B.bound arm.tests);
              let test = predicate add_arm root arm.tests in
-             add_arm (A.If (test, emit_block d lc kn arm.body, None));
+             add_arm (A.If (test, emit_block child d lc kn arm.body, None));
              emit_into (A.Block (Array.to_list arm_stmts)))
           arms;
         emit_into fallback
       in
-      let emit_handle_into emit_into d lc kn subject values raised =
+      let emit_handle_into child emit_into d lc kn subject values raised =
         let n = next_id.* in
         next_id.* <- Int.add n 1;
         let suffix = Int.to_string n in
@@ -246,7 +140,7 @@ let make_emitter on_expect =
         emit_into (A.Let_decl (err_var, None));
         emit_into (A.Let_decl (ok_var, Some (A.bool false)));
         let subj_stmts =
-          emit_block (Assign (subj_var, subj_lbl)) None kn subject
+          emit_block child (Assign (subj_var, subj_lbl)) None kn subject
         in
         let try_body = [
           A.Labeled (subj_lbl, subj_stmts);
@@ -261,7 +155,7 @@ let make_emitter on_expect =
         ] in
         emit_into (A.Try (try_body, "$err", catch_body));
         let val_out = [||] in
-        emit_arms_into
+        emit_arms_into child
           (fun s -> Array.push val_out s)
           d
           lc
@@ -270,7 +164,7 @@ let make_emitter on_expect =
           values
           (A.Throw (A.new_ (A.var "Error") [A.string "Match failure"]));
         let err_out = [||] in
-        emit_arms_into
+        emit_arms_into child
           (fun s -> Array.push err_out s)
           d
           lc
@@ -297,6 +191,97 @@ let make_emitter on_expect =
               add (A.Const (reg id, expr));
               rec_block kn next.*
           in
+          match D.action plan id with
+          | D.Current key ->
+            finish_expr (match key with Some r -> reg_var r | None -> A.var "$self")
+          | D.Skip -> rec_block kn next.*
+          | D.Apply (target, fn, args) ->
+            let actual = L.map reg_var args in
+            (match (target, is_tail_return, dest, lctx) with
+             | D.Self, true, Tail, Some lc ->
+               lc.used.* <- true;
+               let assign slots values =
+                 match (slots, values) with
+                 | Cons *(slot, rest), Cons *(value, more) ->
+                   add (A.Expr_stmt (A.assign_var slot value));
+                   assign rest more
+                 | [], [] -> add (A.Continue (Some lc.label))
+                 | _ -> raise (Failure "Invalid direct call arity")
+               in
+               assign lc.slots actual
+             | _ ->
+               let f = reg_var fn in
+               let call =
+                 match actual with
+                 | Cons *(_, []) -> A.call f actual
+                 | _ -> A.call (A.member f "$direct") (Cons (Box.make (f, actual)))
+               in
+               match (is_tail_return, dest) with
+               | true, Tail ->
+                 let bounce =
+                   match actual with
+                   | Cons *(x, []) -> [f; x]
+                   | _ -> [A.arrow_expr [] call; A.Undefined]
+                 in
+                 add (A.Return (Some (A.new_ (A.var "$Bounce") bounce)))
+               | _ -> finish_expr (A.call_id "$run" [call]))
+          | D.Define (worker, global) ->
+            let self = worker.self in
+            let params = L.map (fun (p : B.parameter) -> reg p.register) worker.parameters in
+            let slots = L.map (String.append "$a_") params in
+            let label = match (self, global) with None, None -> "$loop" | _ -> fresh "$loop" in
+            let lc = {slots = slots; label = label; used = Ptr.make false} in
+            let inner = D.nested plan id in
+            let statements = emit_fn_body inner worker.body (Some lc) in
+            let make prefix name =
+              match lc.used.* with
+              | false ->
+                (match name with
+                 | None -> A.arrow_block (L.append prefix params) statements
+                 | Some _ -> A.fn name (L.append prefix params) statements)
+              | true ->
+                let bind p = A.Const (p, A.var (String.append "$a_" p)) in
+                let body = L.append (L.map bind params) statements in
+                A.fn name (L.append prefix slots)
+                  [A.Labeled (lc.label, [A.While (A.bool true, body)])]
+            in
+            (match params with
+             | Cons *(_, []) ->
+               let name =
+                 match (self, global) with
+                 | Some r, _ -> Some (reg r)
+                 | None, Some _ -> Some "$self"
+                 | None, None -> None
+               in
+               finish_expr (make [] name)
+             | _ ->
+               let receiver = match self with None -> "$self" | Some r -> reg r in
+               let direct = make [receiver] None in
+               match D.needs_entry plan id with
+               | false -> finish_expr (A.obj [A.key "$direct" direct])
+               | true ->
+                 (* The original nested arrows capture only parameters used
+                    by the next stage. Dead slots are never read by the body. *)
+                 let entry = A.var "$entry" in
+                 let collect names live rev =
+                   match (names, live) with
+                   | Cons *(p, more), Cons *(used, rest) ->
+                     let value = match used with true -> A.var p | false -> A.Undefined in
+                     let result = collect more rest (Cons (Box.make (value, rev))) in
+                     A.arrow_expr [p] result
+                   | [], [] ->
+                     A.call (A.member entry "$direct") (Cons (Box.make (entry, L.rev rev)))
+                   | _ -> raise (Failure "Invalid curry parameters")
+                 in
+                 let wrapper =
+                   match (params, worker.live) with
+                   | Cons *(p, more), Cons *(used, rest) ->
+                     let value = match used with true -> A.var p | false -> A.Undefined in
+                     A.fn (Some "$entry") [p] [A.Return (Some (collect more rest [value]))]
+                   | _ -> raise (Failure "Empty curry parameters")
+                 in
+                 finish_expr (A.call_id "$curry" [direct; wrapper]))
+          | D.Ordinary ->
           match op with
           | B.Suspend _ | B.Transfer (_, _) ->
             raise (Failure "Unconverted suspension")
@@ -316,7 +301,7 @@ let make_emitter on_expect =
           | B.Primitive p ->
             let prim_expr = Atom.primitive p in
             let next_kn = M.add Int.compare kn id {prim = p; rev_args = []} in
-            (match (is_tail_return, callee_only uses id) with
+            (match (is_tail_return, D.callee_only plan id) with
              | false, true -> rec_block next_kn next.*
              | true, _ -> emit_return add dest prim_expr
              | false, false ->
@@ -394,92 +379,27 @@ let make_emitter on_expect =
                       (Atom.primitive info.prim)
                       (L.rev new_rev)
                   in
-                  match (is_tail_return, callee_only uses id) with
+                  match (is_tail_return, D.callee_only plan id) with
                   | false, true -> rec_block next_kn next.*
                   | true, _ -> emit_return add dest (partial_expr ())
                   | false, false ->
                     add (A.Const (reg id, partial_expr ()));
                     rec_block next_kn next.*)
              | None ->
-               match is_tail_return with
-               | true ->
-                 (match dest with
-                  | Tail ->
-                    (match lctx with
-                     | Some lc ->
-                       (match Int.equal fn lc.self with
-                        | true ->
-                          add (A.Expr_stmt (A.assign_var lc.param (reg_var arg)));
-                          add (A.Continue (Some lc.label))
-                        | false ->
-                          add
-                            (A.Return
-                               (Some
-                                  (A.new_
-                                     (A.var "$Bounce")
-                                     [reg_var fn; reg_var arg]))))
-                     | None ->
-                       add
-                         (A.Return
-                            (Some
-                               (A.new_
-                                  (A.var "$Bounce")
-                                  [reg_var fn; reg_var arg]))))
-                  | Assign (_, _) ->
-                    emit_return
-                      add
-                      dest
-                      (A.call_id "$run" [A.call (reg_var fn) [reg_var arg]]))
-               | false ->
-                 add
-                   (A.Const
-                      ( reg id,
-                        A.call_id "$run" [A.call (reg_var fn) [reg_var arg]] ));
-                 rec_block kn next.*)
-          | B.Closure (self, input, _, code) ->
-            let parameter = input.register in
-            let closure_expr =
-              match self with
-              | None ->
-                A.arrow_block [reg parameter] (emit_fn_body code.* None)
-              | Some key ->
-                match has_self_tail_call key code.* with
-                | false ->
-                  A.fn (Some (reg key)) [reg parameter] (emit_fn_body code.* None)
-                | true ->
-                  let loop_lbl = fresh "$loop" in
-                  match param_captured parameter code.* with
-                  | false ->
-                    let lc = {self = key; param = reg parameter; label = loop_lbl} in
-                    let loop_body = emit_fn_body code.* (Some lc) in
-                    A.fn
-                      (Some (reg key))
-                      [reg parameter]
-                      [A.Labeled (loop_lbl, [A.While (A.bool true, loop_body)])]
-                  | true ->
-                    let loop_param = String.append "$a_" (reg parameter) in
-                    let lc = {self = key; param = loop_param; label = loop_lbl} in
-                    let loop_body =
-                      Cons
-                        (Box.make
-                           ( A.Const (reg parameter, A.var loop_param),
-                             emit_fn_body code.* (Some lc) ))
-                    in
-                    A.fn
-                      (Some (reg key))
-                      [loop_param]
-                      [A.Labeled (loop_lbl, [A.While (A.bool true, loop_body)])]
-            in
-            finish_expr closure_expr
+               match (is_tail_return, dest) with
+               | true, Tail ->
+                 add (A.Return (Some (A.new_ (A.var "$Bounce") [reg_var fn; reg_var arg])))
+               | _ -> finish_expr (A.call_id "$run" [A.call (reg_var fn) [reg_var arg]]))
+          | B.Closure (_, _, _, _) -> raise (Failure "Missing closure plan")
           | B.Handle (subject, values, raised) ->
             (match is_tail_return with
              | true ->
-               emit_handle_into add dest lctx kn subject.* values raised
+               emit_handle_into (D.nested plan id) add dest lctx kn subject.* values raised
              | false ->
                let lbl = fresh "$L" in
                add (A.Let_decl (reg id, None));
                let h_out = [||] in
-               emit_handle_into
+               emit_handle_into (D.nested plan id)
                  (fun s -> Array.push h_out s)
                  (Assign (reg id, lbl))
                  None
@@ -495,12 +415,12 @@ let make_emitter on_expect =
             in
             match is_tail_return with
             | true ->
-              emit_arms_into add dest lctx kn (reg_var root) arms fallback
+              emit_arms_into (D.nested plan id) add dest lctx kn (reg_var root) arms fallback
             | false ->
               let lbl = fresh "$L" in
               add (A.Let_decl (reg id, None));
               let s_out = [||] in
-              emit_arms_into
+              emit_arms_into (D.nested plan id)
                 (fun s -> Array.push s_out s)
                 (Assign (reg id, lbl))
                 None
@@ -514,13 +434,17 @@ let make_emitter on_expect =
       rec_block known body;
       Array.to_list out
     in
-    emit_block Tail loop_ctx M.empty root_body
+    emit_block scope Tail loop_ctx M.empty root_body
   in
-  emit_fn_body
+  let emit body index =
+    let scope = match index with None -> base | Some i -> D.initialiser base i in
+    emit_fn_body scope body None
+  in
+  emit
 
 let emit_globals add emit_fn_body verified =
-  L.iter
-    (fun init ->
+  L.iteri
+    (fun i init ->
        add
          (A.Expr_stmt
             (A.call
@@ -531,13 +455,13 @@ let emit_globals add emit_fn_body verified =
                      A.key "state" (A.int 0);
                      A.key "value" A.Undefined;
                      A.key "failed" A.Undefined;
-                     A.key "init" (A.arrow_block [] (emit_fn_body init None));
+                     A.key "init" (A.arrow_block [] (emit_fn_body init (Some i)));
                    ];
                ])))
     (Executable.Program.globals verified)
 
 let body_stmts verified =
-  let emit_fn_body = make_emitter None in
+  let emit_fn_body = make_emitter verified None in
   let stmts = [||] in
   let add s = Array.push stmts s in
   emit_globals add emit_fn_body verified;
@@ -560,7 +484,7 @@ let bundle_stmts setup case_groups =
   let init_id = record Executable.Program.Initialised in
   let completed_id = record Executable.Program.Completed in
   let emit_fn_body =
-    make_emitter (Some (fun m -> record (Executable.Program.Hit m)))
+    make_emitter setup (Some (fun m -> record (Executable.Program.Hit m)))
   in
   let stmts = [||] in
   let add s = Array.push stmts s in
@@ -637,8 +561,8 @@ let bundle_stmts setup case_groups =
       cases
   in
   let global_inits =
-    L.map
-      (fun init -> A.arrow_block [] (emit_fn_body init None))
+    L.mapi
+      (fun i init -> A.arrow_block [] (emit_fn_body init (Some i)))
       (Executable.Program.globals setup)
   in
   add (A.Const ("$globalInits", A.array global_inits));

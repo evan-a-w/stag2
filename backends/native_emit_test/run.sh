@@ -13,7 +13,7 @@ else
 fi
 fixtures=$(dirname "$0")/../js_test
 mkdir "$dir"
-for name in append closures growth heap; do
+for name in append closures direct growth heap; do
   cp "$(dirname "$0")/$name.stag.in" "$dir/$name.stag"
 done
 for name in modes integers exceptions implicits places offsets scalars variants records arrays; do
@@ -23,12 +23,15 @@ for name in record_shadow code structure contexts coroutines sealed_frames local
   cp "$fixtures/stag2/$name.stag.in" "$dir/$name.stag"
 done
 modules=()
-cases=(modes integers exceptions closures append implicits growth heap places offsets scalars variants records arrays record_shadow code structure contexts coroutines sealed_frames local_exceptions)
+cases=(modes integers exceptions closures direct append implicits growth heap places offsets scalars variants records arrays record_shadow code structure contexts coroutines sealed_frames local_exceptions)
 for name in "${cases[@]}"; do
   "$host" "$compiler" run "$dir/$name.stag" > "$dir/$name.expected"
   "$host" "$compiler" compile --target=llvm -o "$dir/$name.ll" "$dir/$name.stag"
   modules+=("$dir/$name.ll")
 done
+"$host" "$compiler" compile --target=js -o "$dir/direct.mjs" "$dir/direct.stag"
+"$host" "$dir/direct.mjs" > "$dir/direct.js.actual"
+cmp "$dir/direct.expected" "$dir/direct.js.actual"
 "$worker" --offsets "$archive" "${modules[@]}" "${modules[@]}" > "$dir/actual" 2> "$dir/log" || {
   cat "$dir/log" >&2
   exit 1

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+bash bootstrap/prepare.sh --clean
+if [[ -e .git ]]; then bash bootstrap/test-prepare.sh; fi
 host=$PWD/bootstrap/node
 seed=$PWD/bootstrap/seed/stag2_build.mjs
 source bootstrap/pins
@@ -34,14 +36,6 @@ export STAG_CACHE_DIR="$out/cache"
   check_child_heap
   check_child_heap --max-old-space-size=768
 )
-
-if [[ ! -f sink/sink/stag || ! -f stag-stdlib/stdlib/prelude/prelude.stag ]]; then
-  echo 'Missing dependency sources. Run git submodule update --init --recursive' >&2
-  exit 1
-fi
-if [[ -e .git ]]; then
-  git diff --exit-code --ignore-submodules=none -- sink stag-stdlib
-fi
 
 STAG_CACHE=0 "$host" "$seed" compile --target=js -o "$out/gen1.mjs" stag2_build
 STAG_CACHE=0 "$host" "$out/gen1.mjs" compile --target=js -o "$out/gen2.mjs" stag2_build
