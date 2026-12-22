@@ -17,7 +17,6 @@ let no_occurrence = Int.neg 1
 type state = {
   retained : bool;
   current : option[C.evidence];
-  pending : list[C.clause];
   premises : int;
   conclusions : int;
   excluded : option[A.point];
@@ -28,6 +27,7 @@ type state = {
 type t = {
   key : C.owner;
   states : array[state];
+  propagating : ptr[bool];
   occurrences : array[occurrence];
   clauses : array[C.clause];
   clause_set : H.t[C.clause, int];
@@ -53,6 +53,7 @@ let create (_ : unit) =
   {
     key = C.fresh_owner ();
     states = [||];
+    propagating = Ptr.make false;
     occurrences = [||];
     clauses = [||];
     clause_set = clause_set;
@@ -72,7 +73,6 @@ let owns g (n : C.node) = C.owned_by g.key n
 let empty_state : state = {
   retained = false;
   current = None;
-  pending = [];
   premises = no_occurrence;
   conclusions = no_occurrence;
   excluded = None;
@@ -165,6 +165,17 @@ let iter_occurrences g head visit =
   in
   walk head
 
+(* A metering callback may inspect the graph mid-installation. Only
+   expose indices that are valid in the public clause table. *)
+let committed_head g cursor =
+  match Int.equal cursor no_occurrence with
+  | true -> cursor
+  | false ->
+    let entry = g.occurrences.[cursor] in
+    match Int.lt entry.index (Array.length g.clauses) with
+    | true -> cursor
+    | false -> committed_head g entry.previous
+
 let iter_incident g n visit =
   let s = state g n in
   let merge left right =
@@ -181,40 +192,13 @@ let iter_incident g n visit =
         visit entry.index;
         merge entry.previous right
   in
-  merge s.premises s.conclusions
+  merge (committed_head g s.premises) (committed_head g s.conclusions)
 
 let touched_since g s limit =
-  let cursor = Core.Int.max s.premises s.conclusions in
+  let cursor = Core.Int.max (committed_head g s.premises) (committed_head g s.conclusions) in
   match Int.equal cursor no_occurrence with
   | true -> false
   | false -> Core.Bool.not (Int.lt g.occurrences.[cursor].index limit)
-
-let schedule_waiters g s schedule =
-  List.iter schedule s.pending;
-  iter_occurrences g s.premises (fun i -> schedule g.clauses.[i])
-
-let remember g (c : C.clause) =
-  match H.find g.clause_set c with
-  | Some _ -> ()
-  | None ->
-    let index = Array.length g.clauses in
-    H.set g.clause_set c index;
-    Array.push g.clauses c;
-    let link previous =
-      let cursor = Array.length g.occurrences in
-      Array.push g.occurrences {index = index; previous = previous};
-      cursor
-    in
-    (match c.gives with
-     | None -> ()
-     | Some f ->
-       let s = state g f.node in
-       replace g f.node {s with conclusions = link s.conclusions});
-    let watch (f : C.fact) =
-      let s = state g f.node in
-      replace g f.node {s with premises = link s.premises}
-    in
-    List.iter watch c.needs
 
 (* Reverse unary implications make upper queries constant time. Mark
    paths through conjunctions for an exact probe instead: a conjunction
@@ -306,7 +290,10 @@ let index_caps g clauses changed =
       loop ()
   in
   List.iter schedule clauses;
-  List.iter (fun s -> schedule_waiters g s schedule) changed;
+  let revisit slot =
+    iter_occurrences g g.states.[slot].premises (fun i -> schedule g.clauses.[i])
+  in
+  List.iter revisit changed;
   loop ()
 
 (* Relocation can identify formerly distinct premises. Keep the strongest
@@ -404,7 +391,7 @@ let filter_clauses g clauses =
     in
     List.fold_left put_small [] kept
 
-let propagate spend g commit clauses observe =
+let transaction spend g commit clauses observe =
   let active = filter_clauses g clauses in
   let trail = Ptr.make [] in
   let todo = [||] in
@@ -418,25 +405,50 @@ let propagate spend g commit clauses observe =
     spend ();
     Array.push todo c
   in
-  let install (c : C.clause) =
-    let watch (f : C.fact) =
-      spend ();
-      let s = state g f.node in
-      (* Installation precedes propagation. Only the first watch for a
-         slot needs to preserve its original row. *)
-      (match s.pending with
-       | [] -> save (Undo.Watch (C.slot f.node, s))
-       | _ -> ());
-      replace g f.node {s with pending = Cons (Box.make (c, s.pending))}
+  (* Link each occurrence once. Only integer links enter the shared
+     arena before commit. A failed probe releases its clauses with this
+     local array, even if the host retains dropped array elements. *)
+  let checkpoint = Array.length g.occurrences in
+  let first = Array.length g.clauses in
+  let added = [||] in
+  let lookup i =
+    match Int.lt i first with
+    | true -> g.clauses.[i]
+    | false -> added.[Int.sub i first]
+  in
+  let rollback _ =
+    List.iter undo trail.*;
+    let truncate _ =
+      match Int.lt checkpoint (Array.length g.occurrences) with
+      | false -> ()
+      | true ->
+        let _ = Array.pop g.occurrences in
+        truncate ()
     in
+    truncate ()
+  in
+  let install (c : C.clause) =
     match H.find g.clause_set c with
     | None ->
-      List.iter watch c.needs;
+      let index = Int.add first (Array.length added) in
+      Array.push added c;
+      let link premise (f : C.fact) =
+        let s = state g f.node in
+        (match Int.lt (Core.Int.max s.premises s.conclusions) checkpoint with
+         | true -> save (Undo.Watch (C.slot f.node, s))
+         | false -> ());
+        let cursor = Array.length g.occurrences in
+        let previous = match premise with true -> s.premises | false -> s.conclusions in
+        Array.push g.occurrences {index = index; previous = previous};
+        replace g f.node
+          (match premise with
+           | true -> {s with premises = cursor}
+           | false -> {s with conclusions = cursor})
+      in
+      (match c.gives with None -> () | Some f -> link false f);
+      List.iter (fun f -> spend (); link true f) c.needs;
       schedule c
     | Some i ->
-      (* Only provenance upgrades survive filtering. All committed
-         occurrences refer to this index, including in this transaction.
-         The existing clause was already propagated to a fixed point. *)
       save (Undo.Upgrade (i, g.clauses.[i]));
       g.clauses.[i] <- c
   in
@@ -477,7 +489,7 @@ let propagate spend g commit clauses observe =
              let s = state g f.node in
              save (Undo.Bound (C.slot f.node, s));
              replace g f.node {s with current = Some (derive c)};
-             schedule_waiters g s schedule);
+             iter_occurrences g s.premises (fun i -> schedule (lookup i)));
           loop ()
   in
   let run (_ : unit) =
@@ -488,7 +500,7 @@ let propagate spend g commit clauses observe =
     match run () with
     | r -> r
     | exception exn ->
-      List.iter undo trail.*;
+      rollback ();
       raise exn
   in
   (match observe with
@@ -528,23 +540,41 @@ let propagate spend g commit clauses observe =
          out.* <- Some map);
   (match (commit, result) with
    | true, Ok () ->
-     let clear change =
-       match change with
-       | Undo.Watch (i, _) ->
-         let s = g.states.[i] in
-         g.states.[i] <- {s with pending = []}
-       | Undo.Bound (_, _) | Undo.Upgrade (_, _) -> ()
+     let publish c =
+       H.set g.clause_set c (Array.length g.clauses);
+       Array.push g.clauses c
      in
-     List.iter clear trail.*;
-     List.iter (remember g) active;
+     Array.iter publish added;
+     (* Hashtbl.set retains an existing equivalent key. Replace it too,
+        so the table doesn't keep the old unlocated clause alive. *)
+     let refresh_key change =
+       match change with
+       | Undo.Upgrade (i, old) ->
+         H.remove g.clause_set old;
+         H.set g.clause_set g.clauses.[i] i
+       | _ -> ()
+     in
+     List.iter refresh_key trail.*;
      let raised change =
-       match change with
-       | Undo.Bound (slot, _) -> Some g.states.[slot]
-       | Undo.Watch (_, _) | Undo.Upgrade (_, _) -> None
+       match change with Undo.Bound (slot, _) -> Some slot | _ -> None
      in
-     index_caps g active (List.filter_map raised trail.*)
-   | _ -> List.iter undo trail.*);
+     let changed = List.filter_map raised trail.* in
+     trail.* <- [];
+     index_caps g active changed
+   | _ -> rollback ());
   result
+
+exception Reentrant_propagation
+
+(* A staged index is meaningful only within the owning transaction. *)
+let propagate spend g commit clauses observe =
+  match g.propagating.* with
+  | true -> raise Reentrant_propagation
+  | false ->
+    g.propagating.* <- true;
+    match transaction spend g commit clauses observe with
+    | result -> g.propagating.* <- false; result
+    | exception exn -> g.propagating.* <- false; raise exn
 
 let add_clauses g clauses = propagate unlimited g true clauses No_observe
 let add_clauses_metered spend g clauses = propagate spend g true clauses No_observe
