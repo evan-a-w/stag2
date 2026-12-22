@@ -85,6 +85,26 @@ let double tmp = .~(twice (E.var "tmp"))
 
 Here `E.var "tmp"` refers to the caller's parameter. The generated binding evaluates that input once. It is immutable and nonrecursive, so the token is in scope only in the body. An unbound token raises a splice diagnostic. Use `Stag.Binder.hint` for display and the existing string-based constructors for names that should resolve by spelling.
 
+## Macro diagnostics
+
+A named `let%apply` macro can opt into source locations by accepting `Stag.Located.t` and returning `Stag.Expansion.t`. Inline functions retain the expected type `Stag.Expr.t -> Stag.Expr.t`, so unqualified constructors still resolve.
+
+```stag
+let advise (tree : Stag.Located.t) =
+  match Stag.Located.children tree with
+  | [rhs; _] ->
+    let note = (Stag.Located.binding_span tree, "binding here") in
+    let warning = Stag.Diagnostic.At (Stag.Located.span rhs, "check value", [note]) in
+    Stag.Expansion.Expand (Stag.Located.syntax tree, [warning])
+  | _ -> Stag.Expansion.reject (Stag.Diagnostic.at Stag.Span.Synthetic "expected a let")
+
+let answer = let%apply.advise total = 42 in total
+```
+
+This example warns at `42`, adds a note at `total` and evaluates to 42. `Located.syntax` returns the expression and `Located.children` gives its immediate expression children in source order. For a let binding these are the right-hand side and the body. `Located.span` covers the expression. `Located.binding_span` points to the name of a let binding and returns `Stag.Span.Synthetic` when there is no name. Synthetic locations point to the macro invocation when reported.
+
+Use `Stag.Expansion.emit syntax` for a successful expansion without warnings. `Stag.Expansion.Reject (first, rest)` reports one or more errors and stops expansion. Each diagnostic can carry related locations. Source handles belong to the current invocation.
+
 ## Numeric types
 
 An unsuffixed integer has type `int` (signed 64-bit). A decimal with a fractional part or an exponent defaults to `f64`. Use a suffix to choose the width explicitly.

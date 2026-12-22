@@ -1,5 +1,221 @@
 let run text = Test_providers.run [Test_providers.unit_ "Main" text]
 
+let%expect_test "inline macros retain contextual constructor resolution" =
+  run {|
+    let result = let%apply.(fun _ -> Lit (Stag.Lit.Int 42)) value = 1 in value
+    let _ = print_endline (Int.to_string result)
+  |};
+  run {|
+    let result = let%apply.(fun x -> match x with Let _ -> Stag.Expr.int 42 | _ -> Stag.Expr.int 0) value = 1 in value
+    let _ = print_int result
+  |};
+  [%expect {|
+    42
+    42
+  |}]
+
+let%expect_test "located macros preserve primary and related ranges in order" =
+  let show d =
+    let text = Source.Span.text (Source.Origin.primary (Source.Diagnostic.origin d)) in
+    print_endline (String.concat " " [Source.Diagnostic.code d; text; Source.Diagnostic.message d]);
+    Core.List.iter
+      (fun (n : Source.Diagnostic.Related.t) ->
+         print_endline (String.concat " " ["note"; Source.Span.text n.span; n.message]))
+      (Source.Diagnostic.related d)
+  in
+  let check text =
+    match Session.Compiler.check [Test_providers.unit_ "Main" text] with
+    | Error ds -> Core.List.iter show ds
+    | Ok program -> Core.List.iter show (Session.Compiler.warnings program)
+  in
+  check {|
+let advise (tree : Stag.Located.t) =
+  match Stag.Located.children tree with
+  | [rhs; _] ->
+    let note = (Stag.Located.binding_span tree, "binding here") in
+    let warning = Stag.Diagnostic.At (Stag.Located.span rhs, "check value", [note]) in
+    Stag.Expansion.Expand (Stag.Located.syntax tree, [warning])
+  | _ -> Stag.Expansion.reject (Stag.Diagnostic.at Stag.Span.Synthetic "expected a let")
+let answer = let%apply.advise total = 42 in total
+  |};
+  check {|
+    module L = Stag.Located
+    let validate (tree : L.t) =
+      match L.children tree with
+      | [rhs; body] ->
+        let note = (L.binding_span tree, "first binding") in
+        let problem = Stag.Diagnostic.At (L.binding_span body, "duplicate", [note]) in
+        Stag.Expansion.Reject (problem, [Stag.Diagnostic.at (L.span rhs) "invalid input"])
+      | _ -> Stag.Expansion.emit (L.syntax tree)
+    let x = let%apply.validate first = 123 in let second = 4 in second
+  |};
+  check {|
+    module L = Stag.Located
+    let validate (tree : L.t) =
+      match L.children tree with
+      | [rhs; _] ->
+        (match L.children rhs with
+         | [operand] -> Stag.Expansion.reject (Stag.Diagnostic.at (L.span operand) "operand")
+         | _ -> Stag.Expansion.emit (L.syntax tree))
+      | _ -> Stag.Expansion.emit (L.syntax tree)
+    let original = 42
+    let _ = let%apply.validate x = (original : int) in x
+  |};
+  [%expect {|
+    macro-warning 42 check value
+    note total binding here
+    macro-error second duplicate
+    note first first binding
+    macro-error 123 invalid input
+    macro-error original operand
+  |}]
+
+let%expect_test "rejection retains warnings from an earlier expansion" =
+  let input = Test_providers.unit_ "Main" {|
+    let advise (tree : Stag.Located.t) =
+      let warning = Stag.Diagnostic.at (Stag.Located.span tree) "warning" in
+      Stag.Expansion.Expand (Stag.Located.syntax tree, [warning])
+    let answer = let%apply.advise x = 42 in x
+    let bad = missing
+  |} in
+  (match Session.Compiler.check [input] with
+   | Error ds -> Core.List.iter (fun d -> print_endline (Source.Diagnostic.code d)) ds
+   | Ok _ -> raise (Failure "expected rejection"));
+  [%expect {|
+    unbound-value
+    macro-warning
+  |}]
+
+let%expect_test "replaying checked quotes does not repeat warnings" =
+  let input = Test_providers.unit_ "Main" {|
+    let advise (tree : Stag.Located.t) =
+      let warning = Stag.Diagnostic.at (Stag.Located.span tree) "once" in
+      Stag.Expansion.Expand (Stag.Located.syntax tree, [warning])
+    let quoted = .< let%apply.advise x = 42 in x >.
+    let first = .~quoted
+    let second = .~quoted
+  |} in
+  (match Session.Compiler.check [input] with
+   | Error ds -> Core.List.iter (fun d -> print_endline (Source.Diagnostic.message d)) ds
+   | Ok program ->
+     Core.List.iter (fun d -> print_endline (Source.Diagnostic.message d)) (Session.Compiler.warnings program));
+  [%expect {| once |}]
+
+let%expect_test "local templates report once and raw generated macros report when checked" =
+  let check text =
+    match Session.Compiler.check [Test_providers.unit_ "Main" text] with
+    | Error ds -> Core.List.iter (fun d -> print_endline (Source.Diagnostic.message d)) ds
+    | Ok program ->
+      Core.List.iter (fun d -> print_endline (Source.Diagnostic.message d)) (Session.Compiler.warnings program);
+      (match Session.Compiler.lower program with
+       | Error message -> raise (Failure message)
+       | Ok code ->
+         let result = Interpreter.Run.execute code in
+         match result.error with
+         | Some message -> raise (Failure message)
+         | None -> print_string result.output)
+  in
+  check {|
+    let advise (tree : Stag.Located.t) =
+      let warning = Stag.Diagnostic.at (Stag.Located.span tree) "local" in
+      Stag.Expansion.Expand (Stag.Located.syntax tree, [warning])
+    let answer = .~(.< let%apply.advise x = 42 in x >.)
+  |};
+  check {|
+    module E = Stag.Expr
+    let advise (tree : Stag.Located.t) =
+      let warning = Stag.Diagnostic.at (Stag.Located.span tree) "generated" in
+      Stag.Expansion.Expand (Stag.Located.syntax tree, [warning])
+    let answer = .~(
+      let a = Stag.Binder.fresh "x" in
+      let b = Stag.Binder.fresh "x" in
+      let fn = Stag.Macro.Path (Stag.Path.Name "advise") in
+      E.let_fresh a (E.int 42) (E.let_fresh b (E.int 1)
+        (E.Apply_macro (Ptr.make (fn, E.bound a)))))
+    let _ = print_endline (Int.to_string answer)
+  |};
+  check {|
+    let advise (tree : Stag.Located.t) =
+      let warning = Stag.Diagnostic.at (Stag.Located.span tree) "included" in
+      Stag.Expansion.Expand (Stag.Located.syntax tree, [warning])
+    include .~[Stag.Toplevel.Include
+      (Stag.Code.erase .< let%apply.advise _ = 0 in
+        [Stag.Toplevel.Exception ("Included", [])] >.)]
+    let _ = match raise Included with _ -> () | exception Included -> print_endline "caught"
+  |};
+  [%expect {|
+    local
+    generated
+    42
+    included
+    caught
+  |}]
+
+let%expect_test "located macros can transform syntax and reject synthetic input" =
+  run {|
+    let replace (tree : Stag.Located.t) = Stag.Expansion.emit (Stag.Expr.int 42)
+    let answer = let%apply.replace _ = 0 in 1
+    let _ = print_endline (Int.to_string answer)
+  |};
+  run {|
+    let reject (tree : Stag.Located.t) =
+      Stag.Expansion.reject (Stag.Diagnostic.at Stag.Span.Synthetic "missing binding")
+    let answer = let%apply.reject _ = 0 in 1
+  |};
+  [%expect {|
+    42
+    missing binding
+  |}]
+
+let%expect_test "forward preview keeps written and generated declarations separate" =
+  run {|
+include .~[Stag.Toplevel.let_ "x" [] (Stag.Expr.int 1)]
+include .~[Stag.Toplevel.let_ "answer" [] (Stag.Expr.int Later.x)]
+module Later = struct let x = 42 end
+let _ = print_int x; print_string " "; print_int answer; print_string " "; print_int Later.x
+  |};
+  [%expect {| 1 42 42 |}]
+
+let%expect_test "generated modules retain their own binding replay during preview" =
+  run {|
+module E = Stag.Expr
+module T = Stag.Toplevel
+let emit value = [T.let_ "answer" [] (E.int value)]
+include .~[
+  T.let_ "x" [] (E.int 1);
+  T.Include (E.apply (E.var "emit") [E.var "Later.x"]);
+  T.Module ("Later", [T.let_ "x" [] (let local = 42 in Stag.Code.erase .< local >.)])
+]
+let _ = print_int x; print_string " "; print_int answer; print_string " "; print_int Later.x
+  |};
+  [%expect {| 1 42 42 |}]
+
+let%expect_test "warnings on rejection follow dependency order within a group" =
+  let earlier = Test_providers.unit_ "Earlier" {|
+    let advise (tree : Stag.Located.t) =
+      let warning = Stag.Diagnostic.at (Stag.Located.binding_span tree) "check" in
+      Stag.Expansion.Expand (Stag.Located.syntax tree, [warning])
+    let answer = let%apply.advise first = 42 in first
+  |} in
+  let later = Test_providers.unit_ "Later" {|
+    let answer = let%apply.Earlier.advise second = Earlier.answer in second
+    let bad = missing
+  |} in
+  let show d =
+    match Source.Diagnostic.severity d with
+    | Source.Diagnostic.Severity.Warning ->
+      print_endline (Source.Span.text (Source.Origin.primary (Source.Diagnostic.origin d)))
+    | Source.Diagnostic.Severity.Error -> print_endline (Source.Diagnostic.code d)
+  in
+  (match Session.Compiler.check [later; earlier] with
+   | Error ds -> Core.List.iter show ds
+   | Ok _ -> raise (Failure "expected rejection"));
+  [%expect {|
+    unbound-value
+    first
+    second
+  |}]
+
 let%expect_test "splices select checked code while compiling" =
   run
     "\n    let choose b x y = match b with true -> x | false -> y\n    let f x = .~(choose later .< Int.add x x >. .< Int.sub x 1 >.)\n    let later = true\n    let _ = print_int (f 21)\n  ";

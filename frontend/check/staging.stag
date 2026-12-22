@@ -182,8 +182,7 @@ let generator_scope (env : Scope.t) = {env with
   };
 }
 
-let generate
-    target
+let generate_with
     supplied
     (evaluate : Typed.Splice.evaluator)
     (env : Scope.t)
@@ -371,14 +370,16 @@ let generate
     stage = {base_gen.stage with quote = Some quote};
     lexical = {base_gen.lexical with implicits = earlier_implicits};
   } in
-  let expression : E.t = compile earlier in
+  match compile earlier with
+  | target, prepared ->
+  let expression : E.t = prepared in
   Argument.settle_all earlier_implicits;
   let invalid _ =
     Solver.fail span "splice-type" "Expected code or expression syntax"
   in
   let expected_result =
     match (target, Solver.view s expression.ty) with
-    | Typed.Splice.Scoped_macro _, _
+    | Typed.Splice.Macro (_, _), _
     | Typed.Splice.Signature, _ | Typed.Splice.Type, _ | Typed.Splice.Structure, _ -> None
     | Typed.Splice.Code, T.Code fn ->
       (Code_context.close s span fn supplied;
@@ -426,6 +427,9 @@ let generate
       Core.Option.map (fun result -> (result, expression, bindings)) expected_result
     in
     (output, templates, contract)
+
+let generate target supplied evaluate env span compile =
+  generate_with supplied evaluate env span (fun earlier -> (target, compile earlier))
 
 let type_expression evaluate env span source =
   match generate Typed.Splice.Type None evaluate env span (fun earlier -> Infer.infer earlier (Some (Syntax_value.named env ["Type_expr"])) source) with
@@ -527,6 +531,23 @@ let verify_lookups (scope : Scope.t) span symbols check =
     M.iter validate expected;
     result
 
+(* Raw syntax has an ambient scope. Local and captured templates were
+   checked when the quotation was created, including their warnings. *)
+type provenance = Original | Replay
+
+let provenance slot =
+  match slot with
+  | Typed.Template.Published origin ->
+    (match origin.generated with
+     | Typed.Template.Ambient -> Original
+     | Typed.Template.Captured _ -> Replay)
+  | Typed.Template.Local _ -> Replay
+
+let checking_scope (env : Scope.t) origin =
+  match origin with
+  | Original -> env
+  | Replay -> {env with warnings = Ptr.make []}
+
 let expand_tree lexical (env : Scope.t) span templates tree expected typed =
   let s = env.services.solver in
   let count = Array.length templates in
@@ -600,6 +621,7 @@ let expand_tree lexical (env : Scope.t) span templates tree expected typed =
         expand child_scope child None nested
     in
     let replay (context : Scope.t) source =
+      let nonrec context = checking_scope context (provenance node.slot) in
       let checked =
         Infer.infer
           (Scope.with_stage context (fun st -> {st with
@@ -765,7 +787,6 @@ let expand_tree lexical (env : Scope.t) span templates tree expected typed =
   expand env tree expected typed
 
 let expand_expression
-    target
     evaluate
     (env : Scope.t)
     span
@@ -773,10 +794,15 @@ let expand_expression
     compile =
   let s = env.services.solver in
   match
-    generate target supplied evaluate env span compile
+    generate_with supplied evaluate env span compile
   with
   | (Typed.Splice.Signature_items _ | Typed.Splice.Type_expression _ | Typed.Splice.Declarations _), _, _ ->
     Solver.fail span "splice-type" "Expected an expression"
+  | Typed.Splice.Macro_result (None, errors), _, _ -> raise (Solver.Reported errors)
+  | Typed.Splice.Macro_result (Some tree, warnings), templates, _ ->
+    let add warning = env.warnings.* <- Cons (Box.make (warning, env.warnings.*)) in
+    L.iter add warnings;
+    expand_tree env env span templates tree None None
   | Typed.Splice.Expression tree, templates, contract ->
     match contract with
     | None -> expand_tree env env span templates tree None None
@@ -788,59 +814,56 @@ let expand_expression
       result
 
 let splice evaluate env span body supplied =
-  expand_expression Typed.Splice.Code evaluate env span supplied (fun earlier -> Infer.infer earlier None body)
+  expand_expression evaluate env span supplied (fun earlier -> (Typed.Splice.Code, Infer.infer earlier None body))
 
 let macro evaluate (env : Scope.t) span m child =
-  match Reify.macro env child with
-  | target, argument ->
-    let compile earlier =
-      let s = env.services.solver in
-      let syntax = Syntax_value.named env ["Expr"] in
-      let fn = Infer.infer earlier (Some (Solver.arrow s syntax syntax)) (Quote_structure.target m) in
-      argument earlier (fun arg -> Flow.application s span fn arg syntax None)
+  let compile earlier =
+    let s = env.services.solver in
+    let input = Solver.fresh s in
+    let output = Solver.fresh s in
+    let target = Quote_structure.target m in
+    let syntax = Syntax_value.named env ["Expr"] in
+    let legacy _ =
+      Solver.unify s span input syntax;
+      Solver.unify s span output syntax
     in
-    expand_expression target evaluate env span None compile
+    (* A named macro has its own scheme. Inline expressions instead rely
+       on the original contextual type to resolve constructors and patterns. *)
+    (match target.desc.* with A.Var _ -> () | _ -> legacy ());
+    let fn = Infer.infer earlier (Some (Solver.arrow s input output)) target in
+    let located =
+      match Solver.view s input with
+      | T.Named (id, []) -> B.equal id (Syntax_value.declaration env ["Located"]).id
+      | _ -> false
+    in
+    let locations =
+      match located with
+      | true -> Solver.unify s span output (Syntax_value.named env ["Expansion"]); Some [||]
+      | false -> legacy (); None
+    in
+    Reify.macro env earlier child locations (fun arg -> Flow.application s span fn arg output None)
+  in
+  expand_expression evaluate env span None compile
 
 type generated = {
   source : Syntax.Ast.Declaration.t;
   replay : option[Scope.t -> option[Types.Ty.t] -> E.t];
+  provenance : provenance;
   children : list[generated];
 }
 
+let written source = {source = source; replay = None; children = []; provenance = Original}
 let source (item : generated) = item.source
+let include_scope (item : generated) scope = checking_scope scope item.provenance
 
-let find (items : list[generated]) name =
-  let same (n : Syntax.Name.t) = String.equal n.text name in
-  let matches item =
-    match item.source.desc with
-    | Syntax.Ast.Declaration.Let b ->
-      (match b.name with
-       | Some n -> same n
-       | None -> false)
-    | Syntax.Ast.Declaration.Module (n, _, _) -> same n
-    | Syntax.Ast.Declaration.Implicit_module (h, _, _, _) -> same h.module_name
-    | _ -> false
-  in
-  L.find matches items
-
-let replay items (b : A.binding) =
-  match b.name with
-  | None -> None
-  | Some name ->
-    match find items name.text with
-    | Some item -> item.replay
-    | None -> None
-
-let children items (name : Syntax.Name.t) =
-  match find items name.text with
-  | Some item -> item.children
-  | None -> []
+let replay (item : generated) = item.replay
+let children (item : generated) = item.children
 
 let declarations evaluate (env : Scope.t) span body =
   match
     generate Typed.Splice.Structure None evaluate env span (fun earlier -> Quote_structure.transform Quote_structure.Structure earlier body)
   with
-  | (Typed.Splice.Signature_items _ | Typed.Splice.Type_expression _ | Typed.Splice.Expression _), _, _ ->
+  | (Typed.Splice.Signature_items _ | Typed.Splice.Type_expression _ | Typed.Splice.Expression _ | Typed.Splice.Macro_result (_, _)), _, _ ->
     Solver.fail span "splice-type" "Expected a declaration list"
   | Typed.Splice.Declarations items, templates, _ ->
     let syntax (node : Typed.Splice.expansion) =
@@ -857,6 +880,7 @@ let declarations evaluate (env : Scope.t) span body =
         source = {Syntax.Ast.Declaration.desc = desc; span = span};
         replay = replay;
         children = children;
+        provenance = Original;
       } in
       let structure children build =
         let items = L.map declaration children in
@@ -867,8 +891,7 @@ let declarations evaluate (env : Scope.t) span body =
         make (build expr) None items
       in
       match item with
-      | Typed.Splice.Item source ->
-        {source = source; replay = None; children = []}
+      | Typed.Splice.Item source -> written source
       | Typed.Splice.Binding (kind, name, ips, params, annotation, tree) ->
         let binding = {
           A.name = Some name;
@@ -918,7 +941,8 @@ let declarations evaluate (env : Scope.t) span body =
                 "stage-persistence"
                 "Generated include requires embedded syntax"
         in
-        make (Syntax.Ast.Declaration.Include_splice body) None []
+        let item = make (Syntax.Ast.Declaration.Include_splice body) None [] in
+        {item with provenance = provenance tree.slot}
     in
     L.map declaration items
 
