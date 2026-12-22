@@ -33,7 +33,7 @@ The package includes the LLVM 21 JIT worker and Clang linker. The installed comm
 ./_build/hello
 ```
 
-For a project executable named `demo`, use `stag-build exec --jit demo` or `stag-build compile --target=native -o ./demo demo`. Use `--target=llvm` for textual LLVM IR. Native support is experimental and targets the local 64-bit host. Use trusted programs only. The native backend currently lacks C externals, guest arguments and file I/O.
+For a project executable named `demo`, use `stag-build exec --jit demo` or `stag-build compile --target=native -o ./demo demo`. Without `-o`, native project builds write to `_build/demo` under the project root. Use `--target=llvm` for textual LLVM IR. Native support is experimental and targets the local 64-bit host. Use trusted programs only. The native backend currently lacks C externals, guest arguments and file I/O.
 
 For development, `nix develop` supplies Git, Make, Node.js 24, Clang 21 and the JIT worker. Run `make` in that shell to build into `_build/`. Outside Nix, set `STAG2_JIT` to the worker executable and `STAG2_CLANG` to Clang if it isn't on PATH.
 

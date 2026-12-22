@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { resolve } from 'node:path'
+import { isAbsolute } from 'node:path'
 
 // Pass IR on stdin, keeping the output path separate from compiler options.
 function invoke(command, args, ir) {
@@ -20,7 +20,9 @@ export function runNativeJit(ir) {
 }
 
 export function linkNative(path, ir) {
-  const output = resolve(Buffer.from(path, 'latin1').toString('utf8'))
+  // Leave .. for the filesystem to traverse, including through symlinks.
+  const file = Buffer.from(path, 'latin1').toString('utf8')
+  const output = isAbsolute(file) ? file : './' + file
   return invoke(process.env.STAG2_CLANG || 'clang',
     ['-Wno-unused-command-line-argument', '-Wno-override-module', '-x', 'ir', '-', '-o', output], ir)
 }
