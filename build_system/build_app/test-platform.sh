@@ -81,7 +81,11 @@ echo '(executable (name demo) (libraries example))' > app/stag
 echo 'let _ = print_int Example.Platform.answer' > app/main.stag
 echo 'let answer = true' > lib/browser/platform.stag
 if build compile --target=browser -o wrong.mjs demo 2>err; then exit 1; fi
-grep -Fq 'lib/browser/platform.stag' err
-grep -Fq 'type-mismatch' err
+# The mismatch is reported at the shared signature's obligation.
+grep -Fq 'lib/platform.stagi:1:1: type-mismatch:' err
+# A source error, in contrast, must point into the selected implementation.
+echo 'let answer = missing_value' > lib/browser/platform.stag
+if build compile --target=browser -o wrong.mjs demo 2>err; then exit 1; fi
+grep -Eq '^lib/browser/platform\.stag:[0-9]+:[0-9]+: unbound-value:' err
 test "$(build exec demo)" = 12
 echo "Platform selection and warm-cache checks passed"
