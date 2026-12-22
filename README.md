@@ -39,7 +39,7 @@ For development, `nix develop` supplies Git, Make, Node.js 24, Clang 21 and the 
 
 ## Running the compiler
 
-From the repository root, run `make` with Node.js on PATH to build the compiler and project driver. On macOS, `xcode-select --install` supplies Git and Make. If you use Homebrew, install Node with `brew install node@24` and run `export PATH="$(brew --prefix node@24)/bin:$PATH"`. No Stag 1 checkout is required.
+From the repository root, run `make` with Node.js 24 on PATH to build the compiler and project driver. Make checks that Node can load the host modules and, in Git checkouts, that both submodules match the revisions in the index. On macOS, `xcode-select --install` supplies Git and Make. If you use Homebrew, install Node with `brew install node@24` and run `export PATH="$(brew --prefix node@24)/bin:$PATH"`. No Stag 1 checkout is required.
 
 ```sh
 make
@@ -153,4 +153,4 @@ JS and interpreter limits apply per test file including setup. The interpreter c
 
 ## Updating dependencies
 
-Git records the exact dependency revisions. Check out the desired commit in the corresponding submodule. For a standard library change, regenerate the embedded sources with `python3 -B bootstrap/update-stdlib.py`. Refresh the seed, run the bootstrap checks and review `git diff --submodule=log` before committing the submodule pointer and any generated changes. See [the standard library notes](bootstrap/stdlib.md).
+Git records the exact dependency revisions. Check out the desired commit in the corresponding submodule and stage the new revision with `git add sink` or `git add stag-stdlib` before building. For a standard library change, regenerate the embedded sources with `python3 -B bootstrap/update-stdlib.py`. Refresh the seed, run the bootstrap checks and review `git diff --submodule=log` before committing the submodule pointer and any generated changes. See [the standard library notes](bootstrap/stdlib.md).

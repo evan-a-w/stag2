@@ -1,0 +1,328 @@
+module B = Block
+module L = Core.List
+module M = Core.Map
+
+type worker = {
+  self : option[int];
+  captures : list[int];
+  parameters : list[Block.parameter];
+  live : list[bool];
+  body : Block.t;
+}
+type target = Local of int | Global of int | Self
+type action =
+  | Ordinary
+  | Current of option[int]
+  | Skip
+  | Apply of target * int * list[int]
+  | Define of worker * option[int]
+
+type use_counts = {
+  total : ptr[M.t[int, int, gc]];
+  callee : ptr[M.t[int, int, gc]];
+  children : ptr[M.t[int, use_counts * array[use_counts] * array[use_counts], gc]];
+}
+
+let bump map id =
+  let count =
+    match M.find Int.compare map id with
+    | None -> 1
+    | Some n -> Int.add n 1
+  in
+  M.add Int.compare map id count
+
+let lookup_count map id =
+  match M.find Int.compare map id with
+  | None -> 0
+  | Some n -> n
+
+(* Count against the producing block, not the raw register number.
+   An arm inherits the producer map at its branch point. Definitions
+   within that arm never change the counts of a sibling's definitions. *)
+let count_uses self (root_block : B.t) =
+  let fresh _ =
+    {total = Ptr.make M.empty; callee = Ptr.make M.empty; children = Ptr.make M.empty}
+  in
+  let root = fresh () in
+  let initial =
+    match self with
+    | None -> M.empty
+    | Some r -> M.add Int.compare M.empty r root
+  in
+  let walk (owner : use_counts) (env : M.t[int, use_counts, gc]) (block : B.t) todo =
+    let use id =
+      match M.find Int.compare env id with
+      | None -> ()
+      | Some counts -> counts.total.* <- bump counts.total.* id
+    in
+    match block with
+    | B.Return r ->
+      use r;
+      (match todo with
+       | [] -> ()
+       | Cons *((child, scope, first), rest) -> walk child scope first rest)
+    | B.Let (id, op, next) ->
+      L.iter use (B.inputs op);
+      let pending = Ptr.make todo in
+      let enqueue child body =
+        pending.* <- Cons (Box.make ((child, env, body), pending.*))
+      in
+      let arms items =
+        let counts = [||] in
+        L.iter (fun (arm : B.arm) ->
+          L.iter use (B.test_inputs arm.tests);
+          let child = fresh () in
+          Array.push counts child;
+          enqueue child arm.body) items;
+        counts
+      in
+      let branches subject values raised =
+        let children = (subject, arms values, arms raised) in
+        owner.children.* <- M.add Int.compare owner.children.* id children
+      in
+      (match op with
+       | B.Call (fn, _) ->
+         (match M.find Int.compare env fn with
+          | None -> ()
+          | Some counts -> counts.callee.* <- bump counts.callee.* fn)
+       | B.Select (_, values) -> branches (fresh ()) values []
+       | B.Handle (body, values, raised) ->
+         let subject = fresh () in
+         enqueue subject body.*;
+         branches subject values raised
+       | _ -> ());
+      walk owner (M.add Int.compare env id owner) next.* pending.*
+  in
+  walk root initial root_block [];
+  root
+
+type scope = {
+  counts : option[use_counts];
+  arms : option[array[use_counts] * array[use_counts]];
+  globals : M.t[int, int, gc];
+  initialising : option[int];
+  current : option[int];
+  recursive : option[int];
+  workers : M.t[int, target * int, gc];
+}
+type plan = {uses : use_counts; direct : M.t[int, int, gc]; actions : M.t[int, action, gc]; scopes : M.t[int, scope, gc]}
+
+let escapes (plan : plan) id =
+  Int.lt (lookup_count plan.uses.callee.* id) (lookup_count plan.uses.total.* id)
+
+let callee_only (plan : plan) id =
+  match lookup_count plan.uses.total.* id with
+  | 0 -> false
+  | _ -> (match escapes plan id with true -> false | false -> true)
+
+let value_arm (s : scope) i =
+  match s.arms with
+  | Some (values, _) -> {s with counts = Some values.[i]; arms = None}
+  | None -> raise (Failure "Missing value arms")
+
+let exception_arm (s : scope) i =
+  match s.arms with
+  | Some (_, raised) -> {s with counts = Some raised.[i]; arms = None}
+  | None -> raise (Failure "Missing exception arms")
+
+let nested (plan : plan) id =
+  match M.find Int.compare plan.scopes id with
+  | Some s -> s
+  | None -> raise (Failure "Missing nested call scope")
+
+let action (plan : plan) id =
+  match M.find Int.compare plan.actions id with
+  | None -> Ordinary
+  | Some a -> a
+
+(* Flatten only pure closure returns. Verified nested scopes can reuse
+   dropped names, so stop before introducing a shadowing parameter. *)
+let redeclares names body =
+  let clashes r = M.mem Int.compare names r in
+  let arm state (a : B.arm) =
+    match state with
+    | None -> None
+    | Some todo ->
+      match L.exists clashes (B.bound a.tests) with
+      | true -> None
+      | false -> Some (Cons (Box.make (a.body, todo)))
+  in
+  let walk state =
+    match state with
+    | None -> true
+    | Some [] -> false
+    | Some (Cons *(B.Return _, rest)) -> walk (Some rest)
+    | Some (Cons *(B.Let (r, op, next), rest)) ->
+      match clashes r with
+      | true -> true
+      | false ->
+        let todo = Cons (Box.make (next.*, rest)) in
+        match op with
+        | B.Select (_, arms) -> walk (L.fold_left arm (Some todo) arms)
+        | B.Handle (subject, normal, raised) ->
+          let pending = Some (Cons (Box.make (subject.*, todo))) in
+          walk (L.fold_left arm (L.fold_left arm pending normal) raised)
+        | _ -> walk (Some todo)
+  in
+  walk (Some [body])
+
+let worker self captures (input : B.parameter) code =
+  let add map r = M.add Int.compare map r () in
+  let outer = match self with None -> captures | Some r -> Cons (Box.make (r, captures)) in
+  let initial = add (L.fold_left add M.empty outer) input.register in
+  let unary _ =
+    {self = self; captures = captures; parameters = [input]; live = [true]; body = code}
+  in
+  let collect names (rev : list[B.parameter]) live (body : B.t) =
+    let finish _ =
+      match rev with
+      | Cons *(_, []) | [] -> unary ()
+      | Cons *(last, _) ->
+        match redeclares names body with
+        | true -> unary ()
+        | false ->
+          let needed = add (L.fold_left add M.empty live) last.register in
+          let used (p : B.parameter) = M.mem Int.compare needed p.register in
+          let parameters = L.rev rev in
+          let kept = L.filter (M.mem Int.compare needed) captures in
+          {self = self; captures = kept; parameters = parameters;
+           live = L.map used parameters; body = body}
+    in
+    match body with
+    | B.Let (r, B.Closure (None, p, captured, inner), rest) ->
+      (match rest.* with
+       | B.Return result ->
+         (match (Int.equal r result, M.mem Int.compare names p.register) with
+          | true, false -> collect (add names p.register) (Cons (Box.make (p, rev))) captured inner.*
+          | _ -> finish ())
+       | _ -> finish ())
+    | _ -> finish ()
+  in
+  collect initial [input] [] code
+
+let needs_entry (plan : plan) id =
+  match action plan id with
+  | Define (w, None) ->
+    let escapes = Int.lt (lookup_count plan.direct id) (lookup_count plan.uses.total.* id) in
+    (match (escapes, w.self) with
+     | false, None -> false
+     | false, Some r -> Int.lt 0 (lookup_count (count_uses w.self w.body).total.* r)
+     | _ -> true)
+  | _ -> true
+
+let create blocks =
+  let add map pair =
+    match pair with
+    | i, B.Let (r, B.Closure (self, p, captures, code), rest) ->
+      (match rest.* with
+       | B.Return result ->
+         (match Int.equal r result with
+          | true -> M.add Int.compare map i (L.length (worker self captures p code.*).parameters)
+          | false -> map)
+       | _ -> map)
+    | _ -> map
+  in
+  {counts = None; arms = None; globals = L.fold_left add M.empty (L.mapi (fun i b -> (i, b)) blocks);
+   initialising = None; current = None; recursive = None; workers = M.empty}
+
+let initialiser (s : scope) i = {s with initialising = Some i}
+
+let enter (s : scope) global (w : worker) captured =
+  let workers =
+    match w.self with
+    | None -> captured
+    | Some r -> M.add Int.compare captured r (Self, L.length w.parameters)
+  in
+  {s with counts = None; arms = None; initialising = None; current = global;
+          recursive = w.self; workers = workers}
+
+(* Plans are local to one straight-line sequence. Commit elision only
+   once the last argument is known. Any use by an arm, handler, capture
+   or other instruction makes the intermediate closure observable. *)
+let analyse (s : scope) body =
+  let result = Ptr.make M.empty in
+  let scopes = Ptr.make M.empty in
+  let nest id child = scopes.* <- M.add Int.compare scopes.* id child in
+  let record id a = result.* <- M.add Int.compare result.* id a in
+  let uses = match s.counts with Some counts -> counts | None -> count_uses s.recursive body in
+  let direct = Ptr.make M.empty in
+  (* Branches share the persistent worker environment. Partial chains
+     can only be eliminated within their defining straight-line block. *)
+  let walk workers pending (b : B.t) =
+    match b with
+    | B.Return _ -> ()
+    | B.Let (id, op, rest) ->
+      let next =
+        match op with
+        | B.Select (_, _) | B.Handle (_, _, _) ->
+          (match M.find Int.compare uses.children.* id with
+           | None -> raise (Failure "Missing branch counts")
+           | Some (subject, values, raised) ->
+             nest id {s with counts = Some subject; arms = Some (values, raised);
+                       workers = workers; initialising = None});
+          (workers, pending)
+        | B.Closure (self, p, captures, code) ->
+          let w = worker self captures p code.* in
+          let global =
+            match (s.initialising, rest.*) with
+            | Some i, B.Return r ->
+              (match (Int.equal id r, M.mem Int.compare s.globals i) with
+               | true, true -> Some i
+               | _ -> None)
+            | _ -> None
+          in
+          record id (Define (w, global));
+          let capture acc r =
+            match M.find Int.compare workers r with
+            | None -> acc
+            | Some (Global i, n) -> M.add Int.compare acc r (Global i, n)
+            | Some (_, n) -> M.add Int.compare acc r (Local r, n)
+          in
+          nest id (enter s global w (L.fold_left capture M.empty w.captures));
+          (M.add Int.compare workers id (Local id, L.length w.parameters), pending)
+        | B.Global i ->
+          (match M.find Int.compare s.globals i with
+           | None -> (workers, pending)
+           | Some n ->
+             let target =
+               match s.current with
+               | None -> Global i
+               | Some j ->
+                 (* Only an initialiser that returns its sole closure is
+                    registered. Its body cannot run until force has published it. *)
+                 (match Int.equal i j with
+                  | false -> Global i
+                  | true ->
+                    record id (Current s.recursive);
+                    Self)
+             in
+             (M.add Int.compare workers id (target, n), pending))
+        | B.Call (fn, arg) ->
+          let chain =
+            match M.find Int.compare workers fn with
+            | Some (target, n) -> Some (target, fn, n, [], [])
+            | None -> M.find Int.compare pending fn
+          in
+          let extend =
+            match chain with
+            | None -> pending
+            | Some (target, root, remaining, args, skipped) ->
+              let rev = Cons (Box.make (arg, args)) in
+              match (remaining, lookup_count uses.total.* id) with
+              | 1, _ ->
+                L.iter (fun r -> record r Skip) skipped;
+                direct.* <- bump direct.* root;
+                record id (Apply (target, root, L.rev rev));
+                pending
+              | _, 1 ->
+                M.add Int.compare pending id
+                  (target, root, Int.sub remaining 1, rev, Cons (Box.make (id, skipped)))
+              | _ -> pending
+          in
+          (workers, extend)
+        | _ -> (workers, pending)
+      in
+      match next with env, entries -> walk env entries rest.*
+  in
+  walk s.workers M.empty body;
+  {uses = uses; direct = direct.*; actions = result.*; scopes = scopes.*}
