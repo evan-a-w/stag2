@@ -59,16 +59,46 @@ def fixed_integer(module, width, signed):
         f"module {module} = struct",
         f"  let of_int = Prim.{module}.of_int",
         f"  let to_int = Prim.{module}.to_int",
-        "  let to_string x = Prim.Int.to_string (to_int x)",
     ]
+    wide_unsigned = not signed and width == 64
+    if wide_unsigned:
+        # Only the original word may exceed the signed range.
+        lines += [
+            "  let to_string x =",
+            "    let n = to_int x in",
+            "    let q = Unsafe.Int.udiv n 10 in",
+            "    match Prim.Int.equal q 0 with",
+            "    | true -> Prim.Int.to_string n",
+            "    | false -> Prim.String.append (Prim.Int.to_string q)",
+            "        (Prim.Int.to_string (Unsafe.Int.urem n 10))",
+        ]
+    else:
+        lines.append("  let to_string x = Prim.Int.to_string (to_int x)")
     for op in ("neg", "bnot"):
         lines.append(f"  let {op} x = of_int (Prim.Int.{op} (to_int x))")
     for op in ("add", "sub", "mul", "div", "rem", "band", "bor", "bxor"):
-        lines.append(f"  let {op} x y = of_int (Prim.Int.{op} (to_int x) (to_int y))")
+        if wide_unsigned and op in ("div", "rem"):
+            lines += [
+                f"  let {op} x y =",
+                "    match to_int y with",
+                "    | 0 -> raise Division_by_zero",
+                f"    | d -> of_int (Unsafe.Int.u{op} (to_int x) d)",
+            ]
+        else:
+            lines.append(f"  let {op} x y = of_int (Prim.Int.{op} (to_int x) (to_int y))")
     for op in ("compare", "equal", "lt", "le", "gt", "ge"):
-        lines.append(f"  let {op} x y = Prim.Int.{op} (to_int x) (to_int y)")
+        if wide_unsigned and op == "compare":
+            lines += [
+                "  let compare x y =",
+                "    match Prim.Int.ult (to_int x) (to_int y) with",
+                "    | true -> -1",
+                "    | false -> match Prim.Int.equal (to_int x) (to_int y) with true -> 0 | false -> 1",
+            ]
+        else:
+            pred = "u" + op if wide_unsigned and op != "equal" else op
+            lines.append(f"  let {op} x y = Prim.Int.{pred} (to_int x) (to_int y)")
     raw = "(to_int x)"
-    logical = f"(Prim.Int.band {raw} {(1 << width) - 1})" if signed else raw
+    logical = f"(Prim.Int.band {raw} {(1 << width) - 1})" if signed and width < 64 else raw
     shifts = [("lsl", raw), ("lsr", logical)]
     if signed:
         shifts.append(("asr", raw))
@@ -96,7 +126,7 @@ def generate():
     header, variant, close, rest = literals.split("\n", 3)
     if not variant.startswith("    type t = ") or close != "  end":
         raise ValueError("review the Stag.Lit extension for this standard library revision")
-    scalar_cases = ("I32", "U32", "F32", "F64", "I8", "U8", "I16", "U16")
+    scalar_cases = ("I32", "U32", "F32", "F64", "I8", "U8", "I16", "U16", "I64", "U64")
     integers = [(name, int(name[1:]), name.startswith("I"))
                 for name in scalar_cases if name.startswith(("I", "U"))]
     for case in scalar_cases:

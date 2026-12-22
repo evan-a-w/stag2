@@ -79,11 +79,11 @@ let ratio = F32.div 1f32 3f32
 let scaled = F64.mul 2.5 1e-3
 ```
 
-`Stag.Layout.size_of` reports one byte for `i8` and `u8`, two bytes for `i16` and `u16`, four bytes for `i32`, `u32` and `f32`, and eight for `f64`. Runtime slots can be wider than these layout sizes.
+`Stag.Layout.size_of` reports one byte for `i8` and `u8`, two bytes for `i16` and `u16`, four bytes for `i32`, `u32` and `f32`, and eight for `i64`, `u64` and `f64`. Runtime slots can be wider than these layout sizes.
 
-- For an N-bit integer, arithmetic wraps modulo 2ᴺ. Literals must fit their type. `of_int` keeps the low N bits. `to_int` sign-extends signed values and zero-extends unsigned values. Shift counts must be nonnegative and less than N.
+- For an N-bit integer, arithmetic wraps modulo 2ᴺ. Literals must fit their type. `of_int` keeps the low N bits. `to_int` sign-extends signed values and zero-extends unsigned values. Shift counts must be nonnegative and less than N. `i64` is distinct from `int`. Both `I64` and `U64` preserve all bits when converting to and from `int`, so `U64.to_int 18446744073709551615u64` yields `-1`.
 - Decimal floating-point literals round directly to the selected precision, with ties to even. Overflowing literals are rejected. Underflow can produce signed zero.
-- Floating arithmetic rounds after each operation. `add`, `sub`, `mul` and `div` produce canonical NaNs. `neg` and `abs` change only the sign bit and preserve NaN payloads. `F32.to_bits` and `F32.of_bits` use `u32`. The current `F64` equivalents use `int` as a 64-bit bit carrier. Bitcasts preserve NaN payloads and signed zero.
+- Floating arithmetic rounds after each operation. `add`, `sub`, `mul` and `div` produce canonical NaNs. `neg` and `abs` change only the sign bit and preserve NaN payloads. `F32.to_bits` and `F32.of_bits` use `u32`. The `F64` equivalents use `u64`. Bitcasts preserve NaN payloads and signed zero.
 - Literal patterns compare exact bits, so they distinguish `-0f32` from `0f32`. `F32.equal` and `F64.equal` use IEEE equality, which treats the two zeros as equal and returns false for NaN.
 
 ## Benchmarks
