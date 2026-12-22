@@ -25,7 +25,17 @@ printf 'let _ = print_int 42\n' > _build/hello.stag
 ./result/bin/stag2_build test --js project_test
 ```
 
-For development, `nix develop` puts Git, Make and Node.js 24 on PATH. Run `make` in that shell to build into `_build/`.
+The package includes the LLVM 21 JIT worker and Clang linker. The installed commands `stag` and `stag-build` are aliases for `stag2` and `stag2_build`. They work outside a development shell. For example, using the file above:
+
+```sh
+./result/bin/stag run --jit _build/hello.stag
+./result/bin/stag compile --target=native -o _build/hello _build/hello.stag
+./_build/hello
+```
+
+For a project executable named `demo`, use `stag-build exec --jit demo` or `stag-build compile --target=native -o ./demo demo`. Without `-o`, native project builds write to `_build/demo` under the project root. Use `--target=llvm` for textual LLVM IR. Native support is experimental and targets the local 64-bit host. Use trusted programs only. The native backend currently lacks C externals, guest arguments and file I/O.
+
+For development, `nix develop` supplies Git, Make, Node.js 24, Clang 21 and the JIT worker. Run `make` in that shell to build into `_build/`. Outside Nix, set `STAG2_JIT` to the worker executable and `STAG2_CLANG` to Clang if it isn't on PATH.
 
 ## Running the compiler
 
@@ -52,7 +62,7 @@ A recursive group cannot force an uninitialised value. The `initialisation` diag
 
 Use `make stag2` or `make stag2_build` to build just one tool. `make clean` removes only `_build/stag2.mjs` and `_build/stag2_build.mjs`, preserving the project cache and other build outputs.
 
-Run the project driver `_build/stag2_build.mjs` (or the checked-in seed) with `bootstrap/node` from a directory in a Stag project. It accepts `build`, `bench [FILTER ...]`, `test [--js [-j N]|--jit|-fuel N] [NAME ...]`, `promote`, `exec NAME [-- ARG...]`, `exec --jit NAME` and `compile --target=js|--target=llvm -o OUT NAME`. It currently uses a Node adapter for filesystem discovery. Executable builds support per-file interfaces. Whole-library interfaces are available for separate checking only. JS compilation links `[@@js]` declarations using `js_externals` from the target and its dependencies. See the [standard library notes](bootstrap/stdlib.md) for Core coverage.
+Run the freshly built project driver `_build/stag2_build.mjs` with `bootstrap/node` from a directory in a Stag project. It accepts `build`, `bench [FILTER ...]`, `test [--js [-j N]|--jit|-fuel N] [NAME ...]`, `promote`, `exec NAME [-- ARG...]`, `exec --jit NAME` and `compile --target=js|--target=llvm|--target=native -o OUT NAME`. It currently uses a Node adapter for filesystem discovery. Executable builds support per-file interfaces. Whole-library interfaces are available for separate checking only. JS compilation links `[@@js]` declarations using `js_externals` from the target and its dependencies. See the [standard library notes](bootstrap/stdlib.md) for Core coverage.
 
 Run `test` without names for all libraries and test targets except those listed in `manual_tests`, or give specific target names. Each file starts with fresh globals. Tests in that file share state in source order. Use `-fuel N` to limit interpreter steps separately for initialisation and each test. A mismatch writes a proposed source file under `_stag/` with the suffix `.corrected`. Review the changes before running `promote`, which verifies both the original source and the proposed correction against their saved digests before replacing each file. Rerunning tests replaces old proposals for completed files. Skipped tests retain their proposals while their source is unchanged.
 
