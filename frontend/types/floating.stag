@@ -1,0 +1,171 @@
+module I = Core.Int
+module U = Unsafe.Int
+
+type format = Single | Double
+type arithmetic = Add | Sub | Mul | Div
+type predicate = Equal | Lt | Le | Gt | Ge
+
+let kind f =
+  match f with
+  | Single -> Source.Scalar.F32
+  | Double -> Source.Scalar.F64
+
+type parameters = Source.Scalar.parameters
+let params f = match f with | Single -> Source.Scalar.single | Double -> Source.Scalar.double
+let canonical_nan f = (params f).nan
+let sign f = (params f).sign_mask
+
+(* The bootstrap interpreter cannot use the floating primitives it defines.
+   Keep three low rounding bits, accumulating all lost bits in bit zero.
+   Every intermediate significand fits in 58 bits, even for binary64. *)
+let sticky x = match x with | 0 -> 0 | _ -> 1
+
+let shift x n =
+  match I.ge n 63 with
+  | true -> sticky x
+  | false ->
+    let remainder = I.band x (I.pred (U.lsl 1 n)) in
+    I.bor (U.lsr x n) (sticky remainder)
+
+type finite = {exponent : int; mantissa : int}
+
+(* Nonzero finite magnitude, including subnormals. *)
+let unpack (p : parameters) x =
+  let e = U.lsr x p.fraction in
+  let normalise n m =
+    match I.lt m p.hidden with
+    | true -> normalise (I.pred n) (I.mul m 2)
+    | false -> {exponent = n; mantissa = m}
+  in
+  match e with
+  | 0 -> normalise 1 x
+  | _ -> {exponent = e; mantissa = I.bor p.hidden (I.band x (I.pred p.hidden))}
+
+let rounded (p : parameters) exponent mantissa =
+  let unit_bit = U.lsl p.hidden 3 in
+  let finish e m =
+    match I.gt e (I.mul 2 p.bias) with
+    | true -> p.infinity
+    | false ->
+      let reduced = shift m (I.max 0 (I.sub 1 e)) in
+      let top = U.lsr reduced 3 in
+      let rounded_top =
+        match I.band reduced 7 with
+        | 0 | 1 | 2 | 3 -> top
+        | 4 -> I.add top (I.band top 1)
+        | _ -> I.succ top
+      in
+      I.add (U.lsl (I.max 0 (I.pred e)) p.fraction) rounded_top
+  in
+  let normalise e m =
+    match I.lt m unit_bit with
+    | true -> normalise (I.pred e) (I.mul m 2)
+    | false -> finish e m
+  in
+  match mantissa with
+  | 0 -> 0
+  | _ ->
+    match I.ge mantissa (I.mul unit_bit 2) with
+    | true -> finish (I.succ exponent) (shift mantissa 1)
+    | false -> normalise exponent mantissa
+
+(* The larger magnitude comes first. Exact cancellation yields +0. *)
+let add (p : parameters) x y sx sy =
+  let same_sign = I.equal sx sy in
+  match (I.equal x p.infinity, I.equal y p.infinity, same_sign) with
+  | true, true, false -> p.nan
+  | true, _, _ -> I.bor sx x
+  | _ ->
+    match (same_sign, I.equal x y, y) with
+    | false, true, _ -> 0
+    | _, _, 0 -> I.bor sx x
+    | _ ->
+      let a = unpack p x in
+      let b = unpack p y in
+      let larger = U.lsl a.mantissa 3 in
+      let smaller = shift (U.lsl b.mantissa 3) (I.sub a.exponent b.exponent) in
+      let result = match same_sign with
+        | true -> I.add larger smaller
+        | false -> I.sub larger smaller in
+      I.bor sx (rounded p a.exponent result)
+
+(* Accumulate the high product from the least significant multiplier
+   bit upwards. Each new addend has three trailing zeros. *)
+let product (p : parameters) (a : finite) (b : finite) =
+  let x = U.lsl a.mantissa 3 in
+  let loop y acc =
+    let next = match I.band y 1 with | 0 -> acc | _ -> I.add acc x in
+    match y with
+    | 1 -> next
+    | _ -> loop (U.lsr y 1) (shift next 1)
+  in
+  let e = I.sub (I.add a.exponent b.exponent) p.bias in
+  rounded p e (loop b.mantissa 0)
+
+let quotient (p : parameters) (a : finite) (b : finite) =
+  let step n rem acc =
+    let emit digit rest =
+      let next = I.add (I.mul acc 2) digit in
+      match n with
+      | 0 -> I.bor next (sticky rest)
+      | _ -> step (I.pred n) (I.mul 2 rest) next
+    in
+    match I.lt rem b.mantissa with
+    | true -> emit 0 rem
+    | false -> emit 1 (I.sub rem b.mantissa)
+  in
+  let e = I.add (I.sub a.exponent b.exponent) p.bias in
+  match I.lt a.mantissa b.mantissa with
+  | true -> rounded p (I.pred e) (step (I.add p.fraction 3) (I.mul a.mantissa 2) 0)
+  | false -> rounded p e (step (I.add p.fraction 3) a.mantissa 0)
+
+let magnitude (p : parameters) bits = I.band bits (I.pred p.sign_mask)
+
+let evaluate format op left right =
+  let p = params format in
+  let sx = I.band left p.sign_mask in
+  let sy = I.band right p.sign_mask in
+  let x = magnitude p left in
+  let y = magnitude p right in
+  let sign_bit = I.bxor sx sy in
+  match (I.gt x p.infinity, I.gt y p.infinity) with
+  | true, _ | _, true -> p.nan
+  | _ ->
+    match op with
+    | Add | Sub ->
+      let other = match op with | Sub -> I.bxor sy p.sign_mask | _ -> sy in
+      (match I.lt x y with
+       | true -> add p y x other sx
+       | false -> add p x y sx other)
+    | Mul ->
+      (match (x, y, I.equal x p.infinity, I.equal y p.infinity) with
+       | 0, _, _, true | _, 0, true, _ -> p.nan
+       | 0, _, _, _ | _, 0, _, _ -> sign_bit
+       | _, _, true, _ | _, _, _, true -> I.bor sign_bit p.infinity
+       | _ -> I.bor sign_bit (product p (unpack p x) (unpack p y)))
+    | Div ->
+      match (x, y, I.equal x p.infinity, I.equal y p.infinity) with
+      | 0, 0, _, _ | _, _, true, true -> p.nan
+      | 0, _, _, _ | _, _, _, true -> sign_bit
+      | _, 0, _, _ | _, _, true, _ -> I.bor sign_bit p.infinity
+      | _ -> I.bor sign_bit (quotient p (unpack p x) (unpack p y))
+
+let test format op left right =
+  let p = params format in
+  let key bits =
+    let nonrec magnitude = magnitude p bits in
+    match I.band bits p.sign_mask with
+    | 0 -> magnitude
+    | _ -> I.neg magnitude
+  in
+  let x = key left in
+  let y = key right in
+  match (I.gt (I.abs x) p.infinity, I.gt (I.abs y) p.infinity) with
+  | true, _ | _, true -> false
+  | _ ->
+    match op with
+    | Equal -> I.equal x y
+    | Lt -> I.lt x y
+    | Le -> I.le x y
+    | Gt -> I.gt x y
+    | Ge -> I.ge x y
