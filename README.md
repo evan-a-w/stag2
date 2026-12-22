@@ -145,13 +145,15 @@ let main =
 
 The witness selects an implicit `E.Read` module. Built-in instances cover unit, booleans, characters, strings, integers, fixed-width scalars and nested pairs. They inspect interpreter tags and reconstruct caller values, preserving floating-point bits. A type without an instance is rejected when compiling the client. See `harness/embedding` for a complete example.
 
+Use `E.check_in program ["Orders"] (type int) input` with a successful `Session.Compiler.check` result to bring the public exports of the exact compilation unit `Orders` into scope. An empty path leaves imports available by qualified name. The selected unit's sibling modules still need their ordinary paths from the root. Local bindings can shadow imported values. Only the globals needed by the expression are linked, and each evaluation starts with fresh storage. This operation does not run a module's unrelated top-level effects.
+
 For a persistent, editable expression, depend on `workspace` and `sink` as well. Create a `Workspace.Cell` on the caller's `Sink.Incr.State.t`. Keep that cell when the source changes and pass new snapshots to `Cell.update`. Observe `Cell.watch` and drive stabilisation from the application. The observation includes the exact snapshot, warnings and one of four states.
 
 - `Invalid errors` reports checking failures for this revision.
 - `Pending request` allows the caller to invoke `Cell.evaluate fuel request` outside stabilisation. Editing expires old requests immediately.
 - `Evaluated value` and `Failed message` appear after stabilising the evaluation result. Repeated delivery of the same request cannot run the initialiser twice.
 
-Release Sink observers when the view closes and discard obsolete requests. Each request retains the program and graph. A cell currently checks one closed expression at a time. It does not yet resolve other cells or share their interpreter environment.
+Release Sink observers when the view closes and discard obsolete requests. Each request retains the program and graph. Use `Cell.set_scope cell program ["Orders"]` to recheck the original formula against a new module environment. Replacing the environment currently invalidates the entire cell. Cells do not yet share an interpreter environment.
 
 ## Benchmarks
 
