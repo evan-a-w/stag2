@@ -105,6 +105,25 @@ This example warns at `42`, adds a note at `total` and evaluates to 42. `Located
 
 Use `Stag.Expansion.emit syntax` for a successful expansion without warnings. `Stag.Expansion.Reject (first, rest)` reports one or more errors and stops expansion. Each diagnostic can carry related locations. Source handles belong to the current invocation.
 
+## Inspecting quoted code
+
+`Stag.Code.inspect` describes a quote after its body has been checked. Inspection never runs the quoted expression. A macro can inspect syntax-only code, including a reference to a runtime parameter.
+
+```stag
+module I = Stag.Inspection
+
+let result_type q =
+  match Stag.Code.inspect q with
+  | I.Node (_, I.Shape.Named (ty, []), _) -> Some (Stag.Type_ref.name ty)
+  | _ -> None
+
+let numeric = result_type .< Int.div 1 0 >.
+```
+
+Here `numeric` is `Some "int"`. A node carries its elaborated form, type shape and immediate children. Application nodes contain the function and argument, including inserted implicit arguments. A match contains the subject followed by each pattern and body. A binding records its optional identifier, quantified variables and scheme body. Compare identifier numbers and type variable numbers only within their respective namespaces in one inspection. Use `Stag.Value_ref` and `Stag.Type_ref` for resolved global and nominal references.
+
+The tree records the types at the definition of the quote. Generic variables stay generic when the code is subsequently instantiated. A nested quote is a leaf, and unfilled splice slots appear as holes. `Sealed` protects private code using the same lexical visibility rules as `Stag.Code.erase`. Forms without a dedicated constructor use `Other`, and unsupported type shapes use `Opaque`. Type shapes omit modes and layout details and cannot serve as type equality witnesses.
+
 ## Numeric types
 
 An unsuffixed integer has type `int` (signed 64-bit). A decimal with a fractional part or an exponent defaults to `f64`. Use a suffix to choose the width explicitly.
