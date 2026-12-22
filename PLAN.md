@@ -155,14 +155,28 @@ Stag 2 groups mutually recursive files within a library in `frontend/session/ord
 
 Rag and Vision supply use cases and acceptance criteria. Keep implementation in Stag 2, its tools and the necessary standard library APIs. Use self-contained compiler fixtures for both consumers. Leave application changes, formula rewrites, browser services, scheduling, RPC and the GPU translator to their own projects.
 
-1. **Finish the current IR and packaging changes.** Verify the packaged LLVM worker and native linker through both CLIs. Carry representation information across projections, calls, closures, branches and cache round trips. Preserve unknown and abstract cases. Use the shared IR for all three backends.
+1. **Reduce call and allocation overhead.** Build on the merged typed IR and packaged LLVM tools. Complete the focused optimisations below before numeric types.
 2. **Numeric types next.** Start before the broad optimisation work. Implement the first end-to-end group of `f32`, `f64`, `i32` and `u32`, followed by `i8`, `u8`, `i16`, `u16`, `i64` and `u64`. Preserve existing signed 64-bit `int` behaviour. Decide the `i64` relationship, literal defaults, conversion and overflow rules before freezing the API. Prefer explicit conversions between widths. Keep general operator syntax independent.
 3. **Compiler support for macros.** Implement fresh binders, located diagnostics and typed quote inspection as described below. These enable safer syntax DSLs as well as future typed kernel compilation.
 4. **Target and dependency handling.** Select roots before lowering tests and benchmarks. Reject reachable unsupported externals at their source locations. Support pinned cross-project libraries, local overrides and JS assets. Expose typed native imports and exports, object files and link dependencies. Use numeric layouts to validate ABI boundaries.
 5. **Browser and embedding support.** Complete the browser and persistent-session contracts below. The browser host and compiler libraries already exist. Test the public entry points from a clean consumer.
-6. **Optimisation and native runtime.** Continue type, layout and mode preservation, specialise generic code and implicit dictionaries, uncurry saturated calls, optimise tail calls, inline and remove dead code. Lower to native IR for unboxed data, local and region allocation, GC and ABI work. Track performance and semantic parity separately.
+6. **Optimisation and native runtime.** Continue type, layout and mode preservation, specialise generic code and implicit dictionaries, extend direct calls and tail calls to more cases, inline and remove dead code. Lower to native IR for unboxed data, local and region allocation, GC and ABI work. Track performance and semantic parity separately.
 7. **Infix and prefix operators.** Implement parsing, elaboration and execution before the LSP and formatter. Test precedence, associativity, overload resolution and short-circuit evaluation on all three backends.
 8. **LSP and formatter.** Use the shared compiler graph for editor diagnostics and references. Verify formatting preserves operator grouping and round-trips through the parser.
+
+### Native compiler and build driver
+
+Work towards native executables for both daily commands in parallel with the focused optimisations and numeric work. Keep the JS seed for bootstrapping. Define one host interface with Node and native implementations. Supply native arguments, byte and file I/O, filesystem discovery, atomic writes, clocks, digests and process control. Share the LLVM worker and linker protocols. Require Node only for the JS bootstrap and operations that execute JS.
+
+Bootstrap native tools from the seed, rebuild with those tools and compare generated artefacts, diagnostics and cache behaviour. Run both installed CLIs in an isolated environment with no Node executable accessible, including via absolute paths. Verify checking, JS generation, native compilation and linking, and JIT execution. Test JS execution separately. Measure cold and warm compiler time and peak memory, and stress collection and deep recursion before switching defaults.
+
+### Focused optimisations before numeric types
+
+1. Recognise fully applied calls to known functions in shared IR when intermediate applications only create closures. Pass arguments directly and turn saturated self tail calls into loops with simultaneous parameter updates. Preserve each captured binding that can survive the loop back edge with a fresh per-iteration binding, or retain the original call. Test a closure passed as an accumulator and invoked after parameter reassignment. Keep curried entry points for escaping functions and preserve partial and excess application, evaluation order, captures and exception boundaries.
+2. In JS, omit `$run` at direct calls proven to return ordinary values. Analyse transitive returns across recursive groups using resolved IR function identities and call edges. Preserve the trampoline for unknown and potentially bouncing calls and maintain stack safety for mutual tail recursion.
+3. Forward fields of immutable tuples constructed only for immediate destructuring. Remove unused temporaries when safe. Preserve evaluation of effects, traps and initialisers even when their results are unused.
+
+Compare generated code and repeated warmed runs of `count_char`, `sort` and `fib` against the same inputs before each change. Check output digests and measure call and allocation changes separately from elapsed time. Test deep recursion, argument swapping, closures retained from successive iterations, forwarding to mutually recursive tail calls, side effects, exceptions and escaping partial applications across compile-time evaluation, the interpreter, JS and LLVM. Keep signed 64-bit `int` semantics intact.
 
 ### Numeric acceptance criteria
 
