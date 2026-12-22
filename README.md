@@ -68,6 +68,24 @@ Run `test` without names for all libraries and test targets except those listed 
 
 The in-memory project planner and incremental workspace are also available as libraries. Use `Workspace.Files.against_interfaces` to check a target against the public interfaces of its dependencies. This skips implementations hidden by a file or library interface. A splice that needs a hidden implementation reports `interface-only`. The result cannot be executed. The CLI currently constructs a fresh workspace per invocation. Staging, the full mode and module systems, native emission and editor tooling remain future milestones.
 
+## Numeric types
+
+An unsuffixed integer has type `int` (signed 64-bit). A decimal with a fractional part or an exponent defaults to `f64`. Use a suffix to choose the width explicitly.
+
+```ocaml
+let index = U32.add 1u32 2u32
+let delta = I32.sub 1i32 3i32
+let ratio = F32.div 1f32 3f32
+let scaled = F64.mul 2.5 1e-3
+```
+
+`Stag.Layout.size_of` reports one byte for `i8` and `u8`, two bytes for `i16` and `u16`, four bytes for `i32`, `u32` and `f32`, and eight for `i64`, `u64` and `f64`. Runtime slots can be wider than these layout sizes.
+
+- For an N-bit integer, arithmetic wraps modulo 2ᴺ. Literals must fit their type. `of_int` keeps the low N bits. `to_int` sign-extends signed values and zero-extends unsigned values. Shift counts must be nonnegative and less than N. `i64` is distinct from `int`. Both `I64` and `U64` preserve all bits when converting to and from `int`, so `U64.to_int 18446744073709551615u64` yields `-1`.
+- Decimal floating-point literals round directly to the selected precision, with ties to even. Overflowing literals are rejected. Underflow can produce signed zero.
+- Floating arithmetic rounds after each operation. `add`, `sub`, `mul` and `div` produce canonical NaNs. `neg` and `abs` change only the sign bit and preserve NaN payloads. `F32.to_bits` and `F32.of_bits` use `u32`. The `F64` equivalents use `u64`. Bitcasts preserve NaN payloads and signed zero.
+- Literal patterns compare exact bits, so they distinguish `-0f32` from `0f32`. `F32.equal` and `F64.equal` use IEEE equality, which treats the two zeros as equal and returns false for NaN.
+
 ## Benchmarks
 
 Use `bootstrap/node _build/stag2_build.mjs bench [FILTER ...]` in a Stag project. It selects `let%bench` cases by substring, evaluates each selected argument once and reports the median of five timed batches. The runner initialises targets with selected cases and discards program output during benchmarking. These timings measure the Stag 2 interpreter. See [the comparison harness](harness/bench/README.md) to compare the same workloads across interpreters, generated JS and LLVM.
