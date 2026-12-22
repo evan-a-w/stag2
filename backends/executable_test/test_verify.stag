@@ -5,6 +5,156 @@ module P = Executable.Program
 let bind register op rest = B.Let (register, op, Box.make rest)
 let literal = B.Literal (Syntax.Literal.Int 0)
 
+module D = Executable.Direct
+
+let%expect_test "direct calls require a pure chain and a unique continuation" =
+  let show_plan globals body =
+    let plan = D.analyse (D.create globals) body in
+    match (D.action plan 6, D.action plan 8) with
+    | D.Skip, D.Apply (D.Global 0, 4, [5; 7]) -> print_endline "direct"
+    | _, D.Ordinary -> print_endline "curried"
+    | _ -> print_endline "unexpected plan"
+  in
+  let inner = B.Closure (None, B.parameter 2, [1], Box.make (B.Return 1)) in
+  let pure = bind 3 inner (B.Return 3) in
+  let inspect code result =
+    let outer = B.Closure (None, B.parameter 1, [], Box.make code) in
+    let init = bind 0 outer (B.Return 0) in
+    let body =
+      bind 4 (B.Global 0)
+        (bind 5 literal
+           (bind 6 (B.Call (4, 5))
+              (bind 7 literal (bind 8 (B.Call (6, 7)) result))))
+    in
+    show_plan [init] body
+  in
+  inspect pure (B.Return 8);
+  inspect pure (bind 9 (B.Tuple [6; 8]) (B.Return 9));
+  let observe root tests =
+    let arm = {B.tests = tests; body = B.Return 8} in
+    inspect pure (bind 9 (B.Select (root, [arm])) (B.Return 9))
+  in
+  observe 6 [];
+  observe 5 [B.Field (B.Payload 0, [B.Check (B.Tag (B.Dynamic 6))])];
+  inspect (bind 10 (B.Fresh_tag None) pure) (B.Return 8);
+  inspect (bind 3 (B.Closure (None, B.parameter 1, [], Box.make (B.Return 1))) (B.Return 3))
+    (B.Return 8);
+  [%expect {|
+    direct
+    curried
+    curried
+    curried
+    curried
+    curried
+  |}]
+
+let%expect_test "direct-only entries and partial capture liveness" =
+  let inner = B.Closure (None, B.parameter 2, [], Box.make (B.Return 2)) in
+  let outer = B.Closure (None, B.parameter 1, [], Box.make (bind 3 inner (B.Return 3))) in
+  let inspect result =
+    let block =
+      bind 4 outer (bind 5 literal (bind 6 (B.Call (4, 5)) (bind 7 (B.Call (6, 5)) result)))
+    in
+    let plan = D.analyse (D.create []) block in
+    match D.action plan 4 with
+    | D.Define (w, _) ->
+      (match w.live with
+       | [false; true] -> print_endline (Core.Bool.to_string (D.needs_entry plan 4))
+       | _ -> print_endline "bad liveness")
+    | _ -> print_endline "missing definition"
+  in
+  inspect (B.Return 7);
+  inspect (B.Return 6);
+  [%expect {|
+    false
+    true
+  |}]
+
+let%expect_test "branches inherit established workers but not pending applications" =
+  let inner = B.Closure (None, B.parameter 2, [1], Box.make (B.Return 1)) in
+  let outer = B.Closure (None, B.parameter 1, [], Box.make (bind 3 inner (B.Return 3))) in
+  let branch fn =
+    bind 8 (B.Call (fn, 5)) (bind 9 (B.Call (8, 5)) (B.Return 9))
+  in
+  let resume = bind 10 (B.Call (6, 5)) (B.Return 10) in
+  let arm body = {B.tests = []; body = body} in
+  let arms = [arm (branch 4); arm (branch 7); arm resume] in
+  let block =
+    bind 4 outer
+      (bind 5 literal
+         (bind 6 (B.Call (4, 5))
+            (bind 7 (B.Global 0) (bind 11 (B.Select (5, arms)) (B.Return 11)))))
+  in
+  let plan = D.analyse (D.create [bind 4 outer (B.Return 4)]) block in
+  let inspect scope (a : B.arm) =
+    let child = D.analyse scope a.body in
+    match (D.action child 8, D.action child 9, D.action child 10) with
+    | D.Skip, D.Apply (D.Local 4, 4, [5; 5]), _ -> print_endline "local"
+    | D.Skip, D.Apply (D.Global 0, 7, [5; 5]), _ -> print_endline "global"
+    | D.Ordinary, D.Ordinary, D.Ordinary -> print_endline "partial"
+    | _ -> print_endline "unexpected plan"
+  in
+  (match D.action plan 6 with D.Ordinary -> () | _ -> print_endline "missing partial");
+  D.iter_arms (D.nested plan 11) D.Values inspect;
+  [%expect {|
+    local
+    global
+    partial
+  |}]
+
+let%expect_test "handler subject and both arm lists own separate producers" =
+  let partial rest =
+    bind 1 literal (bind 2 (B.Primitive (Types.Primitive.Int_binary Types.Primitive.Add))
+      (bind 3 (B.Call (2, 1)) rest))
+  in
+  let direct = partial (bind 4 (B.Call (3, 1)) (B.Return 4)) in
+  let escape = partial (B.Return 3) in
+  let unused = partial (B.Return 1) in
+  let arm body = {B.tests = []; body = body} in
+  let op = B.Handle (Box.make unused, [arm direct], [arm escape]) in
+  let block = bind 5 op (B.Return 5) in
+  let child = D.nested (D.analyse (D.create []) block) 5 in
+  let check scope body =
+    let plan = D.analyse scope body in
+    match (D.callee_only plan 3, D.escapes plan 3) with
+    | true, false -> print_endline "direct"
+    | false, true -> print_endline "escapes"
+    | false, false -> print_endline "unused"
+    | _ -> raise (Failure "Inconsistent producer counts")
+  in
+  let inspect scope (arm : B.arm) = check scope arm.body in
+  check child unused;
+  D.iter_arms child D.Values inspect;
+  D.iter_arms child D.Raised inspect;
+  [%expect {|
+    unused
+    direct
+    escapes
+  |}]
+
+let%expect_test "a use in an alternative subject preserves the original partial" =
+  let partial = B.Call (4, 5) in
+  let inner = B.Closure (None, B.parameter 2, [1], Box.make (B.Return 1)) in
+  let outer = B.Closure (None, B.parameter 1, [], Box.make (bind 3 inner (B.Return 3))) in
+  let arm = {
+    B.tests = [B.Either
+      ([B.Check (B.Equals (Syntax.Literal.Int 0)); B.Subject (6, [B.Bind 8])],
+       [B.Subject (10, [B.Bind 8])])];
+    body = B.Return 8;
+  } in
+  let select = bind 9 (B.Select (5, [arm])) (B.Return 9) in
+  let right = bind 10 partial (bind 11 (B.Call (10, 5)) select) in
+  let block = bind 4 outer (bind 5 literal (bind 6 partial (bind 7 (B.Call (6, 5)) right))) in
+  let plan = D.analyse (D.create []) block in
+  let check id =
+    match (D.action plan id, D.escapes plan id) with
+    | D.Ordinary, true -> ()
+    | _ -> raise (Failure "Lost the partial used by a secondary subject")
+  in
+  check 6;
+  check 10;
+  [%expect {| |}]
+
 let%expect_test "array capacity grows until the last representable length" =
   let show n =
     match Executable.Array_growth.next n with
@@ -82,6 +232,10 @@ let%expect_test "pattern branches bind identical sets exactly once" =
   select [B.Either ([left], [])];
   select [B.Either ([left], [B.Field (B.Product (Types.Step.Index 1), [B.Bind 4])])];
   select [left; right];
+  select [B.Subject (0, [B.Bind 1])];
+  select [B.Subject (4, [B.Bind 1])];
+  select [B.Bind 1; B.Subject (1, [])];
+  select [B.Subject (0, [left])];
   select [B.Field (B.Product (Types.Step.Index (-1)), [B.Bind 1])];
   select [B.Field (B.Element (-1), [B.Bind 1])];
   select [B.Field (B.Payload (-1), [B.Bind 1])];
@@ -92,12 +246,34 @@ let%expect_test "pattern branches bind identical sets exactly once" =
     inconsistent alternative bindings
     inconsistent alternative bindings
     duplicate register
+    verified
+    unbound register
+    unbound register
+    incompatible pattern projection
     negative projection
     negative projection
     negative projection
     tuple projection out of bounds
     incompatible pattern projection
     |}]
+
+let%expect_test "tuple selection forwards fields unless a branch needs the tuple" =
+  let field i = B.Field (B.Product (Types.Step.Index i), [B.Bind 4]) in
+  let choose test = B.tuple_match [7; 9] [{B.tests = [test]; body = B.Return 4}] in
+  (match choose (B.Either ([field 1], [field 0])) with
+   | Some (B.Select (7, [arm])) ->
+     (match arm.tests with
+      | [B.Either ([B.Subject (9, [B.Bind 4])], [B.Subject (7, [B.Bind 4])])] ->
+        print_endline "direct"
+      | _ -> raise (Failure "Changed selection subjects"))
+   | _ -> raise (Failure "Expected direct selection"));
+  (match choose (B.Either ([field 1], [B.Bind 4])) with
+   | None -> print_endline "materialise"
+   | _ -> raise (Failure "Whole tuple must remain available"));
+  [%expect {|
+    direct
+    materialise
+  |}]
 
 let%expect_test "captures and pattern aliases retain known projection shapes" =
   let bad reg =
@@ -201,6 +377,39 @@ let%expect_test "match and handler results retain bounds from every returning ar
 
 module T = Types.Ty
 module E = Typed.Expr
+
+let%expect_test "fresh nominal projection returns the field register without packing" =
+  let arena = T.arena [] in
+  let mode = Mode.Value.fresh (Mode.Graph.create ()) in
+  let snap = Source.Snapshot.create (Source.File_id.create "root" "projection.stag") "" in
+  let make ty desc : E.t = {
+    projection = E.Whole; desc = Box.make desc; ty = ty; mode = mode;
+    span = Source.Span.create snap 0 0;
+  } in
+  let int_ty = T.make arena T.Int in
+  let field n = make int_ty (E.Literal (Syntax.Literal.Int n)) in
+  let record_id : Names.Binder.t = {
+    scope = Names.Binder.Ordinary; owner = ["Projection"]; nested = []; slot = 0; name = "pair";
+  } in
+  let record_ty = T.make arena (T.Named (record_id, [])) in
+  let record = make record_ty (E.Record (None, E.Nominal 2,
+    [(Types.Step.Index 1, field 42); (Types.Step.Index 0, field 7)])) in
+  let read = make int_ty (E.Field (record, Types.Step.Index 1)) in
+  let table : Types.Signature.layout_table = {
+    layout_declarations = Core.Map.empty;
+    layout_frames = Core.Map.empty;
+  } in
+  (match Executable.Lower.fragment table [] 0 read with
+   | Error message -> raise (Failure message)
+   | Ok (fragment, _, _) ->
+     match P.entry fragment with
+     | B.Let (first, B.Literal (Syntax.Literal.Int 42),
+         *(B.Let (_, B.Literal (Syntax.Literal.Int 7), *(B.Return result)))) ->
+       (match Int.equal first result with
+        | true -> print_endline "forwarded"
+        | false -> raise (Failure "Wrong field register"))
+     | _ -> raise (Failure "Expected only field evaluations"));
+  [%expect {| forwarded |}]
 
 let%expect_test "lowering follows each curried domain to its own representation" =
   let arena = T.arena [] in
@@ -316,7 +525,8 @@ let%expect_test "callable joins retain compatible domains regardless of arm orde
   let check left right value =
     let call = bind 5 (B.Call (4, value)) (B.Return 5) in
     let choice = bind 4 (B.Select (1, [arm 2; arm 3])) call in
-    let body = bind 1 literal (bind 2 (identity left) (bind 3 (identity right) choice)) in
+    let apply = bind 8 (B.Tuple [1; 1]) choice in
+    let body = bind 1 literal (bind 2 (identity left) (bind 3 (identity right) apply)) in
     let fn = B.Closure (None, B.parameter 0, [], Box.make body) in
     show (P.verify (bind 6 fn (B.Return 6)))
   in
@@ -324,7 +534,9 @@ let%expect_test "callable joins retain compatible domains regardless of arm orde
   both B.Scalar (B.Tuple_fields 2) 0;
   both (B.Tuple_fields 1) (B.Tuple_fields 2) 0;
   both B.Opaque (B.Tuple_fields 2) 1;
+  both B.Opaque B.Scalar 8;
   both B.Opaque B.Scalar 1;
+  both B.Opaque (B.Tuple_fields 2) 8;
   [%expect {|
     incompatible call target
     incompatible call target
@@ -332,6 +544,10 @@ let%expect_test "callable joins retain compatible domains regardless of arm orde
     incompatible call target
     incompatible argument representation
     incompatible argument representation
+    incompatible argument representation
+    incompatible argument representation
+    verified
+    verified
     verified
     verified
   |}]

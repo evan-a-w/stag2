@@ -1,8 +1,8 @@
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { chmodSync, closeSync, openSync, readFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
-  realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, relative, resolve } from 'node:path'
+  readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { createRequire, isBuiltin } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isUtf8 } from 'node:buffer'
@@ -144,9 +144,18 @@ export function monotonicNs() {
 }
 
 function decodeUtf8Path(path) {
-  const raw = bytes(path)
+  const raw = Buffer.isBuffer(path) ? path : bytes(path)
   if (!isUtf8(raw)) throw Error('ES modules require a UTF-8 path')
   return raw.toString()
+}
+
+function canonicalJsPath(file) {
+  return decodeUtf8Path(realpathSync.native(file, { encoding: 'buffer' }))
+}
+
+function fromDirectory(dir, path) {
+  // path.join and path.resolve collapse '..' before following symlinks.
+  return isAbsolute(path) || !dir ? path : dir + sep + path
 }
 
 function resolveExternal(base, spec) {
@@ -154,13 +163,33 @@ function resolveExternal(base, spec) {
   if (spec.startsWith('pkg:')) return { kind: 'bare', name: spec.slice(4), baseDir: decodeUtf8Path(base) }
   const baseDir = decodeUtf8Path(base)
   const specText = decodeUtf8Path(spec)
-  const file = resolve(baseDir, specText)
+  const file = fromDirectory(baseDir, specText)
   const info = statSync(file, { throwIfNoEntry: false })
   if (!info && !/^(\/|\.\.?\/)|\.(mjs|js|cjs)$/.test(specText)) {
     return { kind: 'bare', name: specText, baseDir }
   }
   if (!info?.isFile()) throw Error('Expected an external module file')
-  return { kind: 'file', file: realpathSync.native(file) }
+  return { kind: 'file', file: canonicalJsPath(file) }
+}
+
+function outputDirectory(output) {
+  let file = decodeUtf8Path(output)
+  // Ask the filesystem to resolve existing paths and diagnose cycles.
+  // A link to a new output has no realpath until the compiler writes it.
+  try {
+    return dirname(canonicalJsPath(file))
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  // A link can change after realpath reports ENOENT. Bound this fallback
+  // even if the directory is changing continuously.
+  for (let hops = 0; hops < 64; ++hops) {
+    if (!lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      return canonicalJsPath(dirname(file))
+    }
+    file = fromDirectory(dirname(file), decodeUtf8Path(readlinkSync(file, 'buffer')))
+  }
+  throw Object.assign(Error('Too many symbolic links'), { code: 'ELOOP' })
 }
 
 export function jsImport(base, output, spec) {
@@ -168,7 +197,7 @@ export function jsImport(base, output, spec) {
     const res = resolveExternal(base, spec)
     if (res.kind === 'url') return res.spec
     if (res.kind === 'bare') return res.name
-    const dir = realpathSync.native(dirname(resolve(decodeUtf8Path(output))))
+    const dir = outputDirectory(output)
     const rel = relative(dir, res.file).split('/').map(encodeURIComponent).join('/')
     return rel.startsWith('../') ? rel : './' + rel
   })

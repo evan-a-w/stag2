@@ -1,4 +1,5 @@
 module B = Executable.Block
+module D = Executable.Direct
 
 module L = Core.List
 
@@ -20,8 +21,9 @@ module Register = struct
 
   type t =
     | Word of IR.operand
+    | Known of IR.operand * string
     | Binary of IR.operand * binary
-    | Partial of binary * IR.operand
+    | Partial of binary * IR.operand * option[IR.operand]
 end
 
 module R = Register
@@ -33,6 +35,7 @@ module Body = struct
     | Label of string
     | Instr of bool * IR.instr
     | Term of IR.terminator
+    | Reset of ptr[int] * string
 
   type t = {items : array[item]}
 
@@ -40,6 +43,7 @@ module Body = struct
   let label b name = Array.push b.items (Label name)
   let instr b ins = Array.push b.items (Instr (false, ins))
   let root_instr b ins = Array.push b.items (Instr (true, ins))
+  let reset b count name = Array.push b.items (Reset (count, name))
   let term b t = Array.push b.items (Term t)
 
   let replay items prologue keep_roots =
@@ -52,13 +56,34 @@ module Body = struct
            (match keep_roots with
             | true -> IR.Builder.instr builder ins
             | false -> ())
+         | Reset (count, name) ->
+           (match keep_roots with
+            | false -> ()
+            | true ->
+              (* The parent, count and self are loop invariants. Discard
+                 all other slots before saving this iteration's values. *)
+              IR.Builder.instr builder
+                (IR.gep name IR.I64 (IR.Local "frame") [(IR.I64, IR.Int 3)]);
+              let ty = IR.array (Int.sub count.* 1) IR.I64 in
+              IR.Builder.instr builder (IR.store ty IR.Zeroinitializer (IR.Local name)))
          | Instr (false, ins) -> IR.Builder.instr builder ins
          | Term t -> IR.Builder.term builder t)
       items;
     IR.Builder.finish builder prologue
 
   let finish b prologue keep_roots =
-    let items = Array.to_list b.items in
+    (* Stack slots have function lifetime, even across a loop back edge. *)
+    let slots = [||] in
+    let keep item =
+      match item with
+      | Instr (_, ins) ->
+        (match ins with
+         | IR.Alloca (_, _) -> Array.push slots ins; false
+         | _ -> true)
+      | _ -> true
+    in
+    let items = L.filter keep (Array.to_list b.items) in
+    let nonrec prologue = L.append prologue (Array.to_list slots) in
     match keep_roots with
     | true -> replay items prologue true
     | false ->
@@ -789,6 +814,7 @@ let lower verified cases =
          | B.Field (projection, nested) ->
            tests b reg slots failed (project_field b root projection) nested
          | B.Rest (names, id) -> store b (get slots id) (restrict b root names)
+         | B.Subject (r, nested) -> tests b reg slots failed (reg r) nested
          | B.Deref nested -> tests b reg slots failed (deref b root) nested
          | B.Either (left, right) ->
            let other = fresh "right" in
@@ -806,7 +832,7 @@ let lower verified cases =
      Link a fully initialised frame only while a guest call is pending. *)
   let managed name generate =
     let b = Body.create () in
-    let count = Ptr.make 2 in
+    let count = Ptr.make 1 in
     let needed = Ptr.make false in
     let save value =
       let i = Int.add count.* 2 in
@@ -825,7 +851,7 @@ let lower verified cases =
       emit b (IR.store IR.Ptr (IR.Local "parent") (IR.Global "frames"));
       IR.Local dst
     in
-    generate b (save, invoke);
+    generate b (save, invoke, count);
     let prologue = [||] in
     let pro ins = Array.push prologue ins in
     pro
@@ -846,8 +872,7 @@ let lower verified cases =
          pro (IR.store IR.I64 value (IR.Local slot))
        in
        put 1 (IR.Int count.*);
-       put 2 self_op;
-       put 3 arg_op);
+       put 2 self_op);
     define
       (IR.define
          IR.Internal
@@ -857,14 +882,70 @@ let lower verified cases =
          (Body.finish b (Array.to_list prologue) needed.*))
   in
   let global index = String.append "global" (Int.to_string index) in
-  let block b frame env handler destination (code : B.t) =
-    let save value = match frame with f, _ -> f value in
-    let invoke spec = match frame with _, f -> f spec in
+  let globals = Executable.Program.globals verified in
+  let base = D.create globals in
+  let size = L.length globals in
+  (* Keep the two-word musttail ABI for unknown and mutually recursive
+     calls. Extra argument slots belong to the single guest runtime.
+     They are GC roots from transfer until the worker loads and clears
+     them, before any further guest call can reuse them. *)
+  let capacity = Ptr.make size in
+  let extra i =
+    let index = Int.add size i in
+    (match Int.ge index capacity.* with
+     | true -> capacity.* <- Core.Int.succ index
+     | false -> ());
+    IR.gep_const IR.I64 (IR.Global "slots") [(IR.I64, IR.Int index)]
+  in
+  let transfer b args =
+    match args with
+    | [] -> raise (Unsupported "Empty direct call")
+    | Cons *(first, more) ->
+      L.iteri (fun i v -> store b (extra i) v) more;
+      first
+  in
+  let worker_name i = String.append "worker" (Int.to_string i) in
+  (* A partial holds one link and, only for a live argument, one
+     value. Walk the chain once at saturation, without copying prefixes. *)
+  let curry name live =
+    let stage previous remaining =
+      match remaining with
+      | [] -> raise (Unsupported "Empty worker")
+      | Cons *(used, more) ->
+        let entry = fresh "curry" in
+        function_body entry (fun b ->
+          match more with
+          | [] ->
+            let restore state needed =
+              match state with
+              | link, args ->
+                let value = match needed with true -> load b link 2 | false -> zero in
+                (load b link 1, Cons (Box.make (value, args)))
+            in
+            (match L.fold_left restore (self_op, [arg_op]) previous with
+             | root, args ->
+               let first = transfer b args in
+               Body.term b (IR.musttail_ret (fresh "v") IR.I64 (IR.Global name)
+                 [(IR.I64, root); (IR.I64, first)]))
+          | _ ->
+            let next = stage (Cons (Box.make (used, previous))) more in
+            let fields = match used with true -> [self_op; arg_op] | false -> [self_op] in
+            ret b (closure b next fields));
+        entry
+    in
+    match live with Cons *(_, []) -> name | _ -> stage [] live
+  in
+  let block scope loop b frame env handler destination (code : B.t) =
+    let plan = D.analyse scope code in
+    let sequence env (code : B.t) =
+    let save value = match frame with f, _, _ -> f value in
+    let invoke spec = match frame with _, f, _ -> f spec in
     let t mk = temp b mk in
     let reg id =
       match get env id with
-      | R.Word value | R.Binary (value, _) -> value
-      | R.Partial (entry, x) -> closure b entry.trampoline [x]
+      | R.Word value | R.Known (value, _) | R.Binary (value, _) -> value
+      | R.Partial (_, _, Some value) -> value
+      | R.Partial (_, _, None) -> raise (Failure "Unexpected escape of a direct primitive argument")
     in
     let finish target value =
       match target with
@@ -883,10 +964,10 @@ let lower verified cases =
       mark b ok;
       value
     in
-    let dispatch target subject values exceptions =
-      let arms root branches =
-        L.iter
-          (fun (arm : B.arm) ->
+    let dispatch child target subject exceptions =
+      let arms kind root =
+        D.iter_arms child kind
+          (fun scope (arm : B.arm) ->
              let failed = fresh "miss" in
              let ids = B.bound arm.tests in
              let slots =
@@ -902,22 +983,19 @@ let lower verified cases =
                bind m id (R.Word v)
              in
              let inner = L.fold_left extend env ids in
-             block b frame inner handler target arm.body;
+             block scope loop b frame inner handler target arm.body;
              mark b failed)
-          branches
       in
       (* A null raised result denotes an uncatchable match failure. *)
       let miss _ =
         emit b (IR.store IR.I1 (IR.Bool true) (IR.Global "raised"));
         ret b zero
       in
+      arms D.Values subject;
+      miss ();
       match exceptions with
-      | None ->
-        arms subject values;
-        miss ()
-      | Some (caught, label, raised) ->
-        arms subject values;
-        miss ();
+      | None -> ()
+      | Some (caught, label) ->
         mark b label;
         let error = t (fun v -> IR.load v IR.I64 caught) in
         let fatal = fresh "fatal" in
@@ -925,7 +1003,7 @@ let lower verified cases =
         ret b zero;
         mark b fatal;
         emit b (IR.store IR.I1 (IR.Bool false) (IR.Global "raised"));
-        arms error raised;
+        arms D.Raised error;
         emit b (IR.store IR.I1 (IR.Bool true) (IR.Global "raised"));
         propagate error
     in
@@ -938,7 +1016,7 @@ let lower verified cases =
         | B.Let (_, _, _) -> false
       in
       let resume register =
-        block b frame (bind env id register) handler destination rest.*
+        sequence (bind env id register) rest.*
       in
       let continue value =
         save value;
@@ -954,6 +1032,70 @@ let lower verified cases =
           mark b join;
           continue (t (fun v -> IR.load v IR.I64 slot))
       in
+      match D.action plan id with
+      | D.Current _ ->
+        (match loop with
+         | Some (name, _, _) -> resume (R.Known (self_op, name))
+         | None -> raise (Unsupported "Missing current function"))
+      | D.Skip -> sequence env rest.*
+      | D.Apply (target, fn, args) ->
+        let values = L.map reg args in
+        let first = transfer b values in
+        let tail = match (result, handler, destination) with true, None, None -> true | _ -> false in
+        (match (target, tail, loop) with
+         | D.Self, true, Some (_, slot, label) ->
+           store b slot first;
+           emit b (IR.call_void (IR.Global "poll") [(IR.I64, self_op); (IR.I64, first)]);
+           jump b label
+         | _ ->
+           let name =
+             match target with
+             | D.Global i -> worker_name i
+             | D.Self ->
+               (match loop with Some (name, _, _) -> name | None -> raise (Unsupported "Missing self"))
+             | D.Local r ->
+               (match get env r with R.Known (_, name) -> name | _ -> raise (Unsupported "Missing worker"))
+           in
+           let args = [(IR.I64, reg fn); (IR.I64, first)] in
+           match tail with
+           | true -> Body.term b (IR.musttail_ret (fresh "v") IR.I64 (IR.Global name) args)
+           | false -> continue (checked (invoke (IR.call_spec IR.I64 (IR.Global name) args))))
+      | D.Define (worker, index) ->
+        let name = match index with None -> fresh "fn" | Some i -> worker_name i in
+        let self = worker.self in
+        let captures = worker.captures in
+        let child = D.nested plan id in
+        managed name (fun inner inner_frame ->
+          let t mk = temp inner mk in
+          let slot = t (fun v -> IR.alloca v IR.I64) in
+          store inner slot arg_op;
+          let label = fresh "loop" in
+          jump inner label;
+          mark inner label;
+          (match inner_frame with _, _, count -> Body.reset inner count (fresh "roots"));
+          let read i (p : B.parameter) =
+            let source = match i with 0 -> slot | _ -> extra (Int.sub i 1) in
+            let value = t (fun v -> IR.load v IR.I64 source) in
+            (match i with 0 -> () | _ -> store inner source zero);
+            (match inner_frame with save_arg, _, _ -> save_arg value);
+            (p.register, R.Word value)
+          in
+          let add m pair = match pair with r, value -> bind m r value in
+          let initial = L.fold_left add Core.Map.empty (L.mapi read worker.parameters) in
+          let local = match self with None -> initial | Some r -> bind initial r (R.Known (self_op, name)) in
+          let capture i r =
+            let value = load inner self_op (Core.Int.succ i) in
+            match get env r with
+            | R.Known (_, target) -> (r, R.Known (value, target))
+            | _ -> (r, R.Word value)
+          in
+          let env = L.fold_left add local (L.mapi capture captures) in
+          block child (Some (name, slot, label)) inner inner_frame env None None worker.body);
+        let entry = match D.needs_entry plan id with true -> curry name worker.live | false -> name in
+        let value = closure b entry (L.map reg captures) in
+        save value;
+        resume (R.Known (value, name))
+      | D.Ordinary ->
       match op with
       | B.Call (fn, arg) ->
         (let argument = reg arg in
@@ -966,21 +1108,30 @@ let lower verified cases =
          in
          match get env fn with
          | R.Binary (_, entry) ->
-           save argument;
-           resume (R.Partial (entry, argument))
-         | R.Partial (entry, x) -> apply (IR.Global entry.direct) x
-         | R.Word f ->
+           (* Materialise at the definition so the same rooted value
+              dominates every use, including pattern subjects and arms. *)
+           let escaped =
+             match D.escapes plan id with
+             | false -> save argument; None
+             | true ->
+               let value = closure b entry.trampoline [argument] in
+               save value;
+               Some value
+           in
+           resume (R.Partial (entry, argument, escaped))
+         | R.Partial (entry, x, _) -> apply (IR.Global entry.direct) x
+         | R.Word f | R.Known (f, _) ->
            apply (t (fun v -> IR.int_to_ptr v IR.I64 (load b f 0))) f)
-      | B.Select (root, arms) ->
-        control (fun dest -> dispatch dest (reg root) arms None)
-      | B.Handle (body, arms, raised) ->
+      | B.Select (root, _) ->
+        control (fun dest -> dispatch (D.nested plan id) dest (reg root) None)
+      | B.Handle (body, _, _) ->
         control
           (fun dest ->
              let caught = t (fun v -> IR.alloca v IR.I64) in
              let label = fresh "catch" in
              let subject = t (fun v -> IR.alloca v IR.I64) in
              let done_label = fresh "normal" in
-             block
+             block (D.nested plan id) loop
                b
                frame
                env
@@ -988,11 +1139,10 @@ let lower verified cases =
                (Some (subject, done_label))
                body.*;
              mark b done_label;
-             dispatch
+             dispatch (D.nested plan id)
                dest
                (t (fun v -> IR.load v IR.I64 subject))
-               arms
-               (Some (caught, label, raised)))
+               (Some (caught, label)))
       | B.Layout (n, _) -> continue (literal (Syntax.Literal.Int n))
       | B.Literal x -> continue (literal x)
       | B.Primitive p -> resume (primitive b p)
@@ -1069,27 +1219,7 @@ let lower verified cases =
            match op with
            | B.Index (_, _) -> t (fun v -> IR.load v IR.I64 cell)
            | _ -> pointer b (t (fun v -> IR.ptr_to_int v cell IR.I64)))
-      | B.Closure (self, input, captures, body) ->
-        let arg = input.register in
-        let name = fresh "fn" in
-        managed
-          name
-          (fun inner inner_frame ->
-             let scope = bind Core.Map.empty arg (R.Word arg_op) in
-             let nonrec scope =
-               match self with
-               | None -> scope
-               | Some key -> bind scope key (R.Word self_op)
-             in
-             let capture pair key =
-               match pair with
-               | index, m ->
-                 (Core.Int.succ index,
-                  bind m key (R.Word (load inner self_op index)))
-             in
-             match L.fold_left capture (1, scope) captures with
-             | _, local -> block inner inner_frame local None None body.*);
-        continue (closure b name (L.map reg captures))
+      | B.Closure (_, _, _, _) -> raise (Unsupported "Missing closure plan")
       | B.Offset fields -> continue (offset b fields)
       | B.Field_cell (base, index) ->
         continue (project b (reg base) (offset b [index]))
@@ -1101,9 +1231,9 @@ let lower verified cases =
         send b (event (P_prog.Hit marker));
         continue zero
       | B.Foreign _ -> raise (Unsupported "external declaration")
+    in
+    sequence env code
   in
-  let globals = Executable.Program.globals verified in
-  let size = L.length globals in
   let initialise i body =
     let state = fresh "state" in
     let slot = IR.gep_const IR.I64 (IR.Global "slots") [(IR.I64, IR.Int i)] in
@@ -1123,7 +1253,7 @@ let lower verified cases =
          fault b "Cyclic global initialisation";
          mark b "init";
          emit b (IR.store IR.I8 one (IR.Global state));
-         block
+         block (D.initialiser base i) None
            b
            frame
            Core.Map.empty
@@ -1150,36 +1280,10 @@ let lower verified cases =
        "next_exn_tag"
        IR.I64
        (IR.Int dynamic_tag_base));
-  define
-    (IR.global_var
-       IR.Internal
-       "slots"
-       (IR.array size IR.I64)
-       IR.Zeroinitializer);
-  define
-    (IR.define
-       IR.Internal
-       IR.Void
-       "mark_globals"
-       [(IR.Ptr, "index"); (IR.I64, "count")]
-       [
-         IR.block
-           "entry"
-           [
-             IR.call_void
-               (IR.Global "scan")
-               [
-                 (IR.Ptr, IR.Local "index");
-                 (IR.I64, IR.Local "count");
-                 (IR.Ptr, IR.Global "slots");
-                 (IR.I64, IR.Int size);
-               ];
-           ]
-           IR.ret_void;
-       ]);
+
   let _ = L.fold_left initialise 0 globals in
   let entry name body =
-    managed name (fun b frame -> block b frame Core.Map.empty None None body)
+    managed name (fun b frame -> block base None b frame Core.Map.empty None None body)
   in
   (match cases with
    | None -> entry "body" (Executable.Program.body verified)
@@ -1335,13 +1439,45 @@ let lower verified cases =
           jump b "end";
           mark b "end";
           ret b zero));
-  (Print.program (Array.to_list definitions), markers)
+  define
+    (IR.global_var
+       IR.Internal
+       "slots"
+       (IR.array capacity.* IR.I64)
+       IR.Zeroinitializer);
+  define
+    (IR.define
+       IR.Internal
+       IR.Void
+       "mark_globals"
+       [(IR.Ptr, "index"); (IR.I64, "count")]
+       [
+         IR.block
+           "entry"
+           [
+             IR.call_void
+               (IR.Global "scan")
+               [
+                 (IR.Ptr, IR.Local "index");
+                 (IR.I64, IR.Local "count");
+                 (IR.Ptr, IR.Global "slots");
+                 (IR.I64, IR.Int capacity.*);
+               ];
+           ]
+           IR.ret_void;
+       ]);
+  (Array.to_list definitions, markers)
 
-let program verified =
+let program_ir verified =
   match lower verified None with
   | exception Unsupported feature ->
     Error (String.append "LLVM does not support " feature)
-  | source, _ -> Ok source
+  | ir, _ -> Ok ir
+
+let program verified =
+  match program_ir verified with
+  | Error message -> Error message
+  | Ok ir -> Ok (Print.program ir)
 
 let suite item =
   match
@@ -1349,4 +1485,4 @@ let suite item =
   with
   | exception Unsupported feature ->
     Error (String.append "LLVM does not support " feature)
-  | compiled -> Ok compiled
+  | ir, markers -> Ok (Print.program ir, markers)

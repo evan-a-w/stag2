@@ -1,0 +1,113 @@
+module B = Executable.Block
+module D = Executable.Direct
+module L = Core.List
+module C = Primitive_calls
+
+(* Only calls emitted in return position can pass a bounce to the caller.
+   Handled subjects and earlier instructions consume their own results.
+   A self tail call is a loop back edge in the worker. *)
+type t = array[bool]
+
+(* A bounded direct path cannot grow the host stack with the size of the
+   program. A worker at the boundary still returns through the trampoline. *)
+let limit = 32
+
+let dependencies scope (worker : D.worker) =
+  let known = Ptr.make true in
+  let edges = Ptr.make [] in
+  let pending = [||] in
+  let block scope primitives body =
+    let plan = D.analyse scope body in
+    let walk primitives (current : B.t) =
+      match current with
+      | B.Return _ -> ()
+      | B.Let (id, op, rest) ->
+        let tail =
+          match rest.* with B.Return r -> Int.equal r id | _ -> false
+        in
+        match (op, tail) with
+        | B.Call (fn, arg), true ->
+          (match D.action plan id with
+           | D.Apply (D.Self, _, _) -> ()
+           | D.Apply (D.Global i, _, _) -> edges.* <- Cons (Box.make (i, edges.*))
+           | _ ->
+             match C.apply primitives id fn arg with
+             | C.Indirect -> known.* <- false
+             | _ -> ())
+        | (B.Select (_, _) | B.Handle (_, _, _)), true ->
+          let child = D.nested plan id in
+          let enqueue scope (a : B.arm) = Array.push pending (scope, primitives, a.body) in
+          D.iter_arms child D.Values enqueue;
+          D.iter_arms child D.Raised enqueue
+        | B.Primitive p, _ ->
+          walk (C.define primitives id p) rest.*
+        | B.Call (fn, arg), false ->
+          (match C.apply primitives id fn arg with
+           | C.Partial (_, _, more) -> walk more rest.*
+           | _ -> walk primitives rest.*)
+        | _ -> walk primitives rest.*
+    in
+    walk primitives body
+  in
+  let drain _ =
+    match Array.pop pending with
+    | None -> ()
+    | Some (child, primitives, body) ->
+      block child primitives body;
+      drain ()
+  in
+  block scope C.empty worker.body;
+  drain ();
+  match known.* with true -> Some edges.* | false -> None
+
+(* Prove leaves first. Cycles and their callers never become ready.
+   The maximum depth is independent of the order in which callers ask. *)
+let create base blocks =
+  let count = L.length blocks in
+  let users = Array.init count (fun _ -> []) in
+  let remaining = Array.init count (fun _ -> 0) in
+  let depth = Array.init count (fun _ -> 0) in
+  let plain = Array.init count (fun _ -> false) in
+  let ready = [||] in
+  let register i edges =
+    remaining.[i] <- L.length edges;
+    match edges with
+    | [] -> Array.push ready i
+    | _ -> L.iter (fun j -> users.[j] <- Cons (Box.make (i, users.[j]))) edges
+  in
+  let visit i body =
+    match body with
+    | B.Let (id, B.Closure (_, _, _, _), *(B.Return _)) ->
+      let plan = D.analyse (D.initialiser base i) body in
+      (match D.action plan id with
+       | D.Define (worker, Some _) ->
+         (match dependencies (D.nested plan id) worker with
+          | None -> ()
+          | Some edges -> register i edges)
+       | _ -> ())
+    | _ -> ()
+  in
+  L.iteri visit blocks;
+  let solve _ =
+    match Array.pop ready with
+    | None -> ()
+    | Some i ->
+      plain.[i] <- true;
+      let notify j =
+        remaining.[j] <- Int.sub remaining.[j] 1;
+        depth.[j] <- Core.Int.max depth.[j] (Int.add depth.[i] 1);
+        match (remaining.[j], Int.lt depth.[j] limit) with
+        | 0, true -> Array.push ready j
+        | _ -> ()
+      in
+      L.iter notify users.[i];
+      solve ()
+  in
+  solve ();
+  plain
+
+let global (state : t) i = state.[i]
+let local state scope worker =
+  match dependencies scope worker with
+  | None -> false
+  | Some edges -> L.for_all (global state) edges
