@@ -84,14 +84,16 @@ run_build promote
   printf 'let _ = print_int (Int.add Included.Value.n Other.Value.n)\n' > main.stag
   printf '(ignored_dirs dep/native "name with spaces")\n' > stag-project
   run_build build
-  test "$(run_build exec root)" = 42
+  result=$(run_build exec root)
+  test "$result" = 42
   printf '(ignored_dirs ../dep)\n' > stag-project
   reject invalid-project build
   printf '(ignored_dirs dep/native)\n(ignored_dirs "name with spaces")\n' > stag-project
   run_build build
   printf '(executable (name nested))\n' > dep/native/broken/stag
   printf 'let _ = print_int 7\n' > dep/native/broken/main.stag
-  (cd dep && test "$(run_build exec nested)" = 7)
+  result=$(cd dep && run_build exec nested)
+  test "$result" = 7
 )
 
 # A library is cached as one unit even when its files recurse. Check the
