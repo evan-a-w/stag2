@@ -62,6 +62,174 @@ let%expect_test "transactional probe and failed add roll back edges, caps, guard
   print_endline "rollback clean";
   [%expect {| rollback clean |}]
 
+let%expect_test "mixed incident chains survive probes and preserve freeze order" =
+  let g = G.create () in
+  let fresh _ = G.fresh g A.Layout in
+  let hub = fresh () in
+  let a = fresh () in
+  let b = fresh () in
+  let c = fresh () in
+  let d = fresh () in
+  let edge x y = rule (G.Le (x, A.Identity, y)) in
+  ok (G.add g [edge a hub; edge hub b; edge c hub; edge hub d]);
+  let scheme = G.generalise g [hub] [] in
+  let temporary = fresh () in
+  ok (G.probe g [edge hub temporary; rule (G.Lower (a, A.Has_pointers))]);
+  expect (G.capture_unchanged g scheme) true;
+  let h = G.create () in
+  let frozen = G.freeze g [hub] [] in
+  let check_edge (clause : G.clause) x y =
+    match (clause.needs, clause.gives) with
+    | [f], Some target ->
+      expect (G.same f.node x) true;
+      expect (G.same target.node y) true
+    | _ -> raise (Failure "Expected a layout implication")
+  in
+  (match G.Codec.scheme_body frozen with
+   | [first; second; third; fourth] ->
+     check_edge first a hub;
+     check_edge second hub b;
+     check_edge third c hub;
+     check_edge fourth hub d
+   | _ -> raise (Failure "Unexpected frozen clauses"));
+  let exported = G.freeze g [hub; a; b; c; d] [] in
+  let r = ok (G.instantiate_map h exported) in
+  let copied n = G.relocate r n in
+  ok (G.add h [rule (G.Lower (copied c, A.Has_pointers))]);
+  expect (A.same (G.lower h (copied b)) A.Has_pointers) true;
+  expect (A.same (G.lower h (copied d)) A.Has_pointers) true;
+  expect (A.same (G.lower h (copied a)) A.Pointer_free) true;
+  ok (G.add g [rule (G.Lower (a, A.Has_pointers))]);
+  expect (A.same (G.lower g b) A.Has_pointers) true;
+  expect (A.same (G.lower g d) A.Has_pointers) true;
+  expect (A.same (G.lower g temporary) A.Pointer_free) true;
+  print_endline "isolated";
+  [%expect {| isolated |}]
+
+module S = Mode.Solver
+module C = Mode.Clause
+
+let%expect_test "repeated thresholds give one watch and the strongest premise" =
+  let g = S.create () in
+  let x = S.fresh g A.Locality in
+  let why = {C.message = "limit"; span = None} in
+  let regional = {C.node = x; point = A.Regional} in
+  let local_point = {C.node = x; point = A.Local} in
+  let cap = {C.needs = [regional; local_point; regional]; gives = None; why = why} in
+  ok (S.add_clauses g [cap]);
+  let seen = Ptr.make 0 in
+  S.iter_incident g x (fun _ -> seen.* <- Core.Int.succ seen.*);
+  expect (Int.equal seen.* 1) true;
+  expect (A.same (S.upper g x) A.Regional) true;
+  print_endline "one cap";
+  [%expect {| one cap |}]
+
+exception Interrupted_probe
+
+let%expect_test "reentrant propagation rolls back both indices and allows a retry" =
+  let g = S.create () in
+  let x = S.fresh g A.Layout in
+  let y = S.fresh g A.Layout in
+  let fact n = {C.node = n; point = A.Has_pointers} in
+  let why = {C.message = "watch"; span = None} in
+  let edge = {C.needs = [fact x]; gives = Some (fact y); why = why} in
+  let lower = {C.needs = []; gives = Some (fact x); why = why} in
+  let z = S.fresh g A.Layout in
+  let extra = {edge with needs = [fact z]} in
+  let rejected = Ptr.make false in
+  let inspect _ =
+    match S.proof g x with
+    | None -> ()
+    | Some _ ->
+      (match S.lower_assuming g [fact z] y with
+       | exception S.Reentrant_propagation -> rejected.* <- true
+       | _ -> raise (Failure "Expected nested probe rejection"));
+      let _ = S.add_clauses g [lower] in ()
+  in
+  let incidents n =
+    let count = Ptr.make 0 in
+    S.iter_incident g n (fun i ->
+      let _ = S.clause_at g i in
+      count.* <- Core.Int.succ count.*);
+    count.*
+  in
+  (match S.add_clauses_metered inspect g [edge; extra; lower] with
+   | exception S.Reentrant_propagation -> ()
+   | _ -> raise (Failure "Expected nested propagation rejection"));
+  expect rejected.* true;
+  expect (Int.equal (S.clause_count g) 0) true;
+  List.iter (fun n ->
+    expect (Int.equal (incidents n) 0) true;
+    expect (A.same (S.lower g n) A.Pointer_free) true) [x; y; z];
+  ok (S.add_clauses g [edge; lower]);
+  expect (A.same (S.lower g y) A.Has_pointers) true;
+  expect (Int.equal (incidents x) 2) true;
+  expect (Int.equal (incidents y) 1) true;
+  [%expect {| |}]
+
+let%expect_test "upgrading a location preserves priority and metered rollback" =
+  let g = S.create () in
+  let x = S.fresh g A.Layout in
+  let y = S.fresh g A.Layout in
+  let z = S.fresh g A.Layout in
+  let fact n = {C.node = n; point = A.Has_pointers} in
+  let why = {C.message = "derived"; span = None} in
+  let edge n = {C.needs = [fact x]; gives = Some (fact n); why = why} in
+  let snapshot = Source.Snapshot.create (Source.File_id.create "" "edge.stag") "edge" in
+  let location = Source.Span.create snapshot 0 4 in
+  let first = edge y in
+  ok (S.add_clauses g [first; edge z]);
+  let upgrade = {first with why = {why with span = Some location}} in
+  let lower = {C.needs = []; gives = Some (fact x); why = why} in
+  let stop_after_first _ =
+    S.iter_incident g x (fun i -> let _ = S.clause_at g i in ());
+    match (S.proof g y, S.proof g z) with
+    | None, None -> ()
+    | Some _, None -> raise Interrupted_probe
+    | _ -> raise (Failure "Changed propagation order")
+  in
+  let transient = S.fresh g A.Layout in
+  let other = S.fresh g A.Layout in
+  let batch = [upgrade; edge transient; edge other; lower] in
+  let check_incidents expected =
+    let count = Ptr.make 0 in
+    S.iter_incident g x (fun _ -> count.* <- Core.Int.succ count.*);
+    expect (Int.equal count.* expected) true
+  in
+  let stop_during_install _ =
+    match (S.clause_at g 0).why.span with
+    | None -> ()
+    | Some _ -> raise Interrupted_probe
+  in
+  (match S.add_clauses_metered stop_during_install g batch with
+   | exception Interrupted_probe -> ()
+   | _ -> raise (Failure "Expected interruption during installation"));
+  expect (Core.Option.is_some (S.clause_at g 0).why.span) false;
+  check_incidents 2;
+  (match S.add_clauses_metered stop_after_first g batch with
+   | exception Interrupted_probe -> ()
+   | _ -> raise (Failure "Expected interruption"));
+  List.iter (fun n -> expect (A.same (S.lower g n) A.Pointer_free) true) [x; y; z];
+  expect (Core.Option.is_some (S.clause_at g 0).why.span) false;
+  check_incidents 2;
+  expect (Int.equal (S.clause_count g) 2) true;
+  ok (S.add_clauses g [upgrade; lower]);
+  (match (S.proof_reason g y).span with
+   | None -> raise (Failure "Missing upgraded span")
+   | Some span ->
+     expect (Source.File_id.equal
+       (Source.Snapshot.file (Source.Span.snapshot span))
+       (Source.Snapshot.file snapshot)) true;
+     expect (Int.equal (Source.Span.start span) 0) true;
+     expect (Int.equal (Source.Span.stop span) 4) true);
+  check_incidents 3;
+  List.iter
+    (fun n -> expect (A.same (S.lower g n) A.Pointer_free) true)
+    [transient; other];
+  List.iter (fun n -> expect (A.same (S.lower g n) A.Has_pointers) true) [x; y; z];
+  print_endline "restored";
+  [%expect {| restored |}]
+
 let%expect_test "generalised constraints through internal variables produce independent instances" =
   let g = G.create () in
   (* let f x = let y = x in y : x <= y <= result, x <= gc *)
