@@ -58,6 +58,10 @@ let main : unit =
   | ["char"] -> print_char 'x'; exit 0
   | ["flush"] -> print_string "buffer"; flush ()
   | ["stderr"] -> prerr_endline "error"; exit 0
+  | ["invalid-exit"] ->
+    (match exit 256 with
+     | exception Sys_error _ -> exit 9
+     | _ -> exit 8)
   | ["fifo"] ->
     (match write_file "fifo" (read_file "large") with
      | exception Sys_error msg -> prerr_endline msg
@@ -106,7 +110,7 @@ cmp expected actual
 mkfifo fifo
 printf '%02097152d' 1 > large
 check_fifo() {
-  "$@" fifo 2>diagnostics | timeout 120 head -c 1 fifo > first
+  timeout 120 bash -o pipefail -c '"$@" fifo 2>diagnostics | head -c 1 fifo > first' _ "$@"
   test -s first
   grep -Fq 'fifo: ' diagnostics
 }
@@ -122,9 +126,11 @@ if test -c /dev/full; then
       test "$status" = 1
       test -s diagnostics
     done
-    status=0
-    "$@" stderr 2>/dev/full || status=$?
-    test "$status" = 1
+    for arg in stderr invalid-exit; do
+      status=0
+      "$@" "$arg" 2>/dev/full || status=$?
+      test "$status" = 1
+    done
     "$@" full > diagnostics
     grep -Fq '/dev/full: ' diagnostics
   }
