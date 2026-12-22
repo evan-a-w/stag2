@@ -161,7 +161,7 @@ Rag and Vision supply use cases and acceptance criteria. Keep implementation in 
 4. **Target and dependency handling.** Select roots before lowering tests and benchmarks. Reject reachable unsupported externals at their source locations. Support pinned cross-project libraries, local overrides and JS assets. Expose typed native imports and exports, object files and link dependencies. Use numeric layouts to validate ABI boundaries.
 5. **Browser and embedding support.** Complete the browser and persistent-session contracts below. The browser host and compiler libraries already exist. Test the public entry points from a clean consumer.
 6. **Optimisation and native runtime.** Continue type, layout and mode preservation, specialise generic code and implicit dictionaries, uncurry saturated calls, optimise tail calls, inline and remove dead code. Lower to native IR for unboxed data, local and region allocation, GC and ABI work. Track performance and semantic parity separately.
-7. **Infix and prefix operators.** Settle precedence, associativity, overload resolution and short-circuit behaviour before implementing editor tooling.
+7. **Infix and prefix operators.** Implement parsing, elaboration and execution before the LSP and formatter. Test precedence, associativity, overload resolution and short-circuit evaluation on all three backends.
 8. **LSP and formatter.** Use the shared compiler graph for editor diagnostics and references. Verify formatting preserves operator grouping and round-trips through the parser.
 
 ### Numeric acceptance criteria
@@ -178,7 +178,7 @@ Compare clean, incremental and disk-cache results. Remap frozen identities, pres
 
 ### Consumer acceptance criteria
 
-- **Rag.** Expose embeddable parsing, checking, syntax transformation and interpretation in portable JS. Maintain persistent evaluation sessions with declaration-level invalidation and stable unaffected identities. Support recoverable diagnostics, bounded execution, host capabilities, serialisable syntax and value inspection. Consider cached runtime compilation after incremental evaluation works.
+- **Rag.** Expose embeddable parsing, checking, syntax transformation and interpretation in portable JS. Declaration-level invalidation is a requirement for persistent evaluation, even where finer-grained compiler queries are optional. Preserve unaffected identities and mutable cells. Invalidate edited definitions and their dependants without replaying host calls. Require an explicit evaluation request before rerunning effectful initialisers. Test that edits and failed checks leave unaffected state intact and that diagnostics alone never execute user code. Support recoverable diagnostics, bounded execution, host capabilities, serialisable syntax and value inspection. Consider cached runtime compilation after incremental evaluation works.
 - **Vision.** Expose browser ESM through the build tools using the existing selectable JS host. Load modules without Node globals or redirects. Test exports, source maps, explicit UTF-8 and checked JS number conversion, translated exceptions and callback identity across registration and removal. Exercise target-specific dependency and linking rules with small fixtures.
 
 ## Delivery order and gates
