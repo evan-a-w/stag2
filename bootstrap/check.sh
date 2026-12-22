@@ -89,6 +89,9 @@ echo 'Default Stag 2 library and test suites passed under --js'
 bash cli/app/test.sh "$out/stag2.mjs" "$out/cli-project"
 bash build_system/build_app/test.sh "$build_js" "$out/build-project"
 bash build_system/build_app/test-platform.sh "$build_js"
+"$host" "$build_js" compile --target=browser -o "$out/embedding.mjs" embedding_example
+node --experimental-vm-modules harness/embedding/check.mjs "$out/embedding.mjs"
+echo 'Browser-targeted Stag expression client passed without Node globals'
 mkdir "$out/macros-project"
 touch "$out/macros-project/stag-project"
 cp -R frontend/macros frontend/macros_test "$out/macros-project/"

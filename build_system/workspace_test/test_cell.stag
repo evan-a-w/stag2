@@ -1,0 +1,180 @@
+module I = Sink.Incr
+module C = Workspace.Cell
+
+let source text = Source.Snapshot.create (Source.File_id.create "test" "cell") text
+
+let%expect_test "stabilisation, stale requests, failure and recovery" =
+  let state = I.State.create () in
+  let cell = C.create state (type int) (source "Int.add 40 2") in
+  let other = C.create state (type int) (source "4") in
+  let obs = I.Observer.create (C.watch cell) in
+  let stable = I.Observer.create (C.watch other) in
+  let status observer =
+    let item : C.observation[int] = I.Observer.value_exn observer in
+    item.status
+  in
+  let pending observer =
+    match status observer with
+    | C.Pending request -> request
+    | _ -> raise (Failure "expected a pending request")
+  in
+  let show observer =
+    match status observer with
+    | C.Pending _ -> print_endline "pending"
+    | C.Evaluated n -> print_endline (Int.to_string n)
+    | C.Invalid ds -> print_endline (Source.Diagnostic.code (Core.List.hd_exn ds))
+    | C.Failed msg -> print_endline msg
+  in
+  let run request =
+    match C.evaluate 100000 request with
+    | C.Completed -> print_endline "ran"
+    | C.Already_run -> print_endline "already run"
+    | C.Obsolete -> print_endline "obsolete"
+    | C.Stabilizing -> raise (Failure "unexpected stabilisation")
+  in
+  I.State.stabilize state;
+  let first = pending obs in
+  run (pending stable);
+  run first;
+  run first;
+  I.State.stabilize state;
+  show obs;
+  C.update cell (source "salary");
+  run first;
+  I.State.stabilize state;
+  show obs;
+  show stable;
+  C.update cell (source "raise (Failure \"guest error\")");
+  I.State.stabilize state;
+  show obs;
+  run (pending obs);
+  I.State.stabilize state;
+  show obs;
+  C.update cell (source "7");
+  I.State.stabilize state;
+  run (pending obs);
+  I.State.stabilize state;
+  show obs;
+  show stable;
+  I.Observer.disallow_future_use obs;
+  I.Observer.disallow_future_use stable;
+  [%expect {|
+    ran
+    ran
+    already run
+    42
+    obsolete
+    unbound-value
+    4
+    pending
+    ran
+    guest error
+    ran
+    7
+    4
+  |}]
+
+let%expect_test "coalesced edits expire unrun requests before stabilisation" =
+  let state = I.State.create () in
+  let cell = C.create state (type int) (source "7") in
+  let obs = I.Observer.create (C.watch cell) in
+  let current _ = I.Observer.value_exn obs in
+  I.State.stabilize state;
+  let previous = current () in
+  C.update cell (source "invalid");
+  C.update cell (source "8");
+  (match previous.status with
+   | C.Pending old ->
+     (match C.evaluate 10000 old with
+      | C.Obsolete -> print_endline (Source.Snapshot.contents previous.source)
+      | _ -> raise (Failure "stale dispatch"))
+   | _ -> raise (Failure "expected pending"));
+  I.State.stabilize state;
+  (match (current ()).status with
+   | C.Pending latest ->
+     (match C.evaluate 10000 latest with
+      | C.Completed -> ()
+      | _ -> raise (Failure "latest dispatch"))
+   | _ -> raise (Failure "expected latest"));
+  I.Observer.disallow_future_use obs;
+  I.State.stabilize state;
+  let restored = I.Observer.create (C.watch cell) in
+  I.State.stabilize state;
+  let item = I.Observer.value_exn restored in
+  print_endline (Source.Snapshot.contents item.source);
+  (match item.status with
+   | C.Evaluated n -> print_endline (Int.to_string n)
+   | _ -> raise (Failure "lost evaluation"));
+  I.Observer.disallow_future_use restored;
+  [%expect {|
+    7
+    8
+    8
+  |}]
+
+let%expect_test "a missing name recovers when the module changes, without editing the formula" =
+  let state = I.State.create () in
+  let cell = C.create state (type int) (source "salary") in
+  let obs = I.Observer.create (C.watch cell) in
+  let set text =
+    let implementation = Syntax.Parser.parse (source text) in
+    let input = {Session.Input.name = "Orders"; implementation = implementation; interface_file = None} in
+    match Session.Compiler.check [input] with
+    | Error ds -> raise (Failure (Source.Diagnostic.message (Core.List.hd_exn ds)))
+    | Ok program -> C.set_scope cell program ["Orders"]
+  in
+  let observe _ =
+    I.State.stabilize state;
+    I.Observer.value_exn obs
+  in
+  set "let count = 4";
+  (match (observe ()).status with
+   | C.Invalid [d] ->
+     let at_ = Source.Origin.primary (Source.Diagnostic.origin d) in
+     print_endline (String.concat " " [Source.Diagnostic.code d; Source.Span.text at_])
+   | _ -> raise (Failure "missing salary"));
+  let pending _ =
+    match (observe ()).status with
+    | C.Pending request -> request
+    | _ -> raise (Failure "expected pending")
+  in
+  set "let salary = 6 let count = 4";
+  let old = pending () in
+  let before = (I.Observer.value_exn obs).revision in
+  I.Observer.disallow_future_use obs;
+  I.State.stabilize state;
+  set "let salary = 7 let count = 4";
+  (match C.evaluate 100000 old with
+   | C.Obsolete -> ()
+   | _ -> raise (Failure "old scope survived"));
+  let attached = I.Observer.create (C.watch cell) in
+  I.State.stabilize state;
+  let revised = I.Observer.value_exn attached in
+  (match Int.equal before revised.revision with
+   | true -> raise (Failure "scope edit retained the old revision")
+   | false -> ());
+  let request =
+    match revised.status with
+    | C.Pending current -> current
+    | _ -> raise (Failure "missing revised request")
+  in
+  I.Observer.disallow_future_use attached;
+  I.State.stabilize state;
+  (match C.evaluate 100000 request with
+   | C.Completed -> ()
+   | _ -> raise (Failure "detached request failed"));
+  let fresh = I.Observer.create (C.watch cell) in
+  I.State.stabilize state;
+  let latest = I.Observer.value_exn fresh in
+  (match Int.equal revised.revision latest.revision with
+   | true -> ()
+   | false -> raise (Failure "publishing a result changed the revision"));
+  (match latest.status with
+   | C.Evaluated n ->
+     print_endline (String.concat " " [Source.Snapshot.contents latest.source; Int.to_string n])
+   | _ -> raise (Failure "missing adjusted salary"));
+  I.Observer.disallow_future_use fresh;
+  [%expect {|
+    unbound-value salary
+    salary 7
+  |}]

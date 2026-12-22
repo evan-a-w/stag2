@@ -123,6 +123,38 @@ let scaled = F64.mul 2.5 1e-3
 - Floating arithmetic rounds after each operation. `add`, `sub`, `mul` and `div` produce canonical NaNs. `neg` and `abs` change only the sign bit and preserve NaN payloads. `F32.to_bits` and `F32.of_bits` use `u32`. The `F64` equivalents use `u64`. Bitcasts preserve NaN payloads and signed zero.
 - Literal patterns compare exact bits, so they distinguish `-0f32` from `0f32`. `F32.equal` and `F64.equal` use IEEE equality, which treats the two zeros as equal and returns false for NaN.
 
+## Checking an expression from Stag
+
+A Stag client can depend on `source` and `session` to check a closed expression in memory. For example, the following expects an integer and keeps diagnostic spans relative to the original snapshot.
+
+```ocaml
+module E = Session.Expression
+let input = Source.Snapshot.create (Source.File_id.create "Orders" "amount")
+  "Int.mul 12 3"
+
+let main =
+  match E.check (type int) input with
+  | Error ds -> Core.List.iter (fun d -> print_endline (Source.Diagnostic.message d)) ds
+  | Ok checked ->
+    match E.evaluate 100000 checked with
+    | Ok amount -> print_int amount
+    | Error message -> print_endline message
+```
+
+`E.check` uses the expected type during inference. It runs compile-time expansions and leaves runtime evaluation to the caller. `E.warnings` returns the successful check's diagnostics. Each `E.evaluate` starts a fresh interpreter with the given instruction budget and no guest I/O. The budget leaves allocation, primitive costs, checking time and wall time unbounded. Run untrusted inputs inside a resource-limited host.
+
+The witness selects an implicit `E.Read` module. Built-in instances cover unit, booleans, characters, strings, integers, fixed-width scalars and nested pairs. They inspect interpreter tags and reconstruct caller values, preserving floating-point bits. A type without an instance is rejected when compiling the client. See `harness/embedding` for a complete example.
+
+Use `E.check_in program ["Orders"] (type int) input` with a successful `Session.Compiler.check` result to bring the public exports of the exact compilation unit `Orders` into scope. An empty path leaves imports available by qualified name. The selected unit's sibling modules still need their ordinary paths from the root. Local bindings can shadow imported values. Only the globals needed by the expression are linked, and each evaluation starts with fresh storage. This operation does not run a module's unrelated top-level effects.
+
+For a persistent, editable expression, depend on `workspace` and `sink` as well. Create a `Workspace.Cell` on the caller's `Sink.Incr.State.t`. Keep that cell when the source changes and pass new snapshots to `Cell.update`. Observe `Cell.watch` and drive stabilisation from the application. The observation includes the exact snapshot, warnings and one of four states.
+
+- `Invalid errors` reports checking failures for this revision.
+- `Pending request` allows the caller to invoke `Cell.evaluate fuel request` outside stabilisation. Editing expires old requests immediately.
+- `Evaluated value` and `Failed message` appear after stabilising the evaluation result. Repeated delivery of the same request cannot run the initialiser twice.
+
+Release Sink observers when the view closes and discard obsolete requests. Each request retains the program and graph. Use `Cell.set_scope cell program ["Orders"]` to recheck the original formula against a new module environment. Replacing the environment currently invalidates the entire cell. Cells do not yet share an interpreter environment.
+
 ## Benchmarks
 
 Use `bootstrap/node _build/stag2_build.mjs bench [FILTER ...]` in a Stag project. It selects `let%bench` cases by substring, evaluates each selected argument once and reports the median of five timed batches. The runner initialises targets with selected cases and discards program output during benchmarking. These timings measure the Stag 2 interpreter. See [the comparison harness](harness/bench/README.md) to compare the same workloads across interpreters, generated JS and LLVM.
