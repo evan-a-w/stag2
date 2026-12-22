@@ -1,4 +1,6 @@
 module B = Block
+module P = Types.Primitive
+module Lit = Syntax.Literal
 
 module S = Core.Set
 
@@ -33,9 +35,11 @@ type shape =
   | Unknown
   | Conflict
   | Scalar
+  | Atom of P.value
+  | Pointer | Path
   | Record
   | Tuples of width * Core.Map.t[int, array[shape], gc]
-  | Callable of B.representation
+  | Callable of box[shape] * box[shape]
   | Variant
   | Array
 type scope = Core.Map.t[int, shape, gc]
@@ -65,21 +69,26 @@ let projection step =
 (* Track the known producers of an alternative. An unknown branch adds
    no evidence, but cannot cancel a restriction from another branch.
    Join tuple fields only on projection so shared subtrees stay shared. *)
+let callable input output = Callable (Box.make input, Box.make output)
+
 let join_shapes a b =
   match a, b with
   | Unknown, other | other, Unknown -> other
+  | Scalar, Atom _ -> b
+  | Atom _, Scalar -> a
+  | Atom (P.Fixed k), Atom (P.Fixed l) ->
+    (match Source.Scalar.equal k l with true -> a | false -> Conflict)
+  | Atom P.Integer, Atom P.Integer | Atom P.Text, Atom P.Text
+  | Atom P.Boolean, Atom P.Boolean | Atom P.Character, Atom P.Character
+  | Atom P.Unit, Atom P.Unit | Pointer, Pointer | Path, Path
   | Scalar, Scalar | Record, Record | Variant, Variant | Array, Array -> a
   | Tuples (n, left), Tuples (m, right) ->
     let add id fields acc = Core.Map.add Int.compare acc id fields in
     Tuples (join_width n m, Core.Map.fold add left right)
-  | Callable B.Opaque, Callable _ -> b
-  | Callable _, Callable B.Opaque -> a
-  | Callable B.Scalar, Callable B.Scalar
-  | Callable B.Record_fields, Callable B.Record_fields
-  | Callable B.Constructor, Callable B.Constructor
-  | Callable B.Elements, Callable B.Elements -> a
-  | Callable (B.Tuple_fields n), Callable (B.Tuple_fields m) ->
-    (match Int.equal n m with true -> a | false -> Conflict)
+  | Callable (left, x), Callable (right, y) ->
+    (match join_shapes left.* right.* with
+     | Conflict | Tuples (Mixed _, _) -> Conflict
+     | domain -> callable domain (join_shapes x.* y.*))
   | _ -> Conflict
 
 let field_shape subject field =
@@ -110,12 +119,28 @@ let parameter_shape representation =
 
 let check_argument expected actual =
   match expected, actual with
-  | B.Opaque, _ | _, Unknown -> ()
+  | Unknown, _ | _, Unknown -> ()
   | _ ->
-    match join_shapes (parameter_shape expected) actual with
+    match join_shapes expected actual with
     | Tuples (Mixed _, _) -> raise (Invalid "incompatible tuple argument width")
     | Conflict -> raise (Invalid "incompatible argument representation")
     | _ -> ()
+
+let value_shape value =
+  match value with
+  | P.Any -> Unknown
+  | P.Pointer -> Pointer
+  | P.Path -> Path
+  | P.Elements -> Array
+  | P.Variant -> Variant
+  | P.Integer | P.Boolean | P.Character | P.Text | P.Unit | P.Fixed _ -> Atom value
+
+let primitive_shape op =
+  let arrow input output = callable (value_shape input) output in
+  match P.signature op with
+  | P.Unary (a, r) -> arrow a (value_shape r)
+  | P.Binary (a, b, r) -> arrow a (arrow b (value_shape r))
+  | P.Ternary (a, b, c, r) -> arrow a (arrow b (arrow c (value_shape r)))
 
 let shape next scope op =
   match op with
@@ -128,7 +153,29 @@ let shape next scope op =
   | B.Construct (_, _, _) -> Variant
   | B.Array _ -> Array
   | B.Poly_record (_, _, _) -> Record
-  | B.Literal _ | B.Layout (_, _) -> Scalar
+  | B.Literal (Lit.Scalar (kind, _)) -> Atom (P.Fixed kind)
+  | B.Literal (Lit.Int _) | B.Layout (_, _) -> Atom P.Integer
+  | B.Literal (Lit.Char _) -> Atom P.Character
+  | B.Literal (Lit.String _) -> Atom P.Text
+  | B.Literal (Lit.Bool _) -> Atom P.Boolean
+  | B.Literal Lit.Unit -> Atom P.Unit
+  | B.Primitive primitive -> primitive_shape primitive
+  | B.Call (fn, arg) ->
+    (match lookup scope fn with
+     | Callable (input, result) ->
+       check_argument input.* (lookup scope arg);
+       result.*
+     | Unknown -> Unknown
+     | _ -> raise (Invalid "incompatible call target"))
+  | B.Offset _ -> Path
+  | B.Cell _ -> Pointer
+  | B.Load r -> check_argument Pointer (lookup scope r); Unknown
+  | B.Store (r, _) -> check_argument Pointer (lookup scope r); Atom P.Unit
+  | B.Field_cell (r, _) -> check_argument Pointer (lookup scope r); Pointer
+  | B.Index (r, i) | B.Array_cell (r, i) ->
+    check_argument Array (lookup scope r);
+    check_argument (Atom P.Integer) (lookup scope i);
+    (match op with B.Array_cell (_, _) -> Pointer | _ -> Unknown)
   | _ -> Unknown
 
 let unique labels =
@@ -156,7 +203,9 @@ let check_test outer subject scope test =
      | _ -> raise (Invalid "record remainder on non-record"))
   | B.Subject (r, tests) ->
     L.fold_left (check_test outer (lookup outer r)) scope tests
-  | B.Deref tests -> L.fold_left (check_test outer Unknown) scope tests
+  | B.Deref tests ->
+    check_argument Pointer subject;
+    L.fold_left (check_test outer Unknown) scope tests
   | B.Field (index, tests) ->
     let child = field_shape subject index in
     L.fold_left (check_test outer child) scope tests
@@ -228,11 +277,6 @@ let check_block next context count scope (block : B.t) =
      | B.Offset [] -> raise (Invalid "empty offset")
      | B.Offset fields -> L.iter projection fields
      | B.Field_cell (_, index) -> projection index
-     | B.Call (fn, arg) ->
-       (match lookup scope fn with
-        | Callable domain -> check_argument domain (lookup scope arg)
-        | Unknown -> ()
-        | _ -> raise (Invalid "incompatible call target"))
      | _ -> ());
     let result =
       match op with
@@ -240,7 +284,7 @@ let check_block next context count scope (block : B.t) =
         let capture local id = define local id (lookup scope id) in
         let local_scope = L.fold_left capture (empty ()) captures in
         let domain = parameter_shape arg.representation in
-        let callable = Callable arg.representation in
+        let nonrec callable = callable domain Unknown in
         let params = define local_scope arg.register domain in
         let inner =
           match self with
