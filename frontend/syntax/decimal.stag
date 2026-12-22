@@ -1,0 +1,214 @@
+module I = Core.Int
+module S = Core.String
+module C = Core.Char
+
+type format = Binary32 | Binary64
+type result = Bits of int | Overflow | Invalid
+
+(* Non-negative integers in little-endian 30-bit limbs. All intermediate
+   products fit in a signed int, including chunks of nine decimal digits. *)
+let limb_bits = 30
+let base = Unsafe.Int.lsl 1 limb_bits
+
+let scale a multiplier addend =
+  let loop i carry =
+    match I.equal i (Array.length a) with
+    | true ->
+      (match I.equal carry 0 with
+       | true -> ()
+       | false -> Array.push a carry)
+    | false ->
+      let x = I.add (I.mul a.[i] multiplier) carry in
+      a.[i] <- I.rem x base;
+      loop (I.succ i) (I.div x base)
+  in
+  loop 0 addend
+
+let power10 a n =
+  match I.ge n 9 with
+  | true ->
+    scale a 1000000000 0;
+    power10 a (I.sub n 9)
+  | false ->
+    let loop k m =
+      match I.equal k 0 with
+      | true -> scale a m 0
+      | false -> loop (I.pred k) (I.mul m 10)
+    in
+    loop n 1
+
+let less a b =
+  let loop i =
+    match I.lt i 0 with
+    | true -> false
+    | false ->
+      match I.equal a.[i] b.[i] with
+      | true -> loop (I.pred i)
+      | false -> I.lt a.[i] b.[i]
+  in
+  match I.equal (Array.length a) (Array.length b) with
+  | true -> loop (I.pred (Array.length a))
+  | false -> I.lt (Array.length a) (Array.length b)
+
+(* Subtraction is only used when a >= b. *)
+let subtract a b =
+  let trim _ =
+    let i = I.pred (Array.length a) in
+    match I.ge i 0 with
+    | false -> ()
+    | true ->
+      match I.equal a.[i] 0 with
+      | false -> ()
+      | true ->
+        let _ = Array.pop a in
+        trim ()
+  in
+  let loop i borrow =
+    match I.equal i (Array.length a) with
+    | true -> trim ()
+    | false ->
+      let y = match I.lt i (Array.length b) with
+        | true -> b.[i]
+        | false -> 0 in
+      let x = I.sub (I.sub a.[i] y) borrow in
+      match I.lt x 0 with
+      | true ->
+        a.[i] <- I.add x base;
+        loop (I.succ i) 1
+      | false ->
+        a.[i] <- x;
+        loop (I.succ i) 0
+  in
+  loop 0 0
+
+type parameters = {
+  fraction : int;
+  bias : int;
+  digits : int;
+  least_order : int;
+  greatest_order : int;
+}
+
+let parameters format =
+  match format with
+  | Binary32 ->
+    {fraction = 23; bias = 127; digits = 113; least_order = -45; greatest_order = 39}
+  | Binary64 ->
+    {fraction = 52; bias = 1023; digits = 768; least_order = -323; greatest_order = 309}
+
+(* When the limb counts differ by two or more, shifting the smaller
+   operand by a whole limb cannot reverse their order. *)
+let stride a b =
+  match I.lt (I.succ (Array.length a)) (Array.length b) with
+  | true -> limb_bits
+  | false -> 1
+
+let encode (params : parameters) a b sticky =
+  let bias = params.bias in
+  let fraction = params.fraction in
+  (* Normalise a/b into [1/2, 1), stopping early for subnormals. *)
+  let down e =
+    let shift = I.min (stride a b) (I.add e bias) in
+    let next = I.sub (I.succ e) shift in
+    scale a (Unsafe.Int.lsl 1 shift) 0;
+    match I.equal next (I.sub 1 bias) with
+    | true -> next
+    | false ->
+      match less a b with
+      | true -> down (I.pred next)
+      | false -> next
+  in
+  let up e =
+    match less a b with
+    | true -> down e
+    | false ->
+      let shift = stride b a in
+      scale b (Unsafe.Int.lsl 1 shift) 0;
+      up (I.add e shift)
+  in
+  let e = up (-1) in
+  (* down has already shifted the leading bit into the units place. *)
+  let bit _ =
+    match less a b with
+    | true -> 0
+    | false ->
+      subtract a b;
+      1
+  in
+  let loop n value =
+    let next = I.add (I.mul 2 value) (bit ()) in
+    scale a 2 0;
+    match I.equal n 0 with
+    | false -> loop (I.pred n) next
+    | true ->
+      match bit () with
+      | 0 -> next
+      | _ ->
+        match (sticky, Array.length a, I.band next 1) with
+        | false, 0, 0 -> next
+        | _ -> I.succ next
+  in
+  match I.gt e bias with
+  | true -> Overflow
+  | false ->
+    (* Adding the implicit leading bit increments the biased exponent.
+       A rounding carry therefore also handles the subnormal boundary. *)
+    let high = Unsafe.Int.lsl (I.pred (I.add e bias)) fraction in
+    let bits = I.add high (loop fraction 0) in
+    let infinity = Unsafe.Int.lsl (I.succ (I.mul 2 bias)) fraction in
+    match I.ge bits infinity with
+    | true -> Overflow
+    | false -> Bits bits
+
+(* Every binary64 midpoint is a dyadic with at most 54 numerator bits
+   before scaling by a power of two. The longest fractional case has at
+   most 768 significant decimal digits (2^54 * 5^1075). Beyond this a
+   nonzero tail can only break a tie. Binary32 has the corresponding
+   bound of 113 digits from 2^25 * 5^150. *)
+
+let convert format digits power =
+  let params = parameters format in
+  let limit = params.digits in
+  let length = S.length digits in
+  let a = [||] in
+  let finish count sticky =
+    match I.equal count 0 with
+    | true -> Bits 0
+    | false ->
+      (* Compare before adding so even extreme input powers cannot wrap. *)
+      match I.gt power (I.sub params.greatest_order count) with
+      | true -> Overflow
+      | false ->
+        match I.lt power (I.sub params.least_order count) with
+        | true -> Bits 0
+        | false ->
+          let p = I.sub (I.add power count) (I.min count limit) in
+          let b = [|1|] in
+          (match I.lt p 0 with
+           | true -> power10 b (I.neg p)
+           | false -> power10 a p);
+          encode params a b sticky
+  in
+  let loop i count sticky =
+    match I.equal i length with
+    | true -> finish count sticky
+    | false ->
+      let c = S.get digits i in
+      match C.is_digit c with
+      | false -> Invalid
+      | true ->
+        let d = I.sub (C.code c) (C.code '0') in
+        match (count, d) with
+        | 0, 0 -> loop (I.succ i) 0 false
+        | _ ->
+          match I.lt count limit with
+          | true ->
+            scale a 10 d;
+            loop (I.succ i) (I.succ count) sticky
+          | false ->
+            let tail = match d with | 0 -> sticky | _ -> true in
+            loop (I.succ i) (I.succ count) tail
+  in
+  match length with
+  | 0 -> Invalid
+  | _ -> loop 0 0 false
