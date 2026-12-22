@@ -87,7 +87,7 @@ Here `E.var "tmp"` refers to the caller's parameter. The generated binding evalu
 
 ## Macro diagnostics
 
-A `let%apply` macro can opt into source locations by accepting `Stag.Located.t` and returning `Stag.Expansion.t`. Existing `Stag.Expr.t -> Stag.Expr.t` macros work unchanged.
+A named `let%apply` macro can opt into source locations by accepting `Stag.Located.t` and returning `Stag.Expansion.t`. Inline functions retain the expected type `Stag.Expr.t -> Stag.Expr.t`, so unqualified constructors still resolve.
 
 ```stag
 let advise (tree : Stag.Located.t) =
