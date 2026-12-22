@@ -24,7 +24,7 @@ static auto micros(Clock::time_point start) {
   return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
 }
 
-static int run(LLJIT &jit, const char *archive, char *path, unsigned index, bool offsets) {
+static int run(LLJIT &jit, const char *archive, char *path, unsigned index, bool offsets, bool quiet) {
   auto start = Clock::now();
   ExitOnError check(std::string(path) + ": ");
   auto context = std::make_unique<LLVMContext>();
@@ -79,6 +79,7 @@ static int run(LLJIT &jit, const char *archive, char *path, unsigned index, bool
   auto execute = micros(start);
   check(jit.deinitialize(scope));
   check(jit.getExecutionSession().removeJITDylib(scope));
+  if (quiet) return result;
   errs() << "case " << index << " compile_us " << compile << " run_us " << execute
          << " status " << result;
   if (offsets) {
@@ -95,17 +96,21 @@ static int run(LLJIT &jit, const char *archive, char *path, unsigned index, bool
 
 int main(int argc, char **argv) {
   auto usage = []() {
-    errs() << "usage: stag-jit [--offsets] (--no-runtime | RUNTIME.a) PROGRAM.ll... (offsets require seekable stdout)\n";
+    errs() << "usage: stag-jit [--offsets | --quiet] (--no-runtime | RUNTIME.a) PROGRAM.ll... (offsets require seekable stdout)\n";
     return 1;
   };
+  bool quiet = false;
   bool offsets = false;
   bool no_runtime = false;
   int argi = 1;
   while (argi < argc) {
     StringRef arg(argv[argi]);
     if (arg == "--offsets") {
-      if (offsets) return usage();
+      if (offsets || quiet) return usage();
       offsets = true;
+    } else if (arg == "--quiet") {
+      if (offsets || quiet) return usage();
+      quiet = true;
       ++argi;
     } else if (arg == "--no-runtime") {
       if (no_runtime) return usage();
@@ -131,7 +136,7 @@ int main(int argc, char **argv) {
   target.setCodeGenOptLevel(CodeGenOptLevel::None);
   auto jit = check(LLJITBuilder().setJITTargetMachineBuilder(std::move(target)).create());
   for (int i = argi; i < argc; ++i)
-    if (int status = run(*jit, archive, argv[i], i - argi, offsets))
+    if (int status = run(*jit, archive, argv[i], i - argi, offsets, quiet))
       return status;
   return 0;
 }

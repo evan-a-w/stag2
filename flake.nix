@@ -12,6 +12,17 @@
     let
       packagesFor = system:
         (if system == "x86_64-darwin" then intelMac else nixpkgs).legacyPackages.${system};
+      workerFor = pkgs:
+        let llvm = pkgs.llvmPackages_21;
+        in llvm.stdenv.mkDerivation {
+          name = "stag-jit";
+          src = ./backends/native/jit;
+          nativeBuildInputs = [ llvm.llvm.dev ];
+          buildInputs = [ llvm.llvm ];
+          dontConfigure = true;
+          buildPhase = "bash build.sh stag-jit";
+          installPhase = "install -Dm755 stag-jit $out/bin/stag-jit";
+        };
       eachSystem = nixpkgs.lib.genAttrs [
         "aarch64-darwin" "x86_64-darwin"
         "aarch64-linux" "x86_64-linux"
@@ -21,16 +32,28 @@
         let pkgs = packagesFor system;
         in {
           default = pkgs.mkShellNoCC {
-            packages = [ pkgs.git pkgs.gnumake pkgs.nodejs_24 ];
+            packages = [ pkgs.git pkgs.gnumake pkgs.nodejs_24 pkgs.llvmPackages_21.clang ];
+            STAG2_JIT = "${workerFor pkgs}/bin/stag-jit";
           };
+        });
+
+      checks = eachSystem (system:
+        let pkgs = packagesFor system;
+        in {
+          native = pkgs.runCommand "stag2-native-smoke" { } ''
+            bash ${./bootstrap/test-native.sh} ${self.packages.${system}.default}/bin
+            touch "$out"
+          '';
         });
 
       packages = eachSystem (system:
         let pkgs = packagesFor system;
         in {
+          stag-jit = workerFor pkgs;
           default = pkgs.stdenvNoCC.mkDerivation {
             name = "stag2";
             src = self;
+            env.NODE_OPTIONS = "--max-old-space-size=8192";
             nativeBuildInputs = [ pkgs.nodejs_24 pkgs.makeWrapper ];
 
             postPatch = ''
@@ -40,7 +63,8 @@
             installPhase = ''
               runHook preInstall
               # Preserve the driver's relative import of the JS host and its workers.
-              mkdir -p "$out/lib/stag2/"{_build,build_system/build_app} "$out/bin"
+              mkdir -p "$out/lib/stag2/"{_build,build_system/build_app,cli/driver} "$out/bin"
+              cp cli/driver/native.mjs "$out/lib/stag2/cli/driver/"
               cp build_system/build_app/{host,js_test_coord,js_test_worker}.mjs \
                 "$out/lib/stag2/build_system/build_app/"
               cp bootstrap/node "$out/lib/stag2/node"
@@ -48,8 +72,12 @@
                 cp "_build/$tool.mjs" "$out/lib/stag2/_build/"
                 makeWrapper "$out/lib/stag2/node" "$out/bin/$tool" \
                   --prefix PATH : "${pkgs.nodejs_24}/bin" \
+                  --set-default STAG2_JIT "${workerFor pkgs}/bin/stag-jit" \
+                  --set-default STAG2_CLANG "${pkgs.llvmPackages_21.clang}/bin/clang" \
                   --add-flags "$out/lib/stag2/_build/$tool.mjs"
               done
+              ln -s stag2 "$out/bin/stag"
+              ln -s stag2_build "$out/bin/stag-build"
               runHook postInstall
             '';
 
