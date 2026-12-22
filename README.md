@@ -13,13 +13,26 @@ cd stag2
 
 For an existing checkout, run `git submodule update --init --recursive` after pulling or switching branches. This fetches [Sink](https://github.com/evan-a-w/sink) into `sink/` and the [Stag standard library](https://github.com/evan-a-w/stag-stdlib) into `stag-stdlib/`. Once both are present, the bootstrap works offline. GitHub's source archives omit submodule contents.
 
-## Running the compiler
+## Building with Nix
 
-The commands below assume the compiler repository is the current directory and Node is on PATH. No Stag 1 checkout is required.
+On macOS or Linux, use a recent Nix with flakes enabled and support for `inputs.self.submodules` (Nix 2.27 or newer). From the recursive checkout, build both tools and run a small program.
 
 ```sh
+nix build
 mkdir -p _build
-bootstrap/node bootstrap/seed/stag2_build.mjs compile --target=js -o _build/stag2.mjs stag2
+printf 'let _ = print_int 42\n' > _build/hello.stag
+./result/bin/stag2 run _build/hello.stag
+./result/bin/stag2_build test --js project_test
+```
+
+For development, `nix develop` puts Git, Make and Node.js 24 on PATH. Run `make` in that shell to build into `_build/`.
+
+## Running the compiler
+
+From the repository root, run `make` with Node.js on PATH to build the compiler and project driver. On macOS, `xcode-select --install` supplies Git and Make. If you use Homebrew, install Node with `brew install node@24` and run `export PATH="$(brew --prefix node@24)/bin:$PATH"`. No Stag 1 checkout is required.
+
+```sh
+make
 printf 'let twice f x = f (f x)\nlet _ = print_int (twice (Int.add 1) 40)\n' > _build/example.stag
 bootstrap/node _build/stag2.mjs check _build/example.stag
 bootstrap/node _build/stag2.mjs run _build/example.stag
@@ -37,7 +50,9 @@ Files in the same library can refer to each other. For example, `a.stag` can def
 
 A recursive group cannot force an uninitialised value. The `initialisation` diagnostic shows the dependency path across files. A quotation can refer to a function in a peer file, but a splice that needs to execute it during checking reports `splice-cycle`.
 
-Build a fresh project driver with `bootstrap/node bootstrap/seed/stag2_build.mjs compile --target=js -o _build/stag2_build.mjs stag2_build` (or invoke the checked-in seed directly). Run it with `bootstrap/node` from a directory in a Stag project. It accepts `build`, `bench [FILTER ...]`, `test [--js [-j N]|--jit|-fuel N] [NAME ...]`, `promote`, `exec NAME [-- ARG...]`, `exec --jit NAME` and `compile --target=js|--target=llvm -o OUT NAME`. It currently uses a Node adapter for filesystem discovery. Executable builds support per-file interfaces. Whole-library interfaces are available for separate checking only. JS compilation links `[@@js]` declarations using `js_externals` from the target and its dependencies. See the [standard library notes](bootstrap/stdlib.md) for Core coverage.
+Use `make stag2` or `make stag2_build` to build just one tool. `make clean` removes only `_build/stag2.mjs` and `_build/stag2_build.mjs`, preserving the project cache and other build outputs.
+
+Run the project driver `_build/stag2_build.mjs` (or the checked-in seed) with `bootstrap/node` from a directory in a Stag project. It accepts `build`, `bench [FILTER ...]`, `test [--js [-j N]|--jit|-fuel N] [NAME ...]`, `promote`, `exec NAME [-- ARG...]`, `exec --jit NAME` and `compile --target=js|--target=llvm -o OUT NAME`. It currently uses a Node adapter for filesystem discovery. Executable builds support per-file interfaces. Whole-library interfaces are available for separate checking only. JS compilation links `[@@js]` declarations using `js_externals` from the target and its dependencies. See the [standard library notes](bootstrap/stdlib.md) for Core coverage.
 
 Run `test` without names for all libraries and test targets except those listed in `manual_tests`, or give specific target names. Each file starts with fresh globals. Tests in that file share state in source order. Use `-fuel N` to limit interpreter steps separately for initialisation and each test. A mismatch writes a proposed source file under `_stag/` with the suffix `.corrected`. Review the changes before running `promote`, which verifies both the original source and the proposed correction against their saved digests before replacing each file. Rerunning tests replaces old proposals for completed files. Skipped tests retain their proposals while their source is unchanged.
 
