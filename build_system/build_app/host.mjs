@@ -1,3 +1,4 @@
+import { jitInputs } from '../../cli/driver/native.mjs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { chmodSync, closeSync, openSync, readFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
@@ -225,7 +226,7 @@ function list(items) {
   }), { $tag: 'Nil' })
 }
 
-export function runJit(modules, timeoutMs) {
+export function runJit(modules, timeoutMs, inputs) {
   return attempt(() => {
     const {STAG2_JIT: worker, STAG2_RUNTIME: runtime} = process.env
     if (!worker) throw Error('Set STAG2_JIT to the worker executable')
@@ -242,18 +243,20 @@ export function runJit(modules, timeoutMs) {
       }
       if (!files.length) return list([])
       const output = resolve(dir, 'output')
+      const protocol = resolve(dir, 'events')
       const fd = openSync(output, 'wx')
       let job
       try {
-        job = spawnSync(worker, ['--offsets', runtimeArg, ...files], {
+        job = spawnSync(worker, ['--offsets', '--events', protocol, ...jitInputs(inputs, dir), runtimeArg, ...files], {
           stdio: ['ignore', fd, 'pipe'], timeout: Number(timeoutMs), maxBuffer: 64 * 1024 * 1024
         })
       } finally {
         closeSync(fd)
       }
       if (job.error) throw job.error
-      const log = job.stderr.toString()
-      if (job.status !== 0) throw Error('LLVM JIT failed: ' + (job.signal ?? log.slice(-2000)))
+      if (job.status !== 0) throw Error('LLVM JIT failed: ' + (job.signal ?? job.stderr.toString().slice(-2000)))
+      if (job.stderr.length) process.stderr.write(job.stderr)
+      const log = readFileSync(protocol, 'utf8')
       if (statSync(output).size > 64 * 1024 * 1024) throw Error('JIT output exceeds 64 MiB')
       const data = readFileSync(output)
       let at = 0
@@ -269,6 +272,8 @@ export function runJit(modules, timeoutMs) {
           continue
         }
         const done = /^case (\d+) compile_us \d+ run_us \d+ status 0 stdout_end (\d+)$/.exec(line)
+        if (done && Number(done[2]) > at)
+          throw Error('Unexpected guest output after the last test checkpoint (check C destructors)')
         if (!done || Number(done[1]) !== suites.length || Number(done[2]) !== at)
           throw Error('Unexpected JIT response: ' + line)
         suites.push(list(events))

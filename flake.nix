@@ -21,7 +21,10 @@
           buildInputs = [ llvm.llvm ];
           dontConfigure = true;
           buildPhase = "bash build.sh stag-jit";
-          installPhase = "install -Dm755 stag-jit $out/bin/stag-jit";
+          installPhase = ''
+            install -Dm755 stag-jit $out/bin/stag-jit
+            install -Dm644 ${./backends/native/include/stag_ffi.h} $out/include/stag_ffi.h
+          '';
         };
       eachSystem = nixpkgs.lib.genAttrs [
         "aarch64-darwin" "x86_64-darwin"
@@ -40,8 +43,9 @@
       checks = eachSystem (system:
         let pkgs = packagesFor system;
         in {
-          native = pkgs.runCommand "stag2-native-smoke" { } ''
+          native = pkgs.runCommand "stag2-native-smoke" { nativeBuildInputs = [ pkgs.llvmPackages_21.clang pkgs.binutils ]; } ''
             bash ${./bootstrap/test-native.sh} ${self.packages.${system}.default}/bin
+            bash ${./bootstrap/test-ffi.sh} --packaged ${self.packages.${system}.default}/bin/stag-build
             touch "$out"
           '';
         });
@@ -65,6 +69,7 @@
               # Preserve the driver's relative import of the JS host and its workers.
               mkdir -p "$out/lib/stag2/"{_build,build_system/build_app,cli/driver} "$out/bin"
               install -Dm644 -t "$out/lib/stag2/backends/native/jit" backends/native/jit/host.{c,h}
+              install -Dm644 -t "$out/lib/stag2/backends/native/include" backends/native/include/stag_ffi.h
               cp cli/driver/native.mjs "$out/lib/stag2/cli/driver/"
               cp build_system/build_app/{host,js_test_coord,js_test_worker}.mjs \
                 "$out/lib/stag2/build_system/build_app/"

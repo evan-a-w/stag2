@@ -33,7 +33,7 @@ The package includes the LLVM 21 JIT worker and Clang linker. The installed comm
 ./_build/hello
 ```
 
-For a project executable named `demo`, use `stag-build exec --jit demo` or `stag-build compile --target=native -o ./demo demo`. Without `-o`, native project builds write to `_build/demo` under the project root. Use `--target=llvm` for textual LLVM IR. Native support is experimental and targets the local 64-bit host. Use trusted programs only. Native executables support guest arguments, binary files and standard streams. C externals remain unsupported. When linking emitted LLVM IR manually, include `backends/native/jit/host.c` and `-pthread` for POSIX I/O. The packaged linker and worker supply this adapter automatically.
+For a project executable named `demo`, use `stag-build exec --jit demo` or `stag-build compile --target=native -o ./demo demo`. Without `-o`, native project builds write to `_build/demo` under the project root. Use `--target=llvm` for textual LLVM IR. Native support is experimental and targets the local 64-bit host. Use trusted programs only. Native executables support guest arguments, binary files and standard streams. When linking emitted LLVM IR manually, include `backends/native/jit/host.c` and `-pthread` for POSIX I/O. The packaged linker and worker supply this adapter automatically.
 
 For development, `nix develop` supplies Git, Make, Node.js 24, Clang 21 and the JIT worker. Run `make` in that shell to build into `_build/`. Outside Nix, set `STAG2_JIT` to the worker executable and `STAG2_CLANG` to Clang if it isn't on PATH.
 
@@ -287,7 +287,7 @@ A library can supply different implementations of one module behind a shared int
 
 Put `platform.stagi` beside the library's `stag` file. Each implementation must use the same basename in a subdirectory of that library. A nested target owns its own subtree. Paths cannot cross a target boundary or contain `.` or `..` components. Common source files and dependencies apply to every branch.
 
-Every predicate in a branch must match. Each selected module needs exactly one matching branch. Planning fails if multiple branches match the requested platform, regardless of order. Only matching implementations, dependencies and JS externals enter the plan. The project driver checks the selected implementation against the shared interface. Run each supported target to check all variants.
+Every predicate in a branch must match. Each selected module needs exactly one matching branch. Planning fails if multiple branches match the requested platform, regardless of order. Only matching implementations, dependencies, C inputs and JS externals enter the plan. The project driver checks the selected implementation against the shared interface. Run each supported target to check all variants.
 
 | Command | Matching predicates |
 | --- | --- |
@@ -297,6 +297,23 @@ Every predicate in a branch must match. Each selected module needs exactly one m
 | `exec`, interpreted `test`, `bench`, `build` | `interpreter` |
 
 The requested output determines selection, even when the compiler itself runs under Node. Whole-project `build` and `bench` plan every target. Benchmark filters select individual benchmarks after planning. An interpreted test run skips `compiled_only` roots before checking their dependencies. Those libraries still participate when needed by a selected root.
+
+### Native C externals
+
+Declare a C function without an attribute, for example `external scale : f64 -> f64 = "scale"`. Only native programs may reach C externals. Add `(c_sources native/scale.c)` and optionally `(c_libraries m)` to a library or its selected branch. Source paths are relative to the library. Both the native linker and JIT use the selected transitive inputs. C sources can include `<stag_ffi.h>`.
+
+| Stag | C |
+| --- | --- |
+| Sole argument `unit` or result `unit` | No arguments or `void` result |
+| `bool`, `char` | `uint8_t` (0 or 1 for booleans) |
+| `int` | `int64_t` |
+| `i8` through `i64`, `u8` through `u64` | Corresponding fixed-width integer |
+| `f32`, `f64` | `float`, `double` |
+| `string` | `stag_str_t` |
+| Abstract handle | `void *` |
+| Argument `ptr[t]` | Pointer to a temporary C value of the corresponding non-void type |
+
+Use `stag_str_data` and `stag_str_len` to read borrowed bytes, including embedded zeros. Create string results and out values with `stag_str_new`. Arguments referring to the same mutable cell with the same C representation and conversion share a temporary. Independent cells stay distinct even when they start with the same immutable record. Different ABI views of a cell use separate temporaries. Stag copies each temporary back once in parameter order. Never retain the borrowed strings, data or slots after returning. C code cannot call Stag closures or raise Stag exceptions.
 
 ### Opt-in tests
 

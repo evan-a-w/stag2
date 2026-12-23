@@ -6,6 +6,8 @@
 #include <llvm/IRReader/IRReader.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/TargetSelect.h>
+#include <llvm/Support/raw_ostream.h>
+#include <vector>
 #include <chrono>
 #include <cstdio>
 #include <unistd.h>
@@ -15,43 +17,61 @@ using namespace llvm;
 using namespace llvm::orc;
 using Clock = std::chrono::steady_clock;
 
+static raw_ostream *events = &errs();
+
 static void checkpoint(int64_t marker) {
   // Older modules use stdio. Current guests write directly to the descriptor.
   const auto offset = std::fflush(stdout) == 0 ? lseek(STDOUT_FILENO, 0, SEEK_CUR) : -1;
-  errs() << "checkpoint " << marker << " " << offset << "\n";
+  *events << "checkpoint " << marker << " " << offset << "\n";
 }
 
 static auto micros(Clock::time_point start) {
   return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
 }
 
-static int run(LLJIT &jit, const char *archive, char *path, unsigned index, bool offsets, bool quiet,
-               int guestArgc = 0, char **guestArgv = nullptr) {
-  auto start = Clock::now();
-  ExitOnError check(std::string(path) + ": ");
-  auto context = std::make_unique<LLVMContext>();
+struct Generator {
+  enum Kind { Archive, Library } kind;
+  const char *path;
+};
+
+struct Inputs {
+  std::vector<const char *> objects, bitcode;
+  std::vector<Generator> generators;
+};
+
+static std::unique_ptr<Module> loadModule(const char *path, LLVMContext &ctx, bool exec) {
   SMDiagnostic diagnostic;
-  auto module = parseIRFile(path, diagnostic, *context);
+  auto module = parseIRFile(path, diagnostic, ctx);
   if (!module) {
     diagnostic.print("stag-jit", errs());
-    return 1;
+    return nullptr;
   }
   if (verifyModule(*module, &errs()))
-    return 1;
+    return nullptr;
   // The differential harness registers process-wide exit callbacks whose
   // lifetime exceeds this module. It requires the executable runner.
   for (const char *symbol : {"stag_test_init", "atexit", "at_quick_exit", "stag_exit", "stag_jit_run"}) {
     if (auto *fn = module->getFunction(symbol); fn && !fn->use_empty()) {
       errs() << path << ": " << symbol << " requires an isolated executable\n";
-      return 1;
+      return nullptr;
     }
   }
-  if (!guestArgv) {
+  if (!exec) {
     if (auto *fn = module->getFunction("exit"); fn && !fn->use_empty()) {
       errs() << path << ": exit requires --exec\n";
-      return 1;
+      return nullptr;
     }
   }
+  return module;
+}
+
+static int run(LLJIT &jit, const Inputs &inputs, char *path, unsigned index, bool offsets, bool quiet,
+               int guestArgc = 0, char **guestArgv = nullptr) {
+  auto start = Clock::now();
+  ExitOnError check(std::string(path) + ": ");
+  auto context = std::make_unique<LLVMContext>();
+  auto module = loadModule(path, *context, guestArgv != nullptr);
+  if (!module) return 1;
   auto *entry = module->getFunction("main");
   auto *i32 = Type::getInt32Ty(*context);
   auto *signature = FunctionType::get(i32, {i32, PointerType::getUnqual(*context)}, false);
@@ -77,8 +97,22 @@ static int run(LLJIT &jit, const char *archive, char *path, unsigned index, bool
     expose("stag2_checkpoint", &checkpoint);
   }
   check(scope.define(absoluteSymbols(std::move(host))));
-  if (archive)
-    scope.addGenerator(check(StaticLibraryDefinitionGenerator::Load(jit.getObjLinkingLayer(), archive)));
+  for (const auto &input : inputs.generators) {
+    if (input.kind == Generator::Archive)
+      scope.addGenerator(check(StaticLibraryDefinitionGenerator::Load(
+          jit.getObjLinkingLayer(), input.path)));
+    else
+      scope.addGenerator(check(DynamicLibrarySearchGenerator::Load(
+          input.path, jit.getDataLayout().getGlobalPrefix())));
+  }
+  for (auto object : inputs.objects)
+    check(jit.addObjectFile(scope, check(errorOrToExpected(MemoryBuffer::getFile(object)))));
+  for (auto file : inputs.bitcode) {
+    auto ctx = std::make_unique<LLVMContext>();
+    auto input = loadModule(file, *ctx, guestArgv != nullptr);
+    if (!input) return 1;
+    check(jit.addIRModule(scope, ThreadSafeModule(std::move(input), std::move(ctx))));
+  }
   check(jit.addIRModule(scope, ThreadSafeModule(std::move(module), std::move(context))));
   auto mainFn = check(jit.lookup(scope, "main")).toPtr<int(int, char **)>();
   check(jit.initialize(scope));
@@ -86,31 +120,31 @@ static int run(LLJIT &jit, const char *archive, char *path, unsigned index, bool
   char *args[] = {path, nullptr};
   start = Clock::now();
   int result = guestArgv ? mainFn(guestArgc, guestArgv) : mainFn(1, args);
+  check(jit.deinitialize(scope));
   if (std::fflush(stdout) != 0 || std::ferror(stdout)) {
     errs() << path << ": guest stdout write failed\n";
     result = 1;
   }
   auto execute = micros(start);
-  check(jit.deinitialize(scope));
   check(jit.getExecutionSession().removeJITDylib(scope));
   if (quiet) return result;
-  errs() << "case " << index << " compile_us " << compile << " run_us " << execute
+  *events << "case " << index << " compile_us " << compile << " run_us " << execute
          << " status " << result;
   if (offsets) {
     auto end = lseek(STDOUT_FILENO, 0, SEEK_CUR);
     if (end < 0) {
-      errs() << ": cannot read guest stdout offset\n";
+      errs() << path << ": cannot read guest stdout offset\n";
       return 1;
     }
-    errs() << " stdout_end " << end;
+    *events << " stdout_end " << end;
   }
-  errs() << "\n";
+  *events << "\n";
   return result;
 }
 
 int main(int argc, char **argv) {
   auto usage = []() {
-    errs() << "usage: stag-jit --exec PROGRAM.ll [ARG...]\n       stag-jit [--offsets | --quiet] (--no-runtime | RUNTIME.a) PROGRAM.ll... (offsets require seekable stdout)\n";
+    errs() << "usage: stag-jit --exec [INPUT...] PROGRAM.ll [ARG...]\n       stag-jit [INPUT...] [--offsets [--events FILE] | --quiet] (--no-runtime | RUNTIME.a) PROGRAM.ll... (offsets require seekable stdout)\nINPUT is --bitcode FILE, --object FILE, --archive FILE or --library FILE\n";
     return 1;
   };
   // Single executable mode owns this process, including stdin and exit().
@@ -119,9 +153,22 @@ int main(int argc, char **argv) {
   bool offsets = false;
   bool no_runtime = false;
   int argi = exec ? 2 : 1;
-  while (!exec && argi < argc) {
+  Inputs inputs;
+  const char *eventPath = nullptr;
+  while (argi < argc) {
     StringRef arg(argv[argi]);
-    if (arg == "--offsets") {
+    if (arg == "--bitcode" || arg == "--object" || arg == "--archive" || arg == "--library") {
+      if (++argi >= argc) return usage();
+      if (arg == "--bitcode") inputs.bitcode.push_back(argv[argi]);
+      else if (arg == "--object") inputs.objects.push_back(argv[argi]);
+      else inputs.generators.push_back({
+          arg == "--archive" ? Generator::Archive : Generator::Library, argv[argi]});
+    } else if (exec) {
+      break;
+    } else if (arg == "--events") {
+      if (eventPath || ++argi >= argc) return usage();
+      eventPath = argv[argi];
+    } else if (arg == "--offsets") {
       if (offsets || quiet) return usage();
       offsets = true;
     } else if (arg == "--quiet") {
@@ -137,13 +184,23 @@ int main(int argc, char **argv) {
     }
     ++argi;
   }
-  const char *archive = nullptr;
+  if (eventPath && !offsets) return usage();
   if (!exec && !no_runtime) {
     if (argi >= argc) return usage();
-    archive = argv[argi++];
+    inputs.generators.push_back({Generator::Archive, argv[argi++]});
   }
   if (argi >= argc || (offsets && lseek(STDOUT_FILENO, 0, SEEK_CUR) < 0))
     return usage();
+  std::unique_ptr<raw_fd_ostream> eventFile;
+  if (eventPath) {
+    std::error_code ec;
+    eventFile = std::make_unique<raw_fd_ostream>(eventPath, ec);
+    if (ec) {
+      errs() << eventPath << ": " << ec.message() << "\n";
+      return 1;
+    }
+    events = eventFile.get();
+  }
   if (InitializeNativeTarget() || InitializeNativeTargetAsmPrinter() || InitializeNativeTargetAsmParser())
     return 1;
   ExitOnError check("stag-jit: ");
@@ -151,9 +208,9 @@ int main(int argc, char **argv) {
   target.setCodeGenOptLevel(CodeGenOptLevel::None);
   auto jit = check(LLJITBuilder().setJITTargetMachineBuilder(std::move(target)).create());
   if (exec)
-    return run(*jit, nullptr, argv[argi], 0, false, true, argc - argi, argv + argi);
+    return run(*jit, inputs, argv[argi], 0, false, true, argc - argi, argv + argi);
   for (int i = argi; i < argc; ++i)
-    if (int status = run(*jit, archive, argv[i], i - argi, offsets, quiet))
+    if (int status = run(*jit, inputs, argv[i], i - argi, offsets, quiet))
       return status;
   return 0;
 }
