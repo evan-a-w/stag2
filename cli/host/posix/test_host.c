@@ -44,10 +44,10 @@ static void files(void) {
   assert(!host_stat(dir, &regular) && !regular);
   assert(!host_kind(path, &n) && !n);
   assert(host_stat(path, &regular) == missing);
-  assert(!host_replace(path, string("old")));
+  assert(!host_replace(path, string("old"), 0));
   assert(!chmod(chars(path), 0640));
   int old = open(chars(path), O_RDONLY);
-  assert(old >= 0 && !host_replace(path, binary));
+  assert(old >= 0 && !host_replace(path, binary, 0));
   char buf[4] = {0};
   assert(read(old, buf, 3) == 3 && !strcmp(buf, "old"));
   close(old);
@@ -59,7 +59,7 @@ static void files(void) {
   assert(!host_names(dir, &out) && stag_str_len(out) == 8);
   assert(!memcmp(chars(out), "\4\0\0\0file", 8));
   assert(!symlink(chars(path), chars(link)));
-  assert(host_replace(link, string("bad")) == EINVAL);
+  assert(host_replace(link, string("bad"), 0) == EINVAL);
   assert(!host_kind(link, &n) && n == 1);
   assert(!host_realpath(link, &out) && chars(out)[0] == '/');
   assert(!host_readlink(link, &out) && !strcmp(chars(out), chars(path)));
@@ -70,53 +70,107 @@ static void files(void) {
   assert(host_stat(link, &regular) == ELOOP);
   assert(!host_remove(link) && !symlink("dir", "sym"));
   assert(host_mkdir(link) == EEXIST);
+  assert(!host_directory(link, &regular) && regular);
+  mode_t previous = umask(0077);
+  assert(!host_replace(path, binary, 1));
+  assert(!stat(chars(path), &st) && (st.st_mode & 0777) == 0700);
+  umask(previous);
+  assert(!host_remove(path));
+  assert(!mkdir("dir/nested", 0700));
+  for (int i = 0; i < 200; ++i) {
+    char name[64];
+    snprintf(name, sizeof name, "dir/nested/%d", i);
+    assert(!host_replace(string(name), binary, 0));
+  }
+  assert(!host_remove_tree(string("dir/nested")));
   assert(!host_remove_tree(link) && !stat("dir", &st));
   assert(!host_temp_file(binary, &out));
   assert(!stat(chars(out), &st) && (st.st_mode & 0777) == 0600 && st.st_size == 3);
   assert(!host_remove(out));
   assert(host_env(binary, &out) == EINVAL && host_kind(binary, &n) == EINVAL);
   assert(host_readlink(binary, &out) == EINVAL && host_remove_tree(binary) == EINVAL);
-  assert(host_replace(binary, path) == EINVAL && host_temp_dir(binary, &out) == EINVAL);
+  assert(host_replace(binary, path, 0) == EINVAL && host_temp_dir(binary, &out) == EINVAL);
   struct rlimit saved;
   assert(!getrlimit(RLIMIT_FSIZE, &saved));
   struct rlimit limited = {0, saved.rlim_max};
   assert(!setrlimit(RLIMIT_FSIZE, &limited));
   out = 0;
   assert(host_temp_file(binary, &out) == EFBIG && !out);
-  assert(host_replace(path, binary) == EFBIG && access(chars(path), F_OK));
+  assert(host_replace(path, binary, 0) == EFBIG && access(chars(path), F_OK));
   assert(!setrlimit(RLIMIT_FSIZE, &saved));
   assert(!setenv("TMPDIR", "/no/such/directory", 1));
   out = 0;
   assert(host_temp_file(binary, &out) && !out);
 }
 
-static Str command(const char *file, const char *arg) {
-  struct frame f = {0};
-  const char *fields[] = {"input", "output", "errors", file, arg};
-  for (unsigned i = 0; i < 5; ++i) assert(!append(&f, fields[i]));
+static Str redirected(const char *file, const char *arg, const char *in,
+                      const char *out, const char *err) {
+  const char *paths[] = {in, out, err};
+  size_t size = 3 + 3 * 4 + strlen(in) + strlen(out) + strlen(err);
+  struct frame f = {.data = malloc(size), .capacity = size};
+  assert(f.data);
+  for (unsigned i = 0; i < 3; ++i) {
+    f.data[f.size++] = file_path;
+    assert(!append(&f, paths[i]));
+  }
+  assert(!append(&f, file) && !append(&f, arg));
   Str s;
   assert(!finish(&f, 0, &s));
   return s;
 }
 
+static Str command(const char *file, const char *arg) {
+  return redirected(file, arg, "input", "output", "errors");
+}
+
+static void interactive(Str exe) {
+  for (int tty = 0; tty < 3; ++tty) {
+    if (!isatty(tty)) continue;
+    struct frame f = {.data = malloc(3), .size = 3, .capacity = 3};
+    assert(f.data);
+    memset(f.data, null_device, 3);
+    f.data[tty] = inherit;
+    assert(!append(&f, chars(exe)) && !append(&f, "terminal"));
+    Str cmd;
+    assert(!finish(&f, 0, &cmd));
+    int64_t result;
+    assert(!host_spawn(cmd, 2000, &result) && !result);
+  }
+}
+
 static void processes(void) {
   Str exe;
   assert(!host_executable(&exe) && !access(chars(exe), X_OK));
-  assert(!host_replace(string("input"), string("x")));
+  interactive(exe);
+  assert(!host_replace(string("input"), string("x"), 0));
   int64_t result;
   Str cmd = command(chars(exe), "one arg *");
   assert(!host_spawn(cmd, 0, &result) && result == 42);
   int64_t n;
   assert(!host_size(string("output"), &n) && n == 1);
   assert(!host_size(string("errors"), &n) && n == 2);
+  assert(!host_spawn(redirected(chars(exe), "one arg *", "input", "both", "both"), 0, &result));
+  assert(result == 42 && !host_size(string("both"), &n) && n == 3);
+  assert(host_spawn(redirected("missing-command", "", "input", "absent", "both"), 0, &result) == ENOENT);
+  assert(access("absent", F_OK) && !host_size(string("both"), &n) && n == 3);
+  assert(!symlink(chars(exe), "tool"));
+  assert(!setenv("PATH", ".:/no-such-directory:.", 1));
+  assert(host_spawn(redirected("tool", "", "", "both", "both"), 0, &result) == ENOENT);
+  assert(!host_size(string("both"), &n) && n == 3);
+  assert(host_spawn(redirected("tool", "", "input", "dir", "both"), 0, &result) == EISDIR);
+  int saved = dup(STDIN_FILENO);
+  assert(saved > 2 && !close(STDIN_FILENO));
+  assert(!host_spawn(cmd, 0, &result) && result == 42);
+  assert(dup2(saved, STDIN_FILENO) == STDIN_FILENO);
+  close(saved);
   assert(!host_spawn(command(chars(exe), "signal"), 5000, &result) && result == -SIGTERM);
-  assert(host_spawn(command(chars(exe), "block"), 50, &result) == missing);
+  assert(host_spawn(command(chars(exe), "block"), 50, &result) == deadline_expired);
   assert(waitpid(-1, NULL, WNOHANG) < 0 && errno == ECHILD);
   assert(host_spawn(cmd, -1, &result) == EINVAL);
   ((uint8_t *)stag_str_data(cmd))[stag_str_len(cmd)-1] = 0;
   assert(host_spawn(cmd, 0, &result) == EINVAL);
   assert(!setenv("PATH", ":/nonexistent", 1));
-  assert(!host_replace(string("bad"), string("exit 0\n")));
+  assert(!host_replace(string("bad"), string("exit 0\n"), 0));
   assert(!chmod("bad", 0700));
   assert(host_spawn(command("bad", ""), 0, &result) == ENOEXEC);
   assert(!chmod("bad", 0600));
@@ -125,6 +179,11 @@ static void processes(void) {
 
 int main(int argc, char **argv) {
   if (argc == 2) {
+    if (!strcmp(argv[1], "terminal")) {
+      for (int i = 0; i < 3; ++i)
+        if (isatty(i)) return tcgetpgrp(i) != getpgrp();
+      return 1;
+    }
     if (!strcmp(argv[1], "block")) { alarm(5); for (;;) pause(); }
     if (!strcmp(argv[1], "signal")) raise(SIGTERM);
     assert(getchar() == 'x');

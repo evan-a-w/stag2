@@ -18,11 +18,19 @@
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <crt_externs.h>
 #include <mach-o/dyld.h>
 #include <sys/random.h>
 #endif
 
-extern char **environ;
+static char **environment(void) {
+#ifdef __APPLE__
+  return *_NSGetEnviron();
+#else
+  extern char **environ;
+  return environ;
+#endif
+}
 typedef stag_str_t Str;
 
 /* Status is errno, or missing for an absent optional result. */
@@ -79,11 +87,16 @@ uint8_t host_darwin(void) {
 int64_t host_stack_kb(void) {
   struct rlimit lim;
   const rlim_t target = 256 * 1024 * 1024;
-  if (getrlimit(RLIMIT_STACK, &lim)) return 1024;
-  if (lim.rlim_cur < target) {
-    struct rlimit next = {lim.rlim_max < target ? lim.rlim_max : target, lim.rlim_max};
-    if (!setrlimit(RLIMIT_STACK, &next)) lim = next;
+  if (getrlimit(RLIMIT_STACK, &lim)) return 0;
+  struct rlimit next = {lim.rlim_max < target ? lim.rlim_max : target, lim.rlim_max};
+  int rc = setrlimit(RLIMIT_STACK, &next);
+#ifdef __APPLE__
+  if (rc && errno == EINVAL && next.rlim_cur > 65532 * 1024) {
+    next.rlim_cur = 65532 * 1024;
+    rc = setrlimit(RLIMIT_STACK, &next);
   }
+#endif
+  if (!rc) lim = next;
   return (lim.rlim_cur > target ? target : lim.rlim_cur) / 1024;
 }
 
@@ -116,31 +129,50 @@ static int finish(struct frame *f, int err, Str *out) {
 int64_t host_environment(Str *out) {
   struct frame f = {0};
   int err = 0;
-  for (char **s = environ; *s && !err; ++s) {
-    if (!strncmp(*s, "NIX_", 4) || !strncmp(*s, "CLANG_", 6) ||
-        !strncmp(*s, "MACOSX_DEPLOYMENT_TARGET=", 25) ||
-        !strncmp(*s, "SDKROOT=", 8) || !strncmp(*s, "LIBRARY_PATH=", 13))
-      err = append(&f, *s);
-  }
+  char **env = environment();
+  if (env)
+    for (char **s = env; *s && !err; ++s)
+      if (strchr(*s, '=')) err = append(&f, *s);
   return finish(&f, err, out);
+}
+
+static int open_directory(int parent, const char *name, int flags, DIR **out) {
+  int fd;
+  do fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | flags);
+  while (fd < 0 && errno == EINTR);
+  if (fd < 0) return errno;
+  *out = fdopendir(fd);
+  if (*out) return 0;
+  int err = errno;
+  close(fd);
+  return err;
+}
+
+static int entries(DIR *dir, struct frame *names) {
+  for (;;) {
+    errno = 0;
+    struct dirent *entry = readdir(dir);
+    if (!entry) {
+      if (errno == EINTR) continue;
+      return errno;
+    }
+    const char *s = entry->d_name;
+    if (!strcmp(s, ".") || !strcmp(s, "..")) continue;
+    int err = append(names, s);
+    if (err) return err;
+  }
 }
 
 int64_t host_names(Str value, Str *out) {
   char *path;
   int err = text(value, &path);
   if (err) return err;
-  DIR *dir = opendir(path);
-  if (!dir) err = errno;
+  DIR *dir;
+  err = open_directory(AT_FDCWD, path, 0, &dir);
   free(path);
   if (err) return err;
   struct frame f = {0};
-  while (!err) {
-    errno = 0;
-    struct dirent *entry = readdir(dir);
-    if (!entry) { err = errno; break; }
-    const char *s = entry->d_name;
-    if (strcmp(s, ".") && strcmp(s, "..")) err = append(&f, s);
-  }
+  err = entries(dir, &f);
   if (closedir(dir) && !err) err = errno;
   return finish(&f, err, out);
 }
@@ -160,16 +192,19 @@ int64_t host_kind(Str value, int64_t *out) {
   return err;
 }
 
-int64_t host_stat(Str value, uint8_t *out) {
+static int stat_kind(Str value, int directory, uint8_t *out) {
   char *path;
   int err = text(value, &path);
   if (err) return err;
   struct stat st;
   if (stat(path, &st)) err = errno == ENOENT ? missing : errno;
-  else *out = S_ISREG(st.st_mode);
+  else *out = directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode);
   free(path);
   return err;
 }
+
+int64_t host_stat(Str value, uint8_t *out) { return stat_kind(value, 0, out); }
+int64_t host_directory(Str value, uint8_t *out) { return stat_kind(value, 1, out); }
 
 int64_t host_size(Str value, int64_t *out) {
   char *path;
@@ -204,25 +239,43 @@ int64_t host_remove(Str value) {
   return err;
 }
 
+struct cursor { const uint8_t *p; size_t left; };
+
+static int field(struct cursor *c, char **out) {
+  if (c->left < 4) return EINVAL;
+  size_t n = 0;
+  for (int i = 0; i < 4; ++i) n |= (size_t)c->p[i] << (8*i);
+  if (n > c->left - 4) return EINVAL;
+  int err = copy_text(c->p + 4, n, out);
+  c->p += n + 4;
+  c->left -= n + 4;
+  return err;
+}
+
 static int remove_at(int parent, const char *name) {
   struct stat st;
   if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW))
     return errno == ENOENT ? 0 : errno;
   int directory = S_ISDIR(st.st_mode);
   if (directory) {
-    int fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return errno == ENOENT ? 0 : errno;
-    DIR *dir = fdopendir(fd);
-    if (!dir) { int err = errno; close(fd); return err; }
-    int err = 0;
-    while (!err) {
-      errno = 0;
-      struct dirent *entry = readdir(dir);
-      if (!entry) { err = errno; break; }
-      const char *s = entry->d_name;
-      if (strcmp(s, ".") && strcmp(s, "..")) err = remove_at(fd, s);
+    DIR *dir;
+    int err = open_directory(parent, name, O_NOFOLLOW, &dir);
+    if (err) return err == ENOENT ? 0 : err;
+    /* Snapshot before mutating the directory. Some filesystems invalidate
+       readdir offsets on unlink. Keep the descriptor as the lookup root. */
+    struct frame names = {0};
+    err = entries(dir, &names);
+    struct cursor c = {names.data, names.size};
+    while (!err && c.left) {
+      char *child;
+      err = field(&c, &child);
+      if (!err) {
+        err = remove_at(dirfd(dir), child);
+        free(child);
+      }
     }
-    closedir(dir);
+    free(names.data);
+    if (closedir(dir) && !err) err = errno;
     if (err) return err;
   }
   return unlinkat(parent, name, directory ? AT_REMOVEDIR : 0) && errno != ENOENT ? errno : 0;
@@ -292,13 +345,19 @@ int64_t host_executable(Str *out) {
 #else
   int err = link_target("/proc/self/exe", out);
   if (err) return err;
-  struct stat st;
-  if (stat("/proc/self/exe", &st)) return errno;
-  return st.st_nlink ? 0 : ENOENT;
+  struct stat exe, file;
+  if (stat("/proc/self/exe", &exe)) return errno;
+  char *path;
+  err = text(*out, &path);
+  if (err) return err;
+  if (stat(path, &file)) err = errno;
+  else if (exe.st_dev != file.st_dev || exe.st_ino != file.st_ino) err = ENOENT;
+  free(path);
+  return err;
 #endif
 }
 
-static int publish_bytes(int parent, const char *name, const unsigned char *data, size_t size) {
+static int publish_bytes(int parent, const char *name, const unsigned char *data, size_t size, int executable) {
   struct stat info;
   int existing = fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0;
   if (!existing && errno != ENOENT) return errno;
@@ -311,18 +370,24 @@ static int publish_bytes(int parent, const char *name, const unsigned char *data
     snprintf(temp + sizeof ".stag-" - 1 + 2 * i, 3, "%02x", (unsigned)nonce[i]);
   if (!strcmp(temp, name)) return EEXIST;
   int fd;
-  do fd = openat(parent, temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, existing ? 0600 : 0666);
+  mode_t mode = executable ? 0777 : (existing ? 0600 : 0666);
+  do fd = openat(parent, temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
   while (fd < 0 && errno == EINTR);
   if (fd < 0) return errno;
   int err = stag_output(fd, data, size, 0);
-  if (!err && existing && fchmod(fd, info.st_mode & 0777) < 0) err = errno;
+  if (!err && existing && !executable) {
+    int rc;
+    do rc = fchmod(fd, info.st_mode & 0777);
+    while (rc < 0 && errno == EINTR);
+    if (rc < 0) err = errno;
+  }
   if (close(fd) < 0 && !err) err = errno;
   if (!err && renameat(parent, temp, parent, name) < 0) err = errno;
   if (err) (void)unlinkat(parent, temp, 0);
   return err;
 }
 
-static int replace_file(const char *path, const unsigned char *data, size_t size) {
+static int replace_file(const char *path, const unsigned char *data, size_t size, int executable) {
   /* Let the filesystem resolve the original parent including symlinks
      and .., then anchor every operation to the same directory. */
   const char *slash = strrchr(path, '/');
@@ -339,18 +404,18 @@ static int replace_file(const char *path, const unsigned char *data, size_t size
 #endif
   int parent;
   do parent = open(dir, flags | O_DIRECTORY | O_CLOEXEC); while (parent < 0 && errno == EINTR);
-  int err = parent < 0 ? errno : publish_bytes(parent, name, data, size);
+  int err = parent < 0 ? errno : publish_bytes(parent, name, data, size, executable);
   if (parent >= 0) (void)close(parent);
   free(dir);
   return err;
 }
 
 
-int64_t host_replace(Str value, Str contents) {
+int64_t host_replace(Str value, Str contents, uint8_t executable) {
   char *path;
   int err = text(value, &path);
   if (err) return err;
-  err = replace_file(path, stag_str_data(contents), stag_str_len(contents));
+  err = replace_file(path, stag_str_data(contents), stag_str_len(contents), executable);
   free(path);
   return err;
 }
@@ -363,7 +428,7 @@ static int temp_path(const char *prefix, char **out) {
   if (!root) return errno;
   size_t n = strlen(root) + strlen(prefix) + sizeof "/XXXXXX";
   *out = malloc(n);
-  if (*out) snprintf(*out, n, "%s/%sXXXXXX", root, prefix);
+  if (*out) snprintf(*out, n, "%s%s%sXXXXXX", root, !strcmp(root, "/") ? "" : "/", prefix);
   free(root);
   return *out ? 0 : ENOMEM;
 }
@@ -385,7 +450,7 @@ int64_t host_temp_file(Str contents, Str *out) {
   char *path;
   int err = temp_path("stag-", &path);
   if (err) return err;
-  int fd = mkstemp(path);
+  int fd = mkostemp(path, O_CLOEXEC);
   if (fd < 0) err = errno;
   else {
     err = stag_output(fd, stag_str_data(contents), stag_str_len(contents), 0);
@@ -405,8 +470,12 @@ static int reap_child(pid_t child, int *status) {
   return result < 0 ? errno : 0;
 }
 
+/* A deadline expiry has its own negative ABI status. Positive errno
+   values, including ETIMEDOUT from a filesystem, remain errors. */
+enum { deadline_expired = -1 };
+
 struct deadline {
-  posix_spawn_file_actions_t actions;
+  int group;
   struct timespec start;
   int64_t timeout_ms;
 };
@@ -417,81 +486,77 @@ static int remaining(const struct deadline *d, int64_t *left) {
   int64_t elapsed = (now.tv_sec - d->start.tv_sec) * INT64_C(1000000000)
                     + now.tv_nsec - d->start.tv_nsec;
   *left = d->timeout_ms * INT64_C(1000000) - elapsed;
-  return *left > 0 ? 0 : ETIMEDOUT;
+  return *left > 0 ? 0 : deadline_expired;
 }
 
 /* Bound only the requested child. Never install a process-wide SIGALRM
    handler or consume another worker's SIGCHLD. */
-static int wait_child(pid_t child, const struct deadline *d, int *status) {
-  if (!d->timeout_ms) return reap_child(child, status);
-  int err = 0;
-  while (!err) {
+static int poll_child(pid_t child, const struct deadline *d, int *status) {
+  for (;;) {
     pid_t result = waitpid(child, status, WNOHANG);
     if (result == child) return 0;
     if (result < 0 && errno != EINTR) return errno;
     int64_t left;
-    err = remaining(d, &left);
-    if (err) break;
+    int err = remaining(d, &left);
+    if (err) return err;
     struct timespec delay = {0, left < 10000000 ? left : 10000000};
-    if (nanosleep(&delay, NULL) < 0 && errno != EINTR) err = errno;
+    if (nanosleep(&delay, NULL) < 0 && errno != EINTR) return errno;
   }
-  /* Give coordinators a chance to terminate detached workers. Keep
-     the leader unreaped until the entire group has been signalled. */
-  kill(-child, SIGTERM);
-  struct timespec grace = {0, 100000000};
-  while (nanosleep(&grace, &grace) && errno == EINTR) {}
-  if (kill(-child, SIGKILL) < 0 && errno != ESRCH) err = errno;
+}
+
+static int wait_child(pid_t child, const struct deadline *d, int *status) {
+  if (!d->timeout_ms) return reap_child(child, status);
+  int err = poll_child(child, d, status);
+  if (!err || err == ECHILD) return err;
+  pid_t target = d->group ? -child : child;
+  kill(target, SIGTERM);
+  struct deadline grace = {.timeout_ms = 500};
+  if (!clock_gettime(CLOCK_MONOTONIC, &grace.start) && !poll_child(child, &grace, status)) {
+    if (d->group) kill(target, SIGKILL);
+    return err;
+  }
+  if (kill(target, SIGKILL) < 0 && errno != ESRCH) err = errno;
   int failure = reap_child(child, status);
   return failure ? failure : err;
 }
 
 /* Spawn a file directly. Do not allow command lookup to fall back to a
    shell on ENOEXEC. Empty PATH entries denote the working directory. */
-static int search_path(pid_t *, char **, posix_spawnattr_t *, const char *,
-                       const struct deadline *);
-
-static int spawn_file(pid_t *child, const char *file, char **argv,
-                      posix_spawnattr_t *attr, const struct deadline *d) {
-  if (d->timeout_ms) {
-    int64_t left;
-    int err = remaining(d, &left);
-    if (err) return err;
-  }
-  return posix_spawn(child, file, &d->actions, attr, argv, environ);
+static int executable(const char *path) {
+  if (access(path, X_OK)) return errno;
+  struct stat st;
+  if (stat(path, &st)) return errno;
+  return S_ISREG(st.st_mode) ? 0 : EACCES;
 }
 
-static int launch(pid_t *child, char **argv, posix_spawnattr_t *attr,
-                  const struct deadline *d) {
-  if (strchr(argv[0], '/'))
-    return spawn_file(child, argv[0], argv, attr, d);
+static int resolve_command(const char *name, char **out) {
+  if (strchr(name, '/')) {
+    int err = executable(name);
+    if (err) return err;
+    *out = strdup(name);
+    return *out ? 0 : ENOMEM;
+  }
   const char *path = getenv("PATH");
+  char *fallback = NULL;
   if (!path) {
     size_t size = confstr(_CS_PATH, NULL, 0);
     if (!size) return ENOENT;
-    char *fallback = malloc(size);
+    fallback = malloc(size);
     if (!fallback) return ENOMEM;
-    int err = confstr(_CS_PATH, fallback, size) == size
-        ? search_path(child, argv, attr, fallback, d) : ENOENT;
-    free(fallback);
-    return err;
+    if (confstr(_CS_PATH, fallback, size) != size) { free(fallback); return ENOENT; }
+    path = fallback;
   }
-  return search_path(child, argv, attr, path, d);
-}
-
-static int search_path(pid_t *child, char **argv, posix_spawnattr_t *attr,
-                       const char *path, const struct deadline *d) {
-  size_t name = strlen(argv[0]);
-  size_t length = strlen(path);
-  if (length > SIZE_MAX - name - 2) return EOVERFLOW;
-  char *file = malloc(length + name + 2);
-  if (!file) return ENOMEM;
+  size_t len = strlen(name);
+  char *file = malloc(strlen(path) + len + 2);
+  if (!file) { free(fallback); return ENOMEM; }
   int err, denied = 0;
   for (;;) {
     size_t n = strcspn(path, ":");
     memcpy(file, path, n);
-    if (n) file[n] = '/';
-    memcpy(file + n + (n != 0), argv[0], name + 1);
-    err = spawn_file(child, file, argv, attr, d);
+    size_t slash = n && path[n-1] != '/';
+    if (slash) file[n] = '/';
+    memcpy(file + n + slash, name, len + 1);
+    err = executable(file);
     if (err == EACCES) denied = 1;
     else if (err != ENOENT && err != ENOTDIR && err != ENAMETOOLONG) break;
     if (!path[n]) {
@@ -500,14 +565,74 @@ static int search_path(pid_t *child, char **argv, posix_spawnattr_t *attr,
     }
     path += n + 1;
   }
+  free(fallback);
+  if (err) free(file);
+  else *out = file;
+  return err;
+}
+
+enum stream { inherit, null_device, file_path };
+struct redirect { enum stream kind; char *path; };
+
+static int redirect_fd(const struct redirect *r, int stream, int *fd) {
+  const char *path = r->kind == null_device ? "/dev/null" : r->path;
+  int flags = stream ? O_WRONLY | O_CREAT | O_TRUNC : O_RDONLY;
+  int f;
+  do f = open(path, flags | O_CLOEXEC, 0666); while (f < 0 && errno == EINTR);
+  if (f < 0) return errno;
+  if (f <= STDERR_FILENO) {
+    int copy;
+    do copy = fcntl(f, F_DUPFD_CLOEXEC, 3); while (copy < 0 && errno == EINTR);
+    int err = copy < 0 ? errno : 0;
+    close(f);
+    if (err) return err;
+    f = copy;
+  }
+  *fd = f;
+  return 0;
+}
+
+/* Resolve before opening output files. Search failures cannot truncate a
+   destination and redirection failures cannot trigger a second PATH search. */
+static int launch(pid_t *child, char **argv, posix_spawnattr_t *attr,
+                  const struct redirect streams[3], const struct deadline *d) {
+  char *file;
+  int err = resolve_command(argv[0], &file);
+  if (err) return err;
+  posix_spawn_file_actions_t actions;
+  err = posix_spawn_file_actions_init(&actions);
+  if (err) { free(file); return err; }
+  int fds[] = {-1, -1, -1};
+  for (int i = 0; i < 3 && !err; ++i) {
+    if (streams[i].kind == inherit) continue;
+    int same = i == 2 && streams[1].kind == file_path && streams[2].kind == file_path
+               && !strcmp(streams[1].path, streams[2].path);
+    if (!same) err = redirect_fd(&streams[i], i, &fds[i]);
+    if (!err) err = posix_spawn_file_actions_adddup2(&actions, fds[same ? 1 : i], i);
+  }
+  if (!err && d->timeout_ms) {
+    int64_t left;
+    err = remaining(d, &left);
+  }
+  if (!err) {
+    static char *empty_env[] = {NULL};
+    char **env = environment();
+    err = posix_spawn(child, file, &actions, attr, argv, env ? env : empty_env);
+  }
+  for (int i = 0; i < 3; ++i) if (fds[i] >= 0) close(fds[i]);
+  posix_spawn_file_actions_destroy(&actions);
   free(file);
   return err;
 }
 
-static int spawn_argv(char **argv, int64_t timeout_ms, struct deadline *d, int64_t *out) {
+static int spawn_argv(char **argv, int64_t timeout_ms, const struct redirect streams[3], int64_t *out) {
   if (!argv[0] || !argv[0][0] || timeout_ms < 0 || timeout_ms > INT32_MAX) return EINVAL;
   pid_t child;
-  d->timeout_ms = timeout_ms;
+  /* Background writers can receive SIGTTOU even with redirected stdin. */
+  int tty = 0;
+  for (int i = 0; i < 3; ++i)
+    if (streams[i].kind == inherit && isatty(i)) tty = 1;
+  struct deadline d = {.timeout_ms = timeout_ms, .group = timeout_ms && !tty};
   int err = 0;
   struct sigaction disposition;
   if (!err && sigaction(SIGCHLD, NULL, &disposition) < 0) err = errno;
@@ -523,52 +648,44 @@ static int spawn_argv(char **argv, int64_t timeout_ms, struct deadline *d, int64
     sigaddset(&mask, SIGPIPE);
     if (!err) err = posix_spawnattr_setsigdefault(&attr, &mask);
     short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
-    if (!err && timeout_ms) {
+    if (!err && d.group) {
       err = posix_spawnattr_setpgroup(&attr, 0);
       flags |= POSIX_SPAWN_SETPGROUP;
     }
     if (!err) err = posix_spawnattr_setflags(&attr, flags);
-    if (!err && timeout_ms && clock_gettime(CLOCK_MONOTONIC, &d->start) < 0) err = errno;
-    if (!err) err = launch(&child, argv, &attr, d);
+    if (!err && timeout_ms && clock_gettime(CLOCK_MONOTONIC, &d.start) < 0) err = errno;
+    if (!err) err = launch(&child, argv, &attr, streams, &d);
     posix_spawnattr_destroy(&attr);
   }
   if (err) return err;
   int status;
-  err = wait_child(child, d, &status);
+  err = wait_child(child, &d, &status);
   if (err) return err;
   *out = WIFSIGNALED(status) ? -WTERMSIG(status) : WEXITSTATUS(status);
   return 0;
 }
 
-/* The first three frames are redirections. Empty means inherit,
-   otherwise the bytes name the file (including /dev/null). */
 int64_t host_spawn(Str command, int64_t timeout, int64_t *out) {
-  const uint8_t *p = stag_str_data(command);
-  size_t left = stag_str_len(command), count = 0;
-  char **args = calloc(left / 4 + 1, sizeof *args);
-  if (!args) return ENOMEM;
+  struct cursor c = {stag_str_data(command), stag_str_len(command)};
+  struct redirect streams[3] = {0};
   int err = 0;
-  while (left && !err) {
-    if (left < 4) { err = EINVAL; break; }
-    size_t n = 0;
-    for (int i = 0; i < 4; ++i) n |= (size_t)p[i] << (8*i);
-    p += 4;
-    left -= 4;
-    if (n > left) { err = EINVAL; break; }
-    err = copy_text(p, n, &args[count++]);
-    p += n;
-    left -= n;
+  for (int i = 0; i < 3 && !err; ++i) {
+    if (!c.left || *c.p > file_path) { err = EINVAL; break; }
+    streams[i].kind = *c.p++;
+    --c.left;
+    if (streams[i].kind == file_path) err = field(&c, &streams[i].path);
   }
-  if (count < 4 && !err) err = EINVAL;
-  struct deadline d;
-  if (!err && !(err = posix_spawn_file_actions_init(&d.actions))) {
-    for (int i = 0; i < 3 && !err; ++i)
-      if (*args[i]) err = posix_spawn_file_actions_addopen(&d.actions, i, args[i],
-          i ? O_WRONLY | O_CREAT | O_TRUNC : O_RDONLY, 0666);
-    if (!err) err = spawn_argv(args + 3, timeout, &d, out);
-    posix_spawn_file_actions_destroy(&d.actions);
-  }
-  for (size_t i = 0; i < count; ++i) free(args[i]);
-  free(args);
-  return err == ETIMEDOUT ? missing : err;
+  char **argv = NULL;
+  size_t count = 0;
+  if (!err && !(argv = calloc(c.left / 4 + 1, sizeof *argv))) err = ENOMEM;
+  while (!err && c.left) err = field(&c, &argv[count++]);
+  if (!err) err = spawn_argv(argv, timeout, streams, out);
+  for (size_t i = 0; i < count; ++i) free(argv[i]);
+  free(argv);
+  for (int i = 0; i < 3; ++i) free(streams[i].path);
+  return err;
+}
+
+int64_t host_stderr(Str data) {
+  return stag_output(STDERR_FILENO, stag_str_data(data), stag_str_len(data), 0);
 }

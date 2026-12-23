@@ -57,7 +57,7 @@ stag_str_t host_digest(stag_str_t input) {
     len -= 64;
   }
   uint8_t tail[128] = {0};
-  memcpy(tail, p, len);
+  if (len) memcpy(tail, p, len);
   tail[len] = 0x80;
   size_t end = len < 56 ? 64 : 128;
   for (int i = 0; i < 8; ++i) tail[end-1-i] = bits >> (8*i);

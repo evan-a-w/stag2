@@ -299,14 +299,16 @@ A library can supply different implementations of one module behind a shared int
 
 Put `platform.stagi` beside the library's `stag` file. Each implementation must use the same basename in a subdirectory of that library. A nested target owns its own subtree. Paths cannot cross a target boundary or contain `.` or `..` components. Common source files and dependencies apply to every branch.
 
-Every predicate in a branch must match. Each selected module needs exactly one matching branch. Planning fails if multiple branches match the requested platform, regardless of order. Only matching implementations, dependencies, C inputs and JS externals enter the plan. The project driver checks the selected implementation against the shared interface. Run each supported target to check all variants.
+Every predicate in a branch must match. Each selected module needs exactly one matching branch. Planning fails if multiple branches match the requested platform, regardless of order. Only matching implementations, dependencies, C inputs and JS externals enter the plan. The project driver checks the selected implementation against the shared interface. Run `build` to check every supported platform of a target with selections in its dependency graph. A target must support at least one platform. A missing branch skips that platform only, while ambiguous selections and other project errors fail the build.
 
 | Command | Matching predicates |
 | --- | --- |
 | `compile --target=js`, `test --js` | `js`, `node` |
 | `compile --target=browser` | `js`, `browser` |
 | `compile --target=native`, `compile --target=llvm`, `exec --jit`, `test --jit` | `native`, `posix` |
-| `exec`, interpreted `test`, `bench`, `build` | `interpreter` |
+| `exec`, interpreted `test` | `interpreter` |
+| `bench` | `interpreter`, skipping targets without interpreter support |
+| `build` | All supported platforms for selected targets and their dependants, otherwise `interpreter` |
 
 The requested output determines selection, even when the compiler itself runs under Node. Whole-project `build` and `bench` plan every target. Benchmark filters select individual benchmarks after planning. An interpreted test run skips `compiled_only` roots before checking their dependencies. Those libraries still participate when needed by a selected root.
 

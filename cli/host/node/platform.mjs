@@ -35,7 +35,9 @@ export function digest(contents) {
 
 export function envVar(name) {
   if (!name || name.includes('\0') || name.includes('=')) return { $tag: 'None' }
-  const v = process.env[bytes(name).toString()]
+  const key = bytes(name).toString()
+  if (!Object.hasOwn(process.env, key)) return { $tag: 'None' }
+  const v = process.env[key]
   if (v === undefined) return { $tag: 'None' }
   return { $tag: 'Some', _0: Buffer.from(v, 'utf8').toString('latin1') }
 }
@@ -57,7 +59,11 @@ export function removeFile(path) {
   })
 }
 
-export function atomicWrite(path, contents) {
+export const atomicWrite = (path, contents) => publish(path, contents, false)
+export const publishExecutable = (path, contents) => publish(path, contents, true)
+export const writeStderr = data => attempt(() => { process.stderr.write(bytes(data)) })
+
+function publish(path, contents, executable) {
   return attempt(() => {
     const target = bytes(path)
     const info = lstatSync(target, { throwIfNoEntry: false })
@@ -66,8 +72,8 @@ export function atomicWrite(path, contents) {
     const dir = mkdtempSync(bytes(prefix), { encoding: 'buffer' })
     try {
       const temp = Buffer.concat([dir, Buffer.from('/new')])
-      writeFileSync(temp, bytes(contents), { flag: 'wx' })
-      if (info) chmodSync(temp, info.mode & 0o777)
+      writeFileSync(temp, bytes(contents), { flag: 'wx', mode: executable ? 0o777 : 0o666 })
+      if (info && !executable) chmodSync(temp, info.mode & 0o777)
       renameSync(temp, target)
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -122,17 +128,17 @@ function optional(action, missing) {
   })
 }
 
-export function compiler_env() {
-  return list(Object.keys(process.env)
-    .filter(k => /^(NIX_|MACOSX_DEPLOYMENT_TARGET$|SDKROOT$|CLANG_|LIBRARY_PATH$)/.test(k))
-    .sort().map(k => [encode(k), encode(process.env[k])]))
+export function environment() {
+  return list(Object.entries(process.env).map(([k,v]) => [encode(k), encode(v)]))
 }
 
 export const is_darwin = () => process.platform === 'darwin'
 export const host_js_files = () => list([encode(fileURLToPath(import.meta.url))])
-export const node_runtime = () => [encode(process.execPath), list(collectStackFlags())]
+export const default_node = () => encode(process.execPath)
+export const node_flags = () => list(collectStackFlags())
 export const executable_path = () => attempt(() => encode(realpathSync.native(process.argv[1])))
 export const file_size = path => attempt(() => statSync(bytes(path), {bigint: true}).size)
+export const stat_is_dir = path => optional(() => statSync(bytes(path)).isDirectory(), ['ENOENT'])
 export const stat_is_file = path => optional(() => statSync(bytes(path)).isFile(), ['ENOENT'])
 export const realpath_opt = path => optional(() =>
   text(realpathSync.native(bytes(path), {encoding:'buffer'})), ['ENOENT'])
@@ -140,8 +146,9 @@ export const readlink_opt = path => optional(() =>
   text(readlinkSync(bytes(path), 'buffer')), ['ENOENT', 'EINVAL'])
 export const remove_tree = path => attempt(() => rmSync(bytes(path), {recursive:true, force:true}))
 export const temp_dir = prefix => attempt(() => {
-  if (prefix.includes('/')) throw Error('Invalid temporary directory prefix')
-  return encode(mkdtempSync(join(realpathSync.native(tmpdir()), decode(prefix))))
+  if (prefix.includes('/') || prefix.includes('\0')) throw Error('Invalid temporary directory prefix')
+  const root = realpathSync.native(tmpdir())
+  return encode(mkdtempSync((root.endsWith('/') ? root : root + '/') + decode(prefix)))
 })
 export function temp_file(data) {
   return attempt(() => {
@@ -151,7 +158,7 @@ export function temp_file(data) {
       try { writeFileSync(fd, bytes(data)) } finally { closeSync(fd) }
       return encode(path)
     } catch (e) {
-      unlinkSync(path)
+      try { unlinkSync(path) } catch {}
       throw e
     }
   })
@@ -160,11 +167,14 @@ export function temp_file(data) {
 export function spawn(args, timeout, input, output, error) {
   return attempt(() => {
     const argv = args.$buf.slice(0, args.$len).map(decode)
+    if (!argv.length || !argv[0]) throw Error('Expected a non-empty command')
     const opened = []
     try {
       const stdio = [input, output, error].map((stream, i) => {
         if (stream.$tag === 'Inherit') return 'inherit'
         if (stream.$tag === 'Null') return 'ignore'
+        if (i === 2 && output.$tag === 'File' && output._0 === stream._0)
+          return opened.at(-1)
         const fd = openSync(bytes(stream._0), i ? 'w' : 'r')
         opened.push(fd)
         return fd
@@ -172,16 +182,19 @@ export function spawn(args, timeout, input, output, error) {
       const job = spawnSync(argv[0], argv.slice(1), {stdio, timeout:Number(timeout)})
       if (job.error?.code === 'ETIMEDOUT') return {$tag:'Timed_out'}
       if (job.error) throw job.error
-      return job.signal ? {$tag:'Signaled', _0:BigInt(constants.signals[job.signal])}
-        : {$tag:'Exited', _0:BigInt(job.status)}
+      if (job.status !== null) return {$tag:'Exited', _0:BigInt(job.status)}
+      const signal = constants.signals[job.signal]
+      if (signal === undefined) throw Error('Unknown child signal: ' + job.signal)
+      return {$tag:'Signaled', _0:BigInt(signal)}
     } finally {
       for (const fd of opened) closeSync(fd)
     }
   })
 }
 
-export function resolve_bare_js_import_url(base, spec) {
+export function resolve_bare_js_import_url(_node, base, spec) {
   return attempt(() => {
+    if (base.includes('\0') || spec.includes('\0')) throw Error('Invalid JS import')
     const name = decode(spec)
     if (isBuiltin(name)) return spec
     try {

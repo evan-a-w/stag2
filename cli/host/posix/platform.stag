@@ -17,7 +17,9 @@ external raw_size : string -> ptr[int] -> int = "host_size"
 external raw_mkdir : string -> int = "host_mkdir"
 external raw_remove : string -> int = "host_remove"
 external raw_remove_tree : string -> int = "host_remove_tree"
-external raw_replace : string -> string -> int = "host_replace"
+external raw_directory : string -> ptr[bool] -> int = "host_directory"
+external raw_stderr : string -> int = "host_stderr"
+external raw_replace : string -> string -> bool -> int = "host_replace"
 external raw_spawn : string -> int -> ptr[int] -> int = "host_spawn"
 external raw_executable : ptr[string] -> int = "host_executable"
 external raw_realpath : string -> ptr[string] -> int = "host_realpath"
@@ -54,13 +56,20 @@ let file_size path = output 0 (raw_size path)
 let stat_is_file path = optional false (raw_stat path)
 let readlink_opt path = optional "" (raw_readlink path)
 let realpath_opt path = optional "" (raw_realpath path)
-let cwd (_ : unit) = output "" (raw_realpath ".")
+let stat_is_dir path = optional false (raw_directory path)
+let cwd (_ : unit) =
+  match realpath_opt "." with
+  | Ok (Some path) -> Ok path
+  | Ok None -> Error "ENOENT"
+  | Error e -> Error e
 let temp_dir prefix = output "" (raw_temp_dir prefix)
 let temp_file data = output "" (raw_temp_file data)
 let mkdir path = result (raw_mkdir path) ()
 let remove path = result (raw_remove path) ()
 let remove_tree path = result (raw_remove_tree path) ()
-let replace path data = result (raw_replace path data) ()
+let replace path data = result (raw_replace path data false) ()
+let publish_executable path data = result (raw_replace path data true) ()
+let write_stderr data = result (raw_stderr data) ()
 
 let kind path =
   match output 0 (raw_kind path) with
@@ -88,48 +97,54 @@ let names path =
 let env key =
   match optional "" (raw_env key) with Ok value -> value | Error _ -> None
 
-let compiler_env (_ : unit) =
+let environment (_ : unit) =
   let split entry =
     let i = S.index_exn entry '=' in
     (S.prefix entry i, S.drop_prefix entry (Int.add i 1))
   in
-  let compare a b = match a, b with (x, _), (y, _) -> S.compare x y in
   match output "" raw_environment with
   | Error e -> raise (Sys_error e)
-  | Ok bytes -> L.sort compare (L.map split (decode bytes))
+  | Ok bytes -> L.map split (decode bytes)
 
 let spawn argv timeout input stdout stderr =
   let w = W.create () in
   let field value = W.u32le w (S.length value); W.raw w value in
   let redirect stream =
     match stream with
-    | Stdio.Inherit -> field ""
-    | Stdio.Null -> field "/dev/null"
-    | Stdio.File "" -> raise (Sys_error "Empty redirection path")
-    | Stdio.File path -> field path
+    | Stdio.Inherit -> W.u8 w 0
+    | Stdio.Null -> W.u8 w 1
+    | Stdio.File path -> W.u8 w 2; field path
   in
-  let run (_ : unit) =
-    redirect input;
-    redirect stdout;
-    redirect stderr;
-    L.iter field (Array.to_list argv);
-    let p = Ptr.make 0 in
-    match raw_spawn (W.finish w) timeout p with
-    | -1 -> Ok Timed_out
-    | 0 ->
-      (match Int.lt p.* 0 with
-       | true -> Ok (Signaled (Int.sub 0 p.*))
-       | false -> Ok (Exited p.*))
-    | n -> Error (raw_error n)
+  redirect input;
+  redirect stdout;
+  redirect stderr;
+  L.iter field (Array.to_list argv);
+  let p = Ptr.make 0 in
+  match raw_spawn (W.finish w) timeout p with
+  | -1 -> Ok Timed_out
+  | 0 ->
+    (match Int.lt p.* 0 with
+     | true -> Ok (Signaled (Int.sub 0 p.*))
+     | false -> Ok (Exited p.*))
+  | n -> Error (raw_error n)
+
+let default_node (_ : unit) = "node"
+let node_flags (_ : unit) =
+  let soft = raw_stack_kb () in
+  let stack =
+    match Int.lt soft 1024 with
+    | true -> []
+    | false -> [S.append "--stack-size=" (Int.to_string (Int.div (Int.mul soft 3) 4))]
   in
-  match run () with exception Sys_error e -> Error e | res -> res
+  let options = match env "NODE_OPTIONS" with Some s -> s | None -> "" in
+  let override name =
+    match S.split_on_string name options with Cons *(_, Cons _) -> true | _ -> false
+  in
+  match override "--max-old-space-size", override "--max_old_space_size" with
+  | false, false -> Cons (Box.make ("--max-old-space-size=4096", stack))
+  | _ -> stack
 
-let node_runtime (_ : unit) =
-  let node = match env "STAG2_NODE" with Some x -> x | None -> "node" in
-  let kb = Int.div (Int.mul (raw_stack_kb ()) 3) 4 in
-  (node, [S.append "--stack-size=" (Int.to_string kb)])
-
-let resolve_bare_js_import_url base name =
+let resolve_bare_js_import_url node base name =
   let script = S.concat "" [
     "import {createRequire,isBuiltin} from 'node:module';";
     "import {resolve} from 'node:path';import {realpathSync} from 'node:fs';";
@@ -139,17 +154,18 @@ let resolve_bare_js_import_url base name =
     "name=isBuiltin(f)?f:pathToFileURL(realpathSync.native(f)).href}}catch{}";
     "process.stdout.write(name)"
   ] in
-  match temp_file "" with
+  match temp_dir "stag-resolve-" with
   | Error e -> Error e
-  | Ok file ->
-    let node = match node_runtime () with path, _ -> path in
+  | Ok dir ->
+    let file = S.append dir "/url" in
+    let errors = S.append dir "/stderr" in
     let argv = [|node; "--input-type=module"; "-e"; script; "--"; base; name|] in
-    let answer =
-      match spawn argv 30000 Stdio.Null (Stdio.File file) Stdio.Inherit with
+    let run (_ : unit) =
+      match spawn argv 30000 Stdio.Null (Stdio.File file) (Stdio.File errors) with
       | Error e -> Error e
-      | Ok (Exited 0) ->
-        (match read_file file with exception Sys_error e -> Error e | url -> Ok url)
-      | Ok _ -> Error "Node failed to resolve JS import"
+      | Ok (Exited 0) -> Ok (read_file file)
+      | Ok _ -> Error (S.append "Node failed to resolve JS import: " (read_file errors))
     in
-    let _ = remove file in
+    let answer = match run () with exception Sys_error e -> Error e | x -> x in
+    let _ = remove_tree dir in
     answer

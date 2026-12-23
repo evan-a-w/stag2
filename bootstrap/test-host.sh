@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Run from the worktree after building the native compiler and project driver.
 set -euo pipefail
-root=$(pwd -P)
+unset CDPATH
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+case ${STAG_CACHE_DIR:-} in ""|/*) ;; *) export STAG_CACHE_DIR=$PWD/$STAG_CACHE_DIR ;; esac
+case ${STAG2_JIT:-} in /*) ;; */*) export STAG2_JIT=$PWD/$STAG2_JIT ;; esac
+case ${STAG2_CLANG:-} in /*) ;; */*) export STAG2_CLANG=$PWD/$STAG2_CLANG ;; esac
+cd "$root"
 export STAG2_LIBDIR=$root
 export STAG2_JIT=${STAG2_JIT:-"$root/_build/stag-jit"}
 export STAG2_CLANG=${STAG2_CLANG:-$(command -v clang)}
@@ -10,6 +15,7 @@ trap 'rm -rf "$work"' EXIT
 "$STAG2_CLANG" -Wall -Wextra -Werror -Wpedantic -Ibackends/native/include \
   cli/host/posix/{test_host,sha256}.c backends/native/jit/host.c -pthread -o "$work/test-host"
 "$work/test-host"
+"${STAG2_NODE:-node}" cli/host/node/test.mjs
 compiler=$root/_build/stag2
 builder=$root/_build/stag2_build
 mkdir "$work/app" "$work/checks"
