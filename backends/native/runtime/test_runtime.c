@@ -1,0 +1,477 @@
+#define _XOPEN_SOURCE 700
+#include "stag_rt_internal.h"
+#include <assert.h>
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void boundaries(stag_rt_t *rt) {
+    assert(stag_rt_gc_alloc(rt, stag_header_bytes(0)) == stag_empty_bytes());
+    assert(stag_rt_gc_alloc(rt, stag_header_ptr_only(0)) == stag_empty_block());
+    assert(stag_empty_bytes() != stag_empty_block());
+    assert(!stag_rt_heap_block_start(rt, (void *)4095));
+    void *roots[CLASSES + 3] = {0};
+    stag_rt_register_roots(rt, roots, CLASSES + 3);
+    size_t words = 1;
+    for (unsigned i = 0; i < CLASSES; ++i) {
+        size_t n = words * 8 - 1;
+        byte *p = roots[i] = stag_rt_gc_alloc(rt, stag_header_bytes(n));
+        slab *s = rt->slabs;
+        assert(s->cls == i);
+        for (size_t offset = 0; offset < PAGE; ++offset)
+            assert((offset * s->magic >> 32) == offset / s->stride);
+        assert(!stag_rt_heap_block_start(rt, p - 1));
+        assert(stag_rt_heap_block_start(rt, p) == p);
+        assert(stag_rt_heap_block_start(rt, p + n - 1) == p);
+        assert(!stag_rt_heap_block_start(rt, p + n));
+        words = rt->slabs->stride / 8;
+    }
+    assert(words == 1025);
+    for (size_t i = CLASSES; i < CLASSES + 3; ++i) {
+        size_t n = (i - CLASSES + 5) * PAGE + 17;
+        byte *p = roots[i] = stag_rt_gc_alloc(rt, stag_header_bytes(n));
+        assert(stag_rt_heap_block_start(rt, p + PAGE) == p);
+        assert(stag_rt_heap_block_start(rt, p + n - 1) == p);
+        assert(!stag_rt_heap_block_start(rt, p + n));
+    }
+    for (unsigned i = 1; i < CLASSES + 3; i += 2) roots[i] = NULL;
+    stag_rt_collect(rt);
+    for (unsigned i = 0; i < CLASSES + 3; i += 2)
+        assert(stag_rt_heap_block_start(rt, roots[i]) == roots[i]);
+    stag_rt_unregister_roots(rt, roots);
+    stag_rt_collect(rt);
+    assert(!stag_rt_live_words(rt));
+}
+
+static stag_type_desc_t *descriptor(size_t n, size_t limit, uint64_t mask) {
+    stag_type_desc_t *d = calloc(1, sizeof *d + ((limit + 63) / 64) * 8);
+    assert(d);
+    d->size_words = n;
+    d->ptrdata_words = limit;
+    if (limit) d->bitmap[0] = mask;
+    return d;
+}
+static void graph(stag_rt_t *rt) {
+    stag_type_desc_t *d = descriptor(70, 67, 1);
+    d->bitmap[1] = 4;
+    stag_array_desc_t *a = malloc(sizeof *a + 8);
+    assert(a);
+    *a = (stag_array_desc_t){24, 3, 2};
+    a->bitmap[0] = 2;
+    uint64_t h = stag_header_fixed(d);
+    assert(stag_header_descriptor(h) == d);
+    uint64_t *fixed = stag_rt_gc_alloc(rt, h);
+    void *root = (byte *)fixed + 9;
+    stag_rt_register_roots(rt, &root, 1);
+    uint64_t *array = stag_rt_gc_alloc_array(rt, a, 4);
+    fixed[66] = (uintptr_t)array + 8;
+    assert(array[0] == 4 && stag_block_words(array) == 13);
+    uint64_t *mixed = stag_rt_gc_alloc(rt, stag_header_inline(50, UINT64_C(1) << 49));
+    array[11] = (uintptr_t)mixed;
+    uint64_t *cycle = stag_rt_gc_alloc(rt, stag_header_ptr_only(2));
+    mixed[49] = (uintptr_t)cycle;
+    cycle[0] = (uintptr_t)fixed;
+    cycle[1] = (uintptr_t)stag_rt_gc_alloc(rt, stag_header_bytes(9));
+    fixed[0] = 4095;
+    void *garbage = stag_rt_gc_alloc(rt, stag_header_bytes(10));
+    mixed[0] = array[1] = fixed[69] = (uintptr_t)garbage;
+    stag_rt_collect(rt);
+    assert(stag_rt_live_words(rt) == 70 + 13 + 50 + 2 + 2);
+    assert(!stag_rt_heap_block_start(rt, garbage));
+    if (rt->debug) assert(stag_load_word(garbage) == UINT64_C(0x5555555555555555));
+    stag_rt_unregister_roots(rt, &root);
+    stag_rt_collect(rt);
+    assert(!stag_rt_live_words(rt));
+    *a = (stag_array_desc_t){3, 1, 0};
+    byte *packed = stag_rt_gc_alloc_array(rt, a, 5);
+    assert(stag_block_words(packed) == 3 && !stag_rt_heap_block_start(rt, packed + 23));
+    stag_rt_collect(rt);
+    free(a);
+    free(d);
+}
+
+static void stacks(stag_rt_t *rt) {
+    stag_type_desc_t *d = descriptor(3, 3, 5);
+    uint64_t *slots = stag_rt_shadow_push(rt, d);
+    byte *first = stag_rt_shadow(rt)->chunk_start;
+    stag_region_mark_t outer = stag_rt_region_enter(rt);
+    uint64_t *local = stag_rt_region_alloc(rt, stag_header_ptr_only(1), 0);
+    slots[0] = (uintptr_t)local;
+    local[0] = (uintptr_t)stag_rt_gc_alloc(rt, stag_header_bytes(8));
+    void *bad = local;
+    stag_rt_register_roots(rt, &bad, 1);
+    assert(!stag_rt_gc_check_invariants(rt));
+    stag_rt_unregister_roots(rt, &bad);
+    stag_region_mark_t inner = stag_rt_region_enter(rt);
+    byte *small = stag_rt_region_alloc(rt, stag_header_bytes(5), 0);
+    slots[2] = slots[1] = (uintptr_t)(small + 1);
+    uint64_t *large = stag_rt_region_alloc(rt, stag_header_ptr_only(9000), 0);
+    large[8999] = (uintptr_t)stag_rt_gc_alloc(rt, stag_header_bytes(16));
+    assert(stag_rt_data_stack_contains(rt, large + 8999));
+    for (int i = 0; i < 2000; ++i) stag_rt_shadow_push(rt, d);
+    assert(first != stag_rt_shadow(rt)->chunk_start);
+    rt->shadow.frame->slots[0] = (uintptr_t)stag_rt_gc_alloc(rt, stag_header_bytes(32));
+    stag_rt_collect(rt);
+    assert(stag_rt_live_words(rt) == 7);
+    stag_rt_region_exit(rt, inner);
+    if (rt->debug) assert(*small == 0x55);
+    assert(slots[2] == 0 && slots[1] != 0 && slots[0] == (uintptr_t)local);
+    for (int i = 0; i < 2000; ++i) stag_rt_shadow_pop(rt);
+    assert(first == rt->shadow.chunk_start);
+    stag_rt_collect(rt);
+    assert(stag_rt_live_words(rt) == 1);
+    stag_rt_region_exit(rt, outer);
+    assert(slots[0] == 0);
+    stag_rt_shadow_pop(rt);
+    stag_rt_collect(rt);
+    assert(!stag_rt_live_words(rt));
+    free(d);
+}
+
+static void exceptions(stag_rt_t *rt) {
+    stag_type_desc_t *d = descriptor(1, 1, 1);
+    uint64_t *slot = stag_rt_shadow_push(rt, d);
+    stag_region_mark_t outer = stag_rt_region_enter(rt);
+    void *saved = stag_rt_region_alloc(rt, stag_header_bytes(17), 0);
+    stag_exn_frame_t f;
+    stag_rt_exn_push(rt, &f);
+    if (_setjmp(f.state.env) == 0) {
+        stag_rt_region_enter(rt);
+        *slot = (uintptr_t)stag_rt_region_alloc(rt, stag_header_bytes(PAGE), 0);
+        stag_rt_shadow_enter_chunk(rt, PAGE);
+        uint64_t *temp = stag_rt_shadow_push(rt, d);
+        *temp = stag_str_new((const uint8_t *)"oops", 4);
+        uint64_t *exn = stag_rt_gc_alloc(rt, stag_header_inline(2, 2));
+        exn[0] = STAG_FAILURE;
+        exn[1] = *temp;
+        stag_rt_raise(rt, exn);
+    }
+    assert(*slot == 0 && rt->shadow.frame->slots == slot && stag_rt_data_stack_contains(rt, saved));
+    stag_rt_collect(rt);
+    assert(stag_rt_live_words(rt) == 3);
+    uint64_t *caught = stag_rt_take_exn(rt);
+    FILE *out = tmpfile();
+    assert(out);
+    stag_rt_print_exn(rt, out, caught);
+    caught[1] = 4096;
+    stag_rt_print_exn(rt, out, caught);
+    caught[1] = 0;
+    stag_rt_register_exn(rt, UINT32_MAX, "Sparse");
+    stag_rt_register_exn(rt, 8, "My_error");
+    assert(rt->nnames == 2);
+    caught[0] = 8;
+    stag_rt_print_exn(rt, out, caught);
+    rewind(out);
+    char text[128] = {0};
+    assert(fread(text, 1, sizeof text - 1, out) > 0);
+    assert(!strcmp(text, "Uncaught exception Failure: oops\nUncaught exception Failure\nUncaught exception My_error\n"));
+    fclose(out);
+    stag_rt_region_exit(rt, outer);
+    stag_rt_shadow_pop(rt);
+    free(d);
+    stag_rt_collect(rt);
+    assert(!stag_rt_live_words(rt));
+}
+
+static void strings(stag_rt_t *rt) {
+    assert(stag_str_len(stag_str_new(NULL, 0)) == 0);
+    stag_str_t s = stag_str_new((const uint8_t *)"xa\0b", 4);
+    stag_str_t copy = stag_str_new(stag_str_data(s) + 1, 3);
+    stag_rt_register_roots(rt, &copy, 1);
+    stag_rt_collect(rt);
+    assert(stag_str_len(copy) == 3 && !memcmp(stag_str_data(copy), "a\0b", 3));
+    stag_rt_unregister_roots(rt, &copy);
+    stag_rt_collect(rt);
+}
+
+static void constants(stag_rt_t *rt) {
+    static uint64_t compiled[2];
+    compiled[0] = stag_header_recolor(stag_header_ptr_only(1), STAG_COLOR_IMMORTAL);
+    const void *blocks[] = {compiled + 1};
+    stag_rt_register_static_blocks(rt, blocks, 1);
+    uint64_t *p = stag_rt_static_alloc(rt, stag_header_ptr_only(1), 0);
+    *p = (uintptr_t)blocks[0];
+    compiled[1] = (uintptr_t)p;
+    void *mortal = stag_rt_gc_alloc(rt, stag_header_bytes(1));
+    compiled[1] = (uintptr_t)mortal;
+    assert(!stag_rt_gc_check_invariants(rt));
+    compiled[1] = (uintptr_t)p;
+    *p = (uintptr_t)mortal;
+    assert(!stag_rt_gc_check_invariants(rt));
+    *p = (uintptr_t)stag_empty_bytes();
+    assert(stag_rt_gc_check_invariants(rt));
+    uint64_t h = stag_header_load(mortal);
+    stag_header_store(mortal, h | 0x80);
+    assert(!stag_rt_gc_check_invariants(rt));
+    stag_header_store(mortal, h);
+    stag_rt_collect(rt);
+}
+
+static void stress(stag_rt_t *rt) {
+    uint64_t *p = stag_rt_gc_alloc(rt, stag_header_ptr_only(500));
+    stag_rt_register_roots(rt, &p, 1);
+    for (size_t i = 0; i < 500; ++i) {
+        uint64_t *q = stag_rt_gc_alloc(rt, stag_header_ptr_only(1024));
+        p[i] = (uintptr_t)q;
+        q[7] = (uintptr_t)p;
+        assert(stag_rt_heap_block_start(rt, q + 1023) == q);
+    }
+    stag_rt_collect(rt);
+    assert(stag_rt_arena_count(rt) > 1 && stag_rt_live_words(rt) == 500 * 1025);
+    for (size_t i = 0; i < 500; i += 2) p[i] = 0;
+    stag_rt_collect(rt);
+    assert(stag_rt_live_words(rt) == 500 + 250 * 1024);
+    stag_rt_unregister_roots(rt, &p);
+    stag_rt_collect(rt);
+    assert(stag_rt_arena_count(rt) == 1 && !stag_rt_live_words(rt));
+}
+/* The pointer cell spans the handler. Both allocations made in its own
+   region after _setjmp must survive even when the second starts a segment. */
+static void enclosing_region(stag_rt_t *rt, bool nested) {
+    stag_region_mark_t outer = stag_rt_region_enter(rt);
+    uint64_t *cells = stag_rt_region_alloc(rt, stag_header_ptr_only(2), 0);
+    stag_type_desc_t *desc = descriptor(2, 2, 3);
+    uint64_t *slots = stag_rt_shadow_push(rt, desc);
+    stag_exn_frame_t f;
+    stag_rt_exn_push(rt, &f);
+    if (_setjmp(f.state.env) == 0) {
+        byte *small = stag_rt_region_alloc(rt, stag_header_bytes(31), 0);
+        byte *big = stag_rt_region_alloc(rt, stag_header_bytes(PAGE + 10), 0);
+        small[30] = 42;
+        big[PAGE] = 99;
+        cells[0] = (uintptr_t)(small + 30);
+        cells[1] = (uintptr_t)(big + PAGE);
+        if (nested) {
+            for (unsigned i = 0; i < 2; ++i) {
+                stag_rt_region_enter(rt);
+                byte *p = stag_rt_region_alloc(rt, stag_header_bytes(PAGE + 3), 0);
+                slots[i] = (uintptr_t)(p + PAGE);
+            }
+        }
+        stag_rt_ffi_enter(rt);
+        (void)stag_str_new((const byte *)"pinned", 6);
+        uint64_t *e = stag_rt_gc_alloc(rt, stag_header_inline(1, 0));
+        e[0] = STAG_DIVISION_BY_ZERO;
+        stag_rt_raise(rt, e);
+    }
+    assert(*(byte *)(uintptr_t)cells[0] == 42 && *(byte *)(uintptr_t)cells[1] == 99);
+    assert(!slots[0] && !slots[1] && !rt->ffi_depth && !rt->pin_count);
+    assert(stag_rt_take_exn(rt));
+    stag_rt_collect(rt);
+    assert(!stag_rt_live_words(rt));
+    stag_rt_region_exit(rt, outer);
+    stag_rt_shadow_pop(rt);
+    free(desc);
+}
+
+static void ffi_scope(stag_rt_t *rt) {
+    size_t mark = stag_rt_ffi_enter(rt);
+    stag_str_t outputs[40];
+    for (byte i = 0; i < 40; ++i) outputs[i] = stag_str_new(&i, 1);
+    size_t inner = stag_rt_ffi_enter(rt);
+    (void)stag_str_new((const byte *)"nested", 6);
+    stag_rt_collect(rt);
+    assert(stag_rt_live_words(rt) == 41);
+    stag_rt_ffi_leave(rt, inner);
+    stag_rt_collect(rt);
+    assert(stag_rt_live_words(rt) == 40);
+    for (byte i = 0; i < 40; ++i) assert(*stag_str_data(outputs[i]) == i);
+    stag_rt_register_roots(rt, outputs, 1);
+    stag_rt_ffi_leave(rt, mark);
+    stag_rt_collect(rt);
+    assert(stag_rt_live_words(rt) == 1);
+    stag_rt_unregister_roots(rt, outputs);
+    stag_rt_collect(rt);
+    assert(!stag_rt_live_words(rt));
+}
+
+static void chunks(stag_rt_t *rt) {
+    assert((void *)stag_rt_shadow(rt) == (void *)rt);
+    stag_rt_shadow_enter_chunk(rt, PAGE);
+    byte *base = rt->shadow.chunk_start;
+    stag_rt_shadow_leave_chunk(rt);
+    assert(rt->spare);
+    stag_rt_shadow_enter_chunk(rt, PAGE + 8);
+    assert(rt->spare && rt->shadow.chunk_start != base);
+    stag_rt_shadow_leave_chunk(rt);
+    stag_rt_shadow_enter_chunk(rt, 8);
+    assert(!rt->spare && rt->shadow.chunk_start == base);
+    stag_rt_shadow_leave_chunk(rt);
+}
+
+static void arrays(stag_rt_t *rt, stag_array_desc_t *d) {
+    *d = (stag_array_desc_t){520, 65, 65};
+    d->bitmap[0] = 0;
+    d->bitmap[1] = 1;
+    uint64_t *zero = stag_rt_gc_alloc_array(rt, d, 0);
+    assert(!*zero && stag_block_words(zero) == 1);
+    d->bitmap[1] = 2;
+    assert(!stag_rt_gc_check_invariants(rt));
+    d->bitmap[1] = 1;
+    *zero = UINT64_MAX;
+    assert(!stag_rt_gc_check_invariants(rt));
+    *zero = 0;
+    stag_rt_collect(rt);
+    uint64_t h = stag_header_array(d);
+    uint64_t *perm = stag_rt_static_alloc(rt, h, 2);
+    assert(*perm == 2 && stag_block_words(perm) == 131);
+    perm[130] = (uintptr_t)stag_empty_bytes();
+    stag_region_mark_t mark = stag_rt_region_enter(rt);
+    uint64_t *local = stag_rt_region_alloc(rt, h, 2);
+    assert(*local == 2 && stag_block_words(local) == 131);
+    local[130] = (uintptr_t)stag_rt_gc_alloc(rt, stag_header_bytes(4));
+    stag_rt_collect(rt);
+    assert(stag_rt_live_words(rt) == 1);
+    ++rt->data->used;
+    assert(!stag_rt_gc_check_invariants(rt));
+    --rt->data->used;
+    stag_rt_region_exit(rt, mark);
+    stag_rt_collect(rt);
+    assert(!stag_rt_live_words(rt));
+}
+
+static void multipage(stag_rt_t *rt) {
+    void *roots[3] = {0};
+    stag_rt_register_roots(rt, roots, 3);
+    roots[0] = stag_rt_gc_alloc(rt, stag_header_bytes(PAGE));
+    assert(rt->slabs->owner && rt->slabs->pages == 2);
+    roots[1] = stag_rt_gc_alloc(rt, stag_header_bytes(64 * PAGE - 8));
+    assert(rt->slabs->owner && rt->slabs->owner->used == UINT64_MAX);
+    assert(stag_rt_arena_count(rt) == 2);
+    roots[2] = stag_rt_gc_alloc(rt, stag_header_bytes(64 * PAGE));
+    assert(!rt->slabs->owner && rt->slabs->pages == 65);
+    roots[1] = NULL;
+    stag_rt_collect(rt);
+    assert(stag_rt_arena_count(rt) == 1);
+    assert(stag_rt_heap_block_start(rt, (byte *)roots[2] + 64 * PAGE - 1) == roots[2]);
+    stag_rt_unregister_roots(rt, roots);
+    stag_rt_collect(rt);
+    assert(rt->arenas && !rt->arenas->used);
+}
+
+/* Three colliding entries at the end of the table force deletion to
+   move both following entries across the wrap boundary. */
+static void wraparound(void) {
+    entry table[16] = {0};
+    stag_rt_t mock = {.index = table, .bits = 4, .pages = 3};
+    slab owner = {0};
+    uintptr_t keys[3];
+    uintptr_t k = 0;
+    for (size_t i = 0; i < 3; ++i) {
+        while (stag_page_home(++k, 4) != 15) {}
+        keys[i] = k;
+        table[(15 + i) % 16] = (entry){k, &owner};
+    }
+    stag_page_remove(&mock, keys[0]);
+    assert(mock.pages == 2 && table[15].page == keys[1] && table[0].page == keys[2]);
+    assert(!table[1].owner);
+    stag_page_remove(&mock, keys[1]);
+    assert(table[15].page == keys[2] && !table[0].owner);
+}
+
+static void invalid_operation(stag_rt_t *rt, unsigned op) {
+    stag_type_desc_t *desc = descriptor(1, 1, 2);
+    const void *low[] = {(void *)1};
+    switch (op) {
+    case 0: stag_rt_destroy(NULL); break;
+    case 1: stag_rt_register_static_blocks(rt, NULL, 1); break;
+    case 2: stag_rt_register_static_blocks(rt, low, 1); break;
+    case 3: stag_rt_static_alloc(rt, stag_header_bytes(1) | STAG_COLOR_INVALID, 0); break;
+    case 4: stag_rt_gc_alloc(rt, stag_header_fixed(desc)); break;
+    case 5: (void)stag_header_desc(STAG_KIND_BYTES, desc); break;
+    case 6:
+    case 7:
+        desc->bitmap[0] = 1;
+        stag_rt_shadow_push(rt, desc);
+        if (op == 6) {
+            stag_rt_shadow_enter_chunk(rt, PAGE);
+            stag_rt_shadow_pop(rt);
+        } else stag_rt_shadow_leave_chunk(rt);
+        break;
+    case 8: {
+        const void *mortal[] = {stag_rt_gc_alloc(rt, stag_header_bytes(1))};
+        stag_rt_register_static_blocks(rt, mortal, 1);
+        break;
+    }
+    }
+    free(desc);
+}
+
+static void guards(stag_rt_t *rt) {
+    for (unsigned op = 0; op <= 8; ++op) {
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) {
+            struct rlimit core = {0, 0};
+            if (setrlimit(RLIMIT_CORE, &core)) _exit(2);
+            invalid_operation(rt, op);
+            _exit(0);
+        }
+        int status;
+        assert(waitpid(pid, &status, 0) == pid);
+        assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    }
+}
+
+static void corrupt_metadata(stag_rt_t *rt) {
+    (void)stag_rt_gc_alloc(rt, stag_header_bytes(8));
+    slab *saved = rt->available[0];
+    assert(saved);
+    rt->available[0] = NULL;
+    assert(!stag_rt_gc_check_invariants(rt));
+    rt->available[0] = saved;
+    uint64_t used = saved->owner->used;
+    saved->owner->used = 0;
+    assert(!stag_rt_gc_check_invariants(rt));
+    saved->owner->used = used;
+    stag_rt_collect(rt);
+}
+
+static void bounded_print(stag_rt_t *rt) {
+    uint64_t *exn = stag_rt_static_alloc(rt, stag_header_inline(2, 2), 0);
+    exn[0] = STAG_INVALID_ARGUMENT;
+    void *text = stag_rt_static_alloc(rt, stag_header_bytes(8192), 0);
+    exn[1] = (uintptr_t)text;
+    FILE *out = tmpfile();
+    assert(out);
+    stag_rt_print_exn(rt, out, text);
+    stag_rt_print_exn(rt, out, exn);
+    assert(ftell(out) < 4200);
+    rewind(out);
+    char line[64];
+    assert(fgets(line, sizeof line, out));
+    assert(!strcmp(line, "Uncaught exception <invalid>\n"));
+    assert(!fseek(out, -4, SEEK_END));
+    assert(fgets(line, sizeof line, out) && !strcmp(line, "...\n"));
+    fclose(out);
+}
+
+int main(void) {
+    stag_rt_t *rt = stag_rt_init();
+    stag_rt_collect(rt);
+    guards(rt);
+    corrupt_metadata(rt);
+    bounded_print(rt);
+    wraparound();
+    chunks(rt);
+    multipage(rt);
+    enclosing_region(rt, false);
+    enclosing_region(rt, true);
+    ffi_scope(rt);
+    stag_array_desc_t *desc = malloc(sizeof *desc + 16);
+    assert(desc);
+    arrays(rt, desc);
+    boundaries(rt);
+    graph(rt);
+    stacks(rt);
+    exceptions(rt);
+    strings(rt);
+    constants(rt);
+    stress(rt);
+    assert(stag_rt_gc_check_invariants(rt));
+    stag_rt_destroy(rt);
+    free(desc);
+    puts("Native runtime tests passed");
+    return 0;
+}

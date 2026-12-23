@@ -1,0 +1,285 @@
+type t = {
+  size : int;
+  align : int;
+  ptrdata : int;
+  bitmap : Bitmap.t;
+  inhabited : bool;
+  niche : option[Niche.t];
+  kind : kind;
+}
+type place = {offset : int; layout : t}
+type discriminant = Uninhabited | Single of int | Tag of Leaf.t
+  | Niche of Leaf.t * int * list[int * int]
+type kind =
+  | Scalar of Shape.Scalar.t
+  | Ptr
+  | Struct of Shape.Repr.t * list[place]
+  | Array of box[t] * int
+  | Union of list[place] * discriminant
+type plan = {zero_offsets : list[int]; discriminant : option[Leaf.t * int]}
+
+module S = Shape
+module K = Shape.Scalar
+module R = Shape.Repr
+module B = Bitmap
+module I = Core.Int
+module L = Core.List
+module C = Checked
+
+let make kind size align inhabited bitmap niche =
+  {size = size; align = align; inhabited = inhabited; kind = kind;
+   bitmap = bitmap; ptrdata = C.mul 8 (B.ptrdata_words bitmap); niche = niche}
+
+let at offset layout = {offset = offset; layout = layout}
+let finish p = C.add p.offset p.layout.size
+let mask p = B.shift (I.div p.offset 8) p.layout.bitmap
+let combine places =
+  L.fold_left (fun bits p -> B.or_ bits (mask p)) B.empty places
+
+let product repr reserved fields =
+  let compare a b =
+    match a, b with
+    | (i, x), (j, y) ->
+      match I.compare x.align y.align with
+      | 0 -> I.compare i j
+      | n -> match reserved with 0 -> I.neg n | _ -> n
+  in
+  let indexed = L.mapi (fun i x -> (i, x)) fields in
+  let ordered = match repr with R.C -> indexed | R.Default -> L.sort compare indexed in
+  let next = Ptr.make reserved in
+  let align = Ptr.make 1 in
+  let place pair =
+    match pair with
+    | i, x ->
+      let p = at (C.align next.* x.align) x in
+      next.* <- finish p;
+      align.* <- I.max align.* x.align;
+      (i, p)
+  in
+  let positions = L.map place ordered in
+  let by_index a b = match a, b with (i, _), (j, _) -> I.compare i j in
+  let ps = L.map (fun pair -> match pair with _, p -> p) (L.sort by_index positions) in
+  let largest best p =
+    match I.gt (Niche.available p.layout.niche) (Niche.available best) with
+    | true -> Core.Option.map (Niche.shift p.offset) p.layout.niche
+    | false -> best
+  in
+  make (Struct (repr, ps)) (C.align next.* align.*) align.*
+    (L.for_all (fun x -> x.inhabited) fields) (combine ps) (L.fold_left largest None ps)
+
+let present x = x.inhabited
+let indexed xs = L.mapi (fun i x -> (i, x)) xs
+
+(* A pointer word in either payload may overlap only another pointer
+   word. Treat even padding within a copied payload as scalar data. *)
+let compatible p q =
+  let permits a b =
+    let first = I.div a.offset 8 in
+    let ok i =
+      let word = I.add first i in
+      let start = C.mul word 8 in
+      match I.ge start (finish b), I.le (C.add start 8) b.offset with
+      | true, _ | _, true -> true
+      | _ -> B.bit_at b.layout.bitmap (I.sub word (I.div b.offset 8))
+    in
+    match b.layout.size with 0 -> true | _ -> L.for_all ok (B.indices a.layout.bitmap)
+  in
+  match permits p q with true -> permits q p | false -> false
+
+let union_layout places disc minimum align niche =
+  let alignment = L.fold_left (fun a p -> I.max a p.layout.align) align places in
+  let end_ = L.fold_left (fun n p -> I.max n (finish p)) minimum places in
+  make (Union (places, disc)) (C.align end_ alignment) alignment
+    (L.exists (fun p -> p.layout.inhabited) places) (combine places) niche
+
+let after_tag bytes x =
+  let plain = at (C.align bytes x.align) x in
+  match x.kind with
+  | Struct (R.Default, fields) ->
+    let packed = product R.Default bytes (L.map (fun p -> p.layout) fields) in
+    (match I.lt packed.size (finish plain) with true -> at 0 packed | false -> plain)
+  | _ -> plain
+
+(* Start with the normal ABI position. If two alternatives would
+   disagree on a trace bit, move the new case to the next word. *)
+let fit repr prior p =
+  match L.for_all (compatible p) prior with
+  | true -> p
+  | false ->
+    match repr with
+    | R.C -> raise (Invalid_argument "C union overlaps pointer and scalar storage")
+    | R.Default -> fit repr prior (at (C.align (C.add p.offset 1) 8) p.layout)
+
+let arrange repr cases base position =
+  let prior = Ptr.make base in
+  let insert i x =
+    match present x with
+    | false -> at 0 x
+    | true ->
+      let initial = position i x in
+      (* Packing around the tag is useful only while the payload stays
+         at zero. Once displaced, restore its ordinary field offsets. *)
+      let p =
+        match initial.offset, L.for_all (compatible initial) prior.* with
+        | 0, false -> fit repr prior.* (at 8 x)
+        | _, true -> initial
+        | _ -> fit repr prior.* initial
+      in
+      (match x.size with 0 -> () | _ -> prior.* <- Cons (Box.make (p, prior.*)));
+      p
+  in
+  L.mapi insert cases
+
+let tagged repr cases =
+  let count = L.length cases in
+  let tag =
+    match repr, I.le count 256, I.le count 65536 with
+    | R.Default, true, _ -> K.I8
+    | R.Default, _, true -> K.I16
+    | _ -> K.I32
+  in
+  let leaf = Leaf.Scalar (0, tag) in
+  let bytes = K.bytes tag in
+  let payload = C.align bytes (L.fold_left (fun a x -> I.max a x.align) 1 cases) in
+  let position _ x = match repr with R.C -> at payload x | R.Default -> after_tag bytes x in
+  let ps = arrange repr cases [] position in
+  union_layout ps (Tag leaf) bytes bytes (Niche.range leaf 0 (I.pred count))
+
+let better x y =
+  match I.compare x.size y.size with
+  | 0 -> I.gt (Niche.available x.niche) (Niche.available y.niche)
+  | order -> I.lt order 0
+
+let niche_candidate cases active count best pair =
+  match pair with
+  | index, base ->
+    match base.niche, I.le count (Niche.available base.niche) with
+    | Some n, true ->
+      let lo = Leaf.offset n.leaf in
+      let hi = C.add lo (Leaf.bytes n.leaf) in
+      let alternatives = L.filter (fun pair -> match pair with i, _ -> Core.Bool.not (I.equal i index)) active in
+      let tag k pair = match pair with i, _ -> (i, Niche.advance n k) in
+      let disc = Niche (n.leaf, index, L.mapi tag alternatives) in
+      let anchor = at 0 base in
+      let prior = Ptr.make [anchor] in
+      let position i x =
+        match I.equal i index, present x with
+        | true, _ -> anchor
+        | _, false -> at 0 x
+        | _ ->
+          let initial = match I.le x.size lo with true -> 0 | false -> C.align hi x.align in
+          let candidate = fit R.Default prior.* (at initial x) in
+          let p =
+            match I.lt candidate.offset hi, I.gt (finish candidate) lo with
+            | true, true -> fit R.Default prior.* (at (C.align hi x.align) x)
+            | _ -> candidate
+          in
+          prior.* <- Cons (Box.make (p, prior.*));
+          p
+      in
+      let ps = L.mapi position cases in
+      let candidate = union_layout ps disc 0 1 (Niche.take n count) in
+      (match better candidate best with true -> candidate | false -> best)
+    | _ -> best
+
+let sum repr original_cases =
+  (* Retain constructor numbers but give impossible cases no storage. *)
+  let dead = make (Union ([], Uninhabited)) 0 1 false B.empty None in
+  let cases = L.map (fun x -> match present x with true -> x | false -> dead) original_cases in
+  let active = L.filter (fun pair -> match pair with _, x -> present x) (indexed cases) in
+  let original = L.map (at 0) cases in
+  match repr, active with
+  | R.C, _ -> tagged repr cases
+  | _, [] -> make (Union (original, Uninhabited)) 0 1 false B.empty None
+  | _, [(i, x)] -> {x with kind = Union (original, Single i)}
+  | _ -> L.fold_left (niche_candidate cases active (I.pred (L.length active))) (tagged repr cases) active
+
+let lower shape =
+  match shape with
+  | S.Ptr -> make Ptr 8 8 true B.single_ptr (Niche.non_pointers (Leaf.Ptr 0))
+  | S.Scalar item ->
+    let k = item.scalar in
+    let bytes = K.bytes k in
+    let leaf = Leaf.Scalar (0, k) in
+    let niche =
+      match k, item.valid with
+      | K.Code, _ -> Niche.non_pointers leaf
+      | _, Some (lo, hi) -> Niche.range leaf lo hi
+      | _ -> None
+    in
+    make (Scalar k) bytes bytes true B.empty niche
+  | S.Struct p -> product p.repr 0 (L.map lower p.fields)
+  | S.Union u -> sum u.repr (L.map lower u.cases)
+  | S.Array a ->
+    let elt = lower a.elt.* in
+    let size = C.mul a.length elt.size in
+    let bits = B.repeat (I.div elt.size 8) a.length elt.bitmap in
+    let inhabited = match a.length with 0 -> true | _ -> elt.inhabited in
+    let niche = match a.length with 0 -> None | _ -> elt.niche in
+    make (Array (Box.make elt, a.length)) size elt.align inhabited bits niche
+
+let of_shape shape = S.validate shape; lower shape
+
+let place t path =
+  let step p selector =
+    let child =
+      match p.layout.kind, selector with
+      | Union (ps, _), Path.Case i ->
+        (match L.nth ps i with
+         | Some x -> (match present x.layout with true -> x | false -> raise (Invalid_argument "Dead case"))
+         | None -> raise (Invalid_argument "Invalid layout path"))
+      | Struct (_, ps), Path.Field i ->
+        (match L.nth ps i with Some x -> x | None -> raise (Invalid_argument "Invalid layout path"))
+      | Array (elt, n), Path.Index i ->
+        (match I.lt i 0, I.lt i n with
+         | false, true -> at (C.mul i elt.*.size) elt.*
+         | _ -> raise (Invalid_argument "Array index outside layout"))
+      | _ -> raise (Invalid_argument "Invalid layout step")
+    in
+    at (C.add p.offset child.offset) child.layout
+  in
+  L.fold_left step (at 0 t) path
+
+let address_offset t path = (place t path).offset
+
+let write_plan t path i =
+  let p = place t path in
+  let invalid (_ : unit) = raise (Invalid_argument "Invalid union case") in
+  match p.layout.kind with
+  | Union (ps, disc) ->
+    let value = match L.nth ps i with None -> invalid () | Some x -> x.layout in
+    (match present value with false -> invalid () | true -> ());
+    let write leaf n = Some (Leaf.shift p.offset leaf, n) in
+    let tag =
+      match disc with
+      | Uninhabited -> invalid ()
+      | Single _ -> None
+      | Tag leaf -> write leaf i
+      | Niche (leaf, base, tags) ->
+        match I.equal base i with true -> None | false -> write leaf (L.assoc_exn I.equal i tags)
+    in
+    let zero j = C.add p.offset (C.mul 8 j) in
+    {zero_offsets = L.map zero (B.indices p.layout.bitmap); discriminant = tag}
+  | _ -> invalid ()
+
+let leaves t =
+  let walk offset x =
+    let child p = walk (I.add offset p.offset) p.layout in
+    match x.kind with
+    | Scalar k -> [Leaf.Scalar (offset, k)]
+    | Ptr -> [Leaf.Ptr offset]
+    | Struct (_, fields) -> L.concat_map child fields
+    | Array (elt, n) ->
+      (match n, elt.*.size with
+       | 0, _ | _, 0 -> []
+       | _ ->
+         match walk offset elt.* with
+         | [] -> []
+         | first ->
+           let copy i = L.map (Leaf.shift (I.mul i elt.*.size)) first in
+           L.concat (L.init n copy))
+    | Union (cases, d) ->
+      let content = L.concat_map (fun p -> match present p.layout with true -> child p | false -> []) cases in
+      match d with Tag l -> Cons (Box.make (Leaf.shift offset l, content)) | _ -> content
+  in
+  walk 0 t

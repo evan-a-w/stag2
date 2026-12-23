@@ -1,0 +1,131 @@
+module T = Types.Ty
+module D = Types.Signature
+module B = Names.Binder
+module L = Core.List
+module M = Core.Map
+module K = Shape.Scalar
+module S = Source.Scalar
+
+let scalar k =
+  match k with
+  | S.I8 | S.U8 -> K.I8
+  | S.I16 | S.U16 -> K.I16
+  | S.I32 | S.U32 -> K.I32
+  | S.I64 | S.U64 -> K.I64
+  | S.F32 -> K.F32
+  | S.F64 -> K.F64
+
+type resolved = Value of Shape.t | Fields of list[string * Shape.t] | Flag of bool | Absent
+type key = Declaration of B.t | Witness of B.t | Frame of B.t
+
+let same x y =
+  match x, y with
+  | Declaration a, Declaration b | Witness a, Witness b | Frame a, Frame b -> B.equal a b
+  | _ -> false
+
+let invalid (_ : unit) = raise (Invalid_argument "Expected a closed concrete native type")
+let value x = match x with Value v -> v | _ -> invalid ()
+
+let shape (table : D.layout_table) ty =
+  let walk active bindings node =
+    let recur x = walk active bindings x in
+    let lower x = value (recur x) in
+    let enter key =
+      match L.mem same key active with
+      | true -> raise (Invalid_argument "Recursive by-value layout")
+      | false -> Cons (Box.make (key, active))
+    in
+    (* An actual belongs to its caller's environment. Memoise on demand
+       so duplicated parameters share work and phantom arguments stay lazy. *)
+    let specialise key formals args build =
+      let delay arg =
+        let cache = Ptr.make None in
+        fun (_ : unit) ->
+          match cache.* with
+          | Some x -> x
+          | None -> let x = recur arg in cache.* <- Some x; x
+      in
+      match Int.equal (L.length formals) (L.length args) with
+      | false -> raise (Invalid_argument "Wrong layout argument count")
+      | true ->
+        let subst = L.zip_exn formals (L.map delay args) in
+        build (walk (enter key) subst)
+    in
+    let presence x = match recur x with Flag b -> b | _ -> invalid () in
+    let row fields tail =
+      let rest =
+        match tail with
+        | None -> []
+        | Some t -> match recur t with Fields xs -> xs | _ -> invalid ()
+      in
+      let field pair =
+        match pair with
+        | label, x ->
+          match recur x with
+          | Absent -> None
+          | Value v -> Some (label, v)
+          | _ -> invalid ()
+      in
+      L.append (L.filter_map field fields) rest
+    in
+    let sorted fields tail =
+      let label pair = match pair with k, _ -> k in
+      let field pair = match pair with _, x -> x in
+      L.map field (L.sort (fun x y -> String.compare (label x) (label y)) (row fields tail))
+    in
+    match T.view node with
+    | T.Int | T.Offset (_, _, _) -> Value (Shape.scalar K.I64)
+    | T.Scalar k -> Value (Shape.scalar (scalar k))
+    | T.Char -> Value (Shape.scalar K.I8)
+    | T.Bool -> Value Shape.bool
+    | T.Unit -> Value Shape.unit
+    | T.String | T.Array _ | T.Box _ | T.Ptr (_, _) | T.Arrow (_, _) | T.Exn
+    | T.Code _ | T.Evidence (_, _) | T.Package (_, _) -> Value Shape.Ptr
+    | T.Fix (_, body) -> recur body
+    | T.List _ -> Value (Shape.union [Shape.unit; Shape.Ptr])
+    | T.Tuple types -> Value (Shape.product (L.map lower types))
+    | T.Poly_record (fields, tail) -> Value (Shape.product (sorted fields tail))
+    | T.Variant (fields, tail) -> Value (Shape.union (sorted fields tail))
+    | T.Row (fields, tail) -> Fields (row fields tail)
+    | T.Maybe_present (flag, item) ->
+      (match presence flag with true -> recur item | false -> Absent)
+    | T.Presence b -> Flag b
+    | T.Presence_join flags -> Flag (L.exists presence flags)
+    | T.Var i ->
+      (match L.assoc Int.equal i bindings with Some resolve -> resolve () | None -> invalid ())
+    | T.Named (id, args) ->
+      (match M.find B.compare table.layout_declarations id with
+       | None -> raise (Invalid_argument (String.append "Missing layout declaration " id.name))
+       | Some d ->
+         specialise (Declaration id) d.parameters args (fun resolve ->
+           let member x = value (resolve x) in
+           match d.definition with
+           | D.Abstract | D.Unsized -> invalid ()
+           | D.Alias body -> resolve body
+           | D.Record fields -> Value (Shape.product (L.map (fun (f : D.field) -> member f.field_ty) fields))
+           | D.Variant cases ->
+             let case c = Shape.product (L.map member (D.argument_types c)) in
+             Value (Shape.union (L.map case cases))))
+    | T.Coroutine c -> recur c.frame
+    | T.Sealed_frame sf ->
+      (match M.find B.compare table.layout_frames sf.id with
+       | None -> raise (Invalid_argument "Missing sealed frame witness")
+       | Some w -> specialise (Witness sf.id) w.witness_params sf.sealed_args (fun resolve -> resolve w.witness_body))
+    | T.Frame (id, frame) ->
+      let nested = enter (Frame id) in
+      let held = Array.of_list frame.held in
+      let slot i =
+        match Core.Int.lt i 0, Core.Int.ge i (Array.length held) with
+        | false, false ->
+          (match held.[i].storage with
+           | T.Value t -> value (walk nested bindings t)
+           | T.Cell _ | T.Shared_cell | T.Instance -> Shape.Ptr)
+        | _ -> raise (Invalid_argument "Invalid frame slot")
+      in
+      let case indices = Shape.product (L.map slot indices) in
+      Value (Shape.product [Shape.Ptr; Shape.union (L.map case (Types.Frame_member.cases frame))])
+    | T.Self | T.Mode_argument _ | T.Context_join _ -> invalid ()
+  in
+  value (walk [] [] ty)
+
+let layout table ty = Layout.of_shape (shape table ty)

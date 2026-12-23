@@ -1,0 +1,153 @@
+#ifndef STAG_RT_INTERNAL_H
+#define STAG_RT_INTERNAL_H
+#include "stag_rt.h"
+
+enum { PAGE_BITS = 16, PAGE = 1 << PAGE_BITS, CLASSES = 36, ARENA_PAGES = 64 };
+typedef unsigned char byte;
+typedef struct arena {
+    struct arena *next;
+    byte *base;
+    uint64_t used;
+} arena;
+typedef struct slab {
+    struct slab *next, *available;
+    arena *owner;
+    byte *base;
+    size_t pages, stride, count, magic;
+    unsigned cls;
+    uint16_t first, links[];
+} slab;
+typedef struct { uintptr_t page; slab *owner; } entry;
+typedef struct roots {
+    struct roots *next;
+    void *base;
+    size_t words;
+} roots;
+typedef struct segment {
+    struct segment *prev;
+    size_t used, size;
+    byte data[];
+} segment;
+typedef struct {
+    segment *seg;
+    size_t used;
+    stag_region_mark_t mark;
+} checkpoint;
+typedef struct { unsigned id; char *name; } exn_name;
+struct stag_rt {
+    stag_shadow_stack_abi_t shadow;
+    struct chunk *spare;
+    arena *arenas, *hint;
+    void **ffi_pins;
+    size_t *ffi_marks;
+    size_t pin_count, pin_room, ffi_depth, ffi_room;
+    slab *slabs, *available[CLASSES];
+    entry *index;
+    unsigned bits;
+    size_t pages, live, threshold, min_words, space_overhead;
+    bool debug;
+    roots *globals;
+    void **work;
+    size_t todo, room;
+    const void **constants;
+    size_t nconstants;
+    segment *statics, *data;
+    checkpoint *marks;
+    size_t depth, reserved;
+    uint64_t generation;
+    stag_exn_frame_t *handler;
+    void *pending;
+    exn_name *names;
+    size_t nnames, name_room;
+};
+_Static_assert(offsetof(struct stag_rt, shadow) == 0, "shadow stack ABI prefix");
+
+static inline void *resize(void *p, size_t n, size_t unit) {
+    if (!n || n > PTRDIFF_MAX / unit) abort();
+    void *q = realloc(p, n * unit);
+    if (!q) abort();
+    return q;
+}
+/* Descriptors are static compiler objects. Validate the encoding before
+   following one and reject reserved bits, including on raw compiler headers. */
+static inline bool valid_header(uint64_t h) {
+    const uint64_t reserved = ((UINT64_C(1) << STAG_PAYLOAD_SHIFT) - 1) &
+        ~(STAG_COLOR_MASK | (STAG_KIND_MASK << STAG_KIND_SHIFT));
+    if ((h & reserved) || stag_header_color(h) == STAG_COLOR_INVALID) return false;
+    switch (stag_header_kind(h)) {
+    case STAG_KIND_BYTES:
+    case STAG_KIND_PTR_ONLY: return true;
+    case STAG_KIND_INLINE_BITMAP: {
+        size_t n = stag_header_payload(h) & STAG_INLINE_SIZE_MASK;
+        return n && n <= STAG_INLINE_LIMIT && !((h >> STAG_BITMAP_SHIFT) >> n);
+    }
+    case STAG_KIND_DESC_FIXED:
+    case STAG_KIND_DESC_ARRAY: return (uintptr_t)stag_header_descriptor(h) >= STAG_NON_POINTER_LIMIT;
+    default: return false;
+    }
+}
+static inline bool valid_bitmap(size_t words, size_t limit, const uint64_t *map) {
+    if (limit > words) return false;
+    return !(limit % 64) || !(map[limit / 64] >> (limit % 64));
+}
+/* Check multiplication and available storage before inspecting bitmap
+   tails. The public ABI size operation aborts on overflow. */
+static inline bool checked_size(uint64_t h, size_t cap, size_t room, size_t *bytes) {
+    if (!valid_header(h) || (cap && stag_header_kind(h) != STAG_KIND_DESC_ARRAY)) return false;
+    if (stag_header_kind(h) == STAG_KIND_DESC_ARRAY) {
+        const stag_array_desc_t *d = stag_header_descriptor(h);
+        if (room < 8 || (cap && d->elem_size > (room - 8) / cap) ||
+            d->elem_size > PTRDIFF_MAX || d->elem_words != stag_words_for_bytes(d->elem_size) ||
+            (d->ptrdata_words && d->elem_size % 8) ||
+            !valid_bitmap(d->elem_words, d->ptrdata_words, d->bitmap)) return false;
+    }
+    size_t words = stag_header_size_words(h, cap);
+    if (words > room / 8) return false;
+    if (stag_header_kind(h) == STAG_KIND_DESC_FIXED) {
+        const stag_type_desc_t *d = stag_header_descriptor(h);
+        if (!valid_bitmap(words, d->ptrdata_words, d->bitmap)) return false;
+    }
+    *bytes = words * 8;
+    return true;
+}
+static inline bool checked_block(const void *p, size_t room, size_t *bytes) {
+    uint64_t h = stag_header_load(p);
+    bool array = stag_header_kind(h) == STAG_KIND_DESC_ARRAY;
+    if (array && room < 8) return false;
+    return checked_size(h, array ? stag_load_word(p) : 0, room, bytes);
+}
+static inline size_t payload_size(uint64_t h, size_t cap) {
+    size_t bytes;
+    if (!checked_size(h, cap, PTRDIFF_MAX - PAGE - 8, &bytes)) abort();
+    return bytes;
+}
+static inline void *initialise(byte *p, uint64_t h, size_t cap, size_t bytes) {
+    if (!bytes) return stag_header_kind(h) == STAG_KIND_BYTES ? stag_empty_bytes() : stag_empty_block();
+    stag_header_store(p, h);
+    memset(p, 0, bytes);
+    if (stag_header_kind(h) == STAG_KIND_DESC_ARRAY) stag_store_word(p, cap);
+    return p;
+}
+static inline size_t extent(const void *block) {
+    uint64_t h = stag_header_load(block);
+    if (stag_header_kind(h) == STAG_KIND_BYTES) return stag_header_payload(h);
+    if (stag_header_kind(h) == STAG_KIND_DESC_ARRAY) {
+        const stag_array_desc_t *d = stag_header_descriptor(h);
+        return 8 + stag_load_word(block) * d->elem_size;
+    }
+    return 8 * stag_block_words(block);
+}
+static inline bool inside(const void *base, size_t n, const void *p) {
+    return (uintptr_t)p - (uintptr_t)base < n;
+}
+size_t stag_page_home(uintptr_t page, unsigned bits);
+void stag_page_remove(stag_rt_t *rt, uintptr_t page);
+bool stag_heap_index_valid(const stag_rt_t *rt);
+void stag_sweep(stag_rt_t *rt, bool destroy);
+void stag_free_stacks(stag_rt_t *rt);
+void stag_restore_stacks(stag_rt_t *rt, const stag_exn_frame_t *frame);
+const void *stag_static_start(const stag_rt_t *rt, const void *p);
+const void *stag_segment_start(const segment *s, const void *p);
+typedef void (*slot_fn)(void *context, void *slot);
+void stag_visit_shadow(const stag_rt_t *rt, slot_fn visit, void *ctx);
+#endif
