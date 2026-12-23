@@ -67,11 +67,11 @@
             installPhase = ''
               runHook preInstall
               # Preserve the driver's relative import of the JS host and its workers.
-              mkdir -p "$out/lib/stag2/"{_build,build_system/build_app,cli/driver} "$out/bin"
+              mkdir -p "$out/lib/stag2/"{_build,build_system/build_app,cli/host/node} "$out/bin"
               install -Dm644 -t "$out/lib/stag2/backends/native/jit" backends/native/jit/host.{c,h}
               install -Dm644 -t "$out/lib/stag2/backends/native/include" backends/native/include/stag_ffi.h
-              cp cli/driver/native.mjs "$out/lib/stag2/cli/driver/"
-              cp build_system/build_app/{host,js_test_coord,js_test_worker}.mjs \
+              cp cli/host/node/platform.mjs "$out/lib/stag2/cli/host/node/"
+              cp build_system/build_app/{js_test_coord,js_test_worker}.mjs \
                 "$out/lib/stag2/build_system/build_app/"
               cp bootstrap/node "$out/lib/stag2/node"
               for tool in stag2 stag2_build; do

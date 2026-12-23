@@ -4,7 +4,7 @@
 all: stag2 stag2_build
 
 stag2 stag2_build: prepare
-	bootstrap/node bootstrap/seed/stag2_build.mjs compile --target=js -o _build/$@.mjs $@
+	bash bootstrap/seed-js.sh _build/$@.mjs $@
 
 prepare:
 	@bash bootstrap/prepare.sh

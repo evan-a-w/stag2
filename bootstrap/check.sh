@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 bash bootstrap/prepare.sh --clean
 if [[ -e .git ]]; then bash bootstrap/test-prepare.sh; fi
 host=$PWD/bootstrap/node
-seed=$PWD/bootstrap/seed/stag2_build.mjs
+export STAG2_LIBDIR="$PWD"
 source bootstrap/pins
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
@@ -37,7 +37,7 @@ export STAG_CACHE_DIR="$out/cache"
   check_child_heap --max-old-space-size=768
 )
 
-STAG_CACHE=0 "$host" "$seed" compile --target=js -o "$out/gen1.mjs" stag2_build
+STAG_CACHE=0 bash bootstrap/seed-js.sh "$out/gen1.mjs" stag2_build
 STAG_CACHE=0 "$host" "$out/gen1.mjs" compile --target=js -o "$out/gen2.mjs" stag2_build
 if cmp -s "$out/gen1.mjs" "$out/gen2.mjs"; then
   build_js="$out/gen2.mjs"
@@ -52,7 +52,7 @@ echo 'Self-hosted stag2_build fixed point passed'
 # Audit the compiler source trees even if excluded by local project settings.
 find frontend backends build_system cli sink/sink \
   -type d \( -name '_*' -o -name '.*' \) -prune -o \
-  -type f \( -name stag -o -name '*.stag' -o -name '*.stagi' \) -print0 > "$out/layers.files"
+  -type f \( -name stag -o -name '*.stag' -o -name '*.stagi' -o -name '*.c' \) -print0 > "$out/layers.files"
 layer_files=()
 while IFS= read -r -d '' file; do
   layer_files+=("$file")

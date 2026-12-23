@@ -8,7 +8,10 @@ mkdir "$2"
 cd "$2"
 
 run_build() {
-  "$host" "$compiler" "$@"
+  case $compiler in
+    *.mjs) "$host" "$compiler" "$@" ;;
+    *) "$compiler" "$@" ;;
+  esac
 }
 
 reject() {

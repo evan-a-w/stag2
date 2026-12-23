@@ -1,0 +1,88 @@
+module P = Host.Platform
+module Io = Host.Io
+module Path = Host.Path
+module A = Host.Assets
+module D = P.Stdio
+module S = Core.String
+module L = Core.List
+
+let write_cache path bytes = let _ = Io.write_cache path bytes in ()
+
+let cached_digest = Ptr.make None
+
+let self_digest (_ : unit) =
+  let compute (_ : unit) =
+    let exe = Io.require (P.executable_path ()) in
+    let scripts =
+      match Io.attempt (fun _ -> [A.coord (); A.worker ()]) with
+      | Ok paths -> L.filter Io.is_file paths
+      | Error _ -> []
+    in
+    let files = L.append [exe] (L.append (P.host_js_files ()) scripts) in
+    P.digest (S.concat "\000" (L.append (L.map read_file files) [""]))
+  in
+  match cached_digest.* with
+  | Some hash -> hash
+  | None ->
+    let hash = match Io.attempt compute with Ok h -> h | Error _ -> "" in
+    cached_digest.* <- Some hash;
+    hash
+
+let run dir name timeout args output =
+  let errors = Path.join dir "errors" in
+  let status = Io.require (P.spawn (Array.of_list args) timeout D.Null output (D.File errors)) in
+  let stderr = read_file errors in
+  match status with
+  | P.Exited 0 ->
+    (match stderr with
+     | "" -> ()
+     | _ -> prerr_endline (match S.ends_with "\n" stderr with true -> S.drop_suffix stderr 1 | false -> stderr))
+  | _ ->
+    let reason =
+      match status with
+      | P.Timed_out -> "timed out"
+      | P.Signaled n -> S.append "signal " (Int.to_string n)
+      | P.Exited n -> S.append "exit " (Int.to_string n)
+    in
+    raise (Sys_error (S.concat "" [name; " failed: "; S.suffix stderr 2000; " ("; reason; ")"]))
+
+let jit modules timeout inputs =
+  match modules with
+  | [] -> Ok []
+  | _ ->
+    Io.attempt (fun _ -> Io.with_dir "stag2-jit-" (fun dir ->
+      let file idx ir =
+        let name = Path.join dir (S.append (Int.to_string idx) ".ll") in
+        write_file name ir;
+        name
+      in
+      let files = L.mapi file modules in
+      let output = Path.join dir "output" in
+      let events = Path.join dir "events" in
+      let args = L.concat_map (fun xs -> xs) [
+        [A.jit (); "--offsets"; "--events"; events];
+        Driver.Native.jit_inputs dir inputs;
+        [Io.getenv "STAG2_RUNTIME" "--no-runtime"];
+        files
+      ] in
+      run dir "LLVM JIT" timeout args (D.File output);
+      match Int.gt (Io.require (P.file_size output)) 67108864 with
+      | true -> raise (Sys_error "JIT output exceeds 64 MiB")
+      | false -> Protocol.jit (L.length files) (read_file events) (read_file output)))
+
+let run_js_bundle source count jobs isolate timeout =
+  match count with
+  | 0 -> Ok []
+  | _ ->
+    Io.attempt (fun _ -> Io.with_dir "stag2-js-" (fun dir ->
+      let bundle = Path.join dir "bundle.mjs" in
+      let spec = Path.join dir "coord.json" in
+      let outputs = L.init count (fun i -> Path.join dir (S.append (Int.to_string i) ".json")) in
+      let workers = Core.Int.max 1 (Core.Int.min count jobs) in
+      let limit = Core.Int.min 2147483647 (Int.add 60000 (Int.mul count (Int.add timeout 10000))) in
+      match P.node_runtime () with
+      | node, flags ->
+        write_file bundle source;
+        write_file spec (Protocol.spec node flags (A.worker ()) bundle outputs workers isolate timeout);
+        run dir "JS test runner" limit [node; A.coord (); spec] D.Null;
+        L.map Protocol.js outputs))

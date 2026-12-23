@@ -62,11 +62,23 @@ A recursive group cannot force an uninitialised value. The `initialisation` diag
 
 Use `make stag2` or `make stag2_build` to build just one tool. `make clean` removes only `_build/stag2.mjs` and `_build/stag2_build.mjs`, preserving the project cache and other build outputs.
 
-Run the freshly built project driver `_build/stag2_build.mjs` with `bootstrap/node` from a directory in a Stag project. It accepts `build`, `bench [FILTER ...]`, `test [--js [-j N]|--jit|-fuel N] [NAME ...]`, `promote`, `exec NAME [-- ARG...]`, `exec --jit NAME [-- ARG...]` and `compile --target=js|--target=browser|--target=llvm|--target=native -o OUT NAME`. It currently uses a Node adapter for filesystem discovery. Executable builds support per-file interfaces. Whole-library interfaces are available for separate checking only. JS compilation links `[@@js]` declarations using `js_externals` from the target and its dependencies. See the [standard library notes](bootstrap/stdlib.md) for Core coverage.
+Run the freshly built project driver `_build/stag2_build.mjs` with `bootstrap/node` from a directory in a Stag project. It accepts `build`, `bench [FILTER ...]`, `test [--js [-j N]|--jit|-fuel N] [NAME ...]`, `promote`, `exec NAME [-- ARG...]`, `exec --jit NAME [-- ARG...]` and `compile --target=js|--target=browser|--target=llvm|--target=native -o OUT NAME`. The host library selects Node for bootstrap builds and POSIX for native tools. `build` checks every supported platform of a target with platform selections, including transitive ones. `bench` skips targets unavailable to the interpreter. Executable builds support per-file interfaces. Whole-library interfaces are available for separate checking only. JS compilation links `[@@js]` declarations using `js_externals` from the target and its dependencies. See the [standard library notes](bootstrap/stdlib.md) for Core coverage.
 
 Run `test` without names for all libraries and test targets except those listed in `manual_tests`, or give specific target names. Each file starts with fresh globals. Tests in that file share state in source order. Use `-fuel N` to limit interpreter steps separately for initialisation and each test. A mismatch writes a proposed source file under `_stag/` with the suffix `.corrected`. Review the changes before running `promote`, which verifies both the original source and the proposed correction against their saved digests before replacing each file. Rerunning tests replaces old proposals for completed files. Skipped tests retain their proposals while their source is unchanged.
 
 The in-memory project planner and incremental workspace are also available as libraries. Use `Workspace.Files.against_interfaces` to check a target against the public interfaces of its dependencies. This skips implementations hidden by a file or library interface. A splice that needs a hidden implementation reports `interface-only`. The result cannot be executed. The CLI currently constructs a fresh workspace per invocation. Staging, the full mode and module systems, native emission and editor tooling remain future milestones.
+
+### Native tools
+
+After `make`, build the standalone compiler and project driver in the development shell.
+
+```sh
+bootstrap/node _build/stag2_build.mjs compile --target=native -o _build/stag2 stag2
+bootstrap/node _build/stag2_build.mjs compile --target=native -o _build/stag2_build stag2_build
+bash bootstrap/test-host.sh
+```
+
+Use `_build/stag2` and `_build/stag2_build` directly. Only `test --js` invokes Node, selected with `STAG2_NODE`. The tools look for assets in `../lib/stag2`, the parent directory, and the executable directory, in that order. Set `STAG2_LIBDIR` to the source root for tools built elsewhere.
 
 ## Generated local bindings
 
@@ -253,7 +265,7 @@ bootstrap/check.sh
 With `STAG2_JIT` set, `bootstrap/check.sh` also exercises native LLVM emission and project JIT tests (using `--no-runtime` unless `STAG2_RUNTIME` is set). With `STAG_ROOT` optionally set to the pinned Stag 1 checkout in [bootstrap/pins](bootstrap/pins), it additionally compares emitted JS against Stag 1 on the shared fixtures; you can also compare the syntax corpus against Stag 1:
 
 ```sh
-bootstrap/node bootstrap/seed/stag2_build.mjs compile --target=js -o _build/corpus.mjs syntax_corpus
+bootstrap/node _build/stag2_build.mjs compile --target=js -o _build/corpus.mjs syntax_corpus
 node frontend/syntax_test/corpus/compare.mjs "$STAG_ROOT" _build/corpus.mjs
 node frontend/syntax_test/corpus/run.mjs _build/corpus.mjs > _build/corpus.json
 ```

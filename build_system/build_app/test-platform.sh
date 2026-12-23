@@ -13,7 +13,12 @@ tmp=$(cd -P "$tmp" && pwd)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 export STAG_CACHE=1 STAG_CACHE_DIR="$tmp/cache"
-build() { "$host" "$compiler" "$@"; }
+build() {
+  case $compiler in
+    *.mjs) "$host" "$compiler" "$@" ;;
+    *) "$compiler" "$@" ;;
+  esac
+}
 touch stag-project
 mkdir -p app lib/{node,browser,native,portable} adapter unused
 cat > lib/stag <<'EOF'
@@ -39,6 +44,17 @@ echo 'let answer = 1f32' > lib/native/platform.stag
 echo '(executable (name demo) (libraries example))' > app/stag
 echo 'let _ = print_int (U32.to_int (F32.to_bits Example.Platform.answer))' > app/main.stag
 echo '(library (name unrelated) (compiled_only) (select host ((native) (implementation posix/host.stag))))' > unused/stag
+# Build validates every supported selection, including targets without
+# interpreter branches. A benchmark run can ignore those targets.
+echo 'val only : int' > unused/host.stagi
+mkdir -p unused/posix
+echo 'let only = 1' > unused/posix/host.stag
+build build
+build bench
+echo 'let only = missing_value' > unused/posix/host.stag
+if build build 2>err; then exit 1; fi
+grep -Eq '^unused/posix/host.stag:1:[0-9]+: unbound-value:' err
+echo 'let only = 1' > unused/posix/host.stag
 build test unrelated
 # A skipped test root still has to supply a valid library to consumers.
 mkdir consumer
