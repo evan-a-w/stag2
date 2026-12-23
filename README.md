@@ -33,6 +33,8 @@ The package includes the LLVM 21 JIT worker and Clang linker. The installed comm
 ./_build/hello
 ```
 
+Both drivers accept one of `-O0`, `-O1`, `-O2` or `-O3` for native compilation and JIT execution. `compile --target=native` defaults to `-O2`. For faster startup, `run --jit`, `exec --jit` and `test --jit` default to `-O0`. For example, use `stag-build exec --jit -O2 demo` to run LLVM’s optimisation passes before execution. `compile --target=llvm` writes the original IR and rejects optimisation flags. Pass the desired level to Clang when compiling that IR separately.
+
 For a project executable named `demo`, use `stag-build exec --jit demo` or `stag-build compile --target=native -o ./demo demo`. Without `-o`, native project builds write to `_build/demo` under the project root. Use `--target=llvm` for textual LLVM IR. Native support is experimental and targets the local 64-bit host. Use trusted programs only. Native executables support guest arguments, binary files and standard streams. When linking emitted LLVM IR manually, include `backends/native/jit/host.c` and `-pthread` for POSIX I/O. The packaged linker and worker supply this adapter automatically.
 
 For development, `nix develop` supplies Git, Make, Node.js 24, Clang 21 and the JIT worker. Run `make` in that shell to build into `_build/`. Outside Nix, set `STAG2_JIT` to the worker executable and `STAG2_CLANG` to Clang if it isn't on PATH.

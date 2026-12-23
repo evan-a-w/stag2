@@ -1,12 +1,15 @@
 // Batch host for trusted, terminating Stag programs. Each module and its
 // runtime live in their own ORC symbol table and are unloaded together.
 #include <llvm/ExecutionEngine/Orc/ExecutionUtils.h>
+#include <llvm/ExecutionEngine/Orc/CompileUtils.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/IRReader/IRReader.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Passes/PassBuilder.h>
+#include <llvm/Target/TargetMachine.h>
 #include <vector>
 #include <chrono>
 #include <cstdio>
@@ -35,6 +38,28 @@ struct Generator {
 };
 
 struct Inputs {
+  OptimizationLevel level = OptimizationLevel::O0;
+  std::unique_ptr<TargetMachine> machine;
+
+  void optimise(Module &module) const {
+    if (!machine) return;
+    if (module.getDataLayout().isDefault())
+      module.setDataLayout(machine->createDataLayout());
+    if (module.getTargetTriple().empty())
+      module.setTargetTriple(machine->getTargetTriple());
+    LoopAnalysisManager loops;
+    FunctionAnalysisManager functions;
+    CGSCCAnalysisManager scc;
+    ModuleAnalysisManager modules;
+    PassBuilder builder(machine.get());
+    builder.registerModuleAnalyses(modules);
+    builder.registerCGSCCAnalyses(scc);
+    builder.registerFunctionAnalyses(functions);
+    builder.registerLoopAnalyses(loops);
+    builder.crossRegisterProxies(loops, functions, scc, modules);
+    builder.buildPerModuleDefaultPipeline(level).run(module, modules);
+  }
+
   std::vector<const char *> objects, bitcode;
   std::vector<Generator> generators;
 };
@@ -111,8 +136,11 @@ static int run(LLJIT &jit, const Inputs &inputs, char *path, unsigned index, boo
     auto ctx = std::make_unique<LLVMContext>();
     auto input = loadModule(file, *ctx, guestArgv != nullptr);
     if (!input) return 1;
+    // Clang has already optimised the C bitcode at the requested level.
     check(jit.addIRModule(scope, ThreadSafeModule(std::move(input), std::move(ctx))));
   }
+  inputs.optimise(*module);
+  if (inputs.machine && verifyModule(*module, &errs())) return 1;
   check(jit.addIRModule(scope, ThreadSafeModule(std::move(module), std::move(context))));
   auto mainFn = check(jit.lookup(scope, "main")).toPtr<int(int, char **)>();
   check(jit.initialize(scope));
@@ -144,7 +172,7 @@ static int run(LLJIT &jit, const Inputs &inputs, char *path, unsigned index, boo
 
 int main(int argc, char **argv) {
   auto usage = []() {
-    errs() << "usage: stag-jit --exec [INPUT...] PROGRAM.ll [ARG...]\n       stag-jit [INPUT...] [--offsets [--events FILE] | --quiet] (--no-runtime | RUNTIME.a) PROGRAM.ll... (offsets require seekable stdout)\nINPUT is --bitcode FILE, --object FILE, --archive FILE or --library FILE\n";
+    errs() << "usage: stag-jit --exec [INPUT...] PROGRAM.ll [ARG...]\n       stag-jit [INPUT...] [--offsets [--events FILE] | --quiet] (--no-runtime | RUNTIME.a) PROGRAM.ll... (offsets require seekable stdout)\nINPUT is -O0..-O3, --bitcode FILE, --object FILE, --archive FILE or --library FILE\n";
     return 1;
   };
   // Single executable mode owns this process, including stdin and exit().
@@ -154,15 +182,25 @@ int main(int argc, char **argv) {
   bool no_runtime = false;
   int argi = exec ? 2 : 1;
   Inputs inputs;
+  bool haveLevel = false;
   const char *eventPath = nullptr;
   while (argi < argc) {
     StringRef arg(argv[argi]);
-    if (arg == "--bitcode" || arg == "--object" || arg == "--archive" || arg == "--library") {
+    if (arg.starts_with("-O")) {
+      if (haveLevel) return usage();
+      haveLevel = true;
+      if (arg == "-O1") inputs.level = OptimizationLevel::O1;
+      else if (arg == "-O2") inputs.level = OptimizationLevel::O2;
+      else if (arg == "-O3") inputs.level = OptimizationLevel::O3;
+      else if (arg != "-O0") return usage();
+    } else if (arg == "--bitcode" || arg == "--object" || arg == "--archive" || arg == "--library") {
       if (++argi >= argc) return usage();
       if (arg == "--bitcode") inputs.bitcode.push_back(argv[argi]);
       else if (arg == "--object") inputs.objects.push_back(argv[argi]);
       else inputs.generators.push_back({
           arg == "--archive" ? Generator::Archive : Generator::Library, argv[argi]});
+    } else if (exec && arg.starts_with("--")) {
+      return usage();
     } else if (exec) {
       break;
     } else if (arg == "--events") {
@@ -205,8 +243,23 @@ int main(int argc, char **argv) {
     return 1;
   ExitOnError check("stag-jit: ");
   auto target = check(JITTargetMachineBuilder::detectHost());
-  target.setCodeGenOptLevel(CodeGenOptLevel::None);
-  auto jit = check(LLJITBuilder().setJITTargetMachineBuilder(std::move(target)).create());
+  const CodeGenOptLevel levels[] = {CodeGenOptLevel::None, CodeGenOptLevel::Less,
+                                    CodeGenOptLevel::Default, CodeGenOptLevel::Aggressive};
+  target.setCodeGenOptLevel(levels[inputs.level.getSpeedupLevel()]);
+  LLJITBuilder builder;
+  builder.setJITTargetMachineBuilder(std::move(target));
+  // Use the same target machine after LLJIT has selected the linker's
+  // relocation and code models. This worker compiles synchronously.
+  if (inputs.level != OptimizationLevel::O0) {
+    builder.setCompileFunctionCreator([&](JITTargetMachineBuilder configured)
+        -> Expected<std::unique_ptr<IRCompileLayer::IRCompiler>> {
+      auto machine = configured.createTargetMachine();
+      if (!machine) return machine.takeError();
+      inputs.machine = std::move(*machine);
+      return std::make_unique<SimpleCompiler>(*inputs.machine);
+    });
+  }
+  auto jit = check(builder.create());
   if (exec)
     return run(*jit, inputs, argv[argi], 0, false, true, argc - argi, argv + argi);
   for (int i = argi; i < argc; ++i)

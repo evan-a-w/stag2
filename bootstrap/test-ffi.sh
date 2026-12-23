@@ -7,6 +7,8 @@ cd "$work"
 touch stag-project
 mkdir -p lib/native app suite libs nixlibs
 if [[ -n ${STAG2_JIT:-} ]]; then
+  if "$STAG2_JIT" --exec --unknown dummy.ll 2>bad-cli; then exit 1; fi
+  grep -q 'usage: stag-jit' bad-cli
   echo keep > events
   if "$STAG2_JIT" --events events --no-runtime dummy.ll 2>bad-cli; then exit 1; fi
   grep -qx keep events
@@ -225,6 +227,34 @@ test "$(driver "$@" exec --jit app 2>jit.err)" = 42 || { cat jit.err; exit 1; }
 grep -q finished jit.err || { cat jit.err; exit 1; }
 driver "$@" test --jit suite 2>suite.err || { cat suite.err; exit 1; }
 grep -q 'checkpoint 999 999' suite.err
+(
+  export STAG_CACHE_DIR="$PWD/levels" STAG_CACHE=1
+  for level in -O0 -O2; do
+    driver "$@" compile --target=native "$level" -o run app
+    test "$(./run)" = 42
+    test "$(driver "$@" exec --jit "$level" app)" = 42
+    driver "$@" test --jit "$level" suite
+    find levels/native -name '*.bc' | sort > "$level.bc"
+    find levels/native \( -name '*.so' -o -name '*.dylib' \) | sort > "$level.shared"
+  done
+  test -s ./-O0.bc
+  test -s ./-O0.shared
+  test "$(wc -l < ./-O2.bc)" -eq "$((2 * $(wc -l < ./-O0.bc)))"
+  cmp ./-O0.shared ./-O2.shared
+)
+mkdir guest
+echo '(executable (name guest))' >guest/stag
+echo 'let _ = Core.List.iter print_endline (argv ())' >guest/main.stag
+test "$(driver "$@" exec --jit -O2 guest -- -O4)" = -O4
+driver "$@" compile --target=llvm -o guest.ll guest
+test -s guest.ll
+driver "$@" bench -Ofoo
+for flags in 'compile --target=llvm -O2 guest' 'compile --target -O2 native app' '-O2 exec --jit app' 'compile --target=browser -O2 guest' 'test --js -O2 suite' 'test --jit -O4' 'exec --jit -O4 app' 'compile -O4 --target=native app' 'test -O1' 'exec -O0 app' 'compile --target=js -O3 app'; do
+  status=0
+  driver "$@" $flags 2>err || status=$?
+  test "$status" = 2
+  grep -q 'usage: stag2_build' err
+done
 test "$(STAG_CACHE_DIR="$PWD/app/stag" driver "$@" exec --jit app)" = 42
 echo 'long offset(void) { return 3; }' > lib/base.c
 test "$(driver "$@" exec --jit app)" = 43

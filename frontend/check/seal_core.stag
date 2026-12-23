@@ -1,6 +1,7 @@
 module List = Core.List
 
 module S = Types.Signature
+module E = Typed.Expr
 
 type obligation = (Scope.t -> Scope.t) -> (S.value -> S.value) -> unit
 type defer = list[Names.Binder.t] -> obligation -> unit
@@ -132,6 +133,25 @@ let align_under_with_spans
     let code_scope =
       Scope.with_modules scope (fun m -> {m with parents = visible})
     in
+    let params =
+      match exact, mode with
+      | false, (Generative (_, _) | Package (_, _)) -> Evidence.forwarding code_scope span spec
+      | _ -> []
+    in
+    (* Comparison reveals the implementation's witness names. Forwarding
+       abstracts the corresponding names in this module's signature. *)
+    let public_args =
+      match params with
+      | [] -> (fun args -> args)
+      | _ ->
+        let witnesses = List.zip_exn impl.provider_witnesses spec.provider_witnesses in
+        let rename id args =
+          match List.assoc Names.Binder.equal id witnesses with
+          | None -> None
+          | Some public -> Some (Solver.make solver (Types.Ty.Named (public, args)))
+        in
+        List.map (Solver.reveal solver rename)
+    in
     let size xs ys =
       match (exact, Int.equal (List.length xs) (List.length ys)) with
       | true, false ->
@@ -257,6 +277,7 @@ let align_under_with_spans
       match List.find matches impl.values with
       | None -> Solver.fail item_span "missing-value" "Missing signature value"
       | Some v ->
+        let nonrec wanted = {wanted with scheme = Solver.local_scheme solver wanted.scheme} in
         let helpers =
           match (exact, mode) with
           | false, (Generative (_, _) | Package (_, _)) ->
@@ -265,6 +286,22 @@ let align_under_with_spans
                  List.filter_map (fun id -> id) [sf.free; sf.copy])
               wanted.sealed_frames
           | _ -> []
+        in
+        (* The implementation may still be provisional. Keep its binder
+           visible to dependency analysis, then fill the source witness
+           when the deferred signature obligation is discharged. *)
+        let capture = Ptr.make None in
+        let reference ty mode =
+          Scope.observe_member code_scope (Typed.Template.Implicit item_span) v.binder;
+          let source (args : E.instantiation) =
+            let nonrec args = {args with type_args = public_args args.type_args} in
+            match Closure.lookup solver code_scope.lexical.closure item_span
+                    (E.Var (v.binder, args), ty, S.Immutable, mode) with
+            | desc, item, _, held -> Evidence.forward params solver item_span desc item held
+          in
+          let slot = Ptr.make (Some (Flow.reference solver item_span (E.Var (v.binder, E.mono)) ty mode)) in
+          capture.* <- Some (fun args -> slot.* <- Some (source args));
+          Flow.reference solver item_span (E.Deferred slot) ty mode
         in
         let check (rebase : Scope.t -> Scope.t) (resolve : S.value -> S.value) =
           let offered = (resolve v).scheme in
@@ -282,7 +319,7 @@ let align_under_with_spans
               opened
               (reveal ty)
           in
-          Solver.subsumes_revealed
+          Solver.subsumes_with_witness capture.*
             solver
             item_span
             offered_for_check
@@ -384,11 +421,41 @@ let align_under_with_spans
         let wrapper =
           match (exact, mode, scope.options.in_prelude) with
           | false, (Generative (_, emit) | Package (_, emit)), false ->
-            (match Code_seal.wrap code_scope lookup_decl item_span seal_key v access wanted with
+            let nonrec emit b =
+              let binding = Evidence.provide params b in
+              Closure.register code_scope.lexical.closure binding;
+              emit binding
+            in
+            (match Code_seal.wrap code_scope lookup_decl item_span seal_key v reference access wanted with
              | Some binding ->
                emit binding;
                binding.name
-             | None -> None)
+             | None ->
+               (* Provisional implementations have no final quantifier
+                  list yet. Even an atomic type can hide a phantom. *)
+               let transparent =
+                 match v.scheme.quantified, wanted.scheme.quantified with
+                 | [], [] ->
+                   (match Types.Ty.view v.scheme.body with
+                    | Types.Ty.Var _ -> false
+                    | _ ->
+                      (match Solver.locality_ports v.scheme.body, Solver.locality_ports wanted.scheme.body with
+                       | [], [] -> true
+                       | _ -> false))
+                 | _ -> false
+               in
+               match access, Names.Binder.equal v.binder wanted.binder, transparent with
+               | S.Immutable, false, false ->
+                 let binding = {
+                   E.name = Some wanted.binder;
+                   kind = Syntax.Ast.Expr.Nonrecursive;
+                   value = reference wanted.scheme.body wanted.scheme.value;
+                   scheme = wanted.scheme;
+                   binding_span = item_span;
+                 } in
+                 emit binding;
+                 binding.name
+               | _ -> None)
           | _ -> None
         in
         match wrapper with

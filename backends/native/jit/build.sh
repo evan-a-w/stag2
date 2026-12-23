@@ -7,4 +7,4 @@ trap 'rm -f "$obj"' EXIT
 # llvm-config supplies the C++ ABI flags for the installed LLVM.
 "${CXX:-clang++}" $(llvm-config --cxxflags) -std=c++17 -O2 \
   -pthread "$dir/worker.cpp" "$obj" -o "${1:?expected output executable path}" \
-  $(llvm-config --ldflags --libs orcjit native irreader --system-libs)
+  $(llvm-config --ldflags --libs orcjit native irreader passes --system-libs)

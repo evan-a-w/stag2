@@ -43,3 +43,42 @@ reject_foreign run --jit
 reject_foreign compile --target=llvm -o foreign.ll
 reject_foreign compile --target=native -o foreign
 echo 'Standalone JS dependency checks passed'
+
+# A quoted result requires both provider seals to forward the dictionary.
+cat > nested.stag <<'STAG'
+module type Render = sig type t val render : t -> <string>{} end
+implicit module Number : Render with type t = int = struct
+  type t = int let render (_ : int) = .< "42" >.
+end
+module Outer : sig
+  implicit module Render_list {A : Render} : Render with type t = list[A.t]
+end = struct
+  implicit module Render_list {A : Render} : Render with type t = list[A.t] = struct
+    type t = list[A.t]
+    let render (xs : t) = match xs with Nil -> .< "" >. | Cons *(x, _) -> A.render x
+  end
+end
+let display {R : Render} (x : R.t) = R.render x
+let result = Stag.Code.run (display {Outer.Render_list} [1])
+let _ = print_endline result
+STAG
+"$host" "$compiler" run nested.stag > actual
+grep -qx 42 actual
+
+if [[ -n ${STAG2_JIT:-} ]]; then
+  for level in -O0 -O1 -O2 -O3; do
+    "$host" "$compiler" compile --target=native "$level" -o native "${sources[@]}"
+    ./native "${args[@]}" > actual
+    cmp expected actual
+    "$host" "$compiler" run --jit "$level" "${sources[@]}" -- -O4 > actual
+    grep -qx -- -O4 actual
+  done
+fi
+"$host" "$compiler" compile --target=llvm -o out.ll "${sources[@]}"
+test -s out.ll
+for flags in 'compile --target=llvm -O2 -o bad' 'check --unknown' 'parse --jit' '-O2 run --jit' 'run -o -O4' 'run --jit -O4' 'run -O0' 'check -O2' 'compile --target=js -O1 -o bad' 'run --jit -O1 -O2'; do
+  status=0
+  "$host" "$compiler" $flags "${sources[@]}" 2>err || status=$?
+  test "$status" = 2
+  grep -Fq 'usage: stag2' err
+done

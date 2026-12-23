@@ -28,6 +28,8 @@ type pending = {
 type cell = Free of bool * list[pending] | Rigid of bool | Link of T.t
 
 type t = {
+  calls : ptr[Core.Map.t[int, list[Types.Ty.t * Types.Ty.t], gc]];
+  recursive : ptr[Core.Map.t[Names.Binder.t, option[S.t], gc]];
   guards : ptr[Core.Map.t[int, S.guards, gc]];
   ready : array[pending];
   graph : G.t;
@@ -38,6 +40,8 @@ type t = {
 }
 
 let create owner layouts = {
+  calls = Ptr.make Core.Map.empty;
+  recursive = Ptr.make Core.Map.empty;
   guards = Ptr.make Core.Map.empty;
   ready = [||];
   graph = G.create ();
@@ -187,7 +191,7 @@ let reveal s named ty = T.rewrite s.arena ignore_node ignore_node named ty
 
 let reveal_sealed s sealed ty = T.rewrite_sealed s.arena sealed ty
 
-let freshen_scheme s rigid (scheme : S.t) =
+let freshen_with_args s rigid (scheme : S.t) =
   let pair (p : S.parameter) =
     let state =
       match rigid with
@@ -205,14 +209,12 @@ let freshen_scheme s rigid (scheme : S.t) =
     let fresh = List.map pair parameters in
     let subst item = match item with xy, _ -> xy in
     let param item = match item with _, p -> p in
-    (substitute s (List.map subst fresh) body,
-     value,
-     outer,
-     List.map param fresh)
+    let arguments = List.map subst fresh in
+    (substitute s arguments body, value, outer, List.map param fresh, arguments, body)
 
-let open_scheme s rigid scheme =
-  match freshen_scheme s rigid scheme with
-  | body, value, outer, _ -> (body, value, outer)
+let freshen_scheme s rigid scheme =
+  match freshen_with_args s rigid scheme with
+  | body, value, outer, parameters, _, _ -> (body, value, outer, parameters)
 
 (* A mutable binding's held value may have a lower stage (e.g. Const), but
    reading it through a signature view is always Nonportable. Construct an
@@ -259,19 +261,83 @@ let specialise s arguments scheme =
     {S.body = body; value = value; quantified = quantified; modes = Some modes}
 
 let instance s scheme =
-  match open_scheme s false scheme with body, value, _ -> (body, value)
+  match freshen_with_args s false scheme with
+  | body, value, _, _, arguments, _ ->
+    (body, value, List.map (fun pair -> match pair with _, ty -> ty) arguments)
 
-let instantiate s scheme = match instance s scheme with ty, _ -> ty
+(* Keep the role of each port even when a signature hides an arrow. *)
+let ports body =
+  let result = Ptr.make [] in
+  let add returns mode =
+    let node = V.component mode A.Locality in
+    result.* <- Cons (Box.make ({Typed.Expr.node = node; returns = returns}, result.*))
+  in
+  let collect ty =
+    match T.view ty with
+    | T.Arrow (_, m) -> add false m.domain; add true m.result; add false m.curry
+    | T.Coroutine c -> add false c.arg_mode; add false c.yield_mode; add false c.ret_mode
+    | _ -> ()
+  in
+  T.iter collect body;
+  List.rev result.*
+
+let locality_ports body = List.map (fun (p : Typed.Expr.port) -> p.node) (ports body)
+
+(* Capture only the relocated scheme ports, before substituting any types. *)
+let use_instance s scheme =
+  match freshen_with_args s false scheme with
+  | body, value, _, _, arguments, template ->
+    let types = List.map (fun pair -> match pair with _, ty -> ty) arguments in
+    (body, value, {Typed.Expr.type_args = types; mode_args = []; pending = Some (Typed.Expr.Pending_ports (ports template))})
+
+(* An implicit back edge specialises the header before the binder's
+   final quantifier order is known. Key by the fresh call header. *)
+let recursive_call s header substitutions =
+  s.calls.* <- Core.Map.add Int.compare s.calls.* (T.Codec.node_index header) substitutions;
+  header
+
+let begin_recursive s id =
+  s.recursive.* <- Core.Map.add Names.Binder.compare s.recursive.* id None
+
+let remember_recursive s id scheme =
+  s.recursive.* <- Core.Map.add Names.Binder.compare s.recursive.* id (Some scheme)
+
+let recursive_scheme s id =
+  match Core.Map.find Names.Binder.compare s.recursive.* id with
+  | Some (Some scheme) -> scheme
+  | _ -> raise (Failure "Unfinished recursive binding")
+
+let use_binding s id scheme =
+  match use_instance s scheme with
+  | body, value, args ->
+    match Core.Map.find Names.Binder.compare s.recursive.* id with
+    | Some None ->
+      let bindings =
+        match Core.Map.find Int.compare s.calls.* (T.Codec.node_index scheme.body) with
+        | None -> []
+        | Some xs -> xs
+      in
+      let params = List.map (fun pair -> match pair with p, _ -> p) bindings in
+      let values = List.map (fun pair -> match pair with _, v -> v) bindings in
+      (body, value, {args with type_args = values; pending = Some (Typed.Expr.Pending_recursive (params, 0, []))})
+    | _ -> (body, value, args)
+
+let local_scheme s scheme =
+  match Modes.foreign s.graph scheme with
+  | true -> specialise s [] scheme
+  | false -> scheme
+
+let instantiate s scheme = match instance s scheme with ty, _, _ -> ty
 
 (* Template slots bind fresh cells even when their definition was imported.
    Instantiate first to relocate the graph, then copy its constraints with
    no shared boundary. Ordinary generalisation preserves imported roots. *)
 let freshen_template_cell s scheme =
   match instance s scheme with
-  | body, value ->
+  | body, value, _ ->
     let modes = G.publish s.graph (Modes.roots value body) [] in
     let cell = mono_at value body in
-    instance s {cell with modes = Some modes}
+    match instance s {cell with modes = Some modes} with ty, mode, _ -> (ty, mode)
 
 let root s ty =
   match T.view ty with
@@ -304,12 +370,12 @@ let apply s ty =
    variables with closed ground types, leaving outer type variables intact.
    Quantified variables are substituted before [apply] so foreign variable
    ids from imported signatures never index [s.cells]. *)
-let ground s (scheme : S.t) =
+let ground_instance s (scheme : S.t) =
   match Modes.instance s.arena s.graph scheme with
-  | body, _, _, parameters ->
-    let grounded =
+  | body, held, _, parameters ->
+    let subst =
       match parameters with
-      | [] -> body
+      | [] -> []
       | _ ->
         let ids = List.map (fun (p : S.parameter) -> p.id) parameters in
         let row_vars = Ptr.make [] in
@@ -419,9 +485,18 @@ let ground s (scheme : S.t) =
           | false, true -> (k, absent)
           | false, false -> (k, unit_ty)
         in
-        substitute s (List.map mapping ids) body
+        List.map mapping ids
     in
-    apply s grounded
+    let args = List.map (fun pair -> match pair with _, ty -> ty) subst in
+    (apply s (substitute s subst body), held,
+     {Typed.Expr.type_args = args; mode_args = []; pending = Some (Typed.Expr.Pending_ports (ports body))})
+
+let ground s scheme = match ground_instance s scheme with ty, _, _ -> ty
+
+let capture s id scheme =
+  match Core.Map.find Names.Binder.compare s.recursive.* id with
+  | Some None -> use_binding s id scheme
+  | _ -> ground_instance s scheme
 
 let presence_join s a b = T.presence_join s.arena [apply s a; apply s b]
 
@@ -1394,7 +1469,7 @@ let application_result s span ty =
      | _ -> mismatch span)
   | _ -> ty
 
-let compare_schemes direction s span actual expected reveal_left reveal_right =
+let compare_schemes capture direction s span actual expected reveal_left reveal_right =
   let pairs = Ptr.make [] in
   (* The two schemes have already been freshened independently. A shared
      mode can reappear through an abstract type's definition. Its relation
@@ -1404,8 +1479,8 @@ let compare_schemes direction s span actual expected reveal_left reveal_right =
     | true -> ()
     | false -> pairs.* <- Cons (Box.make (pair, pairs.*))
   in
-  match (open_scheme s false actual, open_scheme s true expected) with
-  | (lhs, left, weak_left), (rhs, right, weak_right) ->
+  match (freshen_with_args s false actual, freshen_with_args s true expected) with
+  | (lhs, left, weak_left, _, args, template), (rhs, right, weak_right, _, rigid, required) ->
     let nonrec lhs = reveal_left lhs in
     let nonrec rhs = reveal_right rhs in
     let add_rules message rules =
@@ -1482,6 +1557,38 @@ let compare_schemes direction s span actual expected reveal_left reveal_right =
     Modes.value storage direction left right;
     relate s false span direction emit lhs rhs;
     drain s;
+    (* Reuse the signature comparison's instantiation, including private
+       type revelations. Translate rigid witnesses back into the public
+       binding's quantifier namespace before publishing the coercion. *)
+    (match capture with
+     | None -> ()
+     | Some publish ->
+       let restore pair =
+         match pair with
+         | public, fresh ->
+           match T.view fresh with
+           | T.Var id -> (id, make s (T.Var public))
+           | _ -> raise (Failure "Expected a fresh signature parameter")
+       in
+       let subst = List.map restore rigid in
+       let argument pair = match pair with _, ty -> substitute s subst (apply s ty) in
+       (* Retain dependencies on the public scheme's own ports,
+          even when private types were expanded during comparison. *)
+       let public_ports = List.zip_exn (locality_ports required) (locality_ports expected.body) in
+       let redirect node =
+         let related (r : Modes.relation) =
+           match G.same r.left node with
+           | true ->
+             (match List.assoc G.same r.right public_ports with
+              | Some public -> Some public
+              | None -> Some r.right)
+           | false -> None
+         in
+         match List.find_map related pairs.* with Some p -> p | None -> node
+       in
+       let map (p : Typed.Expr.port) = {p with node = redirect p.node} in
+       let pending = Typed.Expr.Pending_ports (List.map map (ports template)) in
+       publish {Typed.Expr.type_args = List.map argument args; mode_args = []; pending = Some pending});
     let shared (r : Modes.relation) = List.mem G.same r.right weak_right in
     let live_right =
       List.filter
@@ -1542,7 +1649,8 @@ let compare_schemes direction s span actual expected reveal_left reveal_right =
       | Error (G.Counterexample _) ->
         fail span "mode-generality" "The required mode scheme is more general"
 
-let subsumes_revealed s = compare_schemes G.Covariant s
+let subsumes_with_witness capture s = compare_schemes capture G.Covariant s
+let subsumes_revealed s = subsumes_with_witness None s
 
 let subsumes s span actual expected =
   let id x = x in
@@ -1550,6 +1658,6 @@ let subsumes s span actual expected =
 
 let equivalent s span a b =
   let id x = x in
-  let includes = compare_schemes G.Invariant s span in
+  let includes = compare_schemes None G.Invariant s span in
   includes a b id id;
   includes b a id id
