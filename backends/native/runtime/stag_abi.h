@@ -32,10 +32,15 @@ enum stag_kind {
     STAG_KIND_DESC_ARRAY = 4,
     STAG_KIND_FREE = 5,
 };
-
-#define STAG_EXN_FRAME_BYTES 512u
-#define STAG_MAX_PAYLOAD (UINT64_MAX >> STAG_PAYLOAD_SHIFT)
 #define STAG_WORD_BYTES 8u
+#define STAG_HEADER_BYTES 8u
+#define STAG_EXN_FRAME_BYTES 512u
+#define STAG_EXN_FRAME_ALIGN 16u
+#define STAG_SHADOW_LIMIT_OFFSET 8u
+#define STAG_SHADOW_FRAME_OFFSET 16u
+#define STAG_SHADOW_FRAME_HEADER_BYTES 16u
+
+#define STAG_MAX_PAYLOAD (UINT64_MAX >> STAG_PAYLOAD_SHIFT)
 
 typedef struct {
     uint64_t size_words, ptrdata_words;
@@ -70,16 +75,18 @@ typedef union stag_exn_frame {
         size_t depth, ffi_depth;
         stag_region_mark_t mark;
     } state;
-    _Alignas(16) unsigned char storage[STAG_EXN_FRAME_BYTES];
+    _Alignas(STAG_EXN_FRAME_ALIGN) unsigned char storage[STAG_EXN_FRAME_BYTES];
 } stag_exn_frame_t;
 
-_Static_assert(sizeof(void *) == 8 && sizeof(size_t) == 8, "64-bit runtime");
+_Static_assert(sizeof(void *) == STAG_WORD_BYTES && sizeof(size_t) == STAG_WORD_BYTES && sizeof(uint64_t) == STAG_HEADER_BYTES, "64-bit runtime");
 _Static_assert(_Alignof(stag_type_desc_t) >= (1u << STAG_ADDRESS_SHIFT), "descriptor alignment");
 _Static_assert(_Alignof(stag_array_desc_t) >= (1u << STAG_ADDRESS_SHIFT), "array descriptor alignment");
 _Static_assert(offsetof(stag_type_desc_t, bitmap) == 16 && offsetof(stag_array_desc_t, bitmap) == 24, "descriptor ABI");
 _Static_assert(offsetof(stag_array_header_t, elements) == 8, "array ABI");
-_Static_assert(sizeof(stag_shadow_stack_abi_t) == 32 && offsetof(stag_shadow_frame_t, slots) == 16, "shadow ABI");
-_Static_assert(_Alignof(stag_exn_frame_t) == 16, "exception alignment");
+_Static_assert(offsetof(stag_shadow_stack_abi_t, limit) == STAG_SHADOW_LIMIT_OFFSET, "limit offset");
+_Static_assert(offsetof(stag_shadow_stack_abi_t, frame) == STAG_SHADOW_FRAME_OFFSET, "frame offset");
+_Static_assert(sizeof(stag_shadow_stack_abi_t) == 32 && offsetof(stag_shadow_frame_t, slots) == STAG_SHADOW_FRAME_HEADER_BYTES, "shadow ABI");
+_Static_assert(_Alignof(stag_exn_frame_t) == STAG_EXN_FRAME_ALIGN, "exception alignment");
 _Static_assert(sizeof(stag_exn_frame_t) == STAG_EXN_FRAME_BYTES && offsetof(stag_exn_frame_t, state.env) == 0, "exception ABI");
 _Static_assert(STAG_BITMAP_SHIFT + STAG_INLINE_LIMIT == 64, "inline bitmap capacity");
 
@@ -92,10 +99,10 @@ static inline void stag_store_word(void *p, uint64_t w) {
     memcpy(p, &w, sizeof w);
 }
 static inline uint64_t stag_header_load(const void *p) {
-    return stag_load_word((const unsigned char *)p - 8);
+    return stag_load_word((const unsigned char *)p - STAG_HEADER_BYTES);
 }
 static inline void stag_header_store(void *p, uint64_t h) {
-    stag_store_word((unsigned char *)p - 8, h);
+    stag_store_word((unsigned char *)p - STAG_HEADER_BYTES, h);
 }
 static inline unsigned stag_header_kind(uint64_t h) {
     return (unsigned)((h >> STAG_KIND_SHIFT) & STAG_KIND_MASK);
@@ -142,7 +149,7 @@ static inline const void *stag_header_descriptor(uint64_t h) {
     return (const void *)(uintptr_t)(stag_header_payload(h) << STAG_ADDRESS_SHIFT);
 }
 static inline uint64_t stag_words_for_bytes(uint64_t n) {
-    return n / 8 + (n % 8 != 0);
+    return n / STAG_WORD_BYTES + (n % STAG_WORD_BYTES != 0);
 }
 static inline uint64_t stag_header_size_words(uint64_t h, uint64_t capacity) {
     uint64_t n = stag_header_payload(h);

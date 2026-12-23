@@ -1,0 +1,187 @@
+module I = Core.Int
+module L = Core.List
+module X = Native_ir.Instr
+module T = Native_ir.Ty
+module E = Native_ir.Terminator
+module B = Native_ir.Block
+module F = Native_ir.Func
+module P = Native_ir.Program
+module Bits = Native_layout.Bitmap
+module Slot = Native_ir.Stack_slot
+module Exn = Native_ir.Exn_slot
+
+let gc = T.Ptr T.Gc
+let raw = T.Ptr T.Raw
+let d = X.def
+let effect = X.effect
+let edge = E.edge
+let block id params body term : B.t = {id = id; params = params; body = body; term = term}
+let fn id ret blocks : F.t =
+  {id = id; blocks = blocks; ret_ty = ret; slots = []; exceptions = []; uses_caller_region = false}
+let program functions : P.t =
+  {functions = functions; entry = 0; statics = []; globals = []; exceptions = []}
+
+module V = Native_ir.Verify
+module O = Native_ir.Opt
+let reject p = match V.program p with Error _ -> () | Ok () -> raise (Failure "accepted invalid IR")
+let int v n = d v T.I32 (X.Const_i32 n)
+let ret x = E.Return (Some x)
+let main blocks = fn 0 (Some T.I32) blocks
+let single body term = main [block 0 [] body term]
+let slot : Slot.t = {id = 1; size = 4; align = 4; bitmap = Bits.empty}
+let handler : Exn.t = {id = 0}
+
+let%expect_test "SSA, joins and tail checks" =
+  let start = block 0 [] [d 0 T.I8 (X.Const_i8 1)] (E.Branch (0, edge 1 [], edge 2 [])) in
+  let loop = program [main [block 0 [] [int 0 4] (E.Jump (edge 1 [0]));
+    block 1 [(1,T.I32)] [int 2 1; d 3 T.I32 (X.Binop (X.Sub,1,2)); d 4 T.I8 (X.Icmp (X.Eq,3,2))]
+      (E.Branch (4, edge 2 [], edge 1 [3]));
+    block 2 [] [] (ret 3)]] in
+  V.verify loop; V.verify (O.run true loop);
+  reject (program [main [start; block 1 [] [int 1 1] (ret 1); block 2 [] [] (ret 1)]]);
+  reject (program [single [int 1 1; int 1 2] (ret 1)]);
+  reject (program [single [int 1 1; d 2 T.I64 (X.Neg 1)] (ret 1)]);
+  reject (program [main [start; block 1 [(1,T.I32)] [] (ret 1); block 2 [] [] E.Unreachable]]);
+  let switches keys = program [main [
+    block 0 [] [d 0 T.I8 (X.Const_i8 1)] (E.Switch (0, L.map (fun k -> (k, edge 1 [])) keys, edge 1 []));
+    block 1 [] [int 1 1] (ret 1)]] in
+  reject (switches [2;2]); reject (switches [255; -1]); reject (switches [256]);
+  let tail = fn 1 (Some T.I32) [block 0 [(1,raw)] [int 2 0] (ret 2)] in
+  let jump = E.Tail_call (E.Direct 1, [3]) in
+  let escaping op =
+    let f = single [d 1 raw op; d 2 T.I64 (X.Const_i64 1); d 3 raw (X.Ptr_add (1,2))] jump in
+    reject (program [{f with slots = [slot]; exceptions = [handler]}; tail])
+  in
+  escaping (X.Stack_slot_addr 1); escaping (X.Exn_slot_addr 0);
+  reject (program [single [d 3 gc (X.Null_ptr T.Gc)] jump; tail]);
+  let ok = single [d 3 raw (X.Null_ptr T.Raw)] jump in
+  V.verify (program [ok; tail]);
+  reject (program [ok; fn 1 None [block 0 [(1,raw)] [] (E.Return None)]]);
+  [%expect {||}]
+
+let%expect_test "promotion across joins, threading, inline and constant folding" =
+  let helper = fn 1 (Some T.I32) [block 0 [(1,T.I32)] [int 2 2; d 3 T.I32 (X.Binop (X.Add,1,2))] (ret 3)] in
+  let start = block 0 [] [d 1 raw (X.Stack_slot_addr 1); int 2 40; d 3 T.I64 X.Region_enter;
+    effect (X.Region_exit 3); effect (X.Store (1,0,2,T.I32)); int 4 999] (E.Jump (edge 1 [])) in
+  let finish = block 1 [] [d 5 T.I32 (X.Load (1,0,T.I32)); d 6 raw (X.Fn_addr 1);
+    d 7 T.I32 (X.Indirect_call (6,[5],Some T.I32))] (ret 7) in
+  let f = main [start; finish; block 2 [] [] E.Unreachable] in
+  let p = program [{f with slots = [slot]}; helper] in
+  V.verify (O.run false p);
+  let out = O.run true p in
+  V.verify out;
+  let top = P.fn out 0 in
+  (match top.slots, top.blocks with
+   | [], [b] -> (match b.body with [{op = X.Const_i32 42; dst = _}] -> () | _ -> raise (Failure "fold"))
+   | _ -> raise (Failure "promotion"));
+  [%expect {||}]
+
+let%expect_test "mixed indirect arguments and result each use one address" =
+  let module C = Native_ir.Calling_conv in
+  let module S = Native_layout.Shape in
+  let mixed = C.classify (Native_layout.Layout.of_shape (S.product [S.Ptr; S.bool])) in
+  (match C.apply_param_tys [C.Unit; mixed; C.Scalar T.F32] mixed with
+   | [T.Ptr T.Gc; T.Ptr T.Raw; T.F32; T.Ptr T.Raw] -> ()
+   | _ -> raise (Failure "calling convention"));
+  [%expect {||}]
+
+let%expect_test "promotion carries distinct reaching stores on incoming edges" =
+  let arm id n = block id [] [int id n; effect (X.Store (3,0,id,T.I32))] (E.Jump (edge 3 [])) in
+  let f = fn 1 (Some T.I32) [
+    block 0 [(0,T.I8)] [d 3 raw (X.Stack_slot_addr 1)] (E.Branch (0,edge 1 [],edge 2 []));
+    arm 1 41; arm 2 42; block 3 [] [d 4 T.I32 (X.Load (3,0,T.I32))] (ret 4)] in
+  let p = program [single [int 0 0] (ret 0); {f with slots = [slot]}] in
+  V.verify p;
+  let out = O.run true p in V.verify out;
+  let g = P.fn out 1 in
+  (match g.slots, (F.block g 3).params with
+   | [], [(_, T.I32)] -> ()
+   | _ -> raise (Failure "missing join"));
+  [%expect {||}]
+
+let%expect_test "C signatures agree with runtime declarations" =
+  let abi : X.c_sig = {params = []; result = Some (X.Plain T.I32)} in
+  reject (program [single [d 0 T.I32 (X.Extern_c_call ("stag_str_len",abi,[]))] (ret 0)]);
+  [%expect {||}]
+
+let optimise p = V.verify p; let out = O.run true p in V.verify out; out
+let%expect_test "division and remainder are retained even when unused" =
+  let div v op = d v T.I32 (X.Binop (op,0,1)) in
+  let f = single [int 0 1; int 1 0; div 2 X.Sdiv; div 3 X.Urem; div 4 X.Udiv;
+    div 5 X.Srem; div 6 X.Add] (ret 0) in
+  let p = optimise (program [f]) in
+  (match L.length (F.block (P.fn p 0) 0).body with 6 -> () | _ -> raise (Failure "DCE"));
+  [%expect {||}]
+
+let%expect_test "devirtualisation respects the full ABI, including tail calls" =
+  let helper = fn 1 (Some T.I32) [block 0 [(0,T.I32)] [] (ret 0)] in
+  let f = main [
+    block 0 [] [d 0 T.I8 (X.Const_i8 1); int 1 0; d 2 raw (X.Fn_addr 1)]
+      (E.Branch (0,edge 1 [],edge 2 []));
+    block 1 [] [] (ret 1);
+    block 2 [] [d 3 T.I32 (X.Indirect_call (2,[],Some T.I32));
+      d 4 T.I64 (X.Indirect_call (2,[1],Some T.I64))]
+      (E.Tail_call (E.Indirect (2,Some T.I32),[0]))] in
+  let _ = optimise (program [f;helper]) in
+  let g = single [d 0 raw (X.Fn_addr 1);d 1 T.I8 (X.Const_i8 2);
+    d 2 T.I32 (X.Indirect_call (0,[1],Some T.I32))] (E.Tail_call (E.Indirect (0,Some T.I32),[])) in
+  let p = optimise (program [g;helper]) in
+  (match (F.block (P.fn p 0) 0).term with E.Tail_call (E.Indirect (_,_),_) -> () | _ -> raise (Failure "ABI"));
+  [%expect {||}]
+
+let%expect_test "local provenance cannot flow through an inlined return" =
+  let helper = fn 1 (Some T.I64) [block 0 [(0,raw)] [d 1 T.I64 (X.Cast (X.Ptr_to_int,0,T.I64));
+    d 2 T.I64 (X.Const_i64 7); d 3 T.I64 (X.Binop (X.And,1,2))] (ret 3)] in
+  let local = d 0 raw (X.Stack_slot_addr 1) in
+  let f = fn 2 (Some T.I64) [block 0 [] [local; d 1 T.I64 (X.Direct_call (1,[0],Some T.I64))] (ret 1)] in
+  let offset = fn 3 (Some gc) [block 0 [(2,gc)] [local;
+    d 1 T.I64 (X.Direct_call (1,[0],Some T.I64)); d 3 gc (X.Ptr_add (2,1))] (ret 3)] in
+  let id_ptr = fn 4 (Some raw) [block 0 [(7,raw)] [] (ret 7)] in
+  let alias = fn 5 (Some raw) [block 0 [] [local; d 1 raw (X.Direct_call (4,[0],Some raw))] (ret 1)] in
+  let safe = fn 6 (Some T.I64) [block 0 [(0,raw)] [d 1 T.I64 (X.Direct_call (1,[0],Some T.I64))] (ret 1)] in
+  let p = optimise (program [single [int 0 0] (ret 0);helper;{f with slots = [slot]};
+    {offset with slots = [slot]};id_ptr;{alias with slots = [slot]};safe]) in
+  let keeps_call k = L.exists (fun (i : X.t) -> match i.op with X.Direct_call (_,_,_) -> true | _ -> false)
+    (F.block (P.fn p k) 0).body in
+  (match keeps_call 2, keeps_call 3, keeps_call 5, keeps_call 6 with
+   | true,true,true,false -> () | _ -> raise (Failure "local inlining"));
+  let bad = single [local;d 1 gc (X.Cast (X.Addr_space_cast,0,gc))] (E.Raise 1) in
+  reject (program [{bad with slots = [slot]}]);
+  [%expect {||}]
+
+let%expect_test "entry, bit patterns, reserved names and handler balance" =
+  let ok = single [int 0 0] (ret 0) in
+  reject (program [ok;fn 1 None []]);
+  reject (program [{ok with uses_caller_region = true}]);
+  reject (program [single [int 0 0;d 1 T.F32 (X.Const_f32 (-1))] (ret 0)]);
+  let abi : X.c_sig = {params = []; result = None} in
+  reject (program [single [int 0 0;effect (X.Extern_c_call ("_longjmp",abi,[]))] (ret 0)]);
+  let with_handler ops term =
+    let f = single (L.append [int 0 0] ops) term in program [{f with exceptions = [handler]}] in
+  let push = effect (X.Exn_push 0) in
+  let pop = effect (X.Exn_pop 0) in
+  reject (with_handler [push] (ret 0)); reject (with_handler [pop] (ret 0));
+  reject (with_handler [push] (E.Tail_call (E.Direct 0,[])));
+  V.verify (with_handler [push;pop] (ret 0));
+  [%expect {||}]
+
+let%expect_test "handler changes between setjmp and its branch" =
+  let make op normal =
+    let f = main [
+      block 0 [] [int 0 0; effect (X.Exn_push 0); d 1 T.I32 (X.Exn_setjmp 0); effect op;
+        d 2 T.I8 (X.Icmp (X.Eq,1,0))] (E.Branch (2,edge 1 [],edge 2 []));
+      block 1 [] normal (ret 0); block 2 [] [] (ret 0)] in
+    program [{f with exceptions = [handler;{id = 1}]}] in
+  reject (make (X.Exn_pop 0) []);
+  reject (make (X.Exn_push 1) [effect (X.Exn_pop 1);effect (X.Exn_pop 0)]);
+  [%expect {||}]
+
+let%expect_test "region effects propagate through unannotated call chains and cyclic dead blocks prune" =
+  let leaf = fn 2 None [block 0 [] [d 0 T.I64 (X.Const_i64 2048); d 1 gc (X.Region_alloc 0)] (E.Return None)] in
+  let call k = effect (X.Direct_call (k,[],None)) in
+  let mid = fn 1 None [block 0 [] [call 2] (E.Return None)] in
+  let f = main [block 0 [] [d 0 T.I64 X.Region_enter; call 1; effect (X.Region_exit 0); int 1 0] (ret 1);
+    block 1 [(2,T.I32);(3,T.I32)] [] (E.Jump (edge 1 [3;2]))] in
+  let p = optimise (program [f;mid;leaf]) in
+  (match L.length (F.block (P.fn p 0) 0).body with 4 -> () | _ -> raise (Failure "region dropped"));
+  [%expect {||}]

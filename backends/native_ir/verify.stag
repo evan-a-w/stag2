@@ -1,0 +1,302 @@
+module I = Core.Int
+module L = Core.List
+module X = Instr
+module T = Ty
+module E = Terminator
+module B = Block
+module F = Func
+module P = Program
+
+module M = Core.Map
+module Bits = Native_layout.Bitmap
+let require label ok = match ok with true -> () | false -> raise (Invalid_argument label)
+let invalid label = raise (Invalid_argument label)
+let same a b = require "type mismatch" (T.equal a b)
+let returns a b = match a, b with
+  | None, None -> ()
+  | Some x, Some y -> same x y
+  | _ -> invalid "return type"
+let unique label ids =
+  require label (I.equal (L.length ids) (L.length (L.dedup I.compare ids)))
+let ids xs =
+  L.iter (fun id -> require "negative id" (I.ge id 0)) xs;
+  unique "duplicate id" xs
+let storage bytes bitmap =
+  require "storage size" (I.gt bytes 0);
+  require "bitmap out of bounds" (I.le (Bits.ptrdata_words bitmap) (I.div bytes 8))
+let cast k a b =
+  let ints (_ : unit) = require "integer conversion" (L.for_all T.integer [a; b]) in
+  match k with
+  | X.Trunc -> ints (); require "trunc" (I.gt (T.bytes a) (T.bytes b))
+  | X.Zext | X.Sext -> ints (); require "extend" (I.lt (T.bytes a) (T.bytes b))
+  | X.Fptosi | X.Fptoui -> require "fp to int" (T.float_ a); require "integer" (T.integer b)
+  | X.Sitofp | X.Uitofp -> require "integer" (T.integer a); require "int to fp" (T.float_ b)
+  | X.Fpext -> same a T.F32; same b T.F64
+  | X.Fptrunc -> same a T.F64; same b T.F32
+  | X.Bitcast ->
+    require "bitcast pointer" (Core.Bool.not (L.exists T.pointer [a;b]));
+    require "bitcast width" (I.equal (T.bytes a) (T.bytes b))
+  | X.Ptr_to_int -> same a (T.Ptr T.Raw); same b T.I64
+  | X.Int_to_ptr -> same a T.I64; same b (T.Ptr T.Raw)
+  | X.Addr_space_cast ->
+    match a, b with
+    | T.Ptr T.Gc, T.Ptr T.Raw | T.Ptr T.Raw, T.Ptr T.Gc -> ()
+    | _ -> invalid "address space cast"
+
+let abi_equal a b =
+  match a, b with
+  | X.Signed t, X.Signed u | X.Unsigned t, X.Unsigned u | X.Plain t, X.Plain u -> T.equal t u
+  | X.Bool, X.Bool -> true
+  | _ -> false
+let check_abi arg =
+  match arg with
+  | X.Signed t | X.Unsigned t -> (match t with T.I8 | T.I16 -> () | _ -> invalid "extension attribute")
+  | _ -> ()
+let check_extern seen name (abi : X.c_sig) =
+  let valid c = match c with '_' -> true | _ -> Core.Char.is_alphanum c in
+  require "C symbol" (Core.Bool.not (Core.String.is_empty name));
+  require "C symbol" (Core.String.for_all valid name);
+  require "C symbol" (Core.Bool.not (Core.Char.is_digit (Core.String.get name 0)));
+  require "reserved symbol" (Core.Bool.not (L.mem String.equal name ["main"; "_setjmp"; "_longjmp"]));
+  require "reserved runtime" (Core.Bool.not (Core.String.starts_with "stag_rt_" name));
+  L.iter check_abi abi.params;
+  (match abi.result with None -> () | Some a -> check_abi a);
+  match L.assoc String.equal name seen.* with
+  | None -> seen.* <- Cons (Box.make ((name, abi), seen.*))
+  | Some prev ->
+    require "C parameters" (L.equal abi_equal prev.params abi.params);
+    match prev.result, abi.result with
+    | None, None -> ()
+    | Some x, Some y -> require "C result" (abi_equal x y)
+    | _ -> invalid "C result"
+
+(* A normal setjmp result leaves the frame installed. On the exceptional
+   edge stag_rt_raise has already popped it. Require an explicit zero
+   test so the two continuations cannot silently share a stack state. *)
+let check_handlers (f : F.t) =
+  let states = Ptr.make M.empty in
+  let blocks = M.of_list I.compare (L.map (fun (b : B.t) -> (b.id,b)) f.blocks) in
+  let zero = L.concat_map (fun (b : B.t) -> L.filter_map (fun (i : X.t) ->
+    match i.op, i.dst with X.Const_i32 0, Some (v,_) -> Some (v,()) | _ -> None) b.body) f.blocks in
+  let zeros = M.of_list I.compare zero in
+  let visit id stack =
+    match M.find I.compare states.* id with
+    | Some prev -> require "handler stack at join" (L.equal I.equal stack prev)
+    | None ->
+      states.* <- M.add I.compare states.* id stack;
+      let b = match M.find I.compare blocks id with Some b -> b | None -> invalid "handler block" in
+      let jump = Ptr.make None in
+      let pop k xs = match xs with
+        | Cons *(top,rest) -> require "handler order" (I.equal top k); rest
+        | [] -> invalid "handler underflow"
+      in
+      let step xs (i : X.t) =
+        (match jump.*, i.op with
+         | Some _, (X.Exn_push _ | X.Exn_pop _) -> invalid "handler change before setjmp branch"
+         | _ -> ());
+        match i.op, i.dst with
+        | X.Exn_push k, _ ->
+          require "handler reuse" (Core.Bool.not (L.mem I.equal k xs));
+          Cons (Box.make (k,xs))
+        | X.Exn_pop k, _ -> pop k xs
+        | X.Exn_setjmp k, Some (v,_) ->
+          let rest = pop k xs in
+          (match jump.* with None -> () | _ -> invalid "multiple setjmp");
+          jump.* <- Some (v,rest); xs
+        | _ -> xs
+      in
+      let out = L.fold_left step stack b.body in
+      let send (e : E.edge) xs = visit e.target xs in
+      match jump.*, b.term with
+      | None, (E.Return _ | E.Tail_call (_, _)) -> require "active handler on return" (L.is_empty out)
+      | None, term -> L.iter (fun e -> send e out) (E.edges term)
+      | Some (v,rest), E.Branch (cond,a,c) ->
+        let test (i : X.t) = match i.op, i.dst with
+          | X.Icmp (op,l,r), Some (x,_) ->
+            (match I.equal x cond, I.equal l v, I.equal r v with
+             | true,true,_ -> require "setjmp zero" (M.mem I.compare zeros r); Some op
+             | true,_,true -> require "setjmp zero" (M.mem I.compare zeros l); Some op
+             | _ -> None)
+          | _ -> None
+        in
+        (match L.find_map test b.body with
+         | Some X.Eq -> send a out; send c rest
+         | Some X.Ne -> send a rest; send c out
+         | _ -> invalid "setjmp branch")
+      | Some (v,rest), E.Switch (x,[(0,e)],fallback) ->
+        require "setjmp switch" (I.equal x v); send e out; send fallback rest
+      | _ -> invalid "missing setjmp branch"
+  in
+  visit (L.hd_exn f.blocks).id []
+
+let verify (p : P.t) =
+  let builtin op =
+    match X.runtime_needs_context op with
+    | true -> None
+    | false -> match X.signature op with
+      | params, result ->
+        let plain t = X.Plain t in
+        Some (X.runtime_symbol op, ({params = L.map plain params; result = Core.Option.map plain result} : X.c_sig))
+  in
+  let seen = Ptr.make (L.filter_map builtin X.runtime_symbols) in
+  let fn id =
+    match L.find (fun (f : F.t) -> I.equal f.id id) p.functions with
+    | None -> invalid "unknown function"
+    | Some f -> require "missing entry block" (Core.Bool.not (L.is_empty f.blocks)); f
+  in
+  ids (L.map (fun (f : F.t) -> f.id) p.functions);
+  ids (L.map (fun (g : P.global) -> storage g.size g.bitmap; g.id) p.globals);
+  ids (L.map (fun pair -> match pair with
+    | id, P.Bytes _ -> id
+    | id, P.Closure k ->
+      (match F.params (fn k) with Cons *(T.Ptr T.Gc, _) -> () | _ -> invalid "missing closure parameter");
+      id) p.statics);
+  ids (L.map (fun pair -> match pair with id, _ -> require "builtin exception" (I.ge id 4);
+    require "exception id" (I.le id 4294967295); id) p.exceptions);
+  let entry = fn p.entry in
+  require "entry caller region" (Core.Bool.not entry.uses_caller_region);
+  require "entry arguments" (L.is_empty (F.params entry));
+  (match entry.ret_ty with None | Some T.I32 -> () | _ -> invalid "entry result");
+  let check (f : F.t) =
+    require "missing entry block" (Core.Bool.not (L.is_empty f.blocks));
+    let slots = L.map (fun (s : Stack_slot.t) ->
+      storage s.size s.bitmap;
+      require "alignment" (I.gt s.align 0);
+      require "alignment" (I.equal 0 (I.band s.align (I.pred s.align)));
+      require "alignment" (I.le s.align 536870912);
+      (match Bits.is_pointer_free s.bitmap with true -> () | false -> require "pointer alignment" (I.equal s.align 8));
+      s.id) f.slots in
+    let handlers = L.map (fun (s : Exn_slot.t) -> s.id) f.exceptions in
+    ids slots; ids handlers;
+    let blocks = L.map (fun (b : B.t) -> b.id) f.blocks in
+    ids blocks;
+    let start = L.hd_exn blocks in
+    let edge (e : E.edge) =
+      require "unknown target" (L.mem I.equal e.target blocks);
+      require "jump to entry" (Core.Bool.not (I.equal start e.target));
+      require "edge arity" (I.equal (L.length e.args) (L.length (F.block f e.target).params))
+    in
+    let defs = Ptr.make M.empty in
+    let define b pos pair =
+      match pair with id, t ->
+        require "negative register" (I.ge id 0);
+        require "duplicate definition" (Core.Bool.not (M.mem I.compare defs.* id));
+        defs.* <- M.add I.compare defs.* id (b, pos, t)
+    in
+    let collect (b : B.t) =
+      L.iter edge (E.edges b.term);
+      L.iter (define b.id (-1)) b.params;
+      L.iteri (fun pos (i : X.t) ->
+        match i.dst with
+        | None -> ()
+        | Some pair -> define b.id pos pair) b.body
+    in
+    L.iter collect f.blocks;
+    let dominates = Cfg.dominance f in
+    let local = Cfg.local_slot_vregs f in
+    let raw = T.Ptr T.Raw in
+    let gc = T.Ptr T.Gc in
+    let block (b : B.t) =
+      let use pos x =
+        match M.find I.compare defs.* x with
+        | None -> invalid "undefined register"
+        | Some (owner, index, t) ->
+          require "dominance" (match I.equal owner b.id with
+            | true -> I.lt index pos | false -> dominates owner b.id);
+          t
+      in
+      let call types args = require "call arguments" (L.equal T.equal types args) in
+      let instruction pos (i : X.t) =
+        let ty = use pos in
+        let ptr x = require "expected pointer" (T.pointer (ty x)) in
+        let test pred x = require "operand type" (pred (ty x)) in
+        let bin pred x y = test pred x; same (ty x) (ty y); Some (ty x) in
+        let constant t n = require "constant range" (T.fits t n); Some t in
+        let desc (d : X.descriptor) array =
+          storage d.bytes d.bitmap;
+          (match array, Bits.is_pointer_free d.bitmap with
+           | true, false -> require "array stride" (I.equal (I.rem d.bytes 8) 0)
+           | _ -> ());
+          Some gc
+        in
+        let expected =
+          match i.op with
+          | X.Const_i8 n -> constant T.I8 n | X.Const_i16 n -> constant T.I16 n
+          | X.Const_i32 n -> constant T.I32 n | X.Const_i64 _ -> Some T.I64
+          | X.Const_f32 n -> require "float bits" (I.ge n 0); require "float bits" (I.le n (T.mask T.I32)); Some T.F32
+          | X.Const_f64 _ -> Some T.F64
+          | X.Null_ptr a -> Some (T.Ptr a)
+          | X.Fn_addr id -> let _ = fn id in Some raw
+          | X.Static_addr id -> require "static" (L.exists (fun pair -> match pair with k, _ -> I.equal id k) p.statics); Some gc
+          | X.Global_addr id -> require "global" (L.exists (fun (g : P.global) -> I.equal g.id id) p.globals); Some raw
+          | X.Stack_slot_addr id -> require "slot" (L.mem I.equal id slots); Some raw
+          | X.Exn_slot_addr id -> require "handler" (L.mem I.equal id handlers); Some raw
+          | X.Binop (_, x, y) -> bin T.integer x y
+          | X.Fbinop (_, x, y) -> bin T.float_ x y
+          | X.Icmp (k, x, y) ->
+            same (ty x) (ty y);
+            (match k, ty x with (X.Eq | X.Ne), T.Ptr _ -> () | _ -> test T.integer x);
+            Some T.I8
+          | X.Fcmp (_, x, y) -> test T.float_ x; same (ty x) (ty y); Some T.I8
+          | X.Neg x | X.Not x -> test T.integer x; Some (ty x)
+          | X.Fneg x -> test T.float_ x; Some (ty x)
+          | X.Cast (k, x, t) -> cast k (ty x) t; Some t
+          | X.Ptr_add (x, n) -> ptr x; same (ty n) T.I64; Some (ty x)
+          | X.Load (x, _, t) -> ptr x; Some t
+          | X.Store (x, _, y, t) -> ptr x; same (ty y) t; None
+          | X.Memcpy (x, y, n) -> ptr x; ptr y; same (ty n) T.I64; None
+          | X.Memzero (x, n) -> ptr x; same (ty n) T.I64; None
+          | X.Gc_alloc x | X.Region_alloc x -> same (ty x) T.I64; Some gc
+          | X.Gc_alloc_fixed d | X.Region_alloc_fixed d -> desc d false
+          | X.Gc_alloc_array (d, n) | X.Region_alloc_array (d, n) -> same (ty n) T.I64; desc d true
+          | X.Region_enter -> Some T.I64
+          | X.Region_exit x -> same (ty x) T.I64; None
+          | X.Direct_call (id, xs, t) ->
+            let target = fn id in call (F.params target) (L.map ty xs); returns target.ret_ty t; t
+          | X.Indirect_call (x, xs, t) -> same (ty x) raw; let _ = L.map ty xs in t
+          | X.Runtime_call (r, xs) ->
+            (match X.signature r with ts, t -> call ts (L.map ty xs); t)
+          | X.Extern_c_call (name, abi, xs) ->
+            check_extern seen name abi;
+            call (L.map X.abi_ty abi.params) (L.map ty xs);
+            Core.Option.map X.abi_ty abi.result
+          | X.Exn_push id | X.Exn_pop id -> require "handler" (L.mem I.equal id handlers); None
+          | X.Exn_setjmp id -> require "handler" (L.mem I.equal id handlers); Some T.I32
+          | X.Take_pending_exn -> Some gc
+          | X.Opaque x -> let _ = ty x in None
+        in
+        returns expected (Core.Option.map (fun pair -> match pair with _, t -> t) i.dst)
+      in
+      L.iteri instruction b.body;
+      let ty = use (L.length b.body) in
+      L.iter (fun (e : E.edge) ->
+        call (L.map (fun pair -> match pair with _, t -> t) (F.block f e.target).params) (L.map ty e.args)) (E.edges b.term);
+      let escape x = match T.pointer (ty x) with false -> () | true -> require "escaping local" (Core.Bool.not (L.mem I.equal x local)) in
+      match b.term with
+      | E.Jump _ | E.Unreachable -> ()
+      | E.Branch (x, _, _) -> same (ty x) T.I8
+      | E.Switch (x, cases, _) ->
+        let t = ty x in
+        require "switch type" (T.integer t);
+        let key pair =
+          match pair with k, _ ->
+            require "switch range" (T.fits t k);
+            I.band k (T.mask t)
+        in
+        unique "duplicate switch key" (L.map key cases)
+      | E.Return x -> returns f.ret_ty (Core.Option.map ty x);
+        (match x with None -> () | Some v -> escape v)
+      | E.Raise x -> escape x; same gc (ty x)
+      | E.Tail_call (callee, args) ->
+        L.iter escape args;
+        let ts = L.map ty args in
+        match callee with
+        | E.Direct id -> let target = fn id in call (F.params target) ts; returns target.ret_ty f.ret_ty
+        | E.Indirect (x, t) -> escape x; same (ty x) raw; returns t f.ret_ty
+    in
+    L.iter block f.blocks;
+    check_handlers f
+  in
+  L.iter check p.functions
+
+let program p = match verify p with () -> Ok () | exception Invalid_argument msg -> Error msg

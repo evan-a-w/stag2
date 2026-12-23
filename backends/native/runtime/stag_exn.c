@@ -83,6 +83,7 @@ _Noreturn void stag_rt_raise(stag_rt_t *rt, void *exn) {
     }
     rt->pending = exn;
     stag_rt_exn_pop(rt, f);
+    if (f->state.ffi_depth > rt->ffi_depth) abort();
     while (rt->ffi_depth > f->state.ffi_depth) stag_rt_ffi_leave(rt, rt->ffi_depth);
     stag_restore_stacks(rt, f);
     _longjmp(f->state.env, 1);

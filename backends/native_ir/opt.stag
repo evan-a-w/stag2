@@ -1,0 +1,428 @@
+module I = Core.Int
+module L = Core.List
+module X = Instr
+module T = Ty
+module E = Terminator
+module B = Block
+module F = Func
+module P = Program
+module M = Core.Map
+
+let cons x xs = Cons (Box.make (x, xs))
+let identity x = x
+let get xs x = L.assoc I.equal x xs
+let resolve copies x =
+  let follow seen v =
+    match get copies v with
+    | None -> v
+    | Some y ->
+      match M.mem I.compare seen v with
+      | true -> raise (Invalid_argument "cyclic SSA substitution")
+      | false -> follow (M.add I.compare seen v ()) y
+  in follow M.empty x
+let substitute copies (f : F.t) =
+  let rename = resolve copies in
+  let instr (i : X.t) = {i with op = X.map rename i.op} in
+  let change (b : B.t) =
+    {b with body = L.map instr b.body; term = E.map rename identity b.term}
+  in
+  {f with blocks = L.map change f.blocks}
+let fresh_ids f =
+  let largest n pair = match pair with v, _ -> I.max n v in
+  let next = Ptr.make (L.fold_left largest (-1) (F.definitions f)) in
+  fun (_ : unit) -> next.* <- I.succ next.*; next.*
+
+let prune (f : F.t) = {f with blocks = Cfg.rpo f}
+
+(* A promotable slot has one typed view and no escape. Use a block
+   parameter at every join, then remove trivial parameters below. *)
+let promote_one fresh (f : F.t) (slot : Stack_slot.t) =
+  let addresses = L.concat_map (fun (b : B.t) ->
+    L.filter_map (fun (i : X.t) ->
+      match i.dst, i.op with
+      | Some (v, _), X.Stack_slot_addr k -> (match I.equal k slot.id with true -> Some v | false -> None)
+      | _ -> None) b.body) f.blocks in
+  let addr x = L.mem I.equal x addresses in
+  let known = Ptr.make None in
+  let compatible t =
+    let good = match known.* with None -> true | Some u -> T.equal u t in
+    known.* <- Some t;
+    match good, I.equal slot.size (T.bytes t) with
+    | true, true -> Core.Bool.equal (T.equal t (T.Ptr T.Gc)) (Native_layout.Bitmap.bit_at slot.bitmap 0)
+    | _ -> false
+  in
+  let legal (i : X.t) =
+    match i.op with
+    | X.Exn_setjmp _ -> false
+    | _ ->
+      match L.exists addr (X.uses i.op) with
+      | false -> true
+      | true ->
+        match i.op with
+        | X.Load (_, 0, t) -> compatible t
+        | X.Store (_, 0, x, t) -> (match addr x with true -> false | false -> compatible t)
+        | _ -> false
+  in
+  let safe (b : B.t) =
+    match L.exists addr (E.uses b.term) with true -> false | false -> L.for_all legal b.body
+  in
+  let ok = L.for_all safe f.blocks in
+  match ok, known.* with
+  | true, Some t ->
+    let zero = match t with
+      | T.Ptr a -> X.Null_ptr a | T.I8 -> X.Const_i8 0 | T.I16 -> X.Const_i16 0
+      | T.I32 -> X.Const_i32 0 | T.I64 -> X.Const_i64 0
+      | T.F32 -> X.Const_f32 0 | T.F64 -> X.Const_f64 0
+    in
+    let copies = Ptr.make [] in
+    let change index (b : B.t) =
+      let initial = fresh () in
+      let current = Ptr.make initial in
+      let step (i : X.t) =
+        match i.dst, i.op with
+        | Some (v, _), X.Stack_slot_addr _ -> (match addr v with true -> None | false -> Some i)
+        | Some (v, _), X.Load (p, _, _) ->
+          (match addr p with false -> Some i | true -> copies.* <- cons (v, current.*) copies.*; None)
+        | _, X.Store (p, _, x, _) -> (match addr p with false -> Some i | true -> current.* <- x; None)
+        | _ -> Some i
+      in
+      let body = L.filter_map step b.body in
+      let extra (e : E.edge) = {e with args = cons current.* e.args} in
+      let term = E.map identity extra b.term in
+      match index with
+      | 0 -> {b with body = cons (X.def initial t zero) body; term = term}
+      | _ -> {b with params = cons (initial, t) b.params; body = body; term = term}
+    in
+    let blocks = L.mapi change f.blocks in
+    let slots = L.filter (fun (s : Stack_slot.t) -> Core.Bool.not (I.equal s.id slot.id)) f.slots in
+    substitute copies.* {f with blocks = blocks; slots = slots}
+  | _ -> f
+
+let promote (f : F.t) = L.fold_left (promote_one (fresh_ids f)) f f.slots
+
+let simplify (f : F.t) =
+  let copies = Ptr.make [] in
+  let removable (b : B.t) =
+    let incoming = Cfg.incoming f b.id in
+    let check i pair =
+      match pair with id, _ ->
+        let args = L.map (fun p -> match p with _, e -> L.nth_exn (e : E.edge).args i) incoming in
+        let others = L.filter (fun x -> Core.Bool.not (I.equal x id)) args in
+        match L.dedup I.compare others with
+        | [x] -> copies.* <- cons (id, x) copies.*; Some i
+        | _ -> None
+    in
+    (b.id, L.filter_map identity (L.mapi check b.params))
+  in
+  let removed = L.map removable f.blocks in
+  let keep id xs =
+    let indices = L.assoc_exn I.equal id removed in
+    let pick i x = match L.mem I.equal i indices with true -> None | false -> Some x in
+    L.filter_map identity (L.mapi pick xs)
+  in
+  let edge (e : E.edge) = {e with args = keep e.target e.args} in
+  let change (b : B.t) = {b with params = keep b.id b.params; term = E.map identity edge b.term} in
+  match copies.* with
+  | [] -> f
+  | _ -> simplify (substitute copies.* {f with blocks = L.map change f.blocks})
+
+let lookup map key fallback = match M.find I.compare map key with Some x -> x | None -> fallback
+let thread (f : F.t) =
+  let preds = Ptr.make M.empty in
+  let blocks = M.of_list I.compare (L.map (fun (b : B.t) ->
+    L.iter (fun (e : E.edge) ->
+      preds.* <- M.add I.compare preds.* e.target (I.succ (lookup preds.* e.target 0))) (E.edges b.term);
+    (b.id,b)) f.blocks) in
+  (* RPO places a unique predecessor before its successor. *)
+  let removed = Ptr.make M.empty in
+  let merge (b : B.t) =
+    let follow acc (x : B.t) =
+      let body = L.rev_append x.body acc in
+      let finish (_ : unit) = {b with body = L.rev body; term = x.term} in
+      match x.term with
+      | E.Jump e ->
+        (match lookup preds.* e.target 0, M.find I.compare blocks e.target with
+         | 1, Some next ->
+           (match next.params with
+            | [] -> removed.* <- M.add I.compare removed.* next.id (); follow body next
+            | _ -> finish ())
+         | _ -> finish ())
+      | _ -> finish ()
+    in
+    match M.mem I.compare removed.* b.id with true -> None | false -> Some (follow [] b)
+  in
+  {f with blocks = L.filter_map merge (Cfg.rpo f)}
+
+(* Calls through a known code address, or through the immutable first
+   word of a static closure. Track fresh local code stores until an alias
+   or unknown memory effect could change the word. *)
+let devirtualise (p : P.t) (f : F.t) =
+  let targets = Ptr.make [] in
+  let types = M.of_list I.compare (F.definitions f) in
+  let target x args ret =
+    let matches v t = match M.find I.compare types v with Some u -> T.equal u t | None -> false in
+    match get targets.* x with
+    | None -> None
+    | Some k ->
+      let g = P.fn p k in
+      let result = match g.ret_ty,ret with
+        | None,None -> true | Some a,Some b -> T.equal a b | _ -> false in
+      let params = F.params g in
+      match result, I.equal (L.length args) (L.length params) with
+      | true,true ->
+        (match L.for_all identity (L.map2_exn matches args params) with true -> Some k | false -> None)
+      | _ -> None
+  in
+  let statics = Ptr.make [] in
+  let block (b : B.t) =
+    let local = Ptr.make [] in
+    let fresh = Ptr.make [] in
+    let change (i : X.t) =
+      let remember v k = targets.* <- cons (v, k) targets.* in
+      let invalidate (_ : unit) = local.* <- [] in
+      match i.dst, i.op with
+      | Some (v, _), X.Fn_addr k -> remember v k; i
+      | Some (v, _), X.Static_addr id ->
+        (match get p.statics id with Some (P.Closure k) -> statics.* <- cons (v, k) statics.* | _ -> ()); i
+      | Some (v, _), (X.Gc_alloc _ | X.Gc_alloc_fixed _ | X.Region_alloc _ | X.Region_alloc_fixed _) ->
+        fresh.* <- cons v fresh.*; i
+      | _, X.Store (base, offset, x, _) ->
+        invalidate ();
+        (match offset, L.mem I.equal base fresh.*, get targets.* x with
+         | 0, true, Some k -> local.* <- [(base, k)]
+         | _ -> ());
+        i
+      | Some (v, T.Ptr T.Raw), X.Load (base, 0, _) ->
+        (match get (L.append statics.* local.*) base with Some k -> remember v k | None -> ()); i
+      | _, X.Indirect_call (x, args, ret) ->
+        invalidate ();
+        (match target x args ret with None -> i | Some k -> {i with op = X.Direct_call (k, args, ret)})
+      | _, (X.Direct_call (_, _, _) | X.Extern_c_call (_, _, _) | X.Runtime_call (_, _)
+           | X.Memcpy (_, _, _) | X.Memzero (_, _) | X.Opaque _ | X.Exn_setjmp _) -> invalidate (); i
+      | _ -> i
+    in
+    let body = L.map change b.body in
+    let term = match b.term with
+      | E.Tail_call (E.Indirect (x, ret), args) ->
+        (match target x args ret with Some k -> E.Tail_call (E.Direct k, args) | None -> b.term)
+      | _ -> b.term
+    in
+    {b with body = body; term = term}
+  in
+  {f with blocks = L.map block f.blocks}
+
+(* Inline straight-line leaf functions without introducing a frame or
+   duplicating control flow. All cloned definitions receive fresh IDs. *)
+let inline_small p (f : F.t) =
+  (* Inlining must not introduce a new local provenance path through a
+     call result, even an integer later used as a pointer offset. *)
+  let locals = M.of_list I.compare (L.map (fun v -> (v,())) (Cfg.local_slot_vregs f)) in
+  let forwards_local callee bindings result =
+    match result with
+    | None -> false
+    | Some r ->
+      let seed pair = match pair with param, arg ->
+        match M.mem I.compare locals arg with true -> Some param | false -> None in
+      match L.filter_map seed bindings with
+      | [] -> false
+      | seeds -> L.mem I.equal r (Cfg.derived callee seeds)
+  in
+  let fresh = fresh_ids f in
+  let copies = Ptr.make [] in
+  let eligible (i : X.t) =
+    match i.op with X.Direct_call (_, _, _) | X.Indirect_call (_, _, _) | X.Exn_setjmp _ -> false | _ -> true
+  in
+  let change (i : X.t) =
+    match i.op with
+    | X.Direct_call (id, args, _) ->
+      let callee = P.fn p id in
+      (match callee.slots, callee.exceptions, callee.blocks with
+       | [], [], [b] ->
+         (match b.term, I.le (L.length b.body) 24, L.for_all eligible b.body with
+          | E.Return result, true, true ->
+            let bindings = L.zip_exn (L.map (fun pair -> match pair with v, _ -> v) b.params) args in
+            (match forwards_local callee bindings result with
+             | true -> [i]
+             | false ->
+               let env = Ptr.make bindings in
+               let rename v = L.assoc_exn I.equal v env.* in
+               let clone (j : X.t) =
+                 let op = X.map rename j.op in
+                 match j.dst with None -> X.effect op | Some (v, t) ->
+                   let n = fresh () in env.* <- cons (v, n) env.*; X.def n t op
+               in
+               let body = L.map clone b.body in
+               (match i.dst, result with
+                | Some (v, _), Some r -> copies.* <- cons (v, rename r) copies.*
+                | _ -> ());
+               body)
+          | _ -> [i])
+       | _ -> [i])
+    | _ -> [i]
+  in
+  let blocks = L.map (fun (b : B.t) -> {b with body = L.concat (L.map change b.body)}) f.blocks in
+  substitute copies.* {f with blocks = blocks}
+
+(* Propagate region effects backwards through recursive components.
+   Unknown calls may allocate even if an annotation is missing. *)
+let region_effects (p : P.t) =
+  let callers = Ptr.make M.empty in
+  let seeds = Ptr.make [] in
+  let scan (f : F.t) =
+    let mark (_ : unit) = seeds.* <- cons f.id seeds.* in
+    let calls k = callers.* <- M.add I.compare callers.* k (cons f.id (lookup callers.* k [])) in
+    (match f.uses_caller_region with true -> mark () | _ -> ());
+    L.iter (fun (b : B.t) ->
+      L.iter (fun (i : X.t) -> match i.op with
+        | X.Region_alloc _ | X.Region_alloc_fixed _ | X.Region_alloc_array (_, _)
+        | X.Indirect_call (_,_,_) | X.Extern_c_call (_,_,_) -> mark ()
+        | X.Direct_call (k,_,_) -> calls k
+        | _ -> ()) b.body;
+      match b.term with
+      | E.Tail_call (E.Direct k,_) -> calls k
+      | E.Tail_call (E.Indirect (_, _),_) -> mark ()
+      | _ -> ()) f.blocks
+  in
+  L.iter scan p.functions;
+  let visit seen k =
+    match M.mem I.compare seen k with
+    | true -> seen
+    | false -> L.fold_left visit (M.add I.compare seen k ()) (lookup callers.* k [])
+  in
+  L.fold_left visit M.empty seeds.*
+
+let regions effects (f : F.t) =
+  let uses = Ptr.make M.empty in
+  let count v = uses.* <- M.add I.compare uses.* v (I.succ (lookup uses.* v 0)) in
+  L.iter (fun (b : B.t) ->
+    L.iter (fun (i : X.t) -> L.iter count (X.uses i.op)) b.body;
+    L.iter count (E.uses b.term)) f.blocks;
+  let barrier op = match op with
+    | X.Region_alloc _ | X.Region_alloc_array (_, _) | X.Region_alloc_fixed _
+    | X.Indirect_call (_, _, _) | X.Exn_push _ | X.Exn_setjmp _ | X.Extern_c_call (_, _, _) -> true
+    | X.Direct_call (k, _, _) -> M.mem I.compare effects k
+    | _ -> false
+  in
+  let rec_body body =
+    match body with
+    | [] -> []
+    | Cons *(i, rest) ->
+      let tail = rec_body rest in
+      match (i : X.t).op, i.dst with
+      | X.Region_enter, Some (v, _) ->
+        let scan acc xs =
+          match xs with
+          | [] -> cons i tail
+          | Cons *(j, more) ->
+            match (j : X.t).op with
+            | X.Region_exit u ->
+              (match I.equal u v, lookup uses.* v 0 with
+               | true, 1 -> L.rev_append acc more
+               | _ -> cons i tail)
+            | X.Region_enter -> cons i tail
+            | op -> match barrier op with true -> cons i tail | false -> scan (cons j acc) more
+        in
+        scan [] tail
+      | _ -> cons i tail
+  in
+  {f with blocks = L.map (fun (b : B.t) -> {b with body = rec_body b.body}) f.blocks}
+
+let fold (f : F.t) =
+  let values = Ptr.make [] in
+  let copies = Ptr.make [] in
+  let number x = get values.* (resolve copies.* x) in
+  let eval k a b =
+    match k with
+    | X.Add -> Some (I.add a b) | X.Sub -> Some (I.sub a b) | X.Mul -> Some (I.mul a b)
+    | X.And -> Some (I.band a b) | X.Or -> Some (I.bor a b) | X.Xor -> Some (I.bxor a b)
+    | _ -> None
+  in
+  let change (i : X.t) =
+    match i.dst with
+    | None -> i
+    | Some (v, t) ->
+      let constant n =
+        let pair =
+          match t with
+          | T.I8 -> let m = I.band n (T.mask t) in (m, X.Const_i8 m)
+          | T.I16 -> let m = I.band n (T.mask t) in (m, X.Const_i16 m)
+          | T.I32 -> let m = I.band n (T.mask t) in (m, X.Const_i32 m)
+          | _ -> (n, X.Const_i64 n)
+        in
+        match pair with value, op -> values.* <- cons (v, value) values.*; {i with op = op}
+      in
+      let copy x = copies.* <- cons (v, x) copies.*; i in
+      match i.op with
+      | X.Const_i8 n | X.Const_i16 n | X.Const_i32 n | X.Const_i64 n -> constant n
+      | X.Binop (k, x, y) ->
+        (match number x, number y, k with
+         | Some a, Some b, _ -> (match eval k a b with Some n -> constant n | None -> i)
+         | _, Some 0, (X.Add | X.Sub | X.Or | X.Xor) | _, Some 1, X.Mul -> copy x
+         | _ -> i)
+      | X.Icmp (k, x, y) ->
+        (match number x, number y, k with
+         | Some a, Some b, (X.Eq | X.Ne) ->
+           let eq = match k with X.Eq -> true | _ -> false in
+           constant (match Core.Bool.equal eq (I.equal a b) with true -> 1 | false -> 0)
+         | _ -> i)
+      | _ -> i
+  in
+  let block (b : B.t) =
+    let body = L.map change b.body in
+    let term = match b.term with
+      | E.Branch (x, a, c) ->
+        (match number x with Some 0 -> E.Jump c | Some _ -> E.Jump a | _ -> b.term)
+      | _ -> b.term
+    in
+    {b with body = body; term = term}
+  in
+  let blocks = L.map block f.blocks in
+  prune (substitute copies.* {f with blocks = blocks})
+
+let dce (f : F.t) =
+  let pure op = match op with
+    | X.Const_i8 _ | X.Const_i16 _ | X.Const_i32 _ | X.Const_i64 _ | X.Const_f32 _ | X.Const_f64 _
+    | X.Null_ptr _ | X.Static_addr _ | X.Fn_addr _ | X.Global_addr _ | X.Stack_slot_addr _ | X.Exn_slot_addr _
+    | X.Binop ((X.Add | X.Sub | X.Mul | X.And | X.Or | X.Xor | X.Shl | X.Lshr | X.Ashr), _, _)
+    | X.Fbinop (_, _, _) | X.Icmp (_, _, _) | X.Fcmp (_, _, _)
+    | X.Neg _ | X.Not _ | X.Fneg _ | X.Cast (_, _, _) | X.Ptr_add (_, _) | X.Load (_, _, _) -> true
+    | _ -> false
+  in
+  let defs = Ptr.make M.empty in
+  let live = Ptr.make M.empty in
+  let mark v =
+    match M.mem I.compare live.* v with
+    | true -> ()
+    | false ->
+      live.* <- M.add I.compare live.* v ();
+      L.iter mark (lookup defs.* v [])
+  in
+  let removable (i : X.t) =
+    match i.dst, pure i.op with Some (v,_), true -> Some v | _ -> None
+  in
+  L.iter (fun (b : B.t) -> L.iter (fun (i : X.t) ->
+    match removable i with
+    | None -> ()
+    | Some v -> defs.* <- M.add I.compare defs.* v (X.uses i.op)) b.body) f.blocks;
+  L.iter (fun (b : B.t) ->
+    L.iter mark (E.uses b.term);
+    L.iter (fun (i : X.t) -> match removable i with
+      | None -> L.iter mark (X.uses i.op) | Some _ -> ()) b.body) f.blocks;
+  let keep i = match removable i with None -> true | Some v -> M.mem I.compare live.* v in
+  {f with blocks = L.map (fun (b : B.t) -> {b with body = L.filter keep b.body}) f.blocks}
+
+let run enabled (p : P.t) =
+  Verify.verify p;
+  match enabled with
+  | false -> p
+  | true ->
+    let prepare f = devirtualise p (simplify (promote (prune f))) in
+    let prepared = {p with functions = L.map prepare p.functions} in
+    let effects = region_effects prepared in
+    let finish f =
+      let body = inline_small prepared f in
+      dce (thread (simplify (fold (regions effects body))))
+    in
+    let result = {p with functions = L.map finish prepared.functions} in
+    Verify.verify result;
+    result
