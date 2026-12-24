@@ -30,7 +30,15 @@
         let llvm = pkgs.llvmPackages_21;
         in llvm.stdenv.mkDerivation {
           name = "stag-runtime";
-          src = ./backends/native;
+          src = pkgs.lib.fileset.toSource {
+            root = ./backends/native;
+            fileset = pkgs.lib.fileset.unions [
+              ./backends/native/include
+              ./backends/native/runtime
+              ./backends/native/jit/host.c
+              ./backends/native/jit/host.h
+            ];
+          };
           nativeBuildInputs = [ llvm.llvm ];
           dontConfigure = true;
           buildPhase = "bash runtime/build.sh build";

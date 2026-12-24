@@ -80,7 +80,7 @@ static std::unique_ptr<Module> loadModule(const char *path, LLVMContext &ctx, Mo
   // The differential harness registers process-wide exit callbacks whose
   // lifetime exceeds this module. It requires the executable runner.
   for (const char *symbol : {"stag_test_init", "atexit", "at_quick_exit", "stag_exit", "stag_jit_run"}) {
-    if (auto *fn = module->getFunction(symbol); fn && !fn->use_empty()) {
+    if (auto *fn = module->getNamedValue(symbol); fn && !fn->use_empty()) {
       errs() << path << ": " << symbol << " requires an isolated executable\n";
       return nullptr;
     }

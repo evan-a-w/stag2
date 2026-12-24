@@ -3,13 +3,13 @@
 set -euo pipefail
 unset CDPATH
 out=${1:-_build}
-mkdir -p "$out"
-out=$(cd "$out" && pwd)
+mkdir -p -- "$out"
+out=$(cd -- "$out" && pwd)
 tmp=$(mktemp -d "$out/.runtime.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-cd "$(dirname "$0")/.."
+cd -- "$(dirname -- "$0")/.."
 
-flags=(-std=c11 -O2 -fPIC -pthread -Iinclude -Iruntime)
+flags=(-std=c11 -O2 -fPIC -Iinclude -Iruntime)
 objects=()
 modules=()
 for source in runtime/stag_{heap,stack,gc,exn,prim}.c; do
@@ -22,6 +22,6 @@ for source in runtime/stag_{heap,stack,gc,exn,prim}.c; do
     modules+=("$module")
 done
 clang "${flags[@]}" -c jit/host.c -o "$tmp/host.o"
-llvm-ar rcs "$tmp/libstag_rt.a" "${objects[@]}" "$tmp/host.o"
+llvm-ar rcsD "$tmp/libstag_rt.a" "${objects[@]}" "$tmp/host.o"
 llvm-link "${modules[@]}" -o "$tmp/stag_rt.bc"
 mv "$tmp/libstag_rt.a" "$tmp/stag_rt.bc" "$out/"
