@@ -60,11 +60,15 @@ struct Inputs {
     builder.buildPerModuleDefaultPipeline(level).run(module, modules);
   }
 
+  const char *runtimeBitcode = nullptr;
   std::vector<const char *> objects, bitcode;
   std::vector<Generator> generators;
 };
 
-static std::unique_ptr<Module> loadModule(const char *path, LLVMContext &ctx, bool exec) {
+// Trust is attached to one compiler-supplied input, never to the batch.
+enum class ModuleUse { Batch, Runtime, Exec };
+
+static std::unique_ptr<Module> loadModule(const char *path, LLVMContext &ctx, ModuleUse use) {
   SMDiagnostic diagnostic;
   auto module = parseIRFile(path, diagnostic, ctx);
   if (!module) {
@@ -81,10 +85,12 @@ static std::unique_ptr<Module> loadModule(const char *path, LLVMContext &ctx, bo
       return nullptr;
     }
   }
-  if (!exec) {
-    if (auto *fn = module->getFunction("exit"); fn && !fn->use_empty()) {
-      errs() << path << ": exit requires --exec\n";
-      return nullptr;
+  if (use == ModuleUse::Batch) {
+    for (const char *symbol : {"exit", "stag_rt_exit"}) {
+      if (auto *fn = module->getNamedValue(symbol); fn && !fn->use_empty()) {
+        errs() << path << ": " << symbol << " requires --exec\n";
+        return nullptr;
+      }
     }
   }
   return module;
@@ -95,7 +101,8 @@ static int run(LLJIT &jit, const Inputs &inputs, char *path, unsigned index, boo
   auto start = Clock::now();
   ExitOnError check(std::string(path) + ": ");
   auto context = std::make_unique<LLVMContext>();
-  auto module = loadModule(path, *context, guestArgv != nullptr);
+  auto use = guestArgv ? ModuleUse::Exec : ModuleUse::Batch;
+  auto module = loadModule(path, *context, use);
   if (!module) return 1;
   auto *entry = module->getFunction("main");
   auto *i32 = Type::getInt32Ty(*context);
@@ -132,13 +139,18 @@ static int run(LLJIT &jit, const Inputs &inputs, char *path, unsigned index, boo
   }
   for (auto object : inputs.objects)
     check(jit.addObjectFile(scope, check(errorOrToExpected(MemoryBuffer::getFile(object)))));
-  for (auto file : inputs.bitcode) {
+  // Both kinds of C bitcode have already been optimised by Clang.
+  auto addBitcode = [&](const char *file, ModuleUse role) {
     auto ctx = std::make_unique<LLVMContext>();
-    auto input = loadModule(file, *ctx, guestArgv != nullptr);
-    if (!input) return 1;
-    // Clang has already optimised the C bitcode at the requested level.
+    auto input = loadModule(file, *ctx, role);
+    if (!input) return false;
     check(jit.addIRModule(scope, ThreadSafeModule(std::move(input), std::move(ctx))));
-  }
+    return true;
+  };
+  if (inputs.runtimeBitcode && !addBitcode(inputs.runtimeBitcode, ModuleUse::Runtime))
+    return 1;
+  for (auto file : inputs.bitcode)
+    if (!addBitcode(file, use)) return 1;
   inputs.optimise(*module);
   if (inputs.machine && verifyModule(*module, &errs())) return 1;
   check(jit.addIRModule(scope, ThreadSafeModule(std::move(module), std::move(context))));
@@ -172,7 +184,7 @@ static int run(LLJIT &jit, const Inputs &inputs, char *path, unsigned index, boo
 
 int main(int argc, char **argv) {
   auto usage = []() {
-    errs() << "usage: stag-jit --exec [INPUT...] PROGRAM.ll [ARG...]\n       stag-jit [INPUT...] [--offsets [--events FILE] | --quiet] (--no-runtime | RUNTIME.a) PROGRAM.ll... (offsets require seekable stdout)\nINPUT is -O0..-O3, --bitcode FILE, --object FILE, --archive FILE or --library FILE\n";
+    errs() << "usage: stag-jit --exec [INPUT...] [--runtime-bitcode FILE] PROGRAM.ll [ARG...]\n       stag-jit [INPUT...] [--offsets [--events FILE] | --quiet] (--no-runtime | --runtime-bitcode FILE | RUNTIME.a) PROGRAM.ll... (offsets require seekable stdout)\nINPUT is -O0..-O3, --bitcode FILE, --object FILE, --archive FILE or --library FILE\n";
     return 1;
   };
   // Single executable mode owns this process, including stdin and exit().
@@ -193,6 +205,9 @@ int main(int argc, char **argv) {
       else if (arg == "-O2") inputs.level = OptimizationLevel::O2;
       else if (arg == "-O3") inputs.level = OptimizationLevel::O3;
       else if (arg != "-O0") return usage();
+    } else if (arg == "--runtime-bitcode") {
+      if (inputs.runtimeBitcode || no_runtime || ++argi >= argc) return usage();
+      inputs.runtimeBitcode = argv[argi];
     } else if (arg == "--bitcode" || arg == "--object" || arg == "--archive" || arg == "--library") {
       if (++argi >= argc) return usage();
       if (arg == "--bitcode") inputs.bitcode.push_back(argv[argi]);
@@ -213,7 +228,7 @@ int main(int argc, char **argv) {
       if (offsets || quiet) return usage();
       quiet = true;
     } else if (arg == "--no-runtime") {
-      if (no_runtime) return usage();
+      if (no_runtime || inputs.runtimeBitcode) return usage();
       no_runtime = true;
     } else if (arg.starts_with("--")) {
       return usage();
@@ -223,7 +238,7 @@ int main(int argc, char **argv) {
     ++argi;
   }
   if (eventPath && !offsets) return usage();
-  if (!exec && !no_runtime) {
+  if (!exec && !no_runtime && !inputs.runtimeBitcode) {
     if (argi >= argc) return usage();
     inputs.generators.push_back({Generator::Archive, argv[argi++]});
   }

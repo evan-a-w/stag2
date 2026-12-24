@@ -228,6 +228,22 @@ A JavaScript external in a reachable function requires a JS target. The interpre
 
 ## LLVM JIT test host
 
+For the experimental native backend, build the worker and C11 runtime with
+`nix develop -c make _build/stag-jit _build/libstag_rt.a _build/stag_rt.bc`.
+The development shell also sets `STAG2_RUNTIME_A` and `STAG2_RUNTIME_BC` to
+the artefacts from `nix build .#stag-runtime`. The archive includes POSIX
+host I/O for standalone executables. ORC supplies those functions when it
+loads the bitcode.
+
+```sh
+_build/stag-jit --offsets --events events.log --runtime-bitcode _build/stag_rt.bc first.ll second.ll > output.bin
+```
+
+Reserve `--runtime-bitcode` for the compiler's trusted runtime. It may call
+`exit` for fatal errors. Supply user C modules with `--bitcode`. Batch mode
+rejects references to `exit` and `stag_rt_exit` from guest IR and user bitcode.
+Use `--exec` for a single program that needs to exit the process.
+
 With the pinned runtime archives built, run the optional batch comparison from the repository root. It uses LLVM 21 and Node 24.
 
 ```sh

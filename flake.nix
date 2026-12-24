@@ -26,16 +26,33 @@
             install -Dm644 ${./backends/native/include/stag_ffi.h} $out/include/stag_ffi.h
           '';
         };
+      runtimeFor = pkgs:
+        let llvm = pkgs.llvmPackages_21;
+        in llvm.stdenv.mkDerivation {
+          name = "stag-runtime";
+          src = ./backends/native;
+          nativeBuildInputs = [ llvm.llvm ];
+          dontConfigure = true;
+          buildPhase = "bash runtime/build.sh build";
+          installPhase = ''
+            install -Dm644 -t "$out/lib/stag2/runtime" build/libstag_rt.a build/stag_rt.bc
+          '';
+        };
       eachSystem = nixpkgs.lib.genAttrs [
         "aarch64-darwin" "x86_64-darwin"
         "aarch64-linux" "x86_64-linux"
       ];
     in {
       devShells = eachSystem (system:
-        let pkgs = packagesFor system;
+        let
+          pkgs = packagesFor system;
+          runtime = "${runtimeFor pkgs}/lib/stag2/runtime";
+          llvm = pkgs.llvmPackages_21;
         in {
           default = pkgs.mkShellNoCC {
-            packages = [ pkgs.git pkgs.gnumake pkgs.nodejs_24 pkgs.llvmPackages_21.clang ];
+            packages = [ pkgs.git pkgs.gnumake pkgs.nodejs_24 llvm.clang llvm.llvm llvm.llvm.dev ];
+            STAG2_RUNTIME_A = "${runtime}/libstag_rt.a";
+            STAG2_RUNTIME_BC = "${runtime}/stag_rt.bc";
             STAG2_JIT = "${workerFor pkgs}/bin/stag-jit";
           };
         });
@@ -54,6 +71,7 @@
         let pkgs = packagesFor system;
         in {
           stag-jit = workerFor pkgs;
+          stag-runtime = runtimeFor pkgs;
           default = pkgs.stdenvNoCC.mkDerivation {
             name = "stag2";
             src = self;
@@ -70,6 +88,7 @@
               mkdir -p "$out/lib/stag2/"{_build,build_system/build_app,cli/host/node} "$out/bin"
               install -Dm644 -t "$out/lib/stag2/backends/native/jit" backends/native/jit/host.{c,h}
               install -Dm644 -t "$out/lib/stag2/backends/native/include" backends/native/include/stag_ffi.h
+              ln -s "${runtimeFor pkgs}/lib/stag2/runtime" "$out/lib/stag2/runtime"
               cp cli/host/node/platform.mjs "$out/lib/stag2/cli/host/node/"
               cp build_system/build_app/{js_test_coord,js_test_worker}.mjs \
                 "$out/lib/stag2/build_system/build_app/"

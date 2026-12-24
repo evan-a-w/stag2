@@ -4,7 +4,9 @@ cd "$(dirname "$0")/../.."
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 t=backends/native_mono_test
-r=backends/native/runtime
+make _build/stag-jit _build/libstag_rt.a _build/stag_rt.bc
+runtime=(--runtime-bitcode _build/stag_rt.bc)
+bash "$t/test-worker.sh"
 bootstrap/node _build/stag2_build.mjs compile --target=js -o "$d/gen.mjs" native_mono_gen
 generate() { bootstrap/node "$d/gen.mjs" "$@"; }
 generate "$t/ffi.stag.in" "$d/plain.ll" "$d/optimised.ll"
@@ -13,32 +15,36 @@ generate --cell "$d/cell.ll"
 generate --redirect "$d/redirect.ll"
 generate --delayed "$d/delayed.ll"
 generate --bench "$t/bench.stag.in" "$d/bench.ll"
-clang -std=c11 -O2 -fPIC -shared -pthread -Ibackends/native/include -I"$r" \
-    "$r"/stag_{heap,stack,gc,exn,prim}.c backends/native/jit/host.c "$t/ffi.c" -o "$d/libguest.so"
+clang -std=c11 -O2 -fPIC -Ibackends/native/include -emit-llvm -c "$t/ffi.c" -o "$d/ffi.bc"
 printf '42Bthirdsecond\n42424242424242424210653532164607182418800017408' > "$d/expected"
 printf 'setup=init\nhit=abc\ncompleted=\nfailed=partial\ndiagnostic=Uncaught exception Division_by_zero\nhit=ok\ncompleted=\n1\n' > "$d/suite.expected"
 printf 'failed=before\ndiagnostic=Uncaught exception Division_by_zero\n1\n' > "$d/setup.expected"
 for opt in -O0 -O2; do
     for fixture in cell redirect delayed; do
-        STAG_GC_DEBUG=1 _build/stag-jit --exec "$opt" --library "$d/libguest.so" "$d/$fixture.ll" > "$d/result"
+        STAG_GC_DEBUG=1 _build/stag-jit --exec "$opt" "${runtime[@]}" "$d/$fixture.ll" > "$d/result"
         test "$(cat "$d/result")" = 42
     done
     for file in plain optimised; do
-        clang -Wno-unused-command-line-argument -Wno-override-module "$opt" "$d/$file.ll" "$d/libguest.so" -o "$d/app"
+        clang -Wno-unused-command-line-argument -Wno-override-module "$opt" -pthread "$d/$file.ll" "$d/ffi.bc" _build/libstag_rt.a -o "$d/app"
         for debug in 0 1; do
             STAG_GC_DEBUG=$debug "$d/app" > "$d/result"
             cmp "$d/expected" "$d/result"
-            STAG_GC_DEBUG=$debug _build/stag-jit --exec "$opt" --library "$d/libguest.so" "$d/$file.ll" > "$d/result"
+            STAG_GC_DEBUG=$debug _build/stag-jit --exec "$opt" "${runtime[@]}" --bitcode "$d/ffi.bc" "$d/$file.ll" > "$d/result"
             cmp "$d/expected" "$d/result"
         done
     done
-    for name in suite setup; do
-        STAG_GC_DEBUG=1 _build/stag-jit "$opt" --library "$d/libguest.so" --offsets --events "$d/log" --no-runtime "$d/$name.ll" > "$d/data"
-        generate --replay "$t/$name.stag.in" "$d/log" "$d/data" > "$d/replay"
-        diff -u "$d/$name.expected" "$d/replay"
+    # Both setup failure and test failure must allow a subsequent suite.
+    for debug in 0 1; do
+        first=setup second=suite
+        if [[ $debug == 1 ]]; then first=suite second=setup; fi
+        STAG_GC_DEBUG=$debug _build/stag-jit "$opt" --offsets --events "$d/log" \
+            "${runtime[@]}" "$d/$first.ll" "$d/$second.ll" > "$d/data"
+        generate --replay "$d/log" "$d/data" "$t/$first.stag.in" "$t/$second.stag.in" > "$d/replay"
+        cat "$d/$first.expected" "$d/$second.expected" > "$d/batch.expected"
+        diff -u "$d/batch.expected" "$d/replay"
     done
 done
-_build/stag-jit --exec -O2 --library "$d/libguest.so" "$d/bench.ll" > "$d/bench"
+_build/stag-jit --exec -O2 "${runtime[@]}" "$d/bench.ll" > "$d/bench"
 cat "$d/bench"
 test "$(wc -l < "$d/bench")" = 4
 grep -qx init "$d/bench"
