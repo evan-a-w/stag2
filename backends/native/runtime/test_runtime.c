@@ -154,6 +154,8 @@ static void exceptions(stag_rt_t *rt) {
     FILE *out = tmpfile();
     assert(out);
     stag_rt_print_exn(rt, out, caught);
+    stag_rt_write_exn(rt, out, caught, false);
+    fputc('|', out);
     caught[1] = 4096;
     stag_rt_print_exn(rt, out, caught);
     caught[1] = 0;
@@ -165,7 +167,7 @@ static void exceptions(stag_rt_t *rt) {
     rewind(out);
     char text[128] = {0};
     assert(fread(text, 1, sizeof text - 1, out) > 0);
-    assert(!strcmp(text, "Uncaught exception Failure: oops\nUncaught exception Failure\nUncaught exception My_error\n"));
+    assert(!strcmp(text, "oops\noops|Uncaught exception Failure\nUncaught exception My_error\n"));
     fclose(out);
     stag_rt_region_exit(rt, outer);
     stag_rt_shadow_pop(rt);

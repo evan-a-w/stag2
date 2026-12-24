@@ -4,6 +4,7 @@ module M = Core.Map
 module N = Names.Binder
 module T = Types.Ty
 module E = Typed.Expr
+module Co = Coroutines
 module Q = Typed.Pattern
 module P = Types.Primitive
 module S = Native_layout.Shape
@@ -27,6 +28,7 @@ type recipe = {
 }
 type value =
   | Data of option[int]
+  | Held of Co.slot
   | Known of recipe * list[value]
   | Global of K.t * E.binding * K.subst
   | Dictionary of A.t * list[value]
@@ -39,7 +41,7 @@ type state = {
   resolving : ptr[M.t[K.t,unit,gc]];
   reducing : ptr[M.t[K.t,unit,gc]];
 }
-type env = {state : state; b : B.t; subst : K.subst; locals : locals; templates : list[N.t * template]}
+type env = {scope : Co.scope; state : state; b : B.t; subst : K.subst; locals : locals; templates : list[N.t * template]}
 type tail = {loop : int; out : option[int]; ret : C.t}
 let context (e : env) = e.b.w.types
 let concrete e ty = K.concrete (context e) e.subst ty
@@ -48,8 +50,12 @@ let layout e t = K.layout (context e) t
 let classify e t = C.classify (layout e t)
 let head e t = T.view (K.head (context e) t)
 let fresh e = B.fresh e.b.w.serial
-let bare state b = {state = state; b = b; subst = []; locals = []; templates = []}
-let local e id ty v = {e with locals = B.cons (id,(ty,v)) e.locals}
+let bare state b = {scope = Co.empty; state = state; b = b; subst = K.empty; locals = []; templates = []}
+let local e id ty v =
+  let value = match Co.lookup e.scope id with
+    | None -> v
+    | Some s -> Co.set_slot e.b s (force e v); Held s in
+  {e with locals = B.cons (id,(ty,value)) e.locals}
 let key_id e table key build =
   match M.find (K.compare (context e)) table.* key with
   | Some id -> id
@@ -58,7 +64,7 @@ let key_id e table key build =
     table.* <- M.add (K.compare (context e)) table.* key id;
     build id; id
 let static v = match v with
-  | Data _ | Done -> false
+  | Data _ | Held _ | Done -> false
   | Global (_,_,_) -> true
   | Dictionary (_,xs) -> L.for_all static xs
   | Known (r,xs) -> match r.key.scope with 0 -> L.for_all static xs | _ -> false
@@ -118,19 +124,23 @@ let recipe e key ty expr =
 let function_like (x : E.t) = match (transparent x).desc.* with
   | E.Fun (_,_) | E.Primitive (_,_) | E.Size_of -> true | _ -> false
 let specialise e outer (b : E.binding) args =
-  let ids = L.map (fun (p : Types.Scheme.parameter) -> p.id) b.scheme.quantified in
-  {e with subst = L.append (L.zip_exn ids args) outer}
+  {e with subst = K.binding_subst outer b args}
 let stored e (b : E.binding) v =
   let ty = type_of e b.value in
   match b.kind with
   | Ast.Mutable -> (K.make (context e) (T.Box ty),Data (Some (box_value e.b (layout e ty) (force e v))))
   | _ -> (ty,v)
 
+(* Definition-site bindings win. A projected method also supplies the
+   abstract type witnesses used by its sibling templates. *)
+let template_subst e (t : template) =
+  {t.outer with names = K.merge_names t.outer.names e.subst.names}
+
 let reference e id (args : E.instantiation) =
   let instantiated scheme = K.witnesses (context e) e.subst scheme args.type_args in
-  let use e scope outer (binding : E.binding) global =
+  let use e scope (outer : K.subst) (binding : E.binding) global =
     let ts = instantiated binding.scheme in
-    let key : K.t = {primitive = ""; binder = Some id; scope = scope; args = ts; evidence = []} in
+    let key : K.t = {primitive = ""; binder = Some id; scope = scope; args = ts; witnesses = outer.names; evidence = []} in
     let here = specialise e outer binding ts in
     let x = binding.value in
     match function_like x,binding.kind with
@@ -163,9 +173,9 @@ let reference e id (args : E.instantiation) =
        function's own arguments in scope too, but they are not captures. *)
     let find name = match L.assoc N.equal name e.locals with
       | None -> raise (K.Unsupported (String.append "missing capture " name.name)) | Some v -> (name,v) in
-    use {e with locals = L.map find t.visible} t.scope t.outer t.binding false
+    use {e with locals = L.map find t.visible} t.scope (template_subst e t) t.binding false
   | _ -> match M.find N.compare e.state.globals id with
-    | Some binding -> use (bare e.state e.b) 0 [] binding true
+    | Some binding -> use (bare e.state e.b) 0 K.empty binding true
     | None -> raise (K.Unsupported (String.append "unbound " id.name))
 
 let global_value e key (binding : E.binding) =
@@ -205,6 +215,32 @@ let global_value e key (binding : E.binding) =
     B.effect e.b (X.Direct_call (init,[],None));
     match known with Some result -> result | None -> Data (B.read e.b (addr e.b cell) 0 l)
 
+(* A closed pure polymorphic value can be regenerated at every use.
+   Frame_plan still reserves a ground representative for management.
+   Never expose that representative as the value of a specialised use. *)
+let template_slot e id =
+  match L.assoc N.equal id e.templates with
+  | Some t ->
+    (match t.binding.scheme.quantified with
+     | [] -> false
+     | _ -> match t.visible,pure t.binding.value with
+       | [],true -> true
+       | _ -> raise (K.Unsupported "polymorphic coroutine slot"))
+  | None -> false
+
+let frame_value e id =
+  match L.assoc N.equal id e.locals with
+  | Some pair -> pair
+  | None ->
+    let source = match L.assoc N.equal id e.templates with
+      | Some t -> (template_subst e t,t.binding)
+      | None -> match M.find N.compare e.state.globals id with
+        | Some b -> (K.empty,b)
+        | None -> raise (K.Unsupported (String.append "unbound frame slot " id.name)) in
+    match source with outer,binding ->
+      match K.ground (context e) outer binding.scheme with ty,args ->
+        (ty,reference e id {E.mono with type_args = args})
+
 let bind e (binding : E.binding) =
   match binding.name with
   | None -> let _ = eval e None binding.value in e
@@ -221,7 +257,15 @@ let bind e (binding : E.binding) =
     | _ ->
       let visible = L.map (fun pair -> match pair with name,_ -> name) (capture e binding.value) in
       let t = {scope = fresh e; binding = binding; outer = e.subst; visible = visible} in
-      {e with templates = B.cons (id,t) e.templates}
+      let here = {e with templates = B.cons (id,t) e.templates} in
+      match Co.lookup e.scope id with
+      | None -> here
+      | Some slot ->
+        let keep = template_slot here id in
+        match frame_value here id with ty,v ->
+          match keep with
+          | true -> Co.set_slot here.b slot (force here v); here
+          | false -> local here id ty v
 
 let finish e (tail : tail) value =
   match value with
@@ -283,7 +327,7 @@ let invoke e dest (r : recipe) values =
         | _ -> v in
       match name with None -> env | Some n -> local env n ty arg
     in
-    let env = {state = e.state; b = f; templates = r.templates; locals = []; subst = r.subst} in
+    let env = {scope = Co.empty; state = e.state; b = f; templates = r.templates; locals = []; subst = r.subst} in
     let here = L.fold_left argument env (L.zip_exn (L.zip_exn r.names r.domains) constants) in
     let body = L.fold_left bind here r.prelude in
     finish body tail (eval body (Some tail) r.body); B.finish f
@@ -361,6 +405,7 @@ let closure e (r : recipe) prefix =
     B.store e.b p 0 (B.def e.b B.raw (X.Fn_addr id));
     L.iteri (fun i v -> match static v with true -> () | false -> B.put e.b p (place i) (force e v)) prefix; p
 let force e value = match value with
+  | Held s -> Co.read_slot e.b s
   | Data v -> v
   | Done -> raise (Failure "terminated expression")
   | Known (r,prefix) -> Some (closure e r prefix)
@@ -376,21 +421,25 @@ let force e value = match value with
 let record e ty base shape fields =
   let ctx = context e in
   let l = layout e ty in
-  let original _ = match base with
-    | None -> None | Some x -> Some (type_of e x,get e x) in
-  let changes _ =
-    let indices = Ptr.make (match shape with
-      | E.Structural _ -> Patterns.indexed (K.row ctx ty) | _ -> []) in
-    L.map (fun field -> match field with k,x ->
-      let i = match k with
-        | Types.Step.Index i -> i
-        | Types.Step.Label name -> match Patterns.consume indices.* name with i,rest ->
-          indices.* <- rest; i in
-      (i,get e x)) fields in
-  let both = match shape with
-    | E.Structural [] -> let xs = changes () in (original (),xs)
-    | _ -> let x = original () in (x,changes ()) in
-  match both with old,patch ->
+  let items = L.map (fun field -> match field with _,x -> x) fields in
+  let values = Co.operands e.scope (get e) in
+  let evaluated = match base,shape with
+    | None,_ -> (None,values items)
+    | Some x,E.Structural [] ->
+      let all = values (L.append items [x]) in
+      (Some (type_of e x,L.last_exn all),L.take (L.length items) all)
+    | Some x,_ ->
+      let all = values (B.cons x items) in
+      (Some (type_of e x,L.hd_exn all),L.tl_exn all) in
+  match evaluated with old,updates ->
+  let indices = Ptr.make (match shape with
+    | E.Structural _ -> Patterns.indexed (K.row ctx ty) | _ -> []) in
+  let patch = L.map2_exn (fun field v -> match field with k,_ ->
+    let i = match k with
+      | Types.Step.Index i -> i
+      | Types.Step.Label name -> match Patterns.consume indices.* name with i,rest ->
+        indices.* <- rest; i in
+    (i,v)) fields updates in
   let sources = match old,shape with
     | Some (src,_),E.Structural removed ->
       let indexed = L.mapi (fun i pair -> match pair with k,_ -> (k,i)) (Patterns.row ctx src) in
@@ -410,14 +459,31 @@ let record e ty base shape fields =
   match l.kind with A.Struct (_,xs) -> B.product e.b l (L.init (L.length xs) copy)
   | _ -> raise (K.Unsupported "record layout")
 
+let project_method ctx ty value = match value with
+  | Known (r,prefix) ->
+    let n = L.length prefix in
+    let formal = L.drop n r.domains in
+    (match K.steps ctx ty (L.length formal) with args,result ->
+      let actual = B.cons result args in
+      match K.member ctx (B.cons r.result formal) actual with
+      | [] -> value
+      | names ->
+        let subst = {r.subst with names = K.merge_names names r.subst.names} in
+        let key = {r.key with args = L.append r.key.args actual; witnesses = subst.names} in
+        Known ({r with key = key; domains = L.append (L.map (K.instantiate ctx subst) (L.take n r.domains)) args;
+                       result = result; subst = subst},prefix))
+  | _ -> value
+
 let get e x = force e (eval e None x)
 let eval e dest (x : E.t) =
   let b = e.b in
   let ctx = context e in
   let ty = type_of e x in
   let sub = get e in
+  let operands = Co.operands e.scope sub in
   let address x = B.need (sub x) in
   let recur = eval e dest in
+  let resolve id = B.need (force e (reference e id E.mono)) in
   let slot t = match head e t with
     | T.Ptr (v,_) | T.Box v -> v | _ -> raise (K.Unsupported "expected cell") in
   match x.desc.* with
@@ -429,21 +495,26 @@ let eval e dest (x : E.t) =
     let key = match x.desc.* with
       | E.Primitive (op,_) ->
         let w = Source.Binary.Writer.create () in Types.Primitive_codec.write w op;
-        {K.primitive = String.append "op" (Source.Binary.Writer.finish w); binder = None; scope = 0; args = [ty]; evidence = []}
-      | E.Size_of -> {K.primitive = "size"; binder = None; scope = 0; args = [ty]; evidence = []}
-      | _ -> {K.primitive = ""; binder = None; scope = fresh e; args = []; evidence = []} in
+        {K.primitive = String.append "op" (Source.Binary.Writer.finish w); binder = None; scope = 0; args = [ty]; witnesses = []; evidence = []}
+      | E.Size_of -> {K.primitive = "size"; binder = None; scope = 0; args = [ty]; witnesses = []; evidence = []}
+      | _ -> {K.primitive = ""; binder = None; scope = fresh e; args = []; witnesses = []; evidence = []} in
     recipe e key ty x
   | E.Literal lit -> Data (Prim.literal b lit)
   | E.Let (binding,body) -> eval (bind e binding) dest body
   | E.Seq (first,next) -> let _ = eval e None first in recur next
   | E.Apply (fn,arg) ->
+    let argument = match e.scope.active with
+      | Some _ -> (match E.body_suspends [] arg with
+        | true -> let v = eval e None arg in (fun _ -> v)
+        | false -> (fun _ -> eval e None arg))
+      | None -> (fun _ -> eval e None arg) in
     (match eval e None fn with
      | Known (r,prefix) ->
-       let value = eval e None arg in
+       let value = argument () in
        apply_known e dest r (L.append prefix [value])
      | other ->
        let p = force e other in
-       let v = sub arg in
+       let v = force e (argument ()) in
        let ret = classify e ty in
        call e dest (J.Indirect (B.load b (B.need p) 0 B.raw,C.ret_ty ret)) [p;v] ret)
   | E.Tuple xs ->
@@ -462,29 +533,43 @@ let eval e dest (x : E.t) =
            | true -> Dictionary (l,L.map (eval e None) xs)
            | false -> raise (K.Unsupported "dictionary arity"))
         | _ -> raise (Failure "dictionary layout"))
-     | _ -> Data (B.product b (layout e ty) (L.map sub xs)))
-  | E.Construct (Q.Static id,xs) -> Data (B.construct b (layout e ty) (K.constructor ctx ty id) (L.map sub xs))
+     | _ -> Data (B.product b (layout e ty) (operands xs)))
+  | E.Fresh_tag _ -> Data (Some (Exceptions.fresh b))
+  | E.Construct (tag,xs) ->
+    let values = operands xs in
+    (match head e ty,tag with
+     | T.Exn,_ -> Data (Some (Exceptions.construct b resolve tag (L.map (type_of e) xs) values))
+     | _,Q.Static id -> Data (B.construct b (layout e ty) (K.constructor ctx ty id) values)
+     | _,Q.Dynamic _ -> raise (Failure "expected exception type"))
   | E.Poly_variant (name,v) -> Data (B.poly b (layout e ty) (K.label name (Patterns.row ctx ty)) (sub v))
   | E.Record (base,shape,fields) -> Data (record e ty base shape fields)
   | E.Field (v,k) ->
     let src = type_of e v in let i = K.field ctx src k in
-    (match eval e None v with
-     | Dictionary (_,xs) -> L.nth_exn xs i
-     | other ->
+    (match K.frame ctx src,i,eval e None v with
+     | Some t,1,value | Some t,2,value -> Data (Co.project b t i (force e value) ty)
+     | _,_,Dictionary (_,xs) -> project_method ctx ty (L.nth_exn xs i)
+     | _,_,other ->
        let p = force e other in
        let l = match head e src with
          | T.Evidence (_,_) | T.Package (_,_) ->
            Dictionary.layout ctx src
          | _ -> layout e src in
        Data (Patterns.project b p (B.field l i)))
-  | E.Array xs -> Data (Some (Arrays.literal b (Prim.array_elt ctx ty) (L.map sub xs)))
+  | E.Array xs -> Data (Some (Arrays.literal b (Prim.array_elt ctx ty) (operands xs)))
   | E.Index (a,i) | E.Array_cell (a,i) ->
     let f = match x.desc.* with E.Index (_,_) -> Arrays.get | _ -> (fun b l p i -> Some (Arrays.cell b l p i)) in
-    let p = address a in Data (f b (Prim.array_elt ctx (type_of e a)) p (address i))
+    (match operands [a;i] with
+     | [Some p;Some j] -> Data (f b (Prim.array_elt ctx (type_of e a)) p j)
+     | _ -> raise (Failure "index arguments"))
   | E.Index_set (a,i,v) ->
-    let p = address a in let j = address i in Data (Arrays.set b (Prim.array_elt ctx (type_of e a)) p j (sub v))
+    (match operands [a;i;v] with
+     | [Some p;Some j;value] -> Data (Arrays.set b (Prim.array_elt ctx (type_of e a)) p j value)
+     | _ -> raise (Failure "array set arguments"))
   | E.Load p | E.Deref p -> Data (B.read b (address p) 0 (layout e ty))
-  | E.Store (p,v) -> let addr = address p in B.write b addr 0 (layout e (type_of e v)) (sub v); Data None
+  | E.Store (p,v) ->
+    (match operands [p;v] with
+     | [Some addr;value] -> B.write b addr 0 (layout e (type_of e v)) value; Data None
+     | _ -> raise (Failure "store arguments"))
   | E.Field_cell (p,k) ->
     let src = slot (type_of e p) in
     let base = address p in
@@ -495,7 +580,7 @@ let eval e dest (x : E.t) =
     (match head e ty with
      | T.Offset (src,_,_) -> Data (Some (B.word b (K.offset ctx src steps)))
      | _ -> raise (K.Unsupported "offset type"))
-  | E.Match (v,arms) ->
+  | E.Match (v,arms) | E.Handle (v,arms,_) ->
     let join = B.label b in
     let arm bindings body =
       let extend env tuple = match tuple with id,t,p -> local env id t (Data p) in
@@ -503,14 +588,72 @@ let eval e dest (x : E.t) =
       let value = eval here dest body in
       match dest with Some t -> finish here t value
       | None -> B.jump b join (regs [force here value]) in
-    Patterns.select b e.subst (type_of e v) (sub v) arms arm;
+    let normal value =
+      Patterns.select b e.subst (type_of e v) value arms resolve (fun _ -> B.stop b J.Unreachable) arm in
+    (match x.desc.* with
+     | E.Handle (_,_,errors) ->
+       let h = Exceptions.handler b in
+       Exceptions.push b h;
+       let value = get {e with scope = Co.protect e.scope h} v in
+       Exceptions.pop b h;
+       normal value;
+       let exn = Exceptions.catch b h in
+       Patterns.select b e.subst (K.make ctx T.Exn) (Some exn) errors resolve
+         (fun _ -> B.stop b (J.Raise exn)) arm
+     | _ -> normal (sub v));
     (match dest with Some _ -> Done | None ->
       Data (L.hd (B.start b join (C.arg_tys (classify e ty)))))
   | E.Foreign _ -> raise (K.Unsupported "C FFI requires N4b")
-  | E.Handle (_,_,_) | E.Fresh_tag _ | E.Construct (Q.Dynamic _,_) -> raise (K.Unsupported "exceptions require N4b")
-  | E.Coroutine (_,_,_) | E.Suspension (_,_) | E.Suspend_loop (_,_,_,_) | E.Suspend_jump (_,_)
-  | E.Yield _ | E.Yield_from (_,_,_,_) -> raise (K.Unsupported "coroutines require N4b")
+  | E.Coroutine (_,pattern,body) -> coroutine e ty pattern body
+  | E.Suspension (key,E.Suspend_yield v) -> Data (Co.pause b e.scope key (sub v))
+  | E.Suspension (key,E.Suspend_forward (child,init,method_)) ->
+    let fetch id = match frame_value e id with t,v -> (t,force e v) in
+    Data (Co.forward b e.scope key child (sub init) method_ ty fetch)
+  | E.Suspend_loop (id,params,body,args) ->
+    let types = L.map (fun (p : E.loop_param) -> (p.param_name,concrete e p.param_ty)) params in
+    let bind_arg env name t v = local env name t (Data v) in
+    (match Co.loop b e.scope id types (operands args) bind_arg e with
+     | scope,here -> eval {here with scope = scope} dest body)
+  | E.Suspend_jump (target,args) ->
+    Data (Co.jump b e.scope target (operands args) (layout e ty))
+  | E.Yield _ | E.Yield_from (_,_,_,_) -> raise (K.Unsupported "unnormalised coroutine expression")
   | _ -> raise (K.Unsupported "staged expression")
+
+let coroutine e ty pattern body =
+  let ctx = context e in
+  let co = match head e ty with T.Coroutine c -> c | _ -> raise (Failure "coroutine") in
+  let t = match K.frame ctx co.frame with Some t -> t | None -> raise (Failure "frame") in
+  let frame = Co.describe ctx t in
+  let captures = L.map (fun i ->
+    let name = frame.held.[i].binder in
+    let keep = template_slot e name in
+    (name,(keep,frame_value e name))) frame.info.captures in
+  let resumes = e.b.w.resumes in
+  let types = L.map (fun pair -> match pair with _,(_, (ty,_)) -> ty) captures in
+  let key = (t,types,e.subst) in
+  let fn = match M.find (K.compare_resume ctx) resumes.* key with
+    | Some id -> id
+    | None ->
+      let id = fresh e in
+      resumes.* <- M.add (K.compare_resume ctx) resumes.* key id;
+      (match Co.enter e.b.w id frame co with b,scope ->
+        let a = Co.current scope in
+        let capture i =
+          let s = frame.held.[i] in
+          match L.assoc_exn N.equal s.binder captures with
+          | true,_ -> None
+          | false,(ty,_) -> Some (s.binder,(ty,Held a.slots.[i])) in
+        let here = {e with b = b; scope = scope; locals = L.filter_map capture frame.info.captures} in
+        let resolve id = B.need (force here (reference here id E.mono)) in
+        let arm = {E.pattern = pattern; body = body; arm_span = body.span} in
+        let emit bindings x =
+          let bind env entry = match entry with name,t,v -> local env name t (Data v) in
+          let v = get (L.fold_left bind here bindings) x in
+          Co.complete b a Co.done_state N.step_return v in
+        Patterns.select b e.subst co.arg_ty a.input [arm] resolve (fun _ -> B.stop b J.Unreachable) emit;
+        B.finish b);
+      id in
+  Data (Co.initialise e.b frame fn (fun name -> match L.assoc_exn N.equal name captures with _,(_,v) -> force e v))
 
 let pure (x : E.t) =
   match x.desc.* with
@@ -539,4 +682,4 @@ let program bodies =
   (* Prelude staging helpers are available on demand, never startup roots. *)
   L.iter init (Typed.Body.environment None [] bodies); B.stop b (J.Return None); B.finish b;
   {G.functions = L.rev w.functions.*; entry = 0; globals = L.rev w.globals.*;
-   statics = L.rev w.statics.*; exceptions = []}
+   statics = L.rev w.statics.*; exceptions = Exceptions.names w}

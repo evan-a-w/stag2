@@ -47,33 +47,35 @@ static bool known(const stag_rt_t *rt, const void *p) {
 }
 /* Exception payload starts with a numeric id. Only the built-in string
    exceptions have a known payload type in the absence of compiler metadata. */
-void stag_rt_print_exn(const stag_rt_t *rt, FILE *out, const void *exn) {
-    fputs("Uncaught exception ", out);
-    if (!known(rt, exn) || stag_header_kind(stag_header_load(exn)) == STAG_KIND_BYTES || extent(exn) < 8) {
-        fputs("<invalid>\n", out);
-        return;
-    }
-    uint64_t id = stag_load_word(exn);
-    const char *name = id < sizeof builtins / sizeof *builtins ? builtins[id] : NULL;
-    if (!name) {
-        size_t i = name_index(rt, id);
-        if (i < rt->nnames && rt->names[i].id == id) name = rt->names[i].name;
-    }
+static void write_bounded(FILE *out, const void *bytes, size_t n) {
     const size_t limit = 4096;
-    if (!name) name = "<unknown>";
-    size_t n = strlen(name);
-    fwrite(name, 1, n < limit ? n : limit, out);
+    fwrite(bytes, 1, n < limit ? n : limit, out);
     if (n > limit) fputs("...", out);
-    if (id >= STAG_INVALID_ARGUMENT && id <= STAG_SYS_ERROR && extent(exn) >= 16) {
-        const void *s = (const void *)(uintptr_t)stag_load_word((const byte *)exn + 8);
-        if (known(rt, s) && stag_header_kind(stag_header_load(s)) == STAG_KIND_BYTES) {
-            fputs(": ", out);
-            size_t length = extent(s);
-            fwrite(s, 1, length < limit ? length : limit, out);
-            if (length > limit) fputs("...", out);
+}
+void stag_rt_write_exn(const stag_rt_t *rt, FILE *out, const void *exn, bool newline) {
+    const char *name = "<invalid>";
+    if (known(rt, exn) && stag_header_kind(stag_header_load(exn)) != STAG_KIND_BYTES && extent(exn) >= 8) {
+        uint64_t id = stag_load_word(exn);
+        if (id >= STAG_INVALID_ARGUMENT && id <= STAG_SYS_ERROR && extent(exn) >= 16) {
+            const void *s = (const void *)(uintptr_t)stag_load_word((const byte *)exn + 8);
+            if (known(rt, s) && stag_header_kind(stag_header_load(s)) == STAG_KIND_BYTES) {
+                write_bounded(out, s, extent(s));
+                if (newline) fputc('\n', out);
+                return;
+            }
+        }
+        if (id < sizeof builtins / sizeof *builtins) name = builtins[id];
+        else {
+            size_t i = name_index(rt, id);
+            name = i < rt->nnames && rt->names[i].id == id ? rt->names[i].name : "<unknown>";
         }
     }
-    fputc('\n', out);
+    fputs("Uncaught exception ", out);
+    write_bounded(out, name, strlen(name));
+    if (newline) fputc('\n', out);
+}
+void stag_rt_print_exn(const stag_rt_t *rt, FILE *out, const void *exn) {
+    stag_rt_write_exn(rt, out, exn, true);
 }
 _Noreturn void stag_rt_raise(stag_rt_t *rt, void *exn) {
     stag_exn_frame_t *f = rt->handler;

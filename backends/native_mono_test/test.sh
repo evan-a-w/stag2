@@ -39,7 +39,7 @@ for opt in -O0 -O2; do
     status=0
     STAG_GC_DEBUG=1 "$work/cycle" 2>"$work/err" || status=$?
     test "$status" = 1
-    grep -Fxq 'Uncaught exception Invalid_argument: Cyclic global initialization' "$work/err"
+    grep -Fxq 'Cyclic global initialization' "$work/err"
   done
   for ir in "$work"/*.ll; do
     file=$(basename "$ir")

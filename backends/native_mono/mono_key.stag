@@ -8,8 +8,9 @@ module A = Native_layout.Layout
 module Path = Native_layout.Path
 
 exception Unsupported of string
-type subst = list[int * T.t]
-type t = {primitive : string; binder : option[N.t]; scope : int; args : list[T.t]; evidence : list[int]}
+type subst = {vars : list[int * T.t]; names : list[N.t * T.t]}
+let empty = {vars = []; names = []}
+type t = {primitive : string; binder : option[N.t]; scope : int; args : list[T.t]; witnesses : list[N.t * T.t]; evidence : list[int]}
 module From = Native_layout.From_type
 type context = {table : D.layout_table; arena : T.arena}
 
@@ -90,6 +91,21 @@ let head ctx ty =
        | false -> walk aliases (Cons (Box.make (node,fixes))) bindings (T.unfold ctx.arena node))
     | _ -> materialise node
   in walk [] [] [] ty
+let frame ctx ty =
+  let resolve seen t =
+    match T.view (head ctx t) with
+    | T.Coroutine c -> resolve seen c.frame
+    | T.Frame (_,_) -> Some (head ctx t)
+    | T.Sealed_frame sf ->
+      (match L.mem N.equal sf.id seen,M.find N.compare ctx.table.layout_frames sf.id with
+       | false,Some w ->
+         let args = L.zip_exn w.witness_params sf.sealed_args in
+         resolve (Cons (Box.make (sf.id,seen))) (subst ctx args w.witness_body)
+       | false,None -> None
+       | true,_ -> raise (Unsupported "recursive sealed frame witness"))
+    | _ -> None
+  in resolve [] ty
+
 let layout ctx t = A.of_shape (shape ctx t)
 let default_kinds ctx t =
   let defaults = Ptr.make [] in
@@ -114,11 +130,36 @@ let default_kinds ctx t =
     | _ -> () in
   T.iter (inspect []) t; defaults.*
 
+let instantiate ctx env ty =
+  let named id args = match args with [] -> L.assoc N.equal id env.names | _ -> None in
+  match env.vars,env.names with
+  | [],[] -> ty
+  | _ ->
+    (* An alias can close over an abstract module type or a lexical variable
+       without mentioning it in the alias arguments. *)
+    T.rewrite ctx.arena (fun _ -> None) (fun i -> L.assoc I.equal i env.vars) named (expand ctx ty)
+
+let merge_names primary fallback =
+  let missing pair = match pair with id,_ ->
+    match L.assoc N.equal id primary with None -> true | Some _ -> false in
+  L.append primary (L.filter missing fallback)
+
 let concrete ctx env ty =
-  let t = subst ctx env ty in
+  let t = instantiate ctx env ty in
   match T.variables t with
   | [] -> t
   | vars -> subst ctx (L.append (default_kinds ctx t) (L.map (fun i -> (i,make ctx T.Unit)) vars)) t
+
+(* Frame_plan grounds the scheme at its definition. Quantifiers shadow
+   enclosing substitutions even when their numeric IDs coincide. *)
+let ground ctx outer (scheme : Types.Scheme.t) =
+  let ids = L.map (fun (p : Types.Scheme.parameter) -> p.id) scheme.quantified in
+  let free pair = match pair with i,_ -> Core.Bool.not (L.mem I.equal i ids) in
+  let body = instantiate ctx {outer with vars = L.filter free outer.vars} scheme.body in
+  let kinds = default_kinds ctx body in
+  let default i = match L.assoc I.equal i kinds with Some t -> t | None -> make ctx T.Unit in
+  let args = L.map default ids in
+  (concrete ctx {empty with vars = L.zip_exn ids args} body,args)
 
 (* A bare unsolved witness loses its row/presence kind when viewed apart
    from the scheme. Default it using the original quantified position. *)
@@ -126,10 +167,10 @@ let witnesses ctx env (scheme : Types.Scheme.t) args =
   let kinds = match L.exists (fun arg -> match T.view arg with T.Var _ -> true | _ -> false) args with
     | true -> default_kinds ctx scheme.body | false -> [] in
   let resolve (param : Types.Scheme.parameter) arg =
-    let t = subst ctx env arg in
+    let t = instantiate ctx env arg in
     match T.view t,L.assoc I.equal param.id kinds with
     | T.Var _,Some d -> d
-    | _ -> concrete ctx [] t in
+    | _ -> concrete ctx empty t in
   L.map2_exn resolve scheme.quantified args
 
 (* Structural identity deliberately omits access and all other static modes.
@@ -182,8 +223,11 @@ let normal_node ctx bound sub ty =
   | T.Maybe_present (p,x) -> (match present ctx p with true -> sub x | false -> simple 24 [])
   | T.Fix (id,x) ->
     (match uses ctx id x with false -> sub x | true -> node 25 None [] [normal ctx (Cons (Box.make (id,bound))) x])
-  | T.Self -> simple (I.add 26 (depth 0 bound)) []
-  | _ -> raise (Unsupported "expected concrete N4a type")
+  | T.Coroutine c -> simple 26 [c.arg_ty;c.yield_ty;c.ret_ty;c.frame]
+  | T.Frame (id,f) -> named 27 id (T.frame_types f)
+  | T.Sealed_frame f -> named 28 f.id f.sealed_args
+  | T.Self -> simple (I.add 29 (depth 0 bound)) []
+  | _ -> raise (Unsupported "expected concrete native type")
 let compare_name x y = match x,y with
   | None,None -> 0 | Some a,Some b -> N.compare a b | None,_ -> -1 | _ -> 1
 let compare_tree a b =
@@ -196,12 +240,17 @@ let canonical ctx t = normal ctx [] (expand ctx t)
 let compare_type ctx a b =
   match T.same_node a b with true -> 0 | false -> compare_tree (canonical ctx a) (canonical ctx b)
 let same_type ctx x y = I.equal (compare_type ctx x y) 0
+let compare_entry ctx cmp x y = match x,y with (i,t),(j,u) ->
+  match cmp i j with 0 -> compare_type ctx t u | n -> n
 let compare ctx (a : t) (b : t) =
   match String.compare a.primitive b.primitive with
   | 0 -> (match I.compare a.scope b.scope with
     | 0 -> (match compare_name a.binder b.binder with
       | 0 -> (match L.compare I.compare a.evidence b.evidence with
-        | 0 -> L.compare (compare_type ctx) a.args b.args | n -> n)
+        | 0 -> (match L.compare (compare_type ctx) a.args b.args with
+          | 0 -> L.compare (compare_entry ctx N.compare) a.witnesses b.witnesses
+          | n -> n)
+        | n -> n)
       | n -> n)
     | n -> n)
   | n -> n
@@ -235,6 +284,85 @@ let steps ctx ty count =
   | 0 -> ([],ty)
   | _ -> match arrow ctx ty with x,y ->
     match steps ctx y (I.pred count) with xs,z -> (Cons (Box.make (x,xs)),z)
+
+(* A provider's method may quantify module parameters as abstract names
+   instead of scheme variables. Recover their witnesses from the checked
+   projection type, including parameters nested under ptr and step. *)
+let member ctx formal actual =
+  let names = Ptr.make [] in
+  let visit x y =
+    let pairs xs ys =
+      match I.equal (L.length xs) (L.length ys) with
+      | false -> ()
+      | true -> L.iter (fun pair -> match pair with a,b -> visit a b) (L.zip_exn xs ys) in
+    let flatten xs tail = match tail with
+      | Some t -> (match T.view t with
+        | T.Row (ys,rest) -> flatten (L.append xs ys) rest
+        | _ -> (xs,tail))
+      | None -> (xs,None) in
+    let fields xs ys =
+      L.iter (fun pair -> match pair with label,t ->
+        match L.assoc String.equal label ys with Some u -> visit t u | None -> ()) xs in
+    match T.view x,T.view y with
+    | T.Named (id,[]),_ ->
+      (match M.find N.compare ctx.table.layout_declarations id with
+       | Some d -> (match d.definition with
+         | D.Abstract | D.Unsized ->
+           (match L.assoc N.equal id names.*,same_type ctx x y with
+            | None,false -> names.* <- Cons (Box.make ((id,y),names.*))
+            | _ -> ())
+         | _ -> ())
+       | None -> ())
+    | T.Named (a,xs),T.Named (b,ys) | T.Evidence (a,xs),T.Evidence (b,ys) ->
+      (match N.equal a b with true -> pairs xs ys | false -> ())
+    | T.List a,T.List b | T.Array a,T.Array b | T.Code a,T.Code b
+    | T.Fix (_,a),T.Fix (_,b)
+    | T.Ptr (a,_),T.Ptr (b,_) | T.Box a,T.Box b -> visit a b
+    | T.Offset (a,b,_),T.Offset (c,d,_) | T.Maybe_present (a,b),T.Maybe_present (c,d) ->
+      visit a c; visit b d
+    | T.Frame (i,a),T.Frame (j,b) ->
+      (match N.equal i j with true -> pairs (T.frame_types a) (T.frame_types b) | false -> ())
+    | T.Sealed_frame a,T.Sealed_frame b ->
+      (match N.equal a.id b.id with true -> pairs a.sealed_args b.sealed_args | false -> ())
+    | T.Row (xs,a),T.Row (ys,b) | T.Poly_record (xs,a),T.Poly_record (ys,b)
+    | T.Variant (xs,a),T.Variant (ys,b) ->
+      (match flatten xs a,flatten ys b with (left,u),(right,v) ->
+        fields left right;
+        match u,v with Some p,Some q -> visit p q | _ -> ())
+    | T.Package (i,xs),T.Package (j,ys) ->
+      (match N.equal i j with true -> fields xs ys | false -> ())
+    | T.Presence_join xs,T.Presence_join ys | T.Context_join xs,T.Context_join ys -> pairs xs ys
+    | T.Coroutine a,T.Coroutine b ->
+      visit a.arg_ty b.arg_ty; visit a.yield_ty b.yield_ty; visit a.ret_ty b.ret_ty; visit a.frame b.frame
+    | T.Tuple xs,T.Tuple ys -> pairs xs ys
+    | T.Arrow (a,_),T.Arrow (b,_) ->
+      (match a.*,b.* with (x1,x2),(y1,y2) -> visit x1 y1; visit x2 y2)
+    | _ -> ()
+  in
+  L.iter (fun pair -> match pair with x,y -> visit (expand ctx x) (expand ctx y))
+    (L.zip_exn formal actual);
+  names.*
+
+let binding_subst outer (binding : Typed.Expr.binding) args =
+  let ids = L.map (fun (p : Types.Scheme.parameter) -> p.id) binding.scheme.quantified in
+  {outer with vars = L.append (L.zip_exn ids args) outer.vars}
+
+(* Capture representations and the lexical type environment can affect
+   generated code even when the frame layout is identical. Keep the whole
+   environment to include dependencies through local templates. *)
+type resume_key = T.t * list[T.t] * subst
+let compare_resume ctx (a : resume_key) (b : resume_key) =
+  match a,b with (x,xs,s),(y,ys,r) ->
+    match compare_type ctx x y with
+    | 0 -> (match L.compare (compare_type ctx) xs ys with
+      | 0 -> (match L.compare (compare_entry ctx I.compare) s.vars r.vars with
+        | 0 -> L.compare (compare_entry ctx N.compare) s.names r.names
+        | n -> n)
+      | n -> n)
+    | n -> n
+
+let compare_projection ctx a b = match a,b with (x,i),(y,j) ->
+  match compare_type ctx x y with 0 -> Core.Bool.compare i j | n -> n
 
 let field_type ctx ty i = match T.view (head ctx ty) with
       | T.Tuple xs -> L.nth_exn xs i
