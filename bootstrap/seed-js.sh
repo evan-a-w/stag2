@@ -12,8 +12,9 @@ case "$STAG_CACHE_DIR" in /*) ;; *) export STAG_CACHE_DIR=$PWD/$STAG_CACHE_DIR ;
 cd "$root"
 mkdir -p "$view/cli/host"
 ln -s "$root/stag-project" "$view/stag-project"
+# The ABI parity suite also uses select and is outside both seed targets.
 find frontend backends build_system cli sink/sink stag-stdlib \
-  -type d \( -name '_*' -o -name '.*' -o -path cli/host/node -o -path cli/host/posix \) -prune -o \
+  -type d \( -name '_*' -o -name '.*' -o -path backends/native_layout_test -o -path cli/host/node -o -path cli/host/posix \) -prune -o \
   -type f \( -name stag -o -name '*.stag' -o -name '*.stagi' \) -print0 > "$view/files"
 while IFS= read -r -d '' file; do
   [[ $file != cli/host/stag ]] || continue

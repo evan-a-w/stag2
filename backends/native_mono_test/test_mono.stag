@@ -1,0 +1,241 @@
+module L = Core.List
+module X = Native_ir.Instr
+module J = Native_ir.Terminator
+let direct (ir : Native_ir.Program.t) =
+  let check (block : Native_ir.Block.t) =
+    (match block.term with
+     | J.Tail_call (J.Indirect (_,_),_) -> raise (Failure "indirect tail method")
+     | _ -> ());
+    L.iter (fun (i : X.t) -> match i.op with
+      | X.Indirect_call (_,_,_) -> raise (Failure "indirect method")
+      | _ -> ()) block.body in
+  L.iter (fun (f : Native_ir.Func.t) -> L.iter check f.blocks) ir.functions
+
+let%expect_test "implicit methods stay direct across provider wrappers" =
+  direct (Sample.lower {|
+module type Render = sig type t val render : t -> string end
+implicit module Number : Render with type t = int = struct
+  type t = int let render x = Int.to_string x
+end
+let display {R : Render} (x : R.t) = R.render x
+implicit module Render_list {A : Render} : Render with type t = list[A.t] = struct
+  type t = list[A.t]
+  let render (xs : t) = match xs with Nil -> "empty" | Cons *(x, _) -> A.render x
+end
+let _check1 = print_endline (display [[42]])
+let _check2 = print_int (compare 1 2)
+let _check3 = print_endline (match equal [1; 2] [1; 2] with true -> "yes" | false -> "no")
+let _check4 = print_int (hash 42)
+let _check5 = print_endline (show 42)
+  |});
+  [%expect {| |}]
+
+let%expect_test "map comparison and recursive specialisation" =
+  let program = Sample.lower {|
+let build n m =
+  match n with
+  | 0 -> m
+  | _ -> build (Int.sub n 1) (Core.Map.add Int.compare m n (Int.mul n 3))
+let compute n m acc =
+  match n with
+  | 0 -> acc
+  | _ -> match Core.Map.find Int.compare m (Int.rem n 128) with
+    | None -> compute (Int.sub n 1) m acc
+    | Some v -> compute (Int.sub n 1) m (Int.add acc v)
+let _ = print_int (compute 20000 (build 128 Core.Map.empty) 0)
+  |} in
+  direct program;
+  let _ = Sample.emit true program in
+  [%expect {| |}]
+
+let%expect_test "global providers and captured dictionaries need no method dispatch" =
+  direct (Sample.lower {|
+module type Monoid = sig type t val zero : t val add : t -> t -> t end
+implicit module Sum : Monoid with type t = int = struct
+  type t = int let zero = 0 let add = Int.add
+end
+let sum {M : Monoid} (x : M.t) = M.add M.zero x
+let _sum = print_int (sum 42)
+let _int = print_endline (show (equal {Int_eq} 42 42))
+let _derived = print_endline (show (equal {List_eq} [1;2] [1;2]))
+let again f n = match n with 0 -> f 41 1 | _ -> again Int.add (Int.sub n 1)
+let _again = print_int (again Int.add 3)
+  |});
+  [%expect {| |}]
+
+let%expect_test "a cyclic initializer has an explicit failure path" =
+  let program = Sample.cyclic () in
+  let trap (instr : X.t) = match instr.op with X.Runtime_call (X.Invalid,_) -> true | _ -> false in
+  let block (b : Native_ir.Block.t) = L.exists trap b.body in
+  let fn (f : Native_ir.Func.t) = L.exists block f.blocks in
+  (match L.exists fn program.functions with true -> () | false -> raise (Failure "missing cycle trap"));
+  let _ = Sample.emit true program in
+  [%expect {| |}]
+
+module K = Native_mono.Mono_key
+let unsupported src =
+  match Sample.lower src with
+  | exception K.Unsupported message -> print_endline message
+  | _ -> raise (Failure "accepted polymorphic dictionary")
+
+let%expect_test "polymorphic dictionary slots require a specialised representation" =
+  unsupported {|
+    module type Poly = sig val id : 'a -> 'a end
+    module P = struct let id x = x end
+    let f {D : Poly} n = D.id n
+    let _ = print_int (f {P} 42)
+  |};
+  unsupported {|
+    module type Poly = sig val none : option['a] end
+    module P = struct let none = None end
+    let f {D : Poly} n = match D.none with Some s -> s | None -> n
+    let _ = print_endline (f {P} "empty")
+  |};
+  unsupported {|
+    module type Poly = sig val id : 'a -> 'a end
+    module P = struct let id x = x end
+    let p = (module P : Poly)
+    let run p = let module X = (val p : Poly) in X.id 42
+    let _ = print_int (run p)
+  |};
+  unsupported {|
+    module type Poly = sig val none : option['a] end
+    module P = struct let none = None end
+    let p = (module P : Poly)
+    let run p = let module X = (val p : Poly) in match X.none with None -> "" | Some s -> s
+    let _ = print_endline (run p)
+  |};
+  [%expect {|
+    polymorphic dictionary member id
+    polymorphic dictionary member none
+    polymorphic dictionary member id
+    polymorphic dictionary member none
+  |}]
+
+let%expect_test "manifest aliases share a monomorphisation key" =
+  let body = Sample.check {|
+    module A : sig type t = int end = struct type t = int end
+    type outer = A.t
+    let a : A.t = 1
+    let b : outer = 2
+    let c = 3
+  |} in
+  let ctx = K.create [body] in
+  let types = L.map (fun (b : Typed.Expr.binding) -> b.scheme.body) (Typed.Body.bindings body) in
+  (match types with
+   | [a;b;c] ->
+     (match K.same_type ctx a c,K.same_type ctx b c with
+      | true,true -> () | _ -> raise (Failure "alias identity"))
+   | _ -> raise (Failure "expected three bindings"));
+  [%expect {| |}]
+
+let%expect_test "dynamic evidence projection before any dictionary construction" =
+  let program = Sample.uncalled {|
+    module type Step = sig type t val x : t val step : t -> int end
+    let run {D : Step with type t = int} n = Int.add n (D.step D.x)
+  |} in
+  let _ = Sample.emit true program in
+  [%expect {| |}]
+
+let%expect_test "private and re-declared module types survive interface sealing" =
+  let contract = "module type Render = sig type t val render : t -> string end " in
+  let source = String.append contract {|
+    module Number = struct type t = int let render x = Int.to_string x end
+    let display {R : Render} (x : R.t) = R.render x
+    let result = display {Number} 42
+    let _ = print_endline result
+  |} in
+  let exported = "val result : string" in
+  direct (Sample.interface source exported);
+  direct (Sample.interface source (String.append contract exported));
+  [%expect {| |}]
+
+let%expect_test "acyclic aliases preserve direct calls and static evidence" =
+  let ir = Sample.lower {|
+    let add = Int.add
+    let my_show : int -> string = show
+    let d1 = add
+    let d2 = d1
+    let _ = print_endline (my_show (d2 40 2))
+  |} in
+  direct ir;
+  let check (i : X.t) = match i.op with
+    | X.Gc_alloc _ | X.Gc_alloc_fixed _ | X.Gc_alloc_array (_,_) -> raise (Failure "alias allocation")
+    | _ -> () in
+  L.iter (fun (f : Native_ir.Func.t) ->
+    L.iter (fun (b : Native_ir.Block.t) -> L.iter check b.body) f.blocks) ir.functions;
+  [%expect {| |}]
+
+module T = Types.Ty
+let%expect_test "recursive row fields preserve the original fix and respect shadowing" =
+  let ctx = K.create [] in
+  let ty d = K.make ctx d in
+  let b = ty T.Self in
+  let v = ty (T.Fix (b,ty (T.Variant ([("Next",ty (T.Box b))],None)))) in
+  let record = ty (T.Poly_record ([("v",v)],None)) in
+  (match K.row ctx record with
+   | [("v",field)] ->
+     (match K.same_type ctx field v,K.same_type ctx (ty (T.Fix (b,v))) v with
+      | true,true -> () | _ -> raise (Failure "lost fix"))
+   | _ -> raise (Failure "lost field"));
+  (match K.head ctx (ty (T.Fix (b,b))) with
+   | exception K.Unsupported _ -> ()
+   | _ -> raise (Failure "unguarded fix"));
+  [%expect {| |}]
+
+let%expect_test "existential package members require a known representation" =
+  unsupported {|
+    module type S = sig type t val x : box[t] end
+    module Impl = struct type t = int let x = Box.make 42 end
+    let p = (module Impl : S)
+    let run p = let module V = (val p : S) in let _ = V.x in 42
+    let _ = print_int (run p)
+  |};
+  [%expect {| existential package type |}]
+
+let%expect_test "a sealed layout survives an importer and its dictionary" =
+  let api = Syntax.Parser.parse_interface (Source.Snapshot.create (Source.File_id.create "." "A.stagi") {|
+    type secret
+    val make : int -> secret
+    val read : secret -> int
+  |}) in
+  let a = Sample.check_unit "A" [] {|
+    type secret = int * string
+    let make n = (n, "payload")
+    let read (s : secret) = match s with n, _ -> n
+  |} (Some api) in
+  let b = Sample.check_unit "B" [a] {|
+    module type Secret = sig val value : A.secret end
+    let use {D : Secret} n = Int.add (A.read D.value) n
+    let run (x : A.secret) =
+      let module Local = struct let value = x end in
+      use {Local} 1
+    let _ = print_int (run (A.make 41))
+  |} None in
+  let ir = Native_mono.Mono.program [a;b] in
+  Native_ir.Verify.verify ir;
+  let _ = Sample.emit true ir in
+  [%expect {| |}]
+
+let%expect_test "absence, head presence and invalid rows in specialisation keys" =
+  let ctx = K.create [] in
+  let ty d = K.make ctx d in
+  let id = ty T.Self in
+  let optional flag t = ty (T.Maybe_present (ty (T.Presence flag),t)) in
+  let absent = optional false id in
+  let fix x = ty (T.Fix (id,x)) in
+  let n = ty T.Int in
+  (match K.same_type ctx (fix absent) absent,T.same_node (K.head ctx (fix (optional true n))) n with
+   | true,true -> () | _ -> raise (Failure "presence-sensitive fix"));
+  (* Only 33 distinct nodes, but billions of paths to the absent leaf. *)
+  let double t _ = ty (T.Tuple [t;t]) in
+  let shared = L.fold_left double absent (L.init 32 (fun i -> i)) in
+  let _ = K.canonical ctx (fix shared) in
+  let bad = ty (T.Variant ([],Some n)) in
+  (match K.row ctx bad with
+   | exception K.Unsupported _ -> ()
+   | _ -> raise (Failure "accepted invalid row"));
+  (match K.canonical ctx bad with
+   | exception K.Unsupported _ -> ()
+   | _ -> raise (Failure "accepted invalid key"));
+  [%expect {| |}]

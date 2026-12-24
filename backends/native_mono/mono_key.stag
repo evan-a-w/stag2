@@ -1,0 +1,255 @@
+module I = Core.Int
+module L = Core.List
+module M = Core.Map
+module N = Names.Binder
+module T = Types.Ty
+module D = Types.Signature
+module A = Native_layout.Layout
+module Path = Native_layout.Path
+
+exception Unsupported of string
+type subst = list[int * T.t]
+type t = {primitive : string; binder : option[N.t]; scope : int; args : list[T.t]; evidence : list[int]}
+module From = Native_layout.From_type
+type context = {table : D.layout_table; arena : T.arena}
+
+(* Importing a signature also records its public view in the importing
+   unit. Such a view cannot erase a definition supplied by its owner. *)
+let merge_table tables get prefer =
+  let merge entries table =
+    let add id incoming acc =
+      let chosen = match M.find N.compare acc id with
+        | None -> incoming
+        | Some old -> prefer old incoming in
+      M.add N.compare acc id chosen in
+    M.fold add (get table) entries in
+  L.fold_left merge M.empty tables
+
+let declaration (old : D.declaration) (next : D.declaration) =
+  match old.definition,next.definition with
+  | (D.Abstract | D.Unsized),(D.Record _ | D.Variant _ | D.Alias _) -> next
+  | _ -> old
+
+let dictionary (old : D.dictionary_layout) (next : D.dictionary_layout) =
+  (* Constraining a contract can drop associated parameters. Keep the
+     complete descriptor as a unit, including its original binders. *)
+  match I.compare (L.length old.members) (L.length next.members) with
+  | 0 -> (match I.lt (L.length old.associated) (L.length next.associated) with
+          | true -> next | false -> old)
+  | n -> match I.lt n 0 with true -> next | false -> old
+
+let create bodies =
+  let tables = Typed.Body.layouts bodies in
+  let table : D.layout_table = {
+    layout_declarations = merge_table tables (fun t -> t.layout_declarations) declaration;
+    layout_dictionaries = merge_table tables (fun t -> t.layout_dictionaries) dictionary;
+    layout_frames = merge_table tables (fun t -> t.layout_frames) (fun old _ -> old)} in
+  {table = table; arena = T.arena ["Native"]}
+
+let checked f = match f () with
+  | exception Invalid_argument msg -> raise (Unsupported msg)
+  | result -> result
+let expand ctx ty = checked (fun _ -> From.expand ctx.table ctx.arena ty)
+let shape ctx ty = checked (fun _ -> From.shape ctx.table ty)
+let present ctx p = checked (fun _ -> From.expanded_present ctx.arena p)
+let fields_of ctx xs tail = checked (fun _ -> From.expanded_row ctx.arena xs tail)
+let make ctx d = T.make ctx.arena d
+let subst ctx bindings ty =
+  T.rewrite ctx.arena (fun _ -> None) (fun i -> L.assoc I.equal i bindings) (fun _ _ -> None) ty
+let head ctx ty =
+  (* An alias argument retains its caller's expansion path. Following a
+     parameter therefore cannot mistake f[f[int]] for a cyclic definition. *)
+  let walk aliases fixes bindings node =
+    let materialise t = match bindings with
+      | [] -> t
+      | _ -> subst ctx (L.map (fun pair -> match pair with i,(x,_) -> (i,x)) bindings) t in
+    match T.view node with
+    | T.Var i ->
+      (match L.assoc I.equal i bindings with
+       | None -> node
+       | Some (_,force) -> force ())
+    | T.Named (id,args) ->
+      (match M.find N.compare ctx.table.layout_declarations id with
+       | Some d -> (match d.definition with
+         | D.Alias body ->
+           (match L.mem N.equal id aliases,I.equal (L.length d.parameters) (L.length args) with
+            | true,_ -> raise (Unsupported "cyclic type alias")
+            | _,false -> raise (Unsupported "wrong alias arity")
+            | _ ->
+              let bind i arg = (i,(materialise arg,fun _ -> walk aliases fixes bindings arg)) in
+              walk (Cons (Box.make (id,aliases))) fixes (L.map2_exn bind d.parameters args) body)
+         | _ -> materialise node)
+       | None -> materialise node)
+    | T.Maybe_present (p,x) ->
+      (match present ctx (expand ctx (materialise p)) with
+       | true -> walk aliases fixes bindings x
+       | false -> materialise node)
+    | T.Fix (_,_) ->
+      (match L.mem T.same_node node fixes with
+       | true -> raise (Unsupported "unguarded recursive type")
+       | false -> walk aliases (Cons (Box.make (node,fixes))) bindings (T.unfold ctx.arena node))
+    | _ -> materialise node
+  in walk [] [] [] ty
+let layout ctx t = A.of_shape (shape ctx t)
+let default_kinds ctx t =
+  let defaults = Ptr.make [] in
+  let note x d = match T.view x with
+    | T.Var i -> defaults.* <- Cons (Box.make ((i,make ctx d),defaults.*))
+    | _ -> () in
+  let inspect seen x = match T.view x with
+    | T.Named (id,args) ->
+      (match L.mem N.equal id seen,M.find N.compare ctx.table.layout_declarations id with
+       | false,Some d ->
+         let next = Cons (Box.make (id,seen)) in
+         let check t = T.iter (inspect next) (subst ctx (L.zip_exn d.parameters args) t) in
+         (match d.definition with
+          | D.Alias body -> check body
+          | D.Record fs -> L.iter (fun (f : D.field) -> check f.field_ty) fs
+          | D.Variant cases -> L.iter (fun c -> L.iter check (D.argument_types c)) cases
+          | _ -> ())
+       | _ -> ())
+    | T.Poly_record (_,Some r) | T.Variant (_,Some r) | T.Row (_,Some r) -> note r (T.Row ([],None))
+    | T.Maybe_present (p,_) -> note p (T.Presence false)
+    | T.Presence_join xs -> L.iter (fun p -> note p (T.Presence false)) xs
+    | _ -> () in
+  T.iter (inspect []) t; defaults.*
+
+let concrete ctx env ty =
+  let t = subst ctx env ty in
+  match T.variables t with
+  | [] -> t
+  | vars -> subst ctx (L.append (default_kinds ctx t) (L.map (fun i -> (i,make ctx T.Unit)) vars)) t
+
+(* A bare unsolved witness loses its row/presence kind when viewed apart
+   from the scheme. Default it using the original quantified position. *)
+let witnesses ctx env (scheme : Types.Scheme.t) args =
+  let kinds = match L.exists (fun arg -> match T.view arg with T.Var _ -> true | _ -> false) args with
+    | true -> default_kinds ctx scheme.body | false -> [] in
+  let resolve (param : Types.Scheme.parameter) arg =
+    let t = subst ctx env arg in
+    match T.view t,L.assoc I.equal param.id kinds with
+    | T.Var _,Some d -> d
+    | _ -> concrete ctx [] t in
+  L.map2_exn resolve scheme.quantified args
+
+(* Structural identity deliberately omits access and all other static modes.
+   N4a has one placement (heap), hence no varying placement bits. *)
+let row ctx ty = match T.view (head ctx ty) with
+  | T.Row (fields,tail) | T.Poly_record (fields,tail) | T.Variant (fields,tail) ->
+    checked (fun _ -> From.row ctx.table fields tail)
+  | _ -> raise (Unsupported "structural row")
+
+(* Bound occurrences use the distance to their Fix, independent of arena IDs. *)
+type tree = {kind : int; name : option[N.t]; labels : list[string]; children : list[tree]}
+let uses ctx id =
+  let check visit u =
+    let children _ =
+      let found = Ptr.make false in
+      T.iter_children (fun child -> match visit child with
+        | true -> found.* <- true | false -> ()) u;
+      found.* in
+    match T.same_node u id,T.view u with
+    | true,_ -> true
+    | _,T.Fix (inner,body) -> (match T.same_node inner id with true -> false | false -> visit body)
+    | _,T.Maybe_present (p,x) -> (match present ctx p with true -> visit x | false -> false)
+    | _ -> children () in
+  T.memoise check
+
+let normal ctx bound = T.memoise (normal_node ctx bound)
+let normal_node ctx bound sub ty =
+  let node kind name labels children = {kind = kind; name = name; labels = labels; children = children} in
+  let simple kind xs = node kind None [] (L.map sub xs) in
+  let named kind id xs = node kind (Some id) [] (L.map sub xs) in
+  let fields kind id xs = node kind id (L.map (fun p -> match p with k,_ -> k) xs)
+    (L.map (fun p -> match p with _,x -> sub x) xs) in
+  let depth n items = match items with
+    | [] -> n
+    | Cons *(x,xs) -> match T.same_node x ty with true -> n | false -> depth (I.succ n) xs in
+  match T.view ty with
+  | T.Unit -> simple 0 [] | T.Int -> simple 1 [] | T.Bool -> simple 2 []
+  | T.String -> simple 3 [] | T.Char -> simple 4 [] | T.Exn -> simple 5 []
+  | T.Scalar k -> node 6 None [Source.Scalar.name k] []
+  | T.Mode_argument _ -> simple 7 []
+  | T.List x -> simple 8 [x] | T.Ptr (x,_) -> simple 9 [x] | T.Box x -> simple 10 [x]
+  | T.Array x -> simple 11 [x] | T.Code x -> simple 12 [x] | T.Tuple xs -> simple 13 xs
+  | T.Arrow ( *(x,y),_) -> simple 14 [x;y] | T.Offset (x,y,_) -> simple 15 [x;y]
+  | T.Named (id,xs) -> named 16 id xs | T.Evidence (id,xs) -> named 17 id xs
+  | T.Package (id,xs) -> fields 18 (Some id) xs
+  | T.Row (xs,t) -> fields 19 None (fields_of ctx xs t)
+  | T.Poly_record (xs,t) -> fields 20 None (fields_of ctx xs t)
+  | T.Variant (xs,t) -> fields 21 None (fields_of ctx xs t)
+  | T.Presence _ | T.Presence_join _ -> simple (match present ctx ty with true -> 22 | false -> 23) []
+  | T.Maybe_present (p,x) -> (match present ctx p with true -> sub x | false -> simple 24 [])
+  | T.Fix (id,x) ->
+    (match uses ctx id x with false -> sub x | true -> node 25 None [] [normal ctx (Cons (Box.make (id,bound))) x])
+  | T.Self -> simple (I.add 26 (depth 0 bound)) []
+  | _ -> raise (Unsupported "expected concrete N4a type")
+let compare_name x y = match x,y with
+  | None,None -> 0 | Some a,Some b -> N.compare a b | None,_ -> -1 | _ -> 1
+let compare_tree a b =
+  match I.compare a.kind b.kind with
+  | 0 -> (match compare_name a.name b.name with
+    | 0 -> (match L.compare String.compare a.labels b.labels with 0 -> L.compare compare_tree a.children b.children | n -> n)
+    | n -> n)
+  | n -> n
+let canonical ctx t = normal ctx [] (expand ctx t)
+let compare_type ctx a b =
+  match T.same_node a b with true -> 0 | false -> compare_tree (canonical ctx a) (canonical ctx b)
+let same_type ctx x y = I.equal (compare_type ctx x y) 0
+let compare ctx (a : t) (b : t) =
+  match String.compare a.primitive b.primitive with
+  | 0 -> (match I.compare a.scope b.scope with
+    | 0 -> (match compare_name a.binder b.binder with
+      | 0 -> (match L.compare I.compare a.evidence b.evidence with
+        | 0 -> L.compare (compare_type ctx) a.args b.args | n -> n)
+      | n -> n)
+    | n -> n)
+  | n -> n
+let index test xs =
+  let loop n items = match items with
+    | [] -> raise (Unsupported "unknown field or constructor")
+    | Cons *(x,rest) -> match test x with true -> n | false -> loop (I.succ n) rest
+  in loop 0 xs
+let label key xs = index (fun pair -> match pair with k,_ -> String.equal k key) xs
+let field ctx ty step =
+  match step with
+  | Types.Step.Index i -> i
+  | Types.Step.Label k ->
+    match T.view (head ctx ty) with
+    | T.Poly_record (_,_) -> label k (row ctx ty)
+    | _ -> raise (Unsupported "expected structural record")
+let constructor ctx ty id =
+  match T.view (head ctx ty) with
+  | T.List _ -> (match N.equal id N.nil with true -> 0 | false -> 1)
+  | T.Named (key,_) ->
+    (match M.find N.compare ctx.table.layout_declarations key with
+     | Some d -> (match d.definition with
+       | D.Variant cases -> index (fun (c : D.constructor) -> N.equal c.tag id) cases
+       | _ -> raise (Unsupported "expected nominal variant"))
+     | None -> raise (Unsupported key.name))
+  | _ -> raise (Unsupported "dynamic constructor")
+let arrow ctx ty = match T.view (head ctx ty) with
+  | T.Arrow (pair,_) -> pair.* | _ -> raise (Unsupported "expected arrow")
+let steps ctx ty count =
+  match count with
+  | 0 -> ([],ty)
+  | _ -> match arrow ctx ty with x,y ->
+    match steps ctx y (I.pred count) with xs,z -> (Cons (Box.make (x,xs)),z)
+
+let field_type ctx ty i = match T.view (head ctx ty) with
+      | T.Tuple xs -> L.nth_exn xs i
+      | T.Poly_record (_,_) -> (match L.nth_exn (row ctx ty) i with _,t -> t)
+      | T.Named (id,args) ->
+        (match M.find N.compare ctx.table.layout_declarations id with
+         | Some d -> (match d.definition with
+           | D.Record fields -> subst ctx (L.zip_exn d.parameters args) (L.nth_exn fields i).field_ty
+           | _ -> raise (Unsupported "record offset"))
+         | None -> raise (Unsupported id.name))
+      | _ -> raise (Unsupported "field offset")
+let offset ctx ty steps =
+  match steps with
+  | [] -> 0
+  | Cons *(k,rest) ->
+    let i = field ctx ty k in
+    let child = field_type ctx ty i in
+    I.add (A.address_offset (layout ctx ty) [Path.Field i]) (offset ctx child rest)

@@ -447,10 +447,60 @@ static void bounded_print(stag_rt_t *rt) {
     fclose(out);
 }
 
+static void primitives(stag_rt_t *rt) {
+    char *args[] = {"app", "abc", "de"};
+    stag_rt_set_args(rt, 3, args);
+    uint64_t r[3] = {0};
+    stag_rt_register_roots(rt, r, 3);
+    r[0] = stag_rt_argv(rt);
+    r[1] = stag_rt_char_to_string(rt, ':');
+    r[2] = stag_rt_string_concat(rt, r[1], r[0]);
+    assert(stag_str_len(r[2]) == 6 && !memcmp(stag_str_data(r[2]), "abc:de", 6));
+    r[0] = stag_rt_string_sub(rt, r[2], 0, 3);
+    r[1] = stag_rt_string_append(rt, r[0], r[1]);
+    assert(stag_str_len(r[1]) == 4 && stag_rt_string_compare(rt, r[0], r[1]) < 0);
+    assert(stag_rt_string_equal(rt, r[2], r[2]));
+    assert(stag_str_len(stag_rt_int_to_string(rt, INT64_MIN)) == 20);
+    assert(!stag_str_len(stag_rt_string_sub(rt, r[0], 3, 0)));
+    stag_str_t last = stag_rt_char_to_string(rt, 'z');
+    stag_str_t twice = stag_rt_string_append(rt, last, last);
+    assert(!memcmp(stag_str_data(twice), "zz", 2));
+    last = stag_rt_argv(rt);
+    assert(stag_str_len(stag_rt_string_concat(rt, r[0], last)) == 8);
+    assert(stag_rt_int_div(rt, INT64_MIN, -1) == INT64_MIN && !stag_rt_int_rem(rt, INT64_MIN, -1));
+    stag_exn_frame_t frame;
+    stag_rt_exn_push(rt, &frame);
+    if (!_setjmp(frame.state.env)) { stag_rt_int_div(rt, 42, 0); abort(); }
+    assert(stag_load_word(stag_rt_take_exn(rt)) == STAG_DIVISION_BY_ZERO);
+    stag_rt_exn_push(rt, &frame);
+    if (!_setjmp(frame.state.env)) { stag_rt_char_of_code(rt, 256); abort(); }
+    assert(stag_load_word(stag_rt_take_exn(rt)) == STAG_INVALID_ARGUMENT);
+    stag_rt_exn_push(rt, &frame);
+    if (!_setjmp(frame.state.env)) { stag_rt_string_sub(rt, r[0], -1, 0); abort(); }
+    assert(stag_load_word(stag_rt_take_exn(rt)) == STAG_INVALID_ARGUMENT);
+    stag_rt_exn_push(rt, &frame);
+    if (!_setjmp(frame.state.env)) { stag_rt_char_of_code(rt, -1); abort(); }
+    assert(stag_load_word(stag_rt_take_exn(rt)) == STAG_INVALID_ARGUMENT);
+    stag_rt_exn_push(rt, &frame);
+    if (!_setjmp(frame.state.env)) { stag_rt_string_sub(rt, r[0], 1, INT64_MAX); abort(); }
+    assert(stag_load_word(stag_rt_take_exn(rt)) == STAG_INVALID_ARGUMENT);
+    r[1] = stag_str_new((const uint8_t *)"x\0y", 3);
+    stag_rt_exn_push(rt, &frame);
+    if (!_setjmp(frame.state.env)) { stag_rt_read_file(rt, r[1]); abort(); }
+    assert(stag_load_word(stag_rt_take_exn(rt)) == STAG_SYS_ERROR);
+    stag_rt_exn_push(rt, &frame);
+    if (!_setjmp(frame.state.env)) { stag_rt_write_file(rt, r[1], r[0]); abort(); }
+    assert(stag_load_word(stag_rt_take_exn(rt)) == STAG_SYS_ERROR);
+    stag_rt_unregister_roots(rt, r);
+    stag_rt_set_args(rt, 0, NULL);
+}
+
 int main(void) {
     stag_rt_t *rt = stag_rt_init();
     stag_rt_collect(rt);
     guards(rt);
+    primitives(rt);
+    stag_rt_collect(rt);
     corrupt_metadata(rt);
     bounded_print(rt);
     wraparound();

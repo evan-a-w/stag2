@@ -1,0 +1,187 @@
+module I = Core.Int
+module L = Core.List
+module T = Types.Ty
+module E = Typed.Expr
+module Q = Typed.Pattern
+module A = Native_layout.Layout
+module Path = Native_layout.Path
+module R = Native_ir.Ty
+module X = Native_ir.Instr
+module J = Native_ir.Terminator
+module K = Mono_key
+module B = Builder
+
+module D = Types.Signature
+module N = Names.Binder
+let row = K.row
+let indexed fields = L.mapi (fun i pair -> match pair with k,_ -> (k,i)) fields
+let consume fields name =
+  let i = K.label name fields in
+  match L.nth_exn fields i with _,j ->
+  (j,L.append (L.take i fields) (L.drop (I.succ i) fields))
+let payloads ctx ty i = match T.view (K.head ctx ty) with
+  | T.Named (id,args) ->
+    (match Core.Map.find N.compare ctx.table.layout_declarations id with
+     | Some d -> (match d.definition with
+       | D.Variant cases -> L.map (K.subst ctx (L.zip_exn d.parameters args)) (D.argument_types (L.nth_exn cases i))
+       | _ -> raise (K.Unsupported "expected variant"))
+     | _ -> raise (K.Unsupported "missing variant"))
+  | T.List x -> [K.make ctx (T.Box (K.make ctx (T.Tuple [x;ty])))]
+  | _ -> raise (K.Unsupported "constructor payload")
+(* Structural rows are stable sorted. Removing a field only removes
+   its first occurrence, revealing any shadowed field. *)
+let remainder fields removed =
+  L.fold_left (fun items label -> match consume items label with _,rest -> rest) fields removed
+let project b value (place : A.place) =
+  match place.layout.size with 0 -> None | _ -> B.get b (B.need value) place
+
+let part b layout p cases i j =
+  let place = A.place layout [Path.Case i] in
+  match cases,place.layout.kind with
+  | true,A.Struct (_,_) ->
+    let field = B.field place.layout j in
+    project b p {field with offset = I.add place.offset field.offset}
+  | _ -> project b p place
+let switch b layout p branches otherwise =
+  match (layout : A.t).kind with
+  | A.Union (_,A.Uninhabited) -> B.stop b J.Unreachable
+  | _ -> match B.discriminate b layout p with
+  | key,encodings,base ->
+    let dest i = match L.assoc I.equal i branches with None -> otherwise | Some id -> id in
+    let fallback = match base with None -> otherwise | Some i -> dest i in
+    let encode pair = match pair with i,n -> (n,J.edge (dest i) []) in
+    B.stop b (J.Switch (key,L.map encode encodings,J.edge fallback []))
+let select (b : B.t) subst ty v arms emit =
+  let ctx = b.w.types in
+  let layout = K.layout ctx ty in
+  let fail = B.label b in
+  let bind (pat : Q.t) src_ty value known env bad success =
+    let t = K.concrete ctx subst pat.ty in
+    let l = K.layout ctx src_ty in
+    let source = T.view (K.head ctx src_ty) in
+    let payload i = match L.nth_exn (row ctx src_ty) i with _,u -> u in
+    let test cond = let ok = B.label b in B.branch b cond ok bad; B.mark b ok in
+    let children xs types get =
+      let loop i bindings rest = match rest with
+        | [] -> success bindings
+        | Cons *(child,more) -> bind child (L.nth_exn types i) (get i) None bindings bad (fun ys -> loop (I.succ i) ys more)
+      in loop 0 env xs
+    in
+    let check_case i run =
+      let live = match l.kind with A.Union (cases,_) -> (L.nth_exn cases i).layout.inhabited | _ -> false in
+      match live,known with
+      | false,_ -> B.jump b bad []
+      | _,Some k -> (match I.equal i k with true -> run () | false -> B.jump b bad [])
+      | _,None -> let ok = B.label b in switch b l value [(i,ok)] bad; B.mark b ok; run ()
+    in
+    match pat.desc.* with
+    | Q.Wildcard -> success env
+    | Q.Variable (id,_) ->
+      let bound p = success (B.cons (id,t,p) env) in
+      (match source,T.view (K.head ctx t),K.same_type ctx src_ty t with
+       | T.Variant (_,_),T.Variant (_,_),false ->
+         let dst = row ctx t in let target = K.layout ctx t in
+         let join = B.label b in
+         let branch i pair = match pair with name,_ ->
+           match L.assoc String.equal name dst,known with
+           | None,_ -> None
+           | Some _,_ ->
+             let live = match l.kind with A.Union (cases,_) -> (L.nth_exn cases i).layout.inhabited | _ -> false in
+             match live,(match known with None -> true | Some k -> I.equal k i) with
+             | true,true -> Some (i,B.label b) | _ -> None in
+         let choices = L.filter_map (fun x -> x) (L.mapi branch (row ctx src_ty)) in
+         (match choices with [] -> B.jump b bad [] | _ ->
+           (match known with None -> switch b l value choices bad
+            | Some i -> B.jump b (L.assoc_exn I.equal i choices) []);
+           L.iter (fun pair -> match pair with i,label ->
+             match L.nth_exn (row ctx src_ty) i with name,_ ->
+             B.mark b label;
+             let v = B.poly b target (K.label name dst) (part b l value false i 0) in
+             B.jump b join (B.regs [v])) choices;
+           bound (L.hd (B.start b join (Native_ir.Calling_conv.arg_tys (Native_ir.Calling_conv.classify target)))))
+       | _ -> bound value)
+    | Q.Member (_,inner) -> bind inner src_ty value known env bad success
+    | Q.Literal Syntax.Literal.Unit -> success env
+    | Q.Literal lit ->
+      let operand = B.need value in
+      let other = Prim.scalar_literal b lit in
+      let cond = match lit with
+        | Syntax.Literal.String _ -> B.runtime_value b X.String_equal [operand;other]
+        | _ -> match R.float_ (B.ty b operand) with
+          | true -> let bits = match B.ty b operand with R.F32 -> R.I32 | _ -> R.I64 in
+            B.cmp b X.Eq (B.cast b X.Bitcast operand bits) (B.cast b X.Bitcast other bits)
+          | false -> B.cmp b X.Eq operand other in
+      test cond; success env
+    | Q.Tuple xs -> let ts = L.init (L.length xs) (K.field_type ctx src_ty) in
+      children xs ts (fun i -> project b value (B.field l i))
+    | Q.Deref inner ->
+      let u = match source with T.Ptr (u,_) | T.Box u -> u | _ -> raise (K.Unsupported "deref") in
+      bind inner u (B.read b (B.need value) 0 (K.layout ctx u)) None env bad success
+    | Q.Array (xs,more) ->
+      let array = B.need value in
+      let u = match source with T.Array u -> u | _ -> raise (K.Unsupported "array") in
+      let item = K.layout ctx u in
+      test (B.cmp b (match more with true -> X.Uge | false -> X.Eq)
+        (Arrays.length b array) (B.word b (L.length xs)));
+      children xs (L.map (fun _ -> u) xs) (fun i -> B.read b (Arrays.buffer b item array) (I.mul i item.size) item)
+    | Q.Construct (Q.Static id,xs) ->
+      let i = K.constructor ctx src_ty id in
+      check_case i (fun _ -> children xs (payloads ctx src_ty i) (part b l value true i))
+    | Q.Poly_variant (name,child) ->
+      let i = K.label name (row ctx src_ty) in
+      check_case i (fun _ -> bind child (payload i) (part b l value false i 0) None env bad success)
+    | Q.Poly_record (xs,rest) ->
+      let fields = row ctx src_ty in
+      let get i = project b value (B.field l i) in
+      let loop bindings available items = match items with
+        | Cons *((name,child),tail) ->
+          (match consume available name with i,next ->
+            bind child (payload i) (get i) None bindings bad (fun ys -> loop ys next tail))
+        | [] -> match rest with
+          | None -> success bindings
+          | Some r ->
+            let kept = L.map (fun pair -> match pair with name,i -> (name,payload i)) available in
+            let rt = K.make ctx (T.Poly_record (kept,None)) in
+            let items = L.map (fun pair -> match pair with _,i -> get i) available in
+            bind r rt (B.product b (K.layout ctx rt) items) None bindings bad success
+      in loop env (indexed fields) xs
+    | Q.Or (x,y) ->
+      let next = B.label b in let join = B.label b in
+      let signature_ = Ptr.make None in
+      let send bindings =
+        let order = match signature_.* with Some xs -> xs | None -> signature_.* <- Some bindings; bindings in
+        let args = L.map (fun pair -> match pair with name,_,_ ->
+          match L.find (fun p -> match p with id,_,_ -> N.equal name id) bindings with
+          | Some (_,_,v) -> v | None -> raise (Failure "or-pattern binding")) order in
+        B.jump b join (B.regs args) in
+      bind x src_ty value known env next send;
+      B.mark b next; bind y src_ty value known env bad send;
+      (match signature_.* with None -> () | Some xs ->
+       let tys = L.filter_map (fun p -> match p with _,_,v -> Core.Option.map (B.ty b) v) xs in
+       let params = Ptr.make (B.start b join tys) in
+       let bind_param p = match p with
+         | id,u,None -> (id,u,None)
+         | id,u,Some _ -> let v = L.hd_exn params.* in params.* <- L.tl_exn params.*; (id,u,Some v) in
+       success (L.map bind_param xs))
+    | Q.Construct (Q.Dynamic _,_) -> raise (K.Unsupported "dynamic exception")
+  in
+  let matches i (arm : E.arm) = match arm.pattern.desc.* with
+    | Q.Construct (Q.Static id,_) -> I.equal i (K.constructor ctx ty id)
+    | Q.Poly_variant (name,_) -> I.equal i (K.label name (row ctx ty))
+    | _ -> true in
+  let chain known xs = match xs with
+    | [] -> B.jump b fail []
+    | Cons *(arm,rest) ->
+      let next = B.label b in
+      bind (arm : E.arm).pattern ty v known [] next (fun bindings -> emit bindings arm.body);
+      B.mark b next; chain known rest in
+  (match layout.kind with
+   | A.Union (_,A.Uninhabited) -> B.stop b J.Unreachable
+   | A.Union (cases,_) ->
+     let labels = L.filter_map (fun pair -> match pair with
+       | i,p -> match (p : A.place).layout.inhabited with true -> Some (i,B.label b) | false -> None)
+       (L.mapi (fun i p -> (i,p)) cases) in
+     switch b layout v labels fail;
+     L.iter (fun pair -> match pair with i,id -> B.mark b id; chain (Some i) (L.filter (matches i) arms)) labels
+   | _ -> chain None arms);
+  B.mark b fail; B.stop b J.Unreachable

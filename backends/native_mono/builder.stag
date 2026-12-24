@@ -1,0 +1,183 @@
+module I = Core.Int
+module L = Core.List
+module M = Core.Map
+module S = Native_layout.Shape
+module A = Native_layout.Layout
+module H = Native_layout.Header
+module Bits = Native_layout.Bitmap
+module Path = Native_layout.Path
+module R = Native_ir.Ty
+module X = Native_ir.Instr
+module C = Native_ir.Calling_conv
+module J = Native_ir.Terminator
+module F = Native_ir.Func
+module G = Native_ir.Program
+
+module K = Mono_key
+module Slot = Native_ir.Stack_slot
+module Block = Native_ir.Block
+module Leaf = Native_layout.Leaf
+module ABI = Native_layout.Abi_header
+let gc = R.Ptr R.Gc
+let raw = R.Ptr R.Raw
+let cons x xs = Cons (Box.make (x,xs))
+let fresh p = let n = p.* in p.* <- I.succ n; n
+
+type world = {
+  types : K.context;
+  serial : ptr[int];
+  functions : ptr[list[F.t]];
+  static_ids : ptr[M.t[G.static_data,int,gc]];
+  statics : ptr[list[int * G.static_data]];
+  globals : ptr[list[G.global]];
+}
+type t = {
+  w : world; id : int; result : option[R.t];
+  next : ptr[int]; active : ptr[int]; params : ptr[list[int * R.t]];
+  code : ptr[list[X.t]]; blocks : ptr[list[Block.t]]; slots : ptr[list[Slot.t]];
+  regs : ptr[M.t[int,R.t,gc]];
+}
+let world bodies = {types = K.create bodies; serial = Ptr.make 1; functions = Ptr.make [];
+                    static_ids = Ptr.make M.empty; statics = Ptr.make []; globals = Ptr.make []}
+let create w id result =
+  {w = w; id = id; result = result; next = Ptr.make 1; active = Ptr.make 0; params = Ptr.make [];
+   code = Ptr.make []; blocks = Ptr.make []; slots = Ptr.make []; regs = Ptr.make M.empty}
+let reg b t =
+  let v = fresh b.next in b.regs.* <- M.add I.compare b.regs.* v t; v
+let ty b v = match M.find I.compare b.regs.* v with Some t -> t | None -> raise (Failure "untyped register")
+let emit b i = b.code.* <- cons i b.code.*
+let def b t op = let v = reg b t in emit b (X.def v t op); v
+let effect b op = emit b (X.effect op)
+let result b t op = match t with None -> effect b op; None | Some k -> Some (def b k op)
+let runtime b op xs = match X.signature op with _,ret -> result b (Core.Option.map X.abi_ty ret) (X.Runtime_call (op,xs))
+let need x = match x with Some v -> v | None -> raise (Failure "missing value register")
+let regs xs = L.filter_map (fun x -> x) xs
+let runtime_value b op xs = need (runtime b op xs)
+let label b = fresh b.next
+let start b id types =
+  let params = L.map (fun t -> (reg b t,t)) types in
+  b.active.* <- id; b.params.* <- params; L.map (fun pair -> match pair with v,_ -> v) params
+let mark b id = let _ = start b id [] in ()
+let stop b term =
+  let block : Block.t = {id = b.active.*; params = b.params.*; body = L.rev b.code.*; term = term} in
+  b.blocks.* <- cons block b.blocks.*; b.code.* <- []; b.active.* <- -1
+let jump b k xs = stop b (J.Jump (J.edge k xs))
+let branch b cond yes no = stop b (J.Branch (cond,J.edge yes [],J.edge no []))
+let finish b =
+  let f : F.t = {id = b.id; ret_ty = b.result; slots = b.slots.*; exceptions = [];
+                 blocks = L.rev b.blocks.*; uses_caller_region = false} in
+  b.w.functions.* <- cons f b.w.functions.*
+let static b item =
+  let compare a c = match a,c with
+    | G.Bytes x,G.Bytes y -> String.compare x y
+    | G.Closure x,G.Closure y -> I.compare x y
+    | G.Bytes _,_ -> -1 | _ -> 1 in
+  let ids = b.w.static_ids in
+  let id = match M.find compare ids.* item with
+    | Some id -> id
+    | None -> let id = fresh b.w.serial in
+      ids.* <- M.add compare ids.* item id;
+      b.w.statics.* <- cons (id,item) b.w.statics.*; id in
+  def b gc (X.Static_addr id)
+let text b s = static b (G.Bytes s)
+let global w (l : A.t) =
+  let id = fresh w.serial in
+  let g : G.global = {id = id; size = I.max 1 l.size; bitmap = l.bitmap} in
+  w.globals.* <- cons g w.globals.*; id
+let const b t n =
+  let op = match t with
+    | R.I8 -> X.Const_i8 (I.band n 255) | R.I16 -> X.Const_i16 (I.band n 65535)
+    | R.I32 -> X.Const_i32 (I.band n (R.mask t)) | R.I64 -> X.Const_i64 n
+    | R.F32 -> X.Const_f32 (I.band n (R.mask R.I32)) | R.F64 -> X.Const_f64 n
+    | R.Ptr space -> match n with 0 -> X.Null_ptr space | _ -> raise (Failure "pointer constant")
+  in def b t op
+let word b n = const b R.I64 n
+let byte b n = const b R.I8 n
+let cast b op v t = match R.equal (ty b v) t with true -> v | false -> def b t (X.Cast (op,v,t))
+let bin b op a c = def b (ty b a) (X.Binop (op,a,c))
+let cmp b op a c = def b R.I8 (X.Icmp (op,a,c))
+let add b p i = def b (ty b p) (X.Ptr_add (p,i))
+let offset b p n = match n with 0 -> p | _ -> add b p (word b n)
+let load b p n t = def b t (X.Load (p,n,t))
+let store b p n v = effect b (X.Store (p,n,v,ty b v))
+let copy b dst src n = effect b (X.Memcpy (dst,src,n))
+let guard b cond msg =
+  let ok = label b in let bad = label b in branch b cond ok bad;
+  mark b bad; let _ = runtime b X.Invalid [text b msg] in stop b J.Unreachable; mark b ok
+let choose b cond t yes no =
+  let a = label b in let c = label b in let join = label b in
+  branch b cond a c;
+  mark b a; let x = yes () in jump b join [x];
+  mark b c; let y = no () in jump b join [y];
+  L.hd_exn (start b join [t])
+let stack b (l : A.t) =
+  let slot : Slot.t = {id = fresh b.next; size = I.max l.size 1; align = l.align; bitmap = l.bitmap} in
+  b.slots.* <- cons slot b.slots.*; def b raw (X.Stack_slot_addr slot.id)
+let desc (l : A.t) : X.descriptor = {bytes = l.size; bitmap = l.bitmap}
+let allocate b h = def b gc (X.Gc_alloc (word b (H.encode H.Unmarked h)))
+let heap b (l : A.t) =
+  let n = ABI.words_for_bytes l.size in
+  match Bits.is_pointer_free l.bitmap,Bits.is_ptr_only n l.bitmap with
+  | true,_ -> allocate b (H.Byte_length l.size)
+  | _,true -> allocate b (H.Pointers n)
+  | _ -> match Bits.inline_bits_opt n l.bitmap with
+    | Some bits -> allocate b (H.Inline (n,bits))
+    | None -> def b gc (X.Gc_alloc_fixed (desc l))
+let read b p n (l : A.t) =
+  match C.classify l with
+  | C.Unit -> None
+  | C.Scalar t -> Some (load b p n t)
+  | C.Ptr -> Some (load b p n gc)
+  | C.Indirect _ -> let q = stack b l in copy b q (offset b p n) (word b l.size); Some q
+let write b p n (l : A.t) v =
+  match C.classify l with
+  | C.Unit -> ()
+  | C.Indirect _ -> copy b (offset b p n) (need v) (word b l.size)
+  | _ -> store b p n (need v)
+let field l i = A.place l [Path.Field i]
+let get b p (f : A.place) = read b p f.offset f.layout
+let put b p (f : A.place) v = write b p f.offset f.layout v
+let product b l xs =
+  match C.classify l with
+  | C.Unit -> None
+  | _ -> let p = stack b l in L.iteri (fun i v -> put b p (field l i) v) xs; Some p
+let leaf info = match info with
+  | Leaf.Ptr n -> (n,R.I64)
+  | Leaf.Scalar (n,k) -> (n,match S.Scalar.bytes k with 1 -> R.I8 | 2 -> R.I16 | 4 -> R.I32 | _ -> R.I64)
+let union_value b (l : A.t) i payload =
+  let live = match l.kind with
+    | A.Union (cases,_) -> (L.nth_exn cases i).layout.inhabited
+    | _ -> raise (K.Unsupported "expected union") in
+  match live with
+  | false ->
+    stop b J.Unreachable;
+    mark b (label b);
+    (match C.classify l with
+     | C.Unit -> None | C.Indirect _ -> Some (stack b l)
+     | C.Ptr | C.Scalar _ -> raise (Failure "union calling convention"))
+  | true -> match C.classify l with
+  | C.Unit -> None
+  | _ ->
+  let p = stack b l in
+  let plan = A.write_plan l [] i in
+  L.iter (fun n -> store b p n (word b 0)) plan.zero_offsets;
+  let place = A.place l [Path.Case i] in
+  payload p place;
+  (match plan.discriminant with
+   | None -> ()
+   | Some (info,value) -> match leaf info with n,t -> store b p n (const b t value));
+  Some p
+let construct b l i xs =
+  union_value b l i (fun p place ->
+    L.iteri (fun k v ->
+      let member = match place.layout.kind with A.Struct (_,_) -> field place.layout k
+        | _ -> {A.offset = 0; layout = place.layout} in
+      write b p (I.add place.offset member.offset) member.layout v) xs)
+let poly b l i v = union_value b l i (fun p place -> put b p place v)
+let discriminate b (l : A.t) p =
+  let read_leaf info = match leaf info with n,t -> load b (need p) n t in
+  match l.kind with
+  | A.Union (_,A.Single i) -> (word b i,[(i,i)],None)
+  | A.Union (ps,A.Tag info) -> (read_leaf info,L.mapi (fun i _ -> (i,i)) ps,None)
+  | A.Union (_,A.Niche (info,base,tags)) -> (read_leaf info,tags,Some base)
+  | _ -> raise (K.Unsupported "expected sum layout")

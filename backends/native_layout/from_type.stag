@@ -15,7 +15,7 @@ let scalar k =
   | S.F32 -> K.F32
   | S.F64 -> K.F64
 
-type resolved = Value of Shape.t | Fields of list[string * Shape.t] | Flag of bool | Absent
+type resolved['a] = Value of 'a | Fields of list[string * 'a] | Flag of bool | Absent
 type key = Declaration of B.t | Witness of B.t | Frame of B.t
 
 let same x y =
@@ -25,6 +25,68 @@ let same x y =
 
 let invalid (_ : unit) = raise (Invalid_argument "Expected a closed concrete native type")
 let value x = match x with Value v -> v | _ -> invalid ()
+
+let resolve_row recur fields tail =
+  let rest =
+    match tail with
+    | None -> []
+    | Some t -> match recur t with Fields xs -> xs | _ -> invalid ()
+  in
+  let field pair =
+    match pair with
+    | label, x ->
+      match recur x with
+      | Absent -> None
+      | Value v -> Some (label, v)
+      | _ -> invalid ()
+  in
+  let label pair = match pair with k,_ -> k in
+  L.sort (fun x y -> String.compare (label x) (label y)) (L.append (L.filter_map field fields) rest)
+let presence x = match x with Flag b -> b | _ -> invalid ()
+let conditional recur flag item =
+  match presence (recur flag) with true -> recur item | false -> Absent
+let joined recur flags = Flag (L.exists (fun p -> presence (recur p)) flags)
+
+(* Expand arguments before the alias body, so id[id[t]] is legal while
+   an alias that refers back to its own definition is rejected. *)
+let expand (table : D.layout_table) arena ty =
+  let walk active bindings body =
+    let named id args = match M.find B.compare table.layout_declarations id with
+      | Some d -> (match d.definition with
+        | D.Alias x ->
+          (match L.mem B.equal id active,Int.equal (L.length args) (L.length d.parameters) with
+           | true,_ -> raise (Invalid_argument "Cyclic type alias")
+           | _,false -> raise (Invalid_argument "Wrong alias arity")
+           | _ -> Some (walk (Cons (Box.make (id,active))) (L.zip_exn d.parameters args) x))
+        | _ -> None)
+      | None -> None in
+    T.rewrite arena (fun _ -> None) (fun i -> L.assoc Int.equal i bindings) named body
+  in walk [] [] ty
+
+let witness id = B.equal id B.type_witness
+
+let resolve arena active node =
+  let recur = resolve arena active in
+  match T.view node with
+  | T.Row (fields,tail) -> Fields (resolve_row recur fields tail)
+  | T.Maybe_present (flag,item) -> conditional recur flag item
+  | T.Presence b -> Flag b
+  | T.Presence_join flags -> joined recur flags
+  | T.Fix (_,_) ->
+    (match L.mem T.same_node node active with
+     | true -> invalid ()
+     | false ->
+       match resolve arena (Cons (Box.make (node,active))) (T.unfold arena node) with
+       | Value _ -> Value node
+       | other -> other)
+  | _ -> Value node
+let expanded_row arena fields tail = resolve_row (resolve arena []) fields tail
+let expanded_present arena t = presence (resolve arena [] t)
+let resolver table =
+  let arena = T.arena ["Native_layout"] in
+  fun t -> resolve arena [] (expand table arena t)
+let row table fields tail = resolve_row (resolver table) fields tail
+let present table t = presence (resolver table t)
 
 let shape (table : D.layout_table) ty =
   let walk active bindings node =
@@ -51,28 +113,7 @@ let shape (table : D.layout_table) ty =
         let subst = L.zip_exn formals (L.map delay args) in
         build (walk (enter key) subst)
     in
-    let presence x = match recur x with Flag b -> b | _ -> invalid () in
-    let row fields tail =
-      let rest =
-        match tail with
-        | None -> []
-        | Some t -> match recur t with Fields xs -> xs | _ -> invalid ()
-      in
-      let field pair =
-        match pair with
-        | label, x ->
-          match recur x with
-          | Absent -> None
-          | Value v -> Some (label, v)
-          | _ -> invalid ()
-      in
-      L.append (L.filter_map field fields) rest
-    in
-    let sorted fields tail =
-      let label pair = match pair with k, _ -> k in
-      let field pair = match pair with _, x -> x in
-      L.map field (L.sort (fun x y -> String.compare (label x) (label y)) (row fields tail))
-    in
+    let sorted fields tail = L.map (fun pair -> match pair with _,x -> x) (resolve_row recur fields tail) in
     match T.view node with
     | T.Int | T.Offset (_, _, _) -> Value (Shape.scalar K.I64)
     | T.Scalar k -> Value (Shape.scalar (scalar k))
@@ -86,11 +127,11 @@ let shape (table : D.layout_table) ty =
     | T.Tuple types -> Value (Shape.product (L.map lower types))
     | T.Poly_record (fields, tail) -> Value (Shape.product (sorted fields tail))
     | T.Variant (fields, tail) -> Value (Shape.union (sorted fields tail))
-    | T.Row (fields, tail) -> Fields (row fields tail)
+    | T.Row (fields, tail) -> Fields (resolve_row recur fields tail)
     | T.Maybe_present (flag, item) ->
-      (match presence flag with true -> recur item | false -> Absent)
+      conditional recur flag item
     | T.Presence b -> Flag b
-    | T.Presence_join flags -> Flag (L.exists presence flags)
+    | T.Presence_join flags -> joined recur flags
     | T.Var i ->
       (match L.assoc Int.equal i bindings with Some resolve -> resolve () | None -> invalid ())
     | T.Named (id, args) ->
@@ -100,7 +141,8 @@ let shape (table : D.layout_table) ty =
          specialise (Declaration id) d.parameters args (fun resolve ->
            let member x = value (resolve x) in
            match d.definition with
-           | D.Abstract | D.Unsized -> invalid ()
+           | D.Abstract -> (match witness id,args with true,[_] -> Value Shape.unit | _ -> invalid ())
+           | D.Unsized -> invalid ()
            | D.Alias body -> resolve body
            | D.Record fields -> Value (Shape.product (L.map (fun (f : D.field) -> member f.field_ty) fields))
            | D.Variant cases ->

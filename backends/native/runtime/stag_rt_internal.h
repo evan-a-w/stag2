@@ -36,6 +36,8 @@ typedef struct {
 typedef struct { unsigned id; char *name; } exn_name;
 struct stag_rt {
     stag_shadow_stack_abi_t shadow;
+    int32_t argc;
+    char **argv;
     struct chunk *spare;
     arena *arenas, *hint;
     void **ffi_pins;

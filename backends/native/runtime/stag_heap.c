@@ -7,6 +7,11 @@ static uint64_t empty_bytes[2] = { STAG_COLOR_IMMORTAL | (STAG_KIND_BYTES << STA
 void *stag_empty_block(void) { return &empty_block[1]; }
 void *stag_empty_bytes(void) { return &empty_bytes[1]; }
 
+void stag_rt_set_args(stag_rt_t *rt, int32_t argc, char **argv) {
+    rt->argc = argc;
+    rt->argv = argv;
+}
+
 stag_rt_t *stag_rt_init(void) {
     if (current) abort();
     stag_rt_t *rt = calloc(1, sizeof *rt);
