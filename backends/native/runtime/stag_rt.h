@@ -31,6 +31,9 @@ void stag_rt_register_static_blocks(stag_rt_t *rt, const void *const *blocks, si
 
 stag_region_mark_t stag_rt_region_enter(stag_rt_t *rt);
 void stag_rt_region_exit(stag_rt_t *rt, stag_region_mark_t mark);
+stag_region_mark_t stag_rt_region_current(const stag_rt_t *rt);
+stag_region_mark_t stag_rt_region_set(stag_rt_t *rt, stag_region_mark_t mark);
+void *stag_rt_region_alloc_in(stag_rt_t *rt, stag_region_mark_t mark, uint64_t header, size_t capacity);
 void *stag_rt_region_alloc(stag_rt_t *rt, uint64_t header, size_t capacity);
 bool stag_rt_data_stack_contains(const stag_rt_t *rt, const void *p);
 stag_shadow_stack_abi_t *stag_rt_shadow(stag_rt_t *rt);
@@ -49,6 +52,8 @@ void stag_rt_exn_pop(stag_rt_t *rt, stag_exn_frame_t *frame);
 _Noreturn void stag_rt_raise(stag_rt_t *rt, void *exn);
 void *stag_rt_take_exn(stag_rt_t *rt);
 void stag_rt_print_exn(const stag_rt_t *rt, FILE *out, const void *exn);
+uint64_t stag_rt_monotonic_ns(stag_rt_t *rt);
+void stag_rt_suite_diagnostic(stag_rt_t *rt, const void *exn);
 void stag_rt_print_string(stag_rt_t *rt, stag_str_t x);
 void stag_rt_print_endline(stag_rt_t *rt, stag_str_t x);
 void stag_rt_prerr_endline(stag_rt_t *rt, stag_str_t x);

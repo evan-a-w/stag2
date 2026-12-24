@@ -88,6 +88,15 @@ static void globals(const stag_rt_t *rt, slot_fn visit, void *ctx) {
     visit(ctx, &pending);
 }
 
+static bool regions(const stag_rt_t *rt, slot_fn visit, void *ctx) {
+    if (rt->active > rt->depth || rt->depth > rt->reserved) return false;
+    for (size_t i = 0; i < rt->depth; ++i) {
+        region_entry *r = &rt->regions[i];
+        if (!(r->mark >> 24) || (r->mark & 0xffffff) != i || r->prev_active > i ||
+            !segments(r->data, STAG_COLOR_UNMARKED, visit, ctx)) return false;
+    }
+    return true;
+}
 typedef enum { IMMORTAL, MANAGED, LOCAL } lifetime;
 typedef struct { const stag_rt_t *rt; lifetime kind; bool ok; } validation;
 static void check_ptr(void *ctx, void *slot) {
@@ -144,7 +153,7 @@ bool stag_rt_gc_check_invariants(const stag_rt_t *rt) {
     v.kind = LOCAL;
     return words == rt->live && pages == rt->pages &&
            shadow_frames(rt, check_ptr, &v) &&
-           segments(rt->data, STAG_COLOR_UNMARKED, check_ptr, &v) && v.ok;
+           regions(rt, check_ptr, &v) && v.ok;
 }
 
 static void mark(void *ctx, void *slot) {
@@ -165,7 +174,7 @@ void stag_rt_collect(stag_rt_t *rt) {
     if (rt->debug && !stag_rt_gc_check_invariants(rt)) abort();
     globals(rt, mark, rt);
     stag_visit_shadow(rt, mark, rt);
-    if (!segments(rt->data, STAG_COLOR_UNMARKED, mark, rt)) abort();
+    if (!regions(rt, mark, rt)) abort();
     while (rt->todo)
         if (!scan(rt->work[--rt->todo], mark, rt)) abort();
     stag_sweep(rt, false);

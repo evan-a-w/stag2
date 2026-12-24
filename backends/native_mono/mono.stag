@@ -19,9 +19,9 @@ module K = Mono_key
 module B = Builder
 
 module Ast = Syntax.Ast.Expr
-type template = {scope : int; binding : E.binding; outer : K.subst; visible : list[N.t]}
+type template = {defining_fn : int; defining_marks : list[int]; defining_caller : option[int]; ports : list[Regions.place]; scope : int; binding : E.binding; outer : K.subst; visible : list[N.t]}
 type recipe = {
-  key : K.t; domains : list[T.t]; result : T.t;
+  owner : Regions.target; results : list[Regions.place]; key : K.t; domains : list[T.t]; result : T.t;
   names : list[option[N.t]]; body : E.t; source : E.t; subst : K.subst;
   templates : list[N.t * template]; prelude : list[E.binding];
 }
@@ -29,18 +29,19 @@ type value =
   | Data of option[int]
   | Known of recipe * list[value]
   | Global of K.t * E.binding * K.subst
-  | Dictionary of A.t * list[value]
+  | Dictionary of Regions.target * A.t * list[value]
   | Done
 type locals = list[N.t * (T.t * value)]
 type state = {
+  events : option[array[Executable.Program.suite_event]];
   w : B.world; globals : M.t[N.t,E.binding,gc];
   cells : ptr[M.t[K.t,int * int * option[value],gc]]; direct : ptr[M.t[K.t,int,gc]];
   wrappers : ptr[M.t[K.t,int,gc]]; keys : ptr[M.t[K.t,int,gc]];
   resolving : ptr[M.t[K.t,unit,gc]];
   reducing : ptr[M.t[K.t,unit,gc]];
 }
-type env = {state : state; b : B.t; subst : K.subst; locals : locals; templates : list[N.t * template]}
-type tail = {loop : int; out : option[int]; ret : C.t}
+type env = {live : list[int]; ports : list[Regions.place]; marks : list[int]; caller_mark : option[int]; state : state; b : B.t; subst : K.subst; locals : locals; templates : list[N.t * template]}
+type tail = {join : bool; loop : int; out : option[int]; ret : C.t}
 let context (e : env) = e.b.w.types
 let concrete e ty = K.concrete (context e) e.subst ty
 let type_of e (x : E.t) = concrete e x.ty
@@ -48,7 +49,16 @@ let layout e t = K.layout (context e) t
 let classify e t = C.classify (layout e t)
 let head e t = T.view (K.head (context e) t)
 let fresh e = B.fresh e.b.w.serial
-let bare state b = {state = state; b = b; subst = []; locals = []; templates = []}
+let bare state b = {live = []; ports = []; marks = []; caller_mark = None; state = state; b = b; subst = []; locals = []; templates = []}
+(* marks belongs to the current return boundary. live also includes
+   enclosing regions which a deferred binding can still allocate into. *)
+let incoming state b =
+  let m = B.def b R.I64 X.Region_current in
+  {(bare state b) with caller_mark = Some m; live = [m]}
+let push e m = {e with marks = B.cons m e.marks; live = B.cons m e.live}
+let enter e = push e (B.def e.b R.I64 X.Region_enter)
+let leave e = L.iter (fun mark -> B.effect e.b (X.Region_exit mark)) e.marks
+let target e p = Regions.target e.marks e.caller_mark (Regions.resolve e.ports p)
 let local e id ty v = {e with locals = B.cons (id,(ty,v)) e.locals}
 let key_id e table key build =
   match M.find (K.compare (context e)) table.* key with
@@ -60,13 +70,14 @@ let key_id e table key build =
 let static v = match v with
   | Data _ | Done -> false
   | Global (_,_,_) -> true
-  | Dictionary (_,xs) -> L.for_all static xs
-  | Known (r,xs) -> match r.key.scope with 0 -> L.for_all static xs | _ -> false
+  | Dictionary (Regions.Managed,_,xs) -> L.for_all static xs
+  | Dictionary (Regions.In _,_,_) -> false
+  | Known (r,xs) -> match r.key.scope,r.owner with 0,Regions.Managed -> L.for_all static xs | _ -> false
 let fingerprint e v =
   let sequence tag xs = L.concat [[tag;L.length xs]; L.concat_map (fingerprint e) xs] in
   match v with
   | Known (r,xs) -> sequence (key_id e e.state.keys r.key (fun _ -> ())) xs
-  | Dictionary (_,xs) -> sequence -1 xs
+  | Dictionary (owner,_,xs) -> sequence (match owner with Regions.Managed -> -1 | Regions.In _ -> -2) xs
   | Global (key,_,_) -> sequence (key_id e e.state.keys key (fun _ -> ())) []
   | _ -> [0]
 let box_value b l v = let p = B.heap b l in B.write b p 0 l v; p
@@ -87,51 +98,45 @@ let capture env body =
   E.iter_references visit body;
   L.filter (fun pair -> match pair with id,_ -> M.mem N.compare used.* id) env.locals
 
-(* Only dictionary projections may be moved through another lambda. *)
-let flatten ctx (body : E.t) names before =
-  match body.desc.* with
-  | E.Fun (ids,x) -> flatten ctx x (L.append names ids) before
-  | E.Let (b,x) ->
-    (match b.kind,b.value.desc.* with
-     | Ast.Nonrecursive,E.Field (v,_) ->
-       (match v.desc.*,T.view (K.head ctx v.ty) with E.Var (_,_),T.Evidence (_,_) -> flatten ctx x names (B.cons b before)
-        | _ -> (names,L.rev before,body))
-     | _ -> (names,L.rev before,body))
-  | _ -> (names,L.rev before,body)
 let transparent (x : E.t) = match x.desc.* with
   | E.Reference (_,v) | E.Exclave v | E.Region v | E.Residual v -> transparent v
   | _ -> x
 let recipe e key ty expr =
+  let results = L.map (Regions.resolve e.ports) (transparent expr).fun_results in
   let x = transparent expr in
   let args = match x.desc.* with
     | E.Primitive (p,_) -> (L.init (P.arity p) (fun _ -> None),[],x)
+    | E.Foreign f -> (L.init (Foreign.arity f.shape) (fun _ -> None),[],x)
     | E.Size_of -> ([None],[],x)
-    | _ -> flatten (context e) x [] [] in
+    | _ -> E.function_spine (fun t -> T.view (K.head (context e) t)) x in
   match args with ids,prelude,body ->
     let captures = capture e x in
     match K.steps (context e) ty (L.length ids) with domains,result ->
     let prefix f xs = L.append (L.map f captures) xs in
-    Known ({key = key; domains = prefix (fun pair -> match pair with _,(t,_) -> t) domains;
+    Known ({results = prefix (fun _ -> Regions.Heap) results; owner = target e x.placement; key = key; domains = prefix (fun pair -> match pair with _,(t,_) -> t) domains;
       result = result; names = prefix (fun pair -> match pair with id,_ -> Some id) ids;
       body = body; source = x; subst = e.subst; templates = e.templates; prelude = prelude},
       L.map (fun pair -> match pair with _,(_,v) -> v) captures)
 let function_like (x : E.t) = match (transparent x).desc.* with
-  | E.Fun (_,_) | E.Primitive (_,_) | E.Size_of -> true | _ -> false
+  | E.Fun (_,_) | E.Primitive (_,_) | E.Size_of | E.Foreign _ -> true | _ -> false
 let specialise e outer (b : E.binding) args =
   let ids = L.map (fun (p : Types.Scheme.parameter) -> p.id) b.scheme.quantified in
   {e with subst = L.append (L.zip_exn ids args) outer}
 let stored e (b : E.binding) v =
   let ty = type_of e b.value in
   match b.kind with
-  | Ast.Mutable -> (K.make (context e) (T.Box ty),Data (Some (box_value e.b (layout e ty) (force e v))))
+  | Ast.Mutable -> (K.make (context e) (T.Box ty),Data (Some (box_value (B.placed e.b (target e b.binding_placement)) (layout e ty) (force e v))))
   | _ -> (ty,v)
 
 let reference e id (args : E.instantiation) =
   let instantiated scheme = K.witnesses (context e) e.subst scheme args.type_args in
+  let actual = L.map (Regions.resolve e.ports) args.mode_args in
   let use e scope outer (binding : E.binding) global =
     let ts = instantiated binding.scheme in
-    let key : K.t = {primitive = ""; binder = Some id; scope = scope; args = ts; evidence = []} in
-    let here = specialise e outer binding ts in
+    let prefix = match actual with [] -> Regions.defaults binding.scheme.body | _ -> actual in
+    let ports = L.append prefix e.ports in
+    let key : K.t = {ports = ports; primitive = ""; binder = Some id; scope = scope; args = ts; evidence = []} in
+    let here = specialise {e with ports = ports} outer binding ts in
     let x = binding.value in
     match function_like x,binding.kind with
     | true,Ast.Mutable -> global_value here key binding
@@ -163,9 +168,16 @@ let reference e id (args : E.instantiation) =
        function's own arguments in scope too, but they are not captures. *)
     let find name = match L.assoc N.equal name e.locals with
       | None -> raise (K.Unsupported (String.append "missing capture " name.name)) | Some v -> (name,v) in
-    use {e with locals = L.map find t.visible} t.scope t.outer t.binding false
+    (* A delayed local binding still owns the lexical allocation extent.
+       Never reuse a mark register across function boundaries. *)
+    let open_mark m = L.mem I.equal m e.live in
+    let caller_live = match t.defining_caller with None -> true | Some m -> open_mark m in
+    let owner = match I.equal e.b.id t.defining_fn,L.for_all open_mark t.defining_marks,caller_live with
+      | true,true,true -> {e with marks = t.defining_marks; caller_mark = t.defining_caller}
+      | _ -> {e with marks = []} in
+    use {owner with ports = t.ports; locals = L.map find t.visible} t.scope t.outer t.binding false
   | _ -> match M.find N.compare e.state.globals id with
-    | Some binding -> use (bare e.state e.b) 0 [] binding true
+    | Some binding -> use {(bare e.state e.b) with live = e.live; marks = e.marks; caller_mark = e.caller_mark} 0 [] binding true
     | None -> raise (K.Unsupported (String.append "unbound " id.name))
 
 let global_value e key (binding : E.binding) =
@@ -186,16 +198,17 @@ let global_value e key (binding : E.binding) =
     B.branch b (B.cmp b X.Eq status (B.byte b 2)) done_ start;
     B.mark b start;
     B.store b state 0 (B.byte b 1);
-    let here = {e with b = b} in
+    let here = enter {(incoming e.state b) with subst = e.subst; ports = key.ports} in
     (* The checker may elaborate an alias to an application of implicit
        arguments. Preserve its static result while still running the guarded
        initializer in order. Recursive uses compiled above completion must
        continue to read the actual cell. *)
     let result = match stored here binding (eval here None binding.value) with _,v -> v in
     B.write b (addr b cell) 0 l (force here result);
+    leave here;
     B.store b state 0 (B.byte b 2);
     B.jump b done_ []; B.mark b done_; B.stop b (J.Return None); B.finish b;
-    let known = match result with Known (_,_) | Dictionary (_,_) -> (match static result with true -> Some result | false -> None) | _ -> None in
+    let known = match result with Known (_,_) | Dictionary (_,_,_) -> (match static result with true -> Some result | false -> None) | _ -> None in
     let entry = (cell,init,known) in
     table.* <- M.add (K.compare (context e)) table.* key entry;
     entry
@@ -205,9 +218,12 @@ let global_value e key (binding : E.binding) =
     B.effect e.b (X.Direct_call (init,[],None));
     match known with Some result -> result | None -> Data (B.read e.b (addr e.b cell) 0 l)
 
+let binding_env e (binding : E.binding) =
+  {e with ports = L.append (Regions.defaults binding.scheme.body) e.ports}
+
 let bind e (binding : E.binding) =
   match binding.name with
-  | None -> let _ = eval e None binding.value in e
+  | None -> let _ = eval (binding_env e binding) None binding.value in e
   | Some id ->
     (match binding.kind,function_like binding.value with
      | Ast.Recursive,false ->
@@ -215,12 +231,18 @@ let bind e (binding : E.binding) =
          | true -> raise (K.Unsupported "recursive local value requires a function")
          | false -> ()) binding.value
      | _ -> ());
-    match binding.kind,function_like binding.value,binding.scheme.quantified with
-    | Ast.Mutable,_,_ | _,false,[] ->
-      (match stored e binding (eval e None binding.value) with t,v -> local e id t v)
+    let generic = match binding.scheme.quantified,binding.scheme.modes,pure binding.value with
+      | Cons _,_,_ -> true
+      | [],Some _,true | [],None,true -> Core.Bool.not (L.is_empty (Regions.defaults binding.scheme.body))
+      | _ -> false in
+    match binding.kind,function_like binding.value,generic with
+    | Ast.Mutable,_,_ | _,false,false ->
+      let here = binding_env e binding in
+      (match stored here binding (eval here None binding.value) with t,v -> local e id t v)
     | _ ->
       let visible = L.map (fun pair -> match pair with name,_ -> name) (capture e binding.value) in
-      let t = {scope = fresh e; binding = binding; outer = e.subst; visible = visible} in
+      let t = {defining_fn = e.b.id; defining_marks = e.marks; defining_caller = e.caller_mark;
+               ports = e.ports; scope = fresh e; binding = binding; outer = e.subst; visible = visible} in
       {e with templates = B.cons (id,t) e.templates}
 
 let finish e (tail : tail) value =
@@ -228,7 +250,10 @@ let finish e (tail : tail) value =
   | Done -> ()
   | _ ->
     let v = force e value in
-    match tail.ret with
+    leave e;
+    match tail.join with
+    | true -> B.jump e.b tail.loop (regs [v])
+    | false -> match tail.ret with
     | C.Unit -> B.stop e.b (J.Return None)
     | C.Indirect l -> B.write e.b (B.need tail.out) 0 l v; B.stop e.b (J.Return None)
     | _ -> B.stop e.b (J.Return v)
@@ -242,17 +267,22 @@ let call e dest target args ret =
     let op = match target with
       | J.Direct k -> X.Direct_call (k,actual,result)
       | J.Indirect (v,_) -> X.Indirect_call (v,actual,result) in
+    let swap = match e.live,b.target with
+      | Cons *(m,_),Regions.In owner ->
+        (match I.equal m owner with true -> None | false -> Some (B.def b R.I64 (X.Region_set owner)))
+      | _ -> None in
     let v = B.result b result op in
+    (match swap with None -> () | Some saved -> let _ = B.def b R.I64 (X.Region_set saved) in ());
     Data (match ret with C.Indirect _ -> out | _ -> v)
   in
   let self = match target with J.Direct k -> I.equal b.id k | _ -> false in
   match dest,self with
   | None,_ -> ordinary ()
-  | Some t,true -> B.jump b t.loop actual; Done
+  | Some t,true -> leave e; B.jump b t.loop actual; Done
   | Some _,_ ->
     match L.exists (fun v -> R.equal (B.ty b v) B.raw) (regs args) with
     | true -> ordinary ()
-    | false -> B.stop b (J.Tail_call (target,actual)); Done
+    | false -> leave e; B.stop b (J.Tail_call (target,actual)); Done
 
 let invoke e dest (r : recipe) values =
   let b = e.b in
@@ -270,7 +300,7 @@ let invoke e dest (r : recipe) values =
     let first = B.start f 0 types in
     let loop = B.label f in B.jump f loop first;
     let params = B.start f loop types in
-    let tail = {loop = loop; ret = ret; out = output ret params} in
+    let tail = {join = false; loop = loop; ret = ret; out = output ret params} in
     let cursor = Ptr.make params in
     let argument env item =
       match item with (name,ty),v ->
@@ -283,7 +313,7 @@ let invoke e dest (r : recipe) values =
         | _ -> v in
       match name with None -> env | Some n -> local env n ty arg
     in
-    let env = {state = e.state; b = f; templates = r.templates; locals = []; subst = r.subst} in
+    let env = enter {(incoming e.state f) with ports = r.key.ports; templates = r.templates; subst = r.subst} in
     let here = L.fold_left argument env (L.zip_exn (L.zip_exn r.names r.domains) constants) in
     let body = L.fold_left bind here r.prelude in
     finish body tail (eval body (Some tail) r.body); B.finish f
@@ -300,8 +330,9 @@ let invoke e dest (r : recipe) values =
 
 let apply_known e dest (r : recipe) values =
   match I.lt (L.length values) (L.length r.domains) with
-  | true -> Known (r,values)
+  | true -> Known ({r with owner = e.b.target},values)
   | false -> match r.source.desc.* with
+    | E.Foreign f -> Data (Foreign.lower e.b f (L.map (force e) values))
     | E.Primitive (op,_) ->
       Data (Prim.lower e.b op r.domains (L.map (force e) values) r.result)
     | E.Size_of ->
@@ -325,9 +356,14 @@ let apply_known e dest (r : recipe) values =
         let add env triple = match triple with
           | (Some id,ty),v -> local env id ty v
           | _ -> env in
-        let scope = {e with templates = r.templates; locals = []; subst = r.subst} in
+        (* Reducing a dictionary prefix must not close its invoker's extent. *)
+        let caller = match e.b.target with
+          | Regions.In m -> Some m
+          | Regions.Managed -> (match e.marks with Cons *(m,_) -> Some m | [] -> e.caller_mark) in
+        let scope = {e with marks = []; caller_mark = caller; ports = r.key.ports;
+                            templates = r.templates; locals = []; subst = r.subst} in
         let here = L.fold_left add scope (L.zip_exn (L.zip_exn r.names r.domains) values) in
-        let answer = eval (L.fold_left bind here r.prelude) dest r.body in
+        let answer = eval (L.fold_left bind here r.prelude) None r.body in
         active.* <- M.remove (K.compare (context e)) active.* key;
         answer)
       | _ -> invoke e dest r values
@@ -347,17 +383,22 @@ let closure e (r : recipe) prefix =
     let ret = match I.equal (I.succ n) (L.length r.domains) with true -> classify e r.result | false -> C.Ptr in
     let f = B.create e.b.w id (C.ret_ty ret) in
     let params = B.start f 0 (C.apply_param_tys [arg] ret) in
-    let here = bare e.state f in
+    (* A curried entry forwards its result into its invoker's extent. *)
+    let destination = match I.lt n (L.length r.results) with
+      | true -> L.nth_exn r.results n
+      | false -> raise (K.Unsupported "missing curried result placement") in
+    let wrapper = incoming e.state f in
+    let here = {wrapper with b = B.placed f (Regions.target [] wrapper.caller_mark destination); ports = r.key.ports} in
     let saved = L.mapi (fun i v -> match static v with true -> v | false -> Data (B.get f (L.hd_exn params) (place i))) prefix in
     let v = match arg with C.Unit -> None | _ -> Some (L.nth_exn params 1) in
-    let tail = {ret = ret; out = output ret params; loop = 0} in
+    let tail = {join = false; ret = ret; out = output ret params; loop = 0} in
     finish here tail (apply_known here (Some tail) r (L.append saved [Data v])); B.finish f
   in
   let id = key_id e e.state.wrappers key build in
   match L.for_all static prefix with
   | true -> B.static e.b (G.Closure id)
   | _ ->
-    let p = B.heap e.b l in
+    let p = B.heap (B.placed e.b r.owner) l in
     B.store e.b p 0 (B.def e.b B.raw (X.Fn_addr id));
     L.iteri (fun i v -> match static v with true -> () | false -> B.put e.b p (place i) (force e v)) prefix; p
 let force e value = match value with
@@ -369,8 +410,8 @@ let force e value = match value with
     (match binding.value.desc.* with
      | E.Literal lit -> Prim.literal e.b lit
      | _ -> force here (global_value here key binding))
-  | Dictionary (l,xs) ->
-    let p = B.heap e.b l in
+  | Dictionary (place,l,xs) ->
+    let p = B.heap (B.placed e.b place) l in
     L.iteri (fun i v -> B.put e.b p (B.field l i) (force e v)) xs; Some p
 
 let record e ty base shape fields =
@@ -412,7 +453,7 @@ let record e ty base shape fields =
 
 let get e x = force e (eval e None x)
 let eval e dest (x : E.t) =
-  let b = e.b in
+  let b = B.placed e.b (target e x.placement) in
   let ctx = context e in
   let ty = type_of e x in
   let sub = get e in
@@ -421,31 +462,59 @@ let eval e dest (x : E.t) =
   let slot t = match head e t with
     | T.Ptr (v,_) | T.Box v -> v | _ -> raise (K.Unsupported "expected cell") in
   match x.desc.* with
-  | E.Reference (_,v) | E.Region v | E.Exclave v | E.Residual v -> recur v
+  | E.Reference (_,v) | E.Residual v -> recur v
+  | E.Region v ->
+    (* A region expression has its own return boundary. Its enclosing
+       region is the caller for an exclave returning to this join. *)
+    let parent = match e.marks with [] -> e.caller_mark | Cons *(m,_) -> Some m in
+    let inner = enter {e with marks = []; caller_mark = parent} in
+    let exit = {join = true; loop = B.label b; ret = classify e ty; out = None} in
+    finish inner exit (eval inner (Some exit) v);
+    Data (L.hd (B.start b exit.loop (C.arg_tys exit.ret)))
+  | E.Exclave v ->
+    leave e;
+    let remaining = L.filter (fun m -> Core.Bool.not (L.mem I.equal m e.marks)) e.live in
+    let outer = {e with marks = []; live = remaining} in
+    let result = eval outer dest v in
+    (match dest with Some t -> finish outer t result; Done | None -> result)
   | E.Deferred p -> (match p.* with Some v -> recur v | None -> raise (K.Unsupported "unsolved evidence"))
   | E.Var (id,args) -> reference e id args
   | E.Readonly_cell (id,args) -> Data (Some (box_value b (layout e (slot ty)) (force e (reference e id args))))
-  | E.Fun (_,_) | E.Primitive (_,_) | E.Size_of ->
+  | E.Fun (_,_) | E.Primitive (_,_) | E.Size_of | E.Foreign _ ->
     let key = match x.desc.* with
       | E.Primitive (op,_) ->
         let w = Source.Binary.Writer.create () in Types.Primitive_codec.write w op;
-        {K.primitive = String.append "op" (Source.Binary.Writer.finish w); binder = None; scope = 0; args = [ty]; evidence = []}
-      | E.Size_of -> {K.primitive = "size"; binder = None; scope = 0; args = [ty]; evidence = []}
-      | _ -> {K.primitive = ""; binder = None; scope = fresh e; args = []; evidence = []} in
+        {K.ports = e.ports; primitive = String.append "op" (Source.Binary.Writer.finish w); binder = None; scope = 0; args = [ty]; evidence = []}
+      | E.Size_of -> {K.ports = e.ports; primitive = "size"; binder = None; scope = 0; args = [ty]; evidence = []}
+      | _ -> {K.ports = e.ports; primitive = ""; binder = None; scope = fresh e; args = []; evidence = []} in
     recipe e key ty x
+  | E.Expect marker ->
+    (match e.state.events with
+     | Some events -> Suites.checkpoint b events (Executable.Program.Hit marker); Data None
+     | None -> raise (K.Unsupported "expectation outside suite"))
   | E.Literal lit -> Data (Prim.literal b lit)
   | E.Let (binding,body) -> eval (bind e binding) dest body
   | E.Seq (first,next) -> let _ = eval e None first in recur next
   | E.Apply (fn,arg) ->
+    let invoke borrowed apply =
+      let target = match dest with
+        | Some t ->
+          (match t.join,borrowed,x.forwarded,e.marks with
+           | false,false,true,_ | false,_,_,[] -> dest
+           | _ -> None)
+        | None -> None in
+      apply {e with b = b} target in
     (match eval e None fn with
      | Known (r,prefix) ->
        let value = eval e None arg in
-       apply_known e dest r (L.append prefix [value])
+       invoke false (fun here target -> apply_known here target r (L.append prefix [value]))
      | other ->
        let p = force e other in
        let v = sub arg in
        let ret = classify e ty in
-       call e dest (J.Indirect (B.load b (B.need p) 0 B.raw,C.ret_ty ret)) [p;v] ret)
+       let code = B.load b (B.need p) 0 B.raw in
+       let borrowed = match Regions.resolve e.ports fn.placement with Regions.Current -> true | _ -> false in
+       invoke borrowed (fun here target -> call here target (J.Indirect (code,C.ret_ty ret)) [p;v] ret))
   | E.Tuple xs ->
     (match head e ty with
      (* Reflection witnesses are packed as nominal tuples by the checker.
@@ -459,7 +528,7 @@ let eval e dest (x : E.t) =
        (match l.kind with
         | A.Struct (_,fields) ->
           (match I.equal (L.length fields) (L.length xs) with
-           | true -> Dictionary (l,L.map (eval e None) xs)
+           | true -> Dictionary (target e x.placement,l,L.map (eval e None) xs)
            | false -> raise (K.Unsupported "dictionary arity"))
         | _ -> raise (Failure "dictionary layout"))
      | _ -> Data (B.product b (layout e ty) (L.map sub xs)))
@@ -469,7 +538,7 @@ let eval e dest (x : E.t) =
   | E.Field (v,k) ->
     let src = type_of e v in let i = K.field ctx src k in
     (match eval e None v with
-     | Dictionary (_,xs) -> L.nth_exn xs i
+     | Dictionary (_,_,xs) -> L.nth_exn xs i
      | other ->
        let p = force e other in
        let l = match head e src with
@@ -506,7 +575,6 @@ let eval e dest (x : E.t) =
     Patterns.select b e.subst (type_of e v) (sub v) arms arm;
     (match dest with Some _ -> Done | None ->
       Data (L.hd (B.start b join (C.arg_tys (classify e ty)))))
-  | E.Foreign _ -> raise (K.Unsupported "C FFI requires N4b")
   | E.Handle (_,_,_) | E.Fresh_tag _ | E.Construct (Q.Dynamic _,_) -> raise (K.Unsupported "exceptions require N4b")
   | E.Coroutine (_,_,_) | E.Suspension (_,_) | E.Suspend_loop (_,_,_,_) | E.Suspend_jump (_,_)
   | E.Yield _ | E.Yield_from (_,_,_,_) -> raise (K.Unsupported "coroutines require N4b")
@@ -520,23 +588,67 @@ let pure (x : E.t) =
   | E.Record (None,_,fields) -> L.for_all (fun pair -> match pair with _,v -> pure v) fields
   | _ -> false
 
-let program bodies =
-  let bindings = Typed.Body.linked_bindings bodies [] in
+let prepare bodies selected events =
+  let bindings = Typed.Body.linked_bindings bodies selected in
   let named (b : E.binding) = match b.name with None -> None | Some k -> Some (k,b) in
   let w = B.world bodies in
-  let state = {w = w; globals = M.of_list N.compare (L.filter_map named bindings);
+  Foreign.prepare w.types bodies bindings selected;
+  let state = {events = events; w = w; globals = M.of_list N.compare (L.filter_map named bindings);
     cells = Ptr.make M.empty; direct = Ptr.make M.empty; wrappers = Ptr.make M.empty;
     keys = Ptr.make M.empty; resolving = Ptr.make M.empty; reducing = Ptr.make M.empty} in
   let b = B.create w 0 None in B.mark b 0;
-  let e = bare state b in
+  (state,b)
+
+let initialise bodies e =
   let init (binding : E.binding) =
     match binding.name,binding.scheme.quantified,pure binding.value,binding.kind with
-    | None,_,_,_ -> let _ = eval e None binding.value in ()
+    | None,_,_,_ -> let _ = eval (binding_env e binding) None binding.value in ()
     | _,_,true,(Ast.Nonrecursive | Ast.Recursive) -> ()
     | Some id,[],_,_ -> let _ = reference e id E.mono in ()
     | _ -> ()
   in
   (* Prelude staging helpers are available on demand, never startup roots. *)
-  L.iter init (Typed.Body.environment None [] bodies); B.stop b (J.Return None); B.finish b;
-  {G.functions = L.rev w.functions.*; entry = 0; globals = L.rev w.globals.*;
-   statics = L.rev w.statics.*; exceptions = []}
+  L.iter init (Typed.Body.environment None [] bodies)
+
+let publish (w : B.world) =
+  let p = {G.functions = Regions.complete (L.rev w.functions.*); entry = 0; globals = L.rev w.globals.*;
+           statics = L.rev w.statics.*; exceptions = []} in
+  match Native_ir.Verify.program p with Ok () -> p | Error msg -> raise (K.Unsupported msg)
+
+let program bodies =
+  match prepare bodies [] None with state,b ->
+  let e = enter (bare state b) in
+  initialise bodies e;
+  leave e; B.stop b (J.Return None); B.finish b;
+  publish b.w
+
+let suites bodies groups =
+  let expr (test : Typed.Expect_test.t) = test.body in
+  let suite tests =
+    let selected = L.map expr tests in
+    let events = [||] in
+    match prepare bodies selected (Some events) with state,b ->
+    let scope f m = push (bare state f) m in
+    let setup f m = initialise bodies (scope f m) in
+    let run test f m = let _ = eval (scope f m) None (expr test) in () in
+    Suites.run b events setup (L.map run tests);
+    (publish b.w,events) in
+  L.map suite (match groups with [] -> [[]] | _ -> groups)
+
+let benchmarks bodies items matches =
+  let entries = L.concat_map Suites.entries (Suites.selected items matches) in
+  let units = match entries with [] -> [] | _ -> bodies in
+  match prepare units (L.concat_map Suites.roots entries) None with state,b ->
+  let e = enter (bare state b) in
+  initialise units e;
+  let run item = match item with label,argument,body ->
+    let mark = B.def b R.I64 X.Region_enter in
+    let scope = push {e with marks = []} mark in
+    let here = match argument with
+      | None -> scope
+      | Some (id,arg) -> local scope id (type_of scope arg) (eval scope None arg) in
+    Suites.measure b label (fun m -> get (push {here with marks = []} m) body);
+    B.effect b (X.Region_exit mark) in
+  L.iter run entries;
+  leave e; B.stop b (J.Return None); B.finish b;
+  publish b.w

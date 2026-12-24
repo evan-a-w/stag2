@@ -29,10 +29,10 @@ typedef struct segment {
     byte data[];
 } segment;
 typedef struct {
-    segment *seg;
-    size_t used;
+    segment *data;
     stag_region_mark_t mark;
-} checkpoint;
+    size_t prev_active;
+} region_entry;
 typedef struct { unsigned id; char *name; } exn_name;
 struct stag_rt {
     stag_shadow_stack_abi_t shadow;
@@ -53,8 +53,9 @@ struct stag_rt {
     size_t todo, room;
     const void **constants;
     size_t nconstants;
-    segment *statics, *data;
-    checkpoint *marks;
+    segment *statics, *spare_seg;
+    region_entry *regions;
+    size_t active;
     size_t depth, reserved;
     uint64_t generation;
     stag_exn_frame_t *handler;
@@ -149,6 +150,10 @@ void stag_sweep(stag_rt_t *rt, bool destroy);
 void stag_free_stacks(stag_rt_t *rt);
 void stag_restore_stacks(stag_rt_t *rt, const stag_exn_frame_t *frame);
 const void *stag_static_start(const stag_rt_t *rt, const void *p);
+static inline bool stag_known_block(const stag_rt_t *rt, const void *p) {
+    return p && (stag_rt_heap_block_start(rt, p) == p || stag_static_start(rt, p) == p);
+}
+const void *stag_data_start(const stag_rt_t *rt, const void *p);
 const void *stag_segment_start(const segment *s, const void *p);
 typedef void (*slot_fn)(void *context, void *slot);
 void stag_visit_shadow(const stag_rt_t *rt, slot_fn visit, void *ctx);

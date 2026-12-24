@@ -1,0 +1,134 @@
+module L = Core.List
+module X = Native_ir.Instr
+module R = Native_mono.Regions
+module P = Typed.Placement
+module F = Native_ir.Func
+
+let has (ir : Native_ir.Program.t) predicate =
+  L.exists (fun (f : F.t) -> L.exists (fun (b : Native_ir.Block.t) ->
+    L.exists (fun (i : X.t) -> predicate i.op) b.body) f.blocks) ir.functions
+
+let%expect_test "current and enclosing locality ports resolve independently" =
+  let probe ports = match R.resolve ports (P.Follows ([0],[3])) with
+    | R.Heap -> print_endline "heap"
+    | R.Current -> print_endline "current"
+    | R.Caller -> print_endline "caller" in
+  probe [R.Heap;R.Heap;R.Heap;R.Heap];
+  probe [R.Current;R.Heap;R.Heap;R.Heap];
+  probe [R.Heap;R.Heap;R.Heap;R.Current];
+  [%expect {|
+heap
+current
+caller
+|}]
+
+let%expect_test "closed marks cannot be used as allocation or call targets" =
+  let reject op =
+    let d v t x = X.def v t x in
+    let t = Native_ir.Ty.I64 in
+    let body = [d 0 t X.Region_enter; X.effect (X.Region_exit 0); d 1 t (X.Const_i64 2048); op] in
+    let block : Native_ir.Block.t = {id = 0; params = []; body = body; term = Native_ir.Terminator.Return None} in
+    let f : F.t = {id = 0; blocks = [block]; slots = []; exceptions = []; ret_ty = None; uses_caller_region = false} in
+    match R.complete [f] with
+    | exception Failure "allocation target is not a live region" -> ()
+    | _ -> raise (Failure "closed mark accepted") in
+  reject (X.def 2 (Native_ir.Ty.Ptr Native_ir.Ty.Gc) (X.Region_alloc (0,1)));
+  reject (X.def 2 Native_ir.Ty.I64 (X.Region_set 0));
+  [%expect {||}]
+
+let%expect_test "caller demand follows tail calls and empty scopes disappear" =
+  let ir = Sample.lower {|
+let make n = exclave_ stack_ Box.make n
+let relay n = make n
+let _ = print_int (relay 42).*
+|} in
+  let callers = L.filter (fun (f : F.t) -> f.uses_caller_region) ir.functions in
+  (match Core.Int.ge (L.length callers) 2 with true -> () | false -> raise (Failure "caller demand"));
+  (match has ir (fun op -> match op with X.Region_enter -> true | _ -> false) with
+   | true -> () | false -> raise (Failure "missing caller mark"));
+  let pure = Sample.lower "let _ = print_int (region_ 42)" in
+  let check p = match has p (fun op -> match op with X.Region_enter | X.Region_exit _ -> true | _ -> false) with
+    | false -> () | true -> raise (Failure "empty region") in
+  check pure; check (Native_ir.Opt.run true pure);
+  [%expect {| |}]
+
+let%expect_test "identical types with distinct locality vectors specialise separately" =
+  let ir = Sample.lower {|
+let wrap x = exclave_ Box.make x
+let global = Ptr.make 21
+let stored = wrap global
+let run n =
+  let p = stack_ Ptr.make n in
+  let b = wrap p in b.*.*
+let _ = print_int (run 42); print_int stored.*.*
+|} in
+  let allocated_by caller (f : F.t) =
+    match Core.Bool.equal caller f.uses_caller_region with
+    | false -> false
+    | true -> L.exists (fun (b : Native_ir.Block.t) ->
+        L.exists (fun (i : X.t) -> match caller,i.op with
+          | true,X.Region_alloc (_,_) | false,X.Gc_alloc _ -> true
+          | _ -> false) b.body) f.blocks in
+  (match L.exists (allocated_by true) ir.functions,L.exists (allocated_by false) ir.functions with
+   | true,true -> () | _ -> raise (Failure "local and heap specialisations conflated"));
+  [%expect {| |}]
+
+let%expect_test "regional loop needs no managed allocation" =
+  let ir = Sample.lower {|
+let loop n total = match n with
+  | 0 -> total
+  | _ ->
+    let x = stack_ Box.make 1 in
+    let add = stack_ (fun k -> Int.add x.* k) in
+    let selected = match Int.equal n 1 with true -> add | false -> add in
+    let next = selected total [@nontail] in
+    loop (Int.sub n 1) next
+let _ = print_int (loop 20000 0)
+|} in
+  (match has ir (fun op -> match op with
+    | X.Gc_alloc _ | X.Gc_alloc_fixed _ | X.Gc_alloc_array (_,_) -> true | _ -> false) with
+    | false -> () | true -> raise (Failure "loop allocated on the heap"));
+  [%expect {| |}]
+
+let%expect_test "unused external declares a handle and incompatible C declarations fail" =
+  let _ = Sample.lower {|
+type token
+external create : unit -> token = "get_token"
+let absent : option[token] = None
+let _ = print_int (match absent with None -> 42 | Some _ -> 0)
+|} in
+  (match Sample.lower {|
+external a : int -> int = "shared_symbol"
+external b : bool -> bool = "shared_symbol"
+let _one = print_int (a 1)
+let _two = b true
+|} with
+   | exception Native_mono.Mono_key.Unsupported _ -> ()
+   | _ -> raise (Failure "conflicting declarations"));
+  [%expect {| |}]
+
+let%expect_test "runtime names are unavailable even at matching ABI" =
+  let reject name =
+    let src = Core.String.concat "" ["external f : int -> unit = \"";name;"\" let _ = f 1"] in
+    match Sample.lower src with
+    | exception Native_mono.Mono_key.Unsupported _ -> ()
+    | _ -> raise (Failure name) in
+  L.iter reject ["stag2_checkpoint";"stag_str_len";"stag_rt_region_enter";"stag2_other"];
+  [%expect {| |}]
+
+let%expect_test "groups independently link incompatible external declarations" =
+  let body = Sample.check {|
+external first : int -> int = "same_external"
+external second : bool -> bool = "same_external"
+let%expect_test "one" = print_int (first 1)
+let%expect_test "two" = print_endline (match second true with true -> "t" | false -> "f")
+|} in
+  (match Typed.Body.tests body with
+   | [a;b] ->
+     let suites = Native_mono.Mono.suites [body] [[a];[b]] in
+     L.iter (fun pair -> match pair with ir,_ ->
+       Native_ir.Verify.verify ir;
+       match has ir (fun op -> match op with X.Checkpoint _ -> true | _ -> false) with
+       | true -> () | false -> raise (Failure "missing checkpoint")) suites
+   | _ -> raise (Failure "missing tests"));
+  [%expect {| |}]

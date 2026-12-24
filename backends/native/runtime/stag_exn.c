@@ -34,7 +34,7 @@ void stag_rt_exn_push(stag_rt_t *rt, stag_exn_frame_t *f) {
     f->state.shadow = rt->shadow;
     f->state.depth = rt->depth;
     f->state.ffi_depth = rt->ffi_depth;
-    f->state.mark = rt->depth ? rt->marks[rt->depth - 1].mark : 0;
+    f->state.mark = stag_rt_region_current(rt);
     rt->handler = f;
 }
 void stag_rt_exn_pop(stag_rt_t *rt, stag_exn_frame_t *f) {

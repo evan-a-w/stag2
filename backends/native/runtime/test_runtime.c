@@ -129,6 +129,51 @@ static void stacks(stag_rt_t *rt) {
     free(d);
 }
 
+static void targeting(stag_rt_t *rt) {
+    stag_region_mark_t outer = stag_rt_region_enter(rt);
+    stag_region_mark_t inner = stag_rt_region_enter(rt);
+    uint64_t *cell = stag_rt_region_alloc_in(rt, outer, stag_header_ptr_only(1), 0);
+    *cell = stag_str_new((const uint8_t *)"root", 4);
+    assert(stag_rt_region_set(rt, outer) == inner);
+    stag_exn_frame_t f;
+    stag_rt_exn_push(rt, &f);
+    if (!_setjmp(f.state.env)) {
+        assert(stag_rt_region_set(rt, inner) == outer);
+        stag_rt_region_enter(rt);
+        stag_rt_region_alloc(rt, stag_header_bytes(8), 0);
+        uint64_t *exn = stag_rt_gc_alloc(rt, stag_header_inline(1, 0));
+        *exn = STAG_DIVISION_BY_ZERO;
+        stag_rt_raise(rt, exn);
+    }
+    assert(stag_rt_take_exn(rt) && stag_rt_region_current(rt) == outer);
+    stag_rt_region_exit(rt, inner);
+    stag_rt_collect(rt);
+    assert(stag_rt_data_stack_contains(rt, cell) && stag_str_len(*cell) == 4);
+    stag_rt_region_exit(rt, outer);
+    assert(!stag_rt_region_current(rt) && rt->spare_seg);
+    stag_rt_collect(rt);
+}
+
+static void bad_diagnostics(stag_rt_t *rt) {
+    FILE *capture = tmpfile();
+    int saved = dup(1);
+    assert(capture && saved >= 0 && dup2(fileno(capture), 1) == 1);
+    stag_rt_suite_diagnostic(rt, (void *)1);
+    stag_rt_suite_diagnostic(rt, stag_empty_bytes());
+    uint64_t *short_block = stag_rt_gc_alloc(rt, stag_header_inline(1, 0));
+    *short_block = STAG_FAILURE;
+    stag_rt_suite_diagnostic(rt, short_block);
+    uint64_t *bad = stag_rt_gc_alloc(rt, stag_header_inline(2, 0));
+    bad[0] = STAG_FAILURE;
+    bad[1] = 4096;
+    stag_rt_suite_diagnostic(rt, bad);
+    assert(dup2(saved, 1) == 1);
+    close(saved);
+    assert(lseek(fileno(capture), 0, SEEK_CUR) > 0);
+    fclose(capture);
+    stag_rt_collect(rt);
+}
+
 static void exceptions(stag_rt_t *rt) {
     stag_type_desc_t *d = descriptor(1, 1, 1);
     uint64_t *slot = stag_rt_shadow_push(rt, d);
@@ -323,9 +368,14 @@ static void arrays(stag_rt_t *rt, stag_array_desc_t *d) {
     local[130] = (uintptr_t)stag_rt_gc_alloc(rt, stag_header_bytes(4));
     stag_rt_collect(rt);
     assert(stag_rt_live_words(rt) == 1);
-    ++rt->data->used;
+    region_entry *top = &rt->regions[rt->depth - 1];
+    stag_region_mark_t saved_mark = top->mark;
+    top->mark &= 0xffffff;
     assert(!stag_rt_gc_check_invariants(rt));
-    --rt->data->used;
+    top->mark = saved_mark;
+    ++rt->regions[rt->depth - 1].data->used;
+    assert(!stag_rt_gc_check_invariants(rt));
+    --rt->regions[rt->depth - 1].data->used;
     stag_rt_region_exit(rt, mark);
     stag_rt_collect(rt);
     assert(!stag_rt_live_words(rt));
@@ -389,6 +439,13 @@ static void invalid_operation(stag_rt_t *rt, unsigned op) {
             stag_rt_shadow_pop(rt);
         } else stag_rt_shadow_leave_chunk(rt);
         break;
+    case 9: {
+        stag_region_mark_t stale = stag_rt_region_enter(rt);
+        stag_rt_region_exit(rt, stale);
+        stag_rt_region_enter(rt);
+        stag_rt_region_alloc_in(rt, stale, stag_header_bytes(1), 0);
+        break;
+    }
     case 8: {
         const void *mortal[] = {stag_rt_gc_alloc(rt, stag_header_bytes(1))};
         stag_rt_register_static_blocks(rt, mortal, 1);
@@ -399,7 +456,7 @@ static void invalid_operation(stag_rt_t *rt, unsigned op) {
 }
 
 static void guards(stag_rt_t *rt) {
-    for (unsigned op = 0; op <= 8; ++op) {
+    for (unsigned op = 0; op <= 9; ++op) {
         pid_t pid = fork();
         assert(pid >= 0);
         if (!pid) {
@@ -515,6 +572,8 @@ int main(void) {
     boundaries(rt);
     graph(rt);
     stacks(rt);
+    targeting(rt);
+    bad_diagnostics(rt);
     exceptions(rt);
     strings(rt);
     constants(rt);

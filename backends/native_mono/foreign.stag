@@ -1,0 +1,96 @@
+module K = Mono_key
+module T = Types.Ty
+module E = Typed.Expr
+module F = Types.Foreign
+module S = Source.Scalar
+module Shape = Native_layout.Shape
+module X = Native_ir.Instr
+module R = Native_ir.Ty
+module B = Builder
+module L = Core.List
+module M = Core.Map
+
+let arity shape = match shape with
+  | F.C (args,_) -> F.c_arity args
+  | _ -> raise (K.Unsupported "JavaScript external requires JS execution")
+
+let same_value x y = match x,y with
+  | F.Number a,F.Number b -> S.equal a b
+  | F.Void,F.Void | F.Bytes,F.Bytes | F.Handle,F.Handle | F.Bool,F.Bool -> true
+  | _ -> false
+let same_param x y = match x,y with
+  | F.Input a,F.Input b | F.Inout a,F.Inout b -> same_value a b
+  | _ -> false
+
+(* Scan declarations before reachability pruning. An unused import can be
+   the only evidence that a nominal type is an opaque machine address. *)
+let prepare (ctx : K.context) bodies linked roots =
+  let handle t =
+    (match T.view (K.head ctx t) with
+     | T.Named (id,_) -> ctx.handles.* <- M.add Names.Binder.compare ctx.handles.* id ()
+     | _ -> ());
+    (* A sealed implementation can reveal a representation narrower than
+       void*. Never expose such storage to an inout handle write. *)
+    match K.shape ctx t with
+    | Shape.Scalar {scalar = Shape.Scalar.I64; valid = None} -> ()
+    | _ -> raise (K.Unsupported "incompatible opaque handle representation") in
+  let discover (e : E.t) = match e.desc.* with
+    | E.Foreign {shape = F.C (args,result); symbol = _} ->
+      (match K.steps ctx e.ty (F.c_arity args) with domains,ret ->
+       (match result with F.Handle -> handle ret | _ -> ());
+       L.iter (fun pair -> match pair with
+         | F.Input F.Handle,t -> handle t
+         | F.Inout F.Handle,t ->
+           (match T.view (K.head ctx t) with T.Ptr (x,_) -> handle x | _ -> ())
+         | _ -> ()) (L.zip_exn args (L.take (L.length args) domains)))
+    | _ -> () in
+  let symbols = Ptr.make M.empty in
+  let check (e : E.t) = match e.desc.* with
+    | E.Foreign {symbol = name; shape = F.C (args,result)} ->
+      (match X.reserved_symbol name with true -> raise (K.Unsupported "reserved C symbol") | false -> ());
+      (match M.find String.compare symbols.* name with
+       | None -> symbols.* <- M.add String.compare symbols.* name (args,result)
+       | Some (xs,r) -> match L.equal same_param xs args,same_value r result with
+         | true,true -> ()
+         | _ -> raise (K.Unsupported (String.append "conflicting C symbol " name)))
+    | _ -> () in
+  let scan f (v : E.binding) = E.iter f v.value in
+  L.iter (fun body -> L.iter (scan discover) (Typed.Body.bindings body)) bodies;
+  L.iter (scan discover) (Typed.Body.environment None [] bodies);
+  L.iter (scan discover) linked;
+  L.iter (scan check) linked;
+  L.iter (E.iter discover) roots;
+  L.iter (E.iter check) roots
+
+let abi v = match v with
+  | F.Void -> raise (K.Unsupported "void input")
+  | F.Bool -> X.Bool
+  | F.Bytes -> X.Plain B.gc
+  | F.Handle -> X.Plain B.raw
+  | F.Number k -> match k with
+    | S.I8 -> X.Signed R.I8 | S.U8 -> X.Unsigned R.I8
+    | S.I16 -> X.Signed R.I16 | S.U16 -> X.Unsigned R.I16
+    | S.I32 | S.U32 -> X.Plain R.I32
+    | S.I64 | S.U64 -> X.Plain R.I64
+    | S.F32 -> X.Plain R.F32 | S.F64 -> X.Plain R.F64
+
+let lower b (f : F.t[Names.Binder.t]) args =
+  match f.shape with
+  | F.C (params,result) ->
+    let param p = match p with F.Input v -> abi v | F.Inout _ -> X.Plain B.raw in
+    let ret = match result with F.Void -> None | _ -> Some (abi result) in
+    let signature : X.c_sig = {params = L.map param params; result = ret} in
+    (* Non-moving, traced cells retain identity across the call. The LLVM
+       borrow analysis roots the owner of every raw view through ffi_leave. *)
+    let prepare p arg = match p with
+      | F.Input F.Handle -> B.cast b X.Int_to_ptr arg B.raw
+      | F.Input _ -> arg
+      | F.Inout _ -> B.cast b X.Addr_space_cast arg B.raw in
+    let inputs = B.regs args in
+    let actual = L.map2_exn prepare params inputs in
+    let value = B.result b (Core.Option.map X.abi_ty ret) (X.Extern_c_call (f.symbol,signature,actual)) in
+    L.iter (fun pair -> match pair with
+      | F.Inout F.Bool,p -> B.store b p 0 (B.cmp b X.Ne (B.load b p 0 R.I8) (B.byte b 0))
+      | _ -> ()) (L.zip_exn params inputs);
+    (match result with F.Handle -> Some (B.cast b X.Ptr_to_int (B.need value) R.I64) | _ -> value)
+  | _ -> raise (K.Unsupported "JavaScript external requires JS execution")
