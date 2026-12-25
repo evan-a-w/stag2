@@ -484,6 +484,8 @@ enum invalid_op {
     DEAD_BAD_CAPACITY,
     ANCESTOR_SLOT,
     POPPED_FRAME,
+    CALL_ARGS_NULL,
+    CALL_ARGS_OVERFLOW,
     INVALID_OP_COUNT
 };
 static void invalid_operation(stag_rt_t *rt, unsigned op) {
@@ -491,6 +493,8 @@ static void invalid_operation(stag_rt_t *rt, unsigned op) {
     const void *low[] = {(void *)1};
     switch (op) {
     case DESTROY_NULL: stag_rt_destroy(NULL); break;
+    case CALL_ARGS_NULL: (void)stag_rt_call_args(NULL, 1); break;
+    case CALL_ARGS_OVERFLOW: (void)stag_rt_call_args(rt, (size_t)PTRDIFF_MAX / sizeof(uint64_t) + 1); break;
     case NULL_STATIC: stag_rt_register_static_blocks(rt, NULL, 1); break;
     case LOW_STATIC: stag_rt_register_static_blocks(rt, low, 1); break;
     case INVALID_COLOUR: stag_rt_static_alloc(rt, stag_header_bytes(1) | STAG_COLOR_INVALID, 0); break;
@@ -668,10 +672,43 @@ static void primitives(stag_rt_t *rt) {
     stag_rt_set_args(rt, 0, NULL);
 }
 
+static void call_args(stag_rt_t *rt) {
+    assert(stag_rt_call_args(rt, 0) == rt->call_args);
+    assert(stag_rt_call_args(rt, 1) == rt->call_args);
+    assert(stag_rt_call_args(rt, STAG_INLINE_CALL_ARGS) == rt->call_args);
+    assert(!rt->overflow_args && !rt->overflow_args_cap);
+    for (size_t i = 0; i < STAG_INLINE_CALL_ARGS; ++i)
+        rt->call_args[i] = UINT64_C(0x1000) + i;
+    for (size_t i = 0; i < STAG_INLINE_CALL_ARGS; ++i)
+        assert(stag_rt_call_args(rt, STAG_INLINE_CALL_ARGS)[i] == UINT64_C(0x1000) + i);
+
+    const size_t first = STAG_INLINE_CALL_ARGS + 1;
+    uint64_t *buf = stag_rt_call_args(rt, first);
+    assert(buf && buf != rt->call_args && buf == rt->overflow_args && rt->overflow_args_cap == first);
+    for (size_t i = 0; i < first; ++i) buf[i] = UINT64_C(0x2000) + i;
+    assert(stag_rt_call_args(rt, first) == buf);
+    for (size_t i = 0; i < first; ++i) assert(buf[i] == UINT64_C(0x2000) + i);
+
+    const size_t second = STAG_INLINE_CALL_ARGS + 64;
+    buf = stag_rt_call_args(rt, second);
+    assert(buf && buf == rt->overflow_args && rt->overflow_args_cap == second);
+    for (size_t i = 0; i < first; ++i) assert(buf[i] == UINT64_C(0x2000) + i);
+    for (size_t i = 0; i < second; ++i) buf[i] = UINT64_C(0x3000) + i;
+    assert(stag_rt_call_args(rt, first) == buf && rt->overflow_args_cap == second);
+    for (size_t i = 0; i < second; ++i) assert(buf[i] == UINT64_C(0x3000) + i);
+
+    assert(stag_rt_call_args(rt, STAG_INLINE_CALL_ARGS) == rt->call_args);
+}
+
 int main(void) {
+    stag_rt_t *rt_v2 = stag_rt_init_v2();
+    assert(rt_v2 && stag_rt_call_args(rt_v2, 1) == rt_v2->call_args);
+    stag_rt_destroy(rt_v2);
+
     stag_rt_t *rt = stag_rt_init();
     stag_rt_collect(rt);
     guards(rt);
+    call_args(rt);
     primitives(rt);
     stag_rt_collect(rt);
     corrupt_metadata(rt);

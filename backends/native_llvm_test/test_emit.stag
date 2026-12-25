@@ -105,3 +105,216 @@ let%expect_test "dispatch, edge splitting, C ABI and unwind emission" =
     (I.succ (I.div I.max_value 8)));
   let _ = S.generate false in let _ = S.generate true in
   [%expect {||}]
+
+let has_substr needle haystack =
+  match Core.String.split_on_string needle haystack with
+  | [] | [_] -> false
+  | _ -> true
+
+let%expect_test "tailcc register budget and overflow transfer" =
+  let f64 x k = S.d x T.F64 (X.Const_f64 k) in
+  let f32 x k = S.d x T.F32 (X.Const_f32 k) in
+  let ret0 id = [S.d id T.I32 (X.Const_i32 0)] in
+
+  (* 1. Exact register budget: 7 user GPRs + 8 FPRs -> zero overflow IR *)
+  let fit_params = L.append
+    (L.init 7 (fun i -> (i, T.I64)))
+    (L.init 8 (fun i -> (I.add 7 i, T.F64))) in
+  let fit_fn = S.fn 1 (Some T.I64) [S.block 0 fit_params [] (S.ret 0)] in
+  let fit_entry = S.fn 0 (Some T.I32) [S.block 0 [] (L.concat [
+    L.init 7 (fun i -> S.word i i);
+    L.init 8 (fun i -> f64 (I.add 7 i) 0);
+    [S.d 15 T.I64 (S.call 1 (L.init 15 (fun i -> i)))];
+    ret0 16]) (S.ret 16)] in
+  let fit_ir = Native_llvm.Emit.program (S.program [fit_entry; fit_fn]) in
+  check "fit budget header" (has_substr
+    "define internal tailcc i64 @stag.fn.1(ptr %rt, i64 %v0, i64 %v1, i64 %v2, i64 %v3, i64 %v4, i64 %v5, i64 %v6, double %v7, double %v8, double %v9, double %v10, double %v11, double %v12, double %v13, double %v14)"
+    fit_ir);
+  check "fit budget no inline overflow" (Core.Bool.not (has_substr "getelementptr i8, ptr %rt, i64 32" fit_ir));
+  check "fit budget no heap overflow" (Core.Bool.not (has_substr "call ptr @stag_rt_call_args" fit_ir));
+
+  (* 2. 8 GPR boundary (1 overflow) and 10 GPR ordinary + swapped self-musttail *)
+  let gpr8_params = L.init 8 (fun i -> (i, T.I64)) in
+  let gpr8_fn = S.fn 1 (Some T.I64) [S.block 0 gpr8_params [] (S.ret 7)] in
+  let gpr8_entry = S.fn 0 (Some T.I32) [S.block 0 [] (L.concat [
+    L.init 8 (fun i -> S.word i i);
+    [S.d 8 T.I64 (S.call 1 (L.init 8 (fun i -> i)))];
+    ret0 9]) (S.ret 9)] in
+  let gpr8_ir = Native_llvm.Emit.program (S.program [gpr8_entry; gpr8_fn]) in
+  check "gpr8 header" (has_substr
+    "define internal tailcc i64 @stag.fn.1(ptr %rt, i64 %v0, i64 %v1, i64 %v2, i64 %v3, i64 %v4, i64 %v5, i64 %v6)" gpr8_ir);
+  check "gpr8 overflow slot 0" (has_substr "getelementptr i8, ptr %rt, i64 32" gpr8_ir);
+  check "gpr8 load v7" (has_substr "%v7 = load i64, ptr " gpr8_ir);
+  check "gpr8 no heap overflow" (Core.Bool.not (has_substr "call ptr @stag_rt_call_args" gpr8_ir));
+
+  let gpr10_params = L.init 10 (fun i -> (i, T.I64)) in
+  let gpr10_fn = S.fn 1 (Some T.I64) [
+    S.block 0 gpr10_params [S.word 10 0; S.d 11 T.I8 (X.Icmp (X.Eq, 0, 10))]
+      (E.Branch (11, S.edge 1 [], S.edge 2 []));
+    S.block 1 [] [S.d 12 T.I64 (X.Binop (X.Add, 7, 9))] (S.ret 12);
+    S.block 2 [] [S.word 13 1; S.d 14 T.I64 (X.Binop (X.Sub, 0, 13))]
+      (E.Tail_call (E.Direct 1, [14; 1; 2; 3; 4; 5; 6; 9; 8; 7]))] in
+  let gpr10_entry = S.fn 0 (Some T.I32) [S.block 0 [] (L.concat [
+    L.init 10 (fun i -> S.word i i);
+    [S.d 10 T.I64 (S.call 1 (L.init 10 (fun i -> i)))];
+    ret0 11]) (S.ret 11)] in
+  let gpr10_ir = Native_llvm.Emit.program (S.program [gpr10_entry; gpr10_fn]) in
+  check "gpr10 header" (has_substr
+    "define internal tailcc i64 @stag.fn.1(ptr %rt, i64 %v0, i64 %v1, i64 %v2, i64 %v3, i64 %v4, i64 %v5, i64 %v6)" gpr10_ir);
+  check "gpr10 inline start" (has_substr "getelementptr i8, ptr %rt, i64 32" gpr10_ir);
+  check "gpr10 inline end" (has_substr "getelementptr i8, ptr %rt, i64 48" gpr10_ir);
+  check "gpr10 load v7" (has_substr "%v7 = load i64, ptr " gpr10_ir);
+  check "gpr10 load v9" (has_substr "%v9 = load i64, ptr " gpr10_ir);
+  check "gpr10 musttail" (has_substr
+    "musttail call tailcc i64 @stag.fn.1(ptr %rt, i64 %v14, i64 %v1, i64 %v2, i64 %v3, i64 %v4, i64 %v5, i64 %v6)" gpr10_ir);
+  check "gpr10 no heap overflow" (Core.Bool.not (has_substr "call ptr @stag_rt_call_args" gpr10_ir));
+
+  (* 3. 9 FPR boundary and 10 FPR ordinary + musttail *)
+  let fpr9_params = L.init 9 (fun i -> (i, T.F64)) in
+  let fpr9_fn = S.fn 1 (Some T.F64) [S.block 0 fpr9_params [] (S.ret 8)] in
+  let fpr9_entry = S.fn 0 (Some T.I32) [S.block 0 [] (L.concat [
+    L.init 9 (fun i -> f64 i 0);
+    [S.d 9 T.F64 (X.Direct_call (1, L.init 9 (fun i -> i), Some T.F64))];
+    ret0 10]) (S.ret 10)] in
+  let fpr9_ir = Native_llvm.Emit.program (S.program [fpr9_entry; fpr9_fn]) in
+  check "fpr9 load v8" (has_substr "%v8 = load double, ptr " fpr9_ir);
+  check "fpr9 overflow slot 0" (has_substr "getelementptr i8, ptr %rt, i64 32" fpr9_ir);
+
+  let fpr10_params = L.init 10 (fun i -> (i, T.F64)) in
+  let fpr10_leaf = S.fn 1 (Some T.F64) [
+    S.block 0 fpr10_params [S.d 10 T.F64 (X.Fbinop (X.Fadd, 8, 9))] (S.ret 10)] in
+  let fpr10_tail = S.fn 2 (Some T.F64) [
+    S.block 0 fpr10_params [] (E.Tail_call (E.Direct 1, [0; 1; 2; 3; 4; 5; 6; 7; 9; 8]))] in
+  let fpr10_entry = S.fn 0 (Some T.I32) [S.block 0 [] (L.concat [
+    L.init 10 (fun i -> f64 i 0);
+    [S.d 10 T.F64 (X.Direct_call (2, L.init 10 (fun i -> i), Some T.F64))];
+    ret0 11]) (S.ret 11)] in
+  let fpr10_ir = Native_llvm.Emit.program (S.program [fpr10_entry; fpr10_leaf; fpr10_tail]) in
+  check "fpr10 header" (has_substr
+    "define internal tailcc double @stag.fn.1(ptr %rt, double %v0, double %v1, double %v2, double %v3, double %v4, double %v5, double %v6, double %v7)"
+    fpr10_ir);
+  check "fpr10 load v8" (has_substr "%v8 = load double, ptr " fpr10_ir);
+  check "fpr10 load v9" (has_substr "%v9 = load double, ptr " fpr10_ir);
+  check "fpr10 musttail" (has_substr
+    "musttail call tailcc double @stag.fn.1(ptr %rt, double %v0, double %v1, double %v2, double %v3, double %v4, double %v5, double %v6, double %v7)"
+    fpr10_ir);
+  check "fpr10 no heap overflow" (Core.Bool.not (has_substr "call ptr @stag_rt_call_args" fpr10_ir));
+
+  (* 4. Mixed types (i8/i16/i32/i64/ptr/f32/f64) + GC pointer overflow rooting *)
+  let mixed_params = [
+    (0, T.I8); (1, T.F32); (2, T.I16); (3, T.F64); (4, T.I32); (5, T.F32);
+    (6, T.I64); (7, T.F64); (8, S.raw); (9, T.F32); (10, T.I64); (11, T.F64);
+    (12, T.I64); (13, T.F32); (14, S.gc); (15, T.F64); (16, T.I8); (17, T.I16);
+    (18, T.I32); (19, T.F32); (20, T.F64)] in
+  let mixed_fn = S.fn 1 (Some T.I64) [
+    S.block 0 mixed_params [S.collect; S.d 21 T.I64 (S.load 14 0)] (S.ret 21)] in
+  let mixed_entry = S.fn 0 (Some T.I32) [S.block 0 [] [
+    S.d 0 T.I8 (X.Const_i8 1); f32 1 0; S.d 2 T.I16 (X.Const_i16 2); f64 3 0;
+    S.d 4 T.I32 (X.Const_i32 3); f32 5 0; S.word 6 4; f64 7 0;
+    S.d 8 S.raw (X.Null_ptr T.Raw); f32 9 0; S.word 10 5; f64 11 0;
+    S.word 12 6; f32 13 0; S.d 14 S.gc (X.Null_ptr T.Gc); f64 15 0;
+    S.d 16 T.I8 (X.Const_i8 7); S.d 17 T.I16 (X.Const_i16 8);
+    S.d 18 T.I32 (X.Const_i32 9); f32 19 0; f64 20 0;
+    S.d 21 T.I64 (S.call 1 (L.init 21 (fun i -> i)));
+    S.d 22 T.I32 (X.Const_i32 0)] (S.ret 22)] in
+  let mixed_ir = Native_llvm.Emit.program (S.program [mixed_entry; mixed_fn]) in
+  check "mixed header" (has_substr
+    "define internal tailcc i64 @stag.fn.1(ptr %rt, i8 %v0, float %v1, i16 %v2, double %v3, i32 %v4, float %v5, i64 %v6, double %v7, ptr %v8, float %v9, i64 %v10, double %v11, i64 %v12, float %v13, double %v15)"
+    mixed_ir);
+  check "mixed load gc" (has_substr "%v14 = load ptr, ptr " mixed_ir);
+  check "mixed load i8" (has_substr "%v16 = load i8, ptr " mixed_ir);
+  check "mixed load i16" (has_substr "%v17 = load i16, ptr " mixed_ir);
+  check "mixed load i32" (has_substr "%v18 = load i32, ptr " mixed_ir);
+  check "mixed load f32" (has_substr "%v19 = load float, ptr " mixed_ir);
+  check "mixed load f64" (has_substr "%v20 = load double, ptr " mixed_ir);
+  check "mixed gc rooted" (rooted 14 (R.plan mixed_fn).registers);
+  check "mixed gc root saved in callee"
+    (has_substr "store ptr %v14, ptr %tmp" mixed_ir);
+
+  (* 5. Mismatched arity musttail (narrow->wide, wide->narrow) and indirect wide *)
+  let narrow_leaf = S.fn 1 (Some T.I64) [
+    S.block 0 [(0, T.I64); (1, T.I64)] [S.d 2 T.I64 (X.Binop (X.Add, 0, 1))] (S.ret 2)] in
+  let wide_to_narrow = S.fn 2 (Some T.I64) [
+    S.block 0 gpr10_params [] (E.Tail_call (E.Direct 1, [0; 9]))] in
+  let narrow_to_wide = S.fn 3 (Some T.I64) [
+    S.block 0 [(0, T.I64)] (L.init 9 (fun i -> S.word (I.add 1 i) i))
+      (E.Tail_call (E.Direct 2, L.init 10 (fun i -> i)))] in
+  let indirect_wide = S.fn 4 (Some T.I64) [
+    S.block 0 (Cons (Box.make ((0, S.raw), L.init 10 (fun i -> (I.add 1 i, T.I64)))))
+      [S.d 11 T.I64 (X.Indirect_call (0, L.init 10 (fun i -> I.add 1 i), Some T.I64))]
+      (E.Tail_call (E.Indirect (0, Some T.I64), [11; 9; 8; 7; 6; 5; 4; 3; 2; 1]))] in
+  let mis_entry = S.fn 0 (Some T.I32) [S.block 0 [] (L.concat [
+    [S.word 0 1; S.d 1 T.I64 (S.call 3 [0]); S.d 2 S.raw (X.Fn_addr 2)];
+    L.init 10 (fun i -> S.word (I.add 3 i) i);
+    [S.d 13 T.I64 (S.call 4 (Cons (Box.make (2, L.init 10 (fun i -> I.add 3 i)))))];
+    ret0 14]) (S.ret 14)] in
+  let mis_ir = Native_llvm.Emit.program
+    (S.program [mis_entry; narrow_leaf; wide_to_narrow; narrow_to_wide; indirect_wide]) in
+  check "wide->narrow musttail" (has_substr
+    "musttail call tailcc i64 @stag.fn.1(ptr %rt, i64 %v0, i64 %v9)" mis_ir);
+  check "narrow->wide musttail" (has_substr
+    "musttail call tailcc i64 @stag.fn.2(ptr %rt, i64 %v0, i64 %v1, i64 %v2, i64 %v3, i64 %v4, i64 %v5, i64 %v6)" mis_ir);
+  check "indirect wide call" (has_substr
+    "call tailcc i64 %v0(ptr %rt, i64 %v1, i64 %v2, i64 %v3, i64 %v4, i64 %v5, i64 %v6, i64 %v7)" mis_ir);
+  check "indirect wide musttail" (has_substr
+    "musttail call tailcc i64 %v0(ptr %rt, i64 %v11, i64 %v9, i64 %v8, i64 %v7, i64 %v6, i64 %v5, i64 %v4)" mis_ir);
+
+  (* 6. 40-argument (> 32 overflow: 7 reg + 33 overflow) ordinary and musttail via stag_rt_call_args *)
+  let wide40_params = L.init 40 (fun i -> (i, T.I64)) in
+  let rotated = L.append [44] (L.init 39 (fun i -> I.sub 39 i)) in
+  let wide40_fn = S.fn 1 (Some T.I64) [
+    S.block 0 wide40_params [S.word 40 0; S.d 41 T.I8 (X.Icmp (X.Eq, 0, 40))]
+      (E.Branch (41, S.edge 1 [], S.edge 2 []));
+    S.block 1 [] [S.d 42 T.I64 (X.Binop (X.Add, 7, 39))] (S.ret 42);
+    S.block 2 [] [S.word 43 1; S.d 44 T.I64 (X.Binop (X.Sub, 0, 43))]
+      (E.Tail_call (E.Direct 1, rotated))] in
+  let wide40_entry = S.fn 0 (Some T.I32) [S.block 0 [] (L.concat [
+    L.init 40 (fun i -> S.word i i);
+    [S.d 40 T.I64 (S.call 1 (L.init 40 (fun i -> i)))];
+    ret0 41]) (S.ret 41)] in
+  let wide40_ir = Native_llvm.Emit.program (S.program [wide40_entry; wide40_fn]) in
+  check "wide40 call_args helper" (has_substr "call ptr @stag_rt_call_args(ptr %rt, i64 33)" wide40_ir);
+  check "wide40 last slot offset" (has_substr ", i64 256" wide40_ir);
+  check "wide40 load v7" (has_substr "%v7 = load i64, ptr " wide40_ir);
+  check "wide40 load v39" (has_substr "%v39 = load i64, ptr " wide40_ir);
+  check "wide40 musttail" (has_substr
+    "musttail call tailcc i64 @stag.fn.1(ptr %rt, i64 %v44, i64 %v39, i64 %v38, i64 %v37, i64 %v36, i64 %v35, i64 %v34)"
+    wide40_ir);
+  check "abi v2 init decl" (has_substr "declare ptr @stag_rt_init_v2()" wide40_ir);
+  check "abi v2 init call" (has_substr "%rt = call ptr @stag_rt_init_v2()" wide40_ir);
+  [%expect {||}]
+
+let%expect_test "argument promotion pinning via llvm.compiler.used" =
+  let ret0 id = [S.d id T.I32 (X.Const_i32 0)] in
+  (* All internal tailcc functions (even small ones taking a pointer that could
+     recursively promote at -O3) are pinned in @llvm.compiler.used. *)
+  let tiny_fn = S.fn 1 (Some T.I64) [
+    S.block 0 [(0, T.I64)] [] (S.ret 0)] in
+  let tiny_entry = S.fn 0 (Some T.I32) [S.block 0 [] [
+    S.word 0 1; S.d 1 T.I64 (S.call 1 [0]); S.d 2 T.I32 (X.Const_i32 0)] (S.ret 2)] in
+  let tiny_ir = Native_llvm.Emit.program (S.program [tiny_entry; tiny_fn]) in
+  check "all internal tailcc pinned" (has_substr
+    "@llvm.compiler.used = appending global [2 x ptr] [ptr @stag.fn.0, ptr @stag.fn.1], section \"llvm.metadata\""
+    tiny_ir);
+
+  (* Nested-pointer 4-arg function (ptr %rt, ptr %p, i64 %a, i64 %b) is also pinned *)
+  let nested_fn = S.fn 2 (Some T.I64) [
+    S.block 0 [(0, S.raw); (1, T.I64); (2, T.I64)] [
+      S.d 3 S.raw (X.Load (0, 0, S.raw)); S.d 4 T.I64 (S.load 3 0); S.d 5 T.I64 (X.Binop (X.Add, 4, 1));
+      S.d 6 T.I64 (X.Binop (X.Add, 5, 2))] (S.ret 6)] in
+  let mix_entry = S.fn 0 (Some T.I32) [S.block 0 [] (L.concat [
+    [S.word 0 1; S.d 1 T.I64 (S.call 1 [0]); S.d 2 S.raw (X.Null_ptr T.Raw); S.word 3 2; S.word 4 3;
+     S.d 5 T.I64 (S.call 2 [2; 3; 4])];
+    ret0 6]) (S.ret 6)] in
+  let mix_ir = Native_llvm.Emit.program (S.program [mix_entry; tiny_fn; nested_fn]) in
+  check "nested ptr fn pinned" (has_substr
+    "@llvm.compiler.used = appending global [3 x ptr] [ptr @stag.fn.0, ptr @stag.fn.1, ptr @stag.fn.2], section \"llvm.metadata\""
+    mix_ir);
+
+  (* Verify sample invariants: caller has no shadow roots for last-use GC overflow,
+     callee roots the overflow GC param, and wide_40_framed has a live shadow frame. *)
+  check "last-use caller unrooted" (I.equal (R.plan S.wide_gc_last_use_caller).words 0);
+  check "last-use callee roots v7" (rooted 7 (R.plan S.wide_gc_last_use_callee).registers);
+  check "wide_40_framed has shadow frame" (I.gt (R.plan S.wide_40_framed).words 0);
+  check "wide_exn_catch roots overflow gc" (rooted 8 (R.plan S.wide_exn_catch).registers);
+  [%expect {||}]
