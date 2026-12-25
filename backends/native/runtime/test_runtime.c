@@ -1,5 +1,6 @@
 #define _XOPEN_SOURCE 700
 #include "stag_rt_internal.h"
+#include "stag_rt_symbols.h"
 #include <assert.h>
 #include <signal.h>
 #include <sys/resource.h>
@@ -484,6 +485,11 @@ enum invalid_op {
     DEAD_BAD_CAPACITY,
     ANCESTOR_SLOT,
     POPPED_FRAME,
+    EXN_TAG_OVERFLOW,
+    EXN_TAG_NULL_NAME,
+    EXN_TAG_NULL_RT,
+    FRESH_TAG_OVERFLOW,
+    FRESH_TAG_NULL_RT,
     INVALID_OP_COUNT
 };
 static void invalid_operation(stag_rt_t *rt, unsigned op) {
@@ -552,6 +558,23 @@ static void invalid_operation(stag_rt_t *rt, unsigned op) {
         stag_rt_register_static_blocks(rt, mortal, 1);
         break;
     }
+    case EXN_TAG_OVERFLOW:
+        stag_rt_register_exn(rt, UINT32_MAX, "Max");
+        (void)stag_rt_alloc_exn_tag(rt, "Overflow");
+        break;
+    case EXN_TAG_NULL_NAME:
+        (void)stag_rt_alloc_exn_tag(rt, NULL);
+        break;
+    case EXN_TAG_NULL_RT:
+        (void)stag_rt_alloc_exn_tag(NULL, "Missing");
+        break;
+    case FRESH_TAG_OVERFLOW:
+        rt->next_fresh_tag = INT64_MAX;
+        (void)stag_rt_fresh_tag(rt);
+        break;
+    case FRESH_TAG_NULL_RT:
+        (void)stag_rt_fresh_tag(NULL);
+        break;
     }
     free(desc);
 }
@@ -668,8 +691,84 @@ static void primitives(stag_rt_t *rt) {
     stag_rt_set_args(rt, 0, NULL);
 }
 
-int main(void) {
+struct text_buf {
+    char data[128];
+    size_t len;
+};
+static void write_buf(void *ctx, const void *bytes, size_t n) {
+    struct text_buf *b = ctx;
+    assert(n < sizeof b->data - b->len);
+    memcpy(b->data + b->len, bytes, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+}
+static void assert_exn_name(const stag_rt_t *rt, const void *exn, const char *expected) {
+    struct text_buf b = {.len = 0};
+    stag_rt_format_exn(rt, exn, write_buf, &b);
+    assert(!strcmp(b.data, expected));
+}
+static void multimodule(void) {
+    assert(stag_rt_current() == NULL);
     stag_rt_t *rt = stag_rt_init();
+    assert(stag_rt_current() == rt);
+
+    uint32_t t0 = stag_rt_alloc_exn_tag(rt, "ModA.Boom");
+    uint32_t t1 = stag_rt_alloc_exn_tag(rt, "ModB.Boom");
+    assert(t0 == 4 && t1 == 5);
+
+    /* Static registration above next_exn_tag must advance next_exn_tag past it. */
+    stag_rt_register_exn(rt, 20, "Static.High");
+    uint32_t t2 = stag_rt_alloc_exn_tag(rt, "ModC.AfterHigh");
+    assert(t2 == 21);
+
+    /* Static registration below next_exn_tag must not rewind next_exn_tag. */
+    stag_rt_register_exn(rt, 10, "Static.Mid");
+    uint32_t t3 = stag_rt_alloc_exn_tag(rt, "ModD.AfterMid");
+    assert(t3 == 22);
+
+    uint64_t *exn = stag_rt_static_alloc(rt, stag_header_inline(1, 0), 0);
+    exn[0] = t0;
+    assert_exn_name(rt, exn, "Uncaught exception ModA.Boom");
+    exn[0] = t1;
+    assert_exn_name(rt, exn, "Uncaught exception ModB.Boom");
+    exn[0] = 20;
+    assert_exn_name(rt, exn, "Uncaught exception Static.High");
+    exn[0] = t2;
+    assert_exn_name(rt, exn, "Uncaught exception ModC.AfterHigh");
+    exn[0] = 10;
+    assert_exn_name(rt, exn, "Uncaught exception Static.Mid");
+    exn[0] = t3;
+    assert_exn_name(rt, exn, "Uncaught exception ModD.AfterMid");
+
+    int64_t f1 = stag_rt_fresh_tag(rt);
+    int64_t f2 = stag_rt_fresh_tag(rt);
+    int64_t f3 = stag_rt_fresh_tag(rt);
+    assert(f1 == 1 && f2 == 2 && f3 == 3);
+
+    size_t sym_count = 0;
+    const stag_rt_symbol_t *syms = stag_rt_exported_symbols(&sym_count);
+    assert(syms != NULL && sym_count > 0);
+    bool saw_current = false, saw_alloc_exn = false, saw_fresh = false, saw_str_new = false;
+    for (size_t i = 0; i < sym_count; ++i) {
+        assert(syms[i].name != NULL && syms[i].name[0] != '\0' && syms[i].addr != NULL);
+        for (size_t j = i + 1; j < sym_count; ++j)
+            assert(strcmp(syms[i].name, syms[j].name) != 0);
+        if (!strcmp(syms[i].name, "stag_rt_current")) saw_current = true;
+        if (!strcmp(syms[i].name, "stag_rt_alloc_exn_tag")) saw_alloc_exn = true;
+        if (!strcmp(syms[i].name, "stag_rt_fresh_tag")) saw_fresh = true;
+        if (!strcmp(syms[i].name, "stag_str_new")) saw_str_new = true;
+    }
+    assert(saw_current && saw_alloc_exn && saw_fresh && saw_str_new);
+
+    assert(stag_rt_gc_check_invariants(rt));
+    stag_rt_destroy(rt);
+    assert(stag_rt_current() == NULL);
+}
+
+int main(void) {
+    assert(stag_rt_current() == NULL);
+    stag_rt_t *rt = stag_rt_init();
+    assert(stag_rt_current() == rt);
     stag_rt_collect(rt);
     guards(rt);
     primitives(rt);
@@ -697,7 +796,9 @@ int main(void) {
     stress(rt);
     assert(stag_rt_gc_check_invariants(rt));
     stag_rt_destroy(rt);
+    assert(stag_rt_current() == NULL);
     free(desc);
+    multimodule();
     puts("Native runtime tests passed");
     return 0;
 }

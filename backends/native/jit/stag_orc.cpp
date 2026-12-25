@@ -1,0 +1,234 @@
+// Persistent multi-module LLVM 21 ORC LLJIT session for in-process Stag hosts.
+#ifdef __cpp_exceptions
+#error "stag_orc.cpp must be compiled with -fno-exceptions"
+#endif
+
+#include "stag_orc.h"
+#include "host.h"
+#include "orc_common.hpp"
+#include "stag_rt_symbols.h"
+
+#include <llvm/ExecutionEngine/Orc/ExecutionUtils.h>
+#include <llvm/ExecutionEngine/Orc/LLJIT.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/IRReader/IRReader.h>
+#include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Support/SourceMgr.h>
+#include <llvm/Support/TargetSelect.h>
+#include <llvm/Support/raw_ostream.h>
+
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+using namespace llvm;
+using namespace llvm::orc;
+
+struct stag_orc {
+  OptimizationLevel level = OptimizationLevel::O0;
+  std::optional<JITTargetMachineBuilder> jtmb;
+  std::unique_ptr<LLJIT> jit;
+  JITDylib *runtime_jd = nullptr;
+  std::mutex mu;
+  std::unordered_map<std::string, JITDylib *> modules;
+  std::vector<JITDylib *> module_order;
+};
+
+static void clear_error(char **err_out) {
+  if (err_out) *err_out = nullptr;
+}
+
+static void set_error(char **err_out, const std::string &msg) {
+  if (!err_out) return;
+  char *copy = static_cast<char *>(std::malloc(msg.size() + 1));
+  if (copy) std::memcpy(copy, msg.c_str(), msg.size() + 1);
+  *err_out = copy;
+}
+
+static std::string take_error_string(Error err) {
+  std::string msg;
+  raw_string_ostream os(msg);
+  os << err;
+  consumeError(std::move(err));
+  return msg;
+}
+
+static bool init_native_target_once() {
+  static std::once_flag once;
+  static bool ok = false;
+  std::call_once(once, []() {
+    ok = !InitializeNativeTarget() && !InitializeNativeTargetAsmPrinter() &&
+         !InitializeNativeTargetAsmParser();
+  });
+  return ok;
+}
+
+stag_orc_t *stag_orc_create(int opt_level, char **err_out) {
+  clear_error(err_out);
+  if (opt_level < 0 || opt_level > 3) {
+    set_error(err_out, "stag_orc_create: opt_level must be in 0..3");
+    return nullptr;
+  }
+  if (!init_native_target_once()) {
+    set_error(err_out, "stag_orc_create: failed to initialise LLVM native target");
+    return nullptr;
+  }
+
+  auto orc = std::make_unique<stag_orc>();
+  const OptimizationLevel opt_levels[] = {
+      OptimizationLevel::O0, OptimizationLevel::O1,
+      OptimizationLevel::O2, OptimizationLevel::O3};
+  orc->level = opt_levels[opt_level];
+
+  auto jit = stag_orc_common::createLLJIT(orc->level, &orc->jtmb);
+  if (!jit) {
+    set_error(err_out, "stag_orc_create: " + take_error_string(jit.takeError()));
+    return nullptr;
+  }
+  orc->jit = std::move(*jit);
+
+  auto runtime_jd = orc->jit->createJITDylib("__stag_rt__");
+  if (!runtime_jd) {
+    set_error(err_out, "stag_orc_create: " + take_error_string(runtime_jd.takeError()));
+    return nullptr;
+  }
+  orc->runtime_jd = &*runtime_jd;
+
+  SymbolMap symbols;
+  size_t rt_count = 0;
+  const stag_rt_symbol_t *rt_syms = stag_rt_exported_symbols(&rt_count);
+  for (size_t i = 0; i < rt_count; ++i) {
+    symbols[orc->jit->mangleAndIntern(rt_syms[i].name)] = ExecutorSymbolDef(
+        ExecutorAddr::fromPtr(rt_syms[i].addr), JITSymbolFlags::Exported);
+  }
+  stag_orc_common::exposeHostCallbacks(*orc->jit, symbols);
+
+  if (auto err = orc->runtime_jd->define(absoluteSymbols(std::move(symbols)))) {
+    set_error(err_out, "stag_orc_create: " + take_error_string(std::move(err)));
+    return nullptr;
+  }
+
+  return orc.release();
+}
+
+int stag_orc_load_ir(stag_orc_t *orc, const char *module_name,
+                     const char *ir_text, size_t ir_len, char **err_out) {
+  clear_error(err_out);
+  if (!orc || !module_name || !*module_name || (!ir_text && ir_len > 0)) {
+    set_error(err_out, "stag_orc_load_ir: invalid arguments");
+    return -1;
+  }
+  std::string name(module_name);
+
+  auto ctx = std::make_unique<LLVMContext>();
+  SMDiagnostic diag;
+  // getMemBufferCopy always NUL-terminates the buffer as required by LLLexer.
+  auto buf = MemoryBuffer::getMemBufferCopy(
+      StringRef(ir_text ? ir_text : "", ir_len), name);
+  auto mod = parseIR(*buf, diag, *ctx);
+  if (!mod) {
+    std::string msg;
+    raw_string_ostream os(msg);
+    diag.print("stag-orc", os);
+    set_error(err_out, msg);
+    return -1;
+  }
+
+  {
+    std::string verify_err;
+    raw_string_ostream os(verify_err);
+    if (verifyModule(*mod, &os)) {
+      set_error(err_out, "stag_orc_load_ir: invalid IR: " + verify_err);
+      return -1;
+    }
+  }
+
+  if (orc->level != OptimizationLevel::O0 && orc->jtmb) {
+    auto builder = *orc->jtmb;
+    auto machine = builder.createTargetMachine();
+    if (!machine) {
+      set_error(err_out, "stag_orc_load_ir: " + take_error_string(machine.takeError()));
+      return -1;
+    }
+    stag_orc_common::optimiseModule(*mod, machine->get(), orc->level);
+    std::string verify_err;
+    raw_string_ostream os(verify_err);
+    if (verifyModule(*mod, &os)) {
+      set_error(err_out, "stag_orc_load_ir: invalid optimised IR: " + verify_err);
+      return -1;
+    }
+  }
+
+  std::lock_guard<std::mutex> lock(orc->mu);
+  if (orc->modules.find(name) != orc->modules.end()) {
+    set_error(err_out, "stag_orc_load_ir: duplicate module name: " + name);
+    return -1;
+  }
+
+  auto jd_or_err = orc->jit->createJITDylib("stag.mod." + name);
+  if (!jd_or_err) {
+    set_error(err_out, "stag_orc_load_ir: " + take_error_string(jd_or_err.takeError()));
+    return -1;
+  }
+  JITDylib &jd = *jd_or_err;
+  // Place __stag_rt__ ahead of LLJIT's default link order (Platform /
+  // ProcessSymbols) so authoritative runtime exports cannot be shadowed by
+  // host dlsym, while libc symbols still resolve via ProcessSymbols.
+  JITDylibSearchOrder order;
+  order.emplace_back(orc->runtime_jd, JITDylibLookupFlags::MatchExportedSymbolsOnly);
+  for (const auto &entry : orc->jit->defaultLinkOrder())
+    order.push_back(entry);
+  jd.setLinkOrder(std::move(order));
+
+  if (auto err = orc->jit->addIRModule(jd, ThreadSafeModule(std::move(mod), std::move(ctx)))) {
+    consumeError(orc->jit->getExecutionSession().removeJITDylib(jd));
+    set_error(err_out, "stag_orc_load_ir: " + take_error_string(std::move(err)));
+    return -1;
+  }
+
+  if (auto err = orc->jit->initialize(jd)) {
+    consumeError(orc->jit->getExecutionSession().removeJITDylib(jd));
+    set_error(err_out, "stag_orc_load_ir: " + take_error_string(std::move(err)));
+    return -1;
+  }
+
+  orc->modules.emplace(std::move(name), &jd);
+  orc->module_order.push_back(&jd);
+  return 0;
+}
+
+void *stag_orc_lookup(stag_orc_t *orc, const char *module_name,
+                      const char *symbol, char **err_out) {
+  clear_error(err_out);
+  if (!orc || !module_name || !*module_name || !symbol || !*symbol) {
+    set_error(err_out, "stag_orc_lookup: invalid arguments");
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(orc->mu);
+  auto it = orc->modules.find(module_name);
+  if (it == orc->modules.end()) {
+    set_error(err_out, std::string("stag_orc_lookup: unknown module: ") + module_name);
+    return nullptr;
+  }
+  auto &es = orc->jit->getExecutionSession();
+  auto sym = es.lookup(
+      makeJITDylibSearchOrder({it->second}, JITDylibLookupFlags::MatchExportedSymbolsOnly),
+      orc->jit->mangleAndIntern(symbol));
+  if (!sym) {
+    set_error(err_out, "stag_orc_lookup: " + take_error_string(sym.takeError()));
+    return nullptr;
+  }
+  return sym->getAddress().toPtr<void *>();
+}
+
+void stag_orc_destroy(stag_orc_t *orc) {
+  if (!orc) return;
+  for (auto it = orc->module_order.rbegin(); it != orc->module_order.rend(); ++it)
+    consumeError(orc->jit->deinitialize(**it));
+  delete orc;
+}

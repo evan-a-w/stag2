@@ -11,8 +11,8 @@ static size_t name_index(const stag_rt_t *rt, uint64_t id) {
     }
     return i;
 }
-void stag_rt_register_exn(stag_rt_t *rt, unsigned id, const char *name) {
-    if (id < sizeof builtins / sizeof *builtins || !name) abort();
+void stag_rt_register_exn(stag_rt_t *rt, uint32_t id, const char *name) {
+    if (!rt || id < sizeof builtins / sizeof *builtins || !name) abort();
     size_t i = name_index(rt, id);
     if (i == rt->nnames || rt->names[i].id != id) {
         if (rt->nnames == rt->name_room) {
@@ -28,6 +28,20 @@ void stag_rt_register_exn(stag_rt_t *rt, unsigned id, const char *name) {
     memcpy(copy, name, len);
     free(rt->names[i].name);
     rt->names[i].name = copy;
+    if ((uint64_t)id >= rt->next_exn_tag) rt->next_exn_tag = (uint64_t)id + 1;
+}
+uint32_t stag_rt_alloc_exn_tag(stag_rt_t *rt, const char *name) {
+    if (!rt || !name) abort();
+    if (rt->next_exn_tag < sizeof builtins / sizeof *builtins)
+        rt->next_exn_tag = sizeof builtins / sizeof *builtins;
+    if (rt->next_exn_tag > UINT32_MAX) abort();
+    uint32_t id = (uint32_t)rt->next_exn_tag;
+    stag_rt_register_exn(rt, id, name);
+    return id;
+}
+int64_t stag_rt_fresh_tag(stag_rt_t *rt) {
+    if (!rt || rt->next_fresh_tag == INT64_MAX) abort();
+    return ++rt->next_fresh_tag;
 }
 void stag_rt_exn_push(stag_rt_t *rt, stag_exn_frame_t *f) {
     f->state.prev = rt->handler;

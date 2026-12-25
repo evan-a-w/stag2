@@ -12,6 +12,8 @@ void stag_rt_set_args(stag_rt_t *rt, int32_t argc, char **argv) {
     rt->argv = argv;
 }
 
+stag_rt_t *stag_rt_current(void) { return current; }
+
 stag_rt_t *stag_rt_init(void) {
     if (current) abort();
     stag_rt_t *rt = calloc(1, sizeof *rt);
@@ -20,6 +22,7 @@ stag_rt_t *stag_rt_init(void) {
     rt->heap_lo = UINTPTR_MAX;
     rt->threshold = rt->min_words = 262144;
     rt->space_overhead = 120;
+    rt->next_exn_tag = STAG_SYS_ERROR + 1;
 #ifdef STAG_GC_DEBUG
     rt->debug = true;
 #else

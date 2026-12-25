@@ -44,7 +44,7 @@ native := backends/native
 runtime := $(native)/runtime
 jit := $(native)/jit
 
-$(worker): $(jit)/build.sh $(jit)/worker.cpp $(jit)/host.c $(jit)/host.h
+$(worker): $(jit)/build.sh $(jit)/worker.cpp $(jit)/orc_common.hpp $(jit)/host.c $(jit)/host.h
 	mkdir -p $(@D)
 	bash $(jit)/build.sh $@
 

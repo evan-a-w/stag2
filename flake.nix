@@ -16,7 +16,16 @@
         let llvm = pkgs.llvmPackages_21;
         in llvm.stdenv.mkDerivation {
           name = "stag-jit";
-          src = ./backends/native/jit;
+          src = pkgs.lib.fileset.toSource {
+            root = ./backends/native/jit;
+            fileset = pkgs.lib.fileset.unions [
+              ./backends/native/jit/build.sh
+              ./backends/native/jit/worker.cpp
+              ./backends/native/jit/orc_common.hpp
+              ./backends/native/jit/host.c
+              ./backends/native/jit/host.h
+            ];
+          };
           nativeBuildInputs = [ llvm.llvm.dev ];
           buildInputs = [ llvm.llvm ];
           dontConfigure = true;

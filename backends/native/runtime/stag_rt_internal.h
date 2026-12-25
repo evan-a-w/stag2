@@ -3,6 +3,7 @@
 #include "stag_rt.h"
 
 _Static_assert(sizeof(unsigned long long) == 8, "64-bit unsigned long long");
+_Static_assert(sizeof(unsigned) == sizeof(uint32_t), "32-bit unsigned");
 
 enum { PAGE_BITS = 16, PAGE = 1 << PAGE_BITS, CLASSES = 36, ARENA_PAGES = 64 };
 typedef unsigned char byte;
@@ -36,7 +37,7 @@ typedef struct {
     size_t prev_active;
     stag_shadow_frame_t *enter_frame;
 } region_entry;
-typedef struct { unsigned id; char *name; } exn_name;
+typedef struct { uint32_t id; char *name; } exn_name;
 struct stag_rt {
     stag_shadow_stack_abi_t shadow;
     int32_t argc;
@@ -66,6 +67,8 @@ struct stag_rt {
     void *pending;
     exn_name *names;
     size_t nnames, name_room;
+    uint64_t next_exn_tag;
+    int64_t next_fresh_tag;
 };
 _Static_assert(offsetof(struct stag_rt, shadow) == 0, "shadow stack ABI prefix");
 
