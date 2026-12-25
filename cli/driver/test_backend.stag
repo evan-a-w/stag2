@@ -1,0 +1,101 @@
+module E = Typed.Expr
+module D = Source.Diagnostic
+
+let checked src =
+  let snapshot = Source.Snapshot.create (Source.File_id.create "." "main.stag") src in
+  let tree = Syntax.Parser.parse snapshot in
+  match Session.Compiler.check [{Session.Input.name = "Main"; implementation = tree; interface_file = None}] with
+  | Ok program -> program
+  | Error ds -> raise (Failure (Core.String.concat "\n" (Core.List.map D.message ds)))
+
+(* Local module syntax currently excludes external declarations. Nest a
+   checked import and its use under the same Let as a local module binding. *)
+let local_import decl =
+  let program = checked (String.append decl "\nlet use_it = inner") in
+  match Core.List.concat_map Typed.Body.bindings (Session.Compiler.units program) with
+  | [binding;use_it] -> {use_it.value with desc = Box.make (E.Let (binding,use_it.value))}
+  | _ -> raise (Failure "expected a foreign binding and a use")
+
+let%expect_test "nested foreign imports are checked at the use site" =
+  let reject bodies decl =
+    let root = local_import decl in
+    match Backend.imports bodies [root] with
+    | exception Backend.Rejected d ->
+      print_endline (D.code d);
+      print_endline (Source.Span.text (Source.Origin.primary (D.origin d)));
+      print_endline (Int.to_string (Core.List.length (D.related d)))
+    | () -> raise (Failure "accepted nested external") in
+  reject [] {|external inner : int -> int = "stag_input"|};
+  reject [] {|external inner : int -> int = "malloc"|};
+  reject [] {|external inner : int -> int = "js_only" [@@js]|};
+  let outer = checked {|external outer : bool -> bool = "shared"
+let _ = outer true|} in
+  reject (Session.Compiler.units outer) {|external inner : int -> int = "shared"|};
+  [%expect {|
+    conflicting-c-symbol
+    inner
+    0
+    conflicting-c-symbol
+    inner
+    0
+    unsupported-external
+    inner
+    0
+    conflicting-c-symbol
+    inner
+    1
+  |}]
+
+let%expect_test "setup-only native suites check imports" =
+  let program = checked {|external bad : int -> int = "malloc"
+let _ = print_int (bad 42)|} in
+  (match Backend.suites Opt_level.O0 program [] with
+   | Error (Backend.Diagnostic d) -> print_endline (D.code d)
+   | _ -> raise (Failure "missing setup diagnostic"));
+  [%expect {| conflicting-c-symbol |}]
+
+let%expect_test "packing an immutable external checks its readonly cell" =
+  let program = checked {|
+module type API = sig val f : int -> int end
+module M = struct external f : int -> int = "js_only" [@@js] end
+let packed = (module M : API)
+|} in
+  (match Backend.program Opt_level.O0 program with
+   | Error (Backend.Diagnostic d) -> print_endline (D.code d)
+   | _ -> raise (Failure "packed import did not report its use"));
+  [%expect {| unsupported-external |}]
+
+let%expect_test "shadowed and unused local imports do not constrain native code" =
+  (* Keep all binder IDs in one compilation unit. *)
+  let program = checked {|
+external inner : int -> int = "stag_input"
+let use_it = inner
+let identity (x : int) = x
+|} in
+  (match Core.List.concat_map Typed.Body.bindings (Session.Compiler.units program) with
+   | [binding;use_it;identity] ->
+     let root = use_it.value in
+     let nested body = {root with desc = Box.make (E.Let (binding,body))} in
+     let replacement = {identity with name = binding.name} in
+     let shadow = {root with desc = Box.make (E.Let (replacement,root))} in
+     let roots = [nested identity.value;nested shadow] in
+     Backend.imports [] roots;
+     Native_mono.Foreign.prepare (Native_mono.Mono_key.create []) [] [] roots
+   | _ -> raise (Failure "expected a nested binding"));
+  [%expect {||}]
+
+let%expect_test "forwarded coroutine child reports its external at yield_from" =
+  let program = checked {|
+external child : 'a = "js_child" [@@js]
+let relay = fun (i : int) => yield_from (child : ptr[(int =[int]=> int)[_]]) i
+let _ = let mut c = relay in let _ = resume &c 0 in ()
+|} in
+  (match Backend.program Opt_level.O0 program with
+   | Error (Backend.Diagnostic d) ->
+     print_endline (D.code d);
+     print_endline (Source.Span.text (Source.Origin.primary (D.origin d)))
+   | _ -> raise (Failure "missing forwarded external diagnostic"));
+  [%expect {|
+    unsupported-external
+    yield_from (child : ptr[(int =[int]=> int)[_]]) i
+  |}]

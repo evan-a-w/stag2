@@ -7,9 +7,9 @@
 #include <unistd.h>
 
 static void boundaries(stag_rt_t *rt) {
-    assert(stag_rt_gc_alloc(rt, stag_header_bytes(0)) == stag_empty_bytes());
-    assert(stag_rt_gc_alloc(rt, stag_header_ptr_only(0)) == stag_empty_block());
-    assert(stag_empty_bytes() != stag_empty_block());
+    assert(stag_rt_gc_alloc(rt, stag_header_bytes(0)) == stag_rt_empty_bytes());
+    assert(stag_rt_gc_alloc(rt, stag_header_ptr_only(0)) == stag_rt_empty_block());
+    assert(stag_rt_empty_bytes() != stag_rt_empty_block());
     assert(!stag_rt_heap_block_start(rt, (void *)4095));
     void *roots[CLASSES + 3] = {0};
     stag_rt_register_roots(rt, roots, CLASSES + 3);
@@ -159,7 +159,7 @@ static void bad_diagnostics(stag_rt_t *rt) {
     int saved = dup(1);
     assert(capture && saved >= 0 && dup2(fileno(capture), 1) == 1);
     stag_rt_suite_diagnostic(rt, (void *)1);
-    stag_rt_suite_diagnostic(rt, stag_empty_bytes());
+    stag_rt_suite_diagnostic(rt, stag_rt_empty_bytes());
     uint64_t *short_block = stag_rt_gc_alloc(rt, stag_header_inline(1, 0));
     *short_block = STAG_FAILURE;
     stag_rt_suite_diagnostic(rt, short_block);
@@ -262,7 +262,7 @@ static void constants(stag_rt_t *rt) {
     compiled[1] = (uintptr_t)p;
     *p = (uintptr_t)mortal;
     assert(!stag_rt_gc_check_invariants(rt));
-    *p = (uintptr_t)stag_empty_bytes();
+    *p = (uintptr_t)stag_rt_empty_bytes();
     assert(stag_rt_gc_check_invariants(rt));
     uint64_t h = stag_header_load(mortal);
     stag_header_store(mortal, h | 0x80);
@@ -379,7 +379,7 @@ static void arrays(stag_rt_t *rt, stag_array_desc_t *d) {
     uint64_t h = stag_header_array(d);
     uint64_t *perm = stag_rt_static_alloc(rt, h, 2);
     assert(*perm == 2 && stag_block_words(perm) == 131);
-    perm[130] = (uintptr_t)stag_empty_bytes();
+    perm[130] = (uintptr_t)stag_rt_empty_bytes();
     stag_region_mark_t mark = stag_rt_region_enter(rt);
     uint64_t *local = stag_rt_region_alloc(rt, h, 2);
     assert(*local == 2 && stag_block_words(local) == 131);
@@ -427,14 +427,14 @@ static void wraparound(void) {
     uintptr_t keys[3];
     uintptr_t k = 0;
     for (size_t i = 0; i < 3; ++i) {
-        while (stag_page_home(++k, 4) != 15) {}
+        while (stag_rt_page_home(++k, 4) != 15) {}
         keys[i] = k;
         table[(15 + i) % 16] = (entry){k, &owner};
     }
-    stag_page_remove(&mock, keys[0]);
+    stag_rt_page_remove(&mock, keys[0]);
     assert(mock.pages == 2 && table[15].page == keys[1] && table[0].page == keys[2]);
     assert(!table[1].owner);
-    stag_page_remove(&mock, keys[1]);
+    stag_rt_page_remove(&mock, keys[1]);
     assert(table[15].page == keys[2] && !table[0].owner);
 }
 

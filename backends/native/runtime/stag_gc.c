@@ -64,7 +64,7 @@ static bool shadow_frames(const stag_rt_t *rt, slot_fn visit, void *ctx) {
     }
     return true;
 }
-void stag_visit_shadow(const stag_rt_t *rt, slot_fn visit, void *ctx) {
+void stag_rt_visit_shadow(const stag_rt_t *rt, slot_fn visit, void *ctx) {
     if (!shadow_frames(rt, visit, ctx)) abort();
 }
 static bool segments(segment *s, unsigned color, slot_fn visit, void *ctx) {
@@ -106,12 +106,12 @@ static void check_ptr(void *ctx, void *slot) {
     void *p = (void *)addr;
     if (v->kind != IMMORTAL && stag_rt_heap_block_start(v->rt, p)) return;
     if (v->kind == LOCAL && stag_rt_data_stack_contains(v->rt, p)) return;
-    if (!stag_static_start(v->rt, p)) v->ok = false;
+    if (!stag_rt_static_start(v->rt, p)) v->ok = false;
 }
 
 bool stag_rt_gc_check_invariants(const stag_rt_t *rt) {
     validation v = {rt, IMMORTAL, true};
-    if (rt->todo || !stag_heap_index_valid(rt)) return false;
+    if (rt->todo || !stag_rt_heap_index_valid(rt)) return false;
     for (size_t i = 0; i < rt->nconstants; ++i) {
         const void *p = rt->constants[i];
         size_t bytes;
@@ -173,11 +173,11 @@ static void mark(void *ctx, void *slot) {
 void stag_rt_collect(stag_rt_t *rt) {
     if (rt->debug && !stag_rt_gc_check_invariants(rt)) abort();
     globals(rt, mark, rt);
-    stag_visit_shadow(rt, mark, rt);
+    stag_rt_visit_shadow(rt, mark, rt);
     if (!regions(rt, mark, rt)) abort();
     while (rt->todo)
         if (!scan(rt->work[--rt->todo], mark, rt)) abort();
-    stag_sweep(rt, false);
+    stag_rt_sweep(rt, false);
     size_t extra = (rt->live / 100) * rt->space_overhead +
                    (rt->live % 100) * rt->space_overhead / 100;
     rt->threshold = rt->live + (extra < rt->min_words ? rt->min_words : extra);

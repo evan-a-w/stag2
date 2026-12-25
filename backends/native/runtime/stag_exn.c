@@ -44,7 +44,7 @@ void stag_rt_exn_pop(stag_rt_t *rt, stag_exn_frame_t *f) {
 
 /* Exception payload starts with a numeric id. Only the built-in string
    exceptions have a known payload type in the absence of compiler metadata. */
-void stag_format_exn(const stag_rt_t *rt, const void *exn, stag_exn_writer write, void *context) {
+void stag_rt_format_exn(const stag_rt_t *rt, const void *exn, stag_exn_writer write, void *context) {
     const char *name = "<invalid>";
     if (stag_known_block(rt, exn) && stag_header_kind(stag_header_load(exn)) != STAG_KIND_BYTES && extent(exn) >= 8) {
         uint64_t id = stag_load_word(exn);
@@ -72,7 +72,7 @@ static void write_bounded(void *context, const void *bytes, size_t n) {
     if (n > limit) fputs("...", out);
 }
 void stag_rt_write_exn(const stag_rt_t *rt, FILE *out, const void *exn, bool newline) {
-    stag_format_exn(rt, exn, write_bounded, out);
+    stag_rt_format_exn(rt, exn, write_bounded, out);
     if (newline) fputc('\n', out);
 }
 void stag_rt_print_exn(const stag_rt_t *rt, FILE *out, const void *exn) {
@@ -88,7 +88,7 @@ _Noreturn void stag_rt_raise(stag_rt_t *rt, void *exn) {
     stag_rt_exn_pop(rt, f);
     if (f->state.ffi_depth > rt->ffi_depth) abort();
     while (rt->ffi_depth > f->state.ffi_depth) stag_rt_ffi_leave(rt, rt->ffi_depth);
-    stag_restore_stacks(rt, f);
+    stag_rt_restore_stacks(rt, f);
     _longjmp(f->state.env, 1);
 }
 void *stag_rt_take_exn(stag_rt_t *rt) {

@@ -29,7 +29,7 @@ packaged=false
 if [[ $1 == --packaged ]]; then packaged=true; shift; fi
 driver() {
   if "$packaged"; then
-    (unset STAG2_JIT STAG2_CLANG STAG2_RUNTIME; export PATH=/no-system-tools; "$@")
+    (unset STAG2_JIT STAG2_CLANG STAG2_RUNTIME STAG2_RUNTIME_A STAG2_RUNTIME_BC; export PATH=/no-system-tools; "$@")
   else
     "$@"
   fi
@@ -106,6 +106,11 @@ void mixed(int32_t *a, void **b) {
   *a = 17;
   *b = (void *)(uintptr_t)23;
 }
+void mixed_reverse(void **a, int32_t *b, void **again) {
+  if (a != again || (void *)a == (void *)b || (uintptr_t)*a != 23 || *b != 23) abort();
+  *a = (void *)(uintptr_t)7;
+  *b = 42;
+}
 void *open_handle(void) { return &token; }
 uint8_t valid(void *h) { return h == &token; }
 uint8_t invert(uint8_t b) { return !b; }
@@ -143,6 +148,7 @@ module M : sig type t val hide : ptr[i32] -> ptr[t] end = struct
   let hide (p : ptr[i32]) = p
 end
 external mixed : ptr[i32] -> ptr[M.t] -> unit = "mixed"
+external mixed_reverse : ptr[M.t] -> ptr[i32] -> ptr[M.t] -> unit = "mixed_reverse"
 external set_both : ptr[i32] -> ptr[i32] -> unit = "set_both"
 type values = {number : i32; real : f64}
 external wrap : u8 -> u8 = "compare"
@@ -177,6 +183,8 @@ let run (_ : unit) =
   check (I32.equal p.* 42i32);
   mixed p (M.hide p);
   check (I32.equal p.* 23i32);
+  mixed_reverse (M.hide p) p (M.hide p);
+  check (I32.equal p.* 42i32);
   let sub = {x = 10i32; y = 20i32} in
   let r1 = Ptr.make sub in
   let r2 = Ptr.make sub in

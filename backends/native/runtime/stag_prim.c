@@ -188,5 +188,5 @@ static void write_diagnostic(void *context, const void *bytes, size_t n) {
     io(context, stag_output(1, bytes, n, 0));
 }
 void stag_rt_suite_diagnostic(stag_rt_t *rt, const void *exn) {
-    stag_format_exn(rt, exn, write_diagnostic, rt);
+    stag_rt_format_exn(rt, exn, write_diagnostic, rt);
 }

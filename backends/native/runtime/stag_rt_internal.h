@@ -125,7 +125,7 @@ static inline size_t payload_size(uint64_t h, size_t cap) {
     return bytes;
 }
 static inline void *initialise(byte *p, uint64_t h, size_t cap, size_t bytes) {
-    if (!bytes) return stag_header_kind(h) == STAG_KIND_BYTES ? stag_empty_bytes() : stag_empty_block();
+    if (!bytes) return stag_header_kind(h) == STAG_KIND_BYTES ? stag_rt_empty_bytes() : stag_rt_empty_block();
     stag_header_store(p, h);
     memset(p, 0, bytes);
     if (stag_header_kind(h) == STAG_KIND_DESC_ARRAY) stag_store_word(p, cap);
@@ -143,20 +143,20 @@ static inline size_t extent(const void *block) {
 static inline bool inside(const void *base, size_t n, const void *p) {
     return (uintptr_t)p - (uintptr_t)base < n;
 }
-size_t stag_page_home(uintptr_t page, unsigned bits);
-void stag_page_remove(stag_rt_t *rt, uintptr_t page);
-bool stag_heap_index_valid(const stag_rt_t *rt);
-void stag_sweep(stag_rt_t *rt, bool destroy);
-void stag_free_stacks(stag_rt_t *rt);
-void stag_restore_stacks(stag_rt_t *rt, const stag_exn_frame_t *frame);
-const void *stag_static_start(const stag_rt_t *rt, const void *p);
+size_t stag_rt_page_home(uintptr_t page, unsigned bits);
+void stag_rt_page_remove(stag_rt_t *rt, uintptr_t page);
+bool stag_rt_heap_index_valid(const stag_rt_t *rt);
+void stag_rt_sweep(stag_rt_t *rt, bool destroy);
+void stag_rt_free_stacks(stag_rt_t *rt);
+void stag_rt_restore_stacks(stag_rt_t *rt, const stag_exn_frame_t *frame);
+const void *stag_rt_static_start(const stag_rt_t *rt, const void *p);
 static inline bool stag_known_block(const stag_rt_t *rt, const void *p) {
-    return p && (stag_rt_heap_block_start(rt, p) == p || stag_static_start(rt, p) == p);
+    return p && (stag_rt_heap_block_start(rt, p) == p || stag_rt_static_start(rt, p) == p);
 }
-const void *stag_data_start(const stag_rt_t *rt, const void *p);
-const void *stag_segment_start(const segment *s, const void *p);
+const void *stag_rt_data_start(const stag_rt_t *rt, const void *p);
+const void *stag_rt_segment_start(const segment *s, const void *p);
 typedef void (*stag_exn_writer)(void *context, const void *bytes, size_t length);
-void stag_format_exn(const stag_rt_t *rt, const void *exn, stag_exn_writer write, void *context);
+void stag_rt_format_exn(const stag_rt_t *rt, const void *exn, stag_exn_writer write, void *context);
 typedef void (*slot_fn)(void *context, void *slot);
-void stag_visit_shadow(const stag_rt_t *rt, slot_fn visit, void *ctx);
+void stag_rt_visit_shadow(const stag_rt_t *rt, slot_fn visit, void *ctx);
 #endif

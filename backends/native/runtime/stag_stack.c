@@ -19,7 +19,7 @@ static void *bump(segment **stack, segment **spare, uint64_t h, size_t cap) {
     return initialise(p, h, cap, bytes);
 }
 
-const void *stag_segment_start(const segment *s, const void *p) {
+const void *stag_rt_segment_start(const segment *s, const void *p) {
     for (; s; s = s->prev) {
         if (!inside(s->data, s->used, p)) continue;
         for (size_t i = 0; i < s->used;) {
@@ -50,25 +50,25 @@ void stag_rt_register_static_blocks(stag_rt_t *rt, const void *const *blocks, si
     memcpy(rt->constants + rt->nconstants, blocks, count * sizeof *blocks);
     rt->nconstants += count;
 }
-const void *stag_static_start(const stag_rt_t *rt, const void *p) {
+const void *stag_rt_static_start(const stag_rt_t *rt, const void *p) {
     if ((uintptr_t)p < STAG_NON_POINTER_LIMIT) return NULL;
-    if (p == stag_empty_block() || p == stag_empty_bytes()) return p;
+    if (p == stag_rt_empty_block() || p == stag_rt_empty_bytes()) return p;
     for (size_t i = 0; i < rt->nconstants; ++i) {
         const void *base = rt->constants[i];
         if (p == base || inside(base, extent(base), p)) return base;
     }
-    return stag_segment_start(rt->statics, p);
+    return stag_rt_segment_start(rt->statics, p);
 }
 
-const void *stag_data_start(const stag_rt_t *rt, const void *p) {
+const void *stag_rt_data_start(const stag_rt_t *rt, const void *p) {
     for (size_t i = rt->depth; i; --i) {
-        const void *block = stag_segment_start(rt->regions[i-1].data, p);
+        const void *block = stag_rt_segment_start(rt->regions[i-1].data, p);
         if (block) return block;
     }
     return NULL;
 }
 bool stag_rt_data_stack_contains(const stag_rt_t *rt, const void *p) {
-    return stag_data_start(rt, p) != NULL;
+    return stag_rt_data_start(rt, p) != NULL;
 }
 static size_t region_index(const stag_rt_t *rt, stag_region_mark_t mark) {
     size_t i = mark & 0xffffff;
@@ -117,7 +117,7 @@ void stag_rt_region_exit(stag_rt_t *rt, stag_region_mark_t mark) {
     rt->active = r.prev_active;
     if (rt->active > rt->depth) abort();
     if (!r.data) return;
-    stag_visit_shadow(rt, clear_dead, r.data);
+    stag_rt_visit_shadow(rt, clear_dead, r.data);
     while (r.data) {
         segment *s = r.data;
         r.data = s->prev;
@@ -177,7 +177,7 @@ void stag_rt_shadow_pop(stag_rt_t *rt) {
     a->frame = a->frame->prev;
     if (a->top == a->chunk_start) stag_rt_shadow_leave_chunk(rt);
 }
-void stag_restore_stacks(stag_rt_t *rt, const stag_exn_frame_t *frame) {
+void stag_rt_restore_stacks(stag_rt_t *rt, const stag_exn_frame_t *frame) {
     while (rt->shadow.chunk_start != frame->state.shadow.chunk_start)
         discard_chunk(rt);
     rt->shadow = frame->state.shadow;
@@ -186,7 +186,7 @@ void stag_restore_stacks(stag_rt_t *rt, const stag_exn_frame_t *frame) {
         stag_rt_region_exit(rt, rt->regions[rt->depth-1].mark);
     stag_rt_region_set(rt, frame->state.mark);
 }
-void stag_free_stacks(stag_rt_t *rt) {
+void stag_rt_free_stacks(stag_rt_t *rt) {
     while (rt->depth) stag_rt_region_exit(rt, rt->regions[rt->depth-1].mark);
     while (rt->statics) {
         segment *s = rt->statics;

@@ -5,10 +5,14 @@ unset CDPATH
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 case ${STAG_CACHE_DIR:-} in ""|/*) ;; *) export STAG_CACHE_DIR=$PWD/$STAG_CACHE_DIR ;; esac
 case ${STAG2_JIT:-} in /*) ;; */*) export STAG2_JIT=$PWD/$STAG2_JIT ;; esac
+case ${STAG2_RUNTIME_A:-} in ""|/*) ;; *) export STAG2_RUNTIME_A=$PWD/$STAG2_RUNTIME_A ;; esac
+case ${STAG2_RUNTIME_BC:-} in ""|/*) ;; *) export STAG2_RUNTIME_BC=$PWD/$STAG2_RUNTIME_BC ;; esac
 case ${STAG2_CLANG:-} in /*) ;; */*) export STAG2_CLANG=$PWD/$STAG2_CLANG ;; esac
 cd "$root"
 export STAG2_LIBDIR=$root
 export STAG2_JIT=${STAG2_JIT:-"$root/_build/stag-jit"}
+export STAG2_RUNTIME_A=${STAG2_RUNTIME_A:-"$root/_build/libstag_rt.a"}
+export STAG2_RUNTIME_BC=${STAG2_RUNTIME_BC:-"$root/_build/stag_rt.bc"}
 export STAG2_CLANG=${STAG2_CLANG:-$(command -v clang)}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

@@ -4,8 +4,8 @@
 static _Thread_local stag_rt_t *current;
 static uint64_t empty_block[2] = { STAG_COLOR_IMMORTAL | (STAG_KIND_PTR_ONLY << STAG_KIND_SHIFT), 0 };
 static uint64_t empty_bytes[2] = { STAG_COLOR_IMMORTAL | (STAG_KIND_BYTES << STAG_KIND_SHIFT), 0 };
-void *stag_empty_block(void) { return &empty_block[1]; }
-void *stag_empty_bytes(void) { return &empty_bytes[1]; }
+void *stag_rt_empty_block(void) { return &empty_block[1]; }
+void *stag_rt_empty_bytes(void) { return &empty_bytes[1]; }
 
 void stag_rt_set_args(stag_rt_t *rt, int32_t argc, char **argv) {
     rt->argc = argc;
@@ -30,8 +30,8 @@ stag_rt_t *stag_rt_init(void) {
 
 void stag_rt_destroy(stag_rt_t *rt) {
     if (!rt || current != rt) abort();
-    stag_sweep(rt, true);
-    stag_free_stacks(rt);
+    stag_rt_sweep(rt, true);
+    stag_rt_free_stacks(rt);
     while (rt->globals) stag_rt_unregister_roots(rt, rt->globals->base);
     for (size_t i = 0; i < rt->nnames; ++i) free(rt->names[i].name);
     free(rt->ffi_marks);
@@ -51,11 +51,11 @@ size_t stag_rt_arena_count(const stag_rt_t *rt) {
     return n;
 }
 
-size_t stag_page_home(uintptr_t page, unsigned bits) {
+size_t stag_rt_page_home(uintptr_t page, unsigned bits) {
     return (page * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - bits);
 }
 static size_t locate(const stag_rt_t *rt, uintptr_t page) {
-    size_t i = stag_page_home(page, rt->bits), mask = ((size_t)1 << rt->bits) - 1;
+    size_t i = stag_rt_page_home(page, rt->bits), mask = ((size_t)1 << rt->bits) - 1;
     while (rt->index[i].owner && rt->index[i].page != page) i = (i + 1) & mask;
     return i;
 }
@@ -79,10 +79,10 @@ static void insert(stag_rt_t *rt, slab *s) {
         rt->index[locate(rt, page)] = (entry){page, s};
     }
 }
-void stag_page_remove(stag_rt_t *rt, uintptr_t page) {
+void stag_rt_page_remove(stag_rt_t *rt, uintptr_t page) {
     size_t hole = locate(rt, page), mask = ((size_t)1 << rt->bits) - 1;
     for (size_t i = (hole + 1) & mask; rt->index[i].owner; i = (i + 1) & mask) {
-        size_t start = stag_page_home(rt->index[i].page, rt->bits);
+        size_t start = stag_rt_page_home(rt->index[i].page, rt->bits);
         if (((hole - start) & mask) < ((i - start) & mask)) {
             rt->index[hole] = rt->index[i];
             hole = i;
@@ -92,7 +92,7 @@ void stag_page_remove(stag_rt_t *rt, uintptr_t page) {
     --rt->pages;
 }
 
-bool stag_heap_index_valid(const stag_rt_t *rt) {
+bool stag_rt_heap_index_valid(const stag_rt_t *rt) {
     size_t occupied = 0;
     bool found_hint = !rt->hint;
     for (arena *a = rt->arenas; a; a = a->next) {
@@ -231,7 +231,7 @@ void *stag_rt_gc_alloc_array(stag_rt_t *rt, const stag_array_desc_t *d, size_t c
     return allocate(rt, stag_header_array(d), cap);
 }
 
-void stag_sweep(stag_rt_t *rt, bool destroy) {
+void stag_rt_sweep(stag_rt_t *rt, bool destroy) {
     memset(rt->available, 0, sizeof rt->available);
     for (slab **link = &rt->slabs; *link;) {
         slab *s = *link;
@@ -256,7 +256,7 @@ void stag_sweep(stag_rt_t *rt, bool destroy) {
             link = &s->next;
         } else {
             for (size_t i = 0; i < s->pages; ++i)
-                stag_page_remove(rt, ((uintptr_t)s->base >> PAGE_BITS) + i);
+                stag_rt_page_remove(rt, ((uintptr_t)s->base >> PAGE_BITS) + i);
             if (s->owner) {
                 size_t page = (size_t)(s->base - s->owner->base) / PAGE;
                 s->owner->used &= ~(page_mask(s->pages) << page);
@@ -296,7 +296,7 @@ void stag_rt_ffi_leave(stag_rt_t *rt, size_t mark) {
     rt->pin_count = rt->ffi_marks[--rt->ffi_depth];
 }
 stag_str_t stag_str_new(const uint8_t *data, size_t len) {
-    if (!len) return (uintptr_t)stag_empty_bytes();
+    if (!len) return (uintptr_t)stag_rt_empty_bytes();
     if (!current || !data) abort();
     void *root = stag_rt_heap_block_start(current, data);
     if (root) stag_rt_register_roots(current, &root, 1);

@@ -1,0 +1,71 @@
+module L = Core.List
+module M = Core.Map
+module E = Typed.Expr
+module F = Types.Foreign
+module D = Source.Diagnostic
+module Mono = Native_mono.Mono
+
+type issue = Message of string | Diagnostic of D.t
+exception Rejected of D.t
+
+let protect f =
+  match f () with
+  | exception Rejected d -> Error (Diagnostic d)
+  | exception Native_mono.Mono_key.Unsupported message
+  | exception Invalid_argument message -> Error (Message message)
+  | value -> Ok value
+
+let units program =
+  let bodies = Session.Compiler.units program in
+  match Typed.Body.validate bodies with
+  | true -> bodies
+  | false -> raise (Invalid_argument "Missing or stale checked dependency")
+
+(* Report imports at their use sites. Only selected roots can introduce
+   dependencies, and each separately linked suite has its own C namespace. *)
+let imports bodies roots =
+  let bindings = Typed.Body.linked_bindings bodies roots in
+  let seen = Ptr.make M.empty in
+  let check span (f : F.t[Names.Binder.t]) =
+    let error code msg = D.error code (Source.Origin.direct span) (String.append msg f.symbol) in
+    match f.shape with
+    | F.C (args,result) ->
+      (match Native_mono.Foreign.check_symbol seen f.symbol args result span with
+       | Ok () -> ()
+       | Error prior ->
+         let related = match prior with
+           | None -> []
+           | Some first -> [{D.Related.span = first; message = "First declaration used here"}] in
+         raise (Rejected (D.with_related
+           (error "conflicting-c-symbol" "Conflicting C declarations for ") related)))
+    | _ -> raise (Rejected (error "unsupported-external" "JavaScript external requires JS execution: ")) in
+  Native_mono.Foreign.iter_imports bindings roots check
+
+let emit opt ir = Native_llvm.Emit.program (Native_ir.Opt.run (Opt_level.optimise opt) ir)
+
+let program opt checked = protect (fun _ ->
+  let bodies = units checked in
+  imports bodies [];
+  emit opt (Mono.program bodies))
+
+let suites opt program selected = protect (fun _ ->
+  let bodies = units program in
+  let groups = match selected with [] -> [[]] | _ -> selected in
+  L.iter (fun group -> imports bodies (L.map (fun (t : Typed.Expect_test.t) -> t.body) group)) groups;
+  L.map2_exn (fun group pair -> match pair with ir,events -> (group,emit opt ir,events))
+    groups (Mono.suites bodies groups))
+
+let benchmarks opt program files matches = protect (fun _ ->
+  let bodies = units program in
+  let selected (t : Typed.Benchmark.t) =
+    L.mem Source.File_id.equal (Source.Snapshot.file (Source.Span.snapshot t.span)) files in
+  let items = L.filter selected (L.concat_map Typed.Body.benchmarks bodies) in
+  let entries = L.concat_map Native_mono.Suites.entries (Native_mono.Suites.selected items matches) in
+  match entries with
+  | [] -> None
+  | _ ->
+    imports bodies (L.concat_map Native_mono.Suites.roots entries);
+    match Mono.benchmark_suite bodies entries with
+    | ir,events ->
+      let label item = match item with name,_,_ -> name in
+      Some (emit opt ir,events,L.map label entries))
