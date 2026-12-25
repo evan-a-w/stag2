@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")/.."
+source "$(dirname "$0")/native-tools.sh"
 bash bootstrap/prepare.sh --clean
 if [[ -e .git ]]; then bash bootstrap/test-prepare.sh; fi
 host=$PWD/bootstrap/node
@@ -37,7 +37,7 @@ export STAG_CACHE_DIR="$out/cache"
   check_child_heap --max-old-space-size=768
 )
 
-STAG_CACHE=0 bash bootstrap/seed-js.sh "$out/gen1.mjs" stag2_build
+STAG_CACHE=0 "$host" bootstrap/seed/stag2_build.mjs compile --target=js -o "$out/gen1.mjs" stag2_build
 STAG_CACHE=0 "$host" "$out/gen1.mjs" compile --target=js -o "$out/gen2.mjs" stag2_build
 if cmp -s "$out/gen1.mjs" "$out/gen2.mjs"; then
   build_js="$out/gen2.mjs"
@@ -86,6 +86,8 @@ echo 'JS node, layout, reproducible emission, arguments and file I/O passed'
 "$host" "$build_js" test --js -j "${STAG2_JOBS:-4}"
 echo 'Default Stag 2 library and test suites passed under --js'
 
+# The project tests exercise native benchmarks and JIT execution too.
+make native-assets
 bash cli/app/test.sh "$out/stag2.mjs" "$out/cli-project"
 bash build_system/build_app/test.sh "$build_js" "$out/build-project"
 bash build_system/build_app/test-platform.sh "$build_js"
@@ -100,21 +102,12 @@ echo 'Stag 2 expanded and tested its own binding macros'
 python3 -B bootstrap/update-stdlib.py --check
 bash bootstrap/test-stdlib.sh "$out/stag2.mjs" "$out/stdlib"
 bash backends/js_test/run.sh "$out/stag2.mjs" "$out/js_test" "$build_js"
-if [[ -n ${STAG2_JIT:-} ]]; then
-  export STAG2_JIT="$(cd "$(dirname "$STAG2_JIT")" && pwd)/$(basename "$STAG2_JIT")"
-  "$host" "$build_js" compile --target=js -o "$out/ir.mjs" native_ir_probe
-  node "$out/ir.mjs" > "$out/cycle.ll"
-  if [[ -n ${STAG2_RUNTIME:-} ]]; then
-    export STAG2_RUNTIME="$(cd "$(dirname "$STAG2_RUNTIME")" && pwd)/$(basename "$STAG2_RUNTIME")"
-    bash backends/native_emit_test/run.sh "$out/stag2.mjs" "$STAG2_JIT" "$STAG2_RUNTIME" "$out/native"
-  else
-    bash backends/native_emit_test/run.sh "$out/stag2.mjs" "$STAG2_JIT" "$out/native"
-  fi
-  bash backends/native_emit_test/project.sh "$build_js" "$out/project-native"
-  bash backends/native_emit_test/ir.sh "$out/cycle.ll" "$out/native"
-  "$host" "$build_js" test --jit language_tests core_tests core_derive_sexp_tests semantics_tests
-  echo 'All adopted language, Core, and semantic parity test suites passed under --jit'
-fi
+"$host" "$build_js" test --jit native_layout_test native_ir_test native_llvm_test native_mono_test
+for script in test.sh test_coroutines.sh test-n4b.sh; do
+  STAG2_BUILD="$build_js" STAG2="$out/stag2.mjs" bash "backends/native_mono_test/$script"
+done
+"$host" "$build_js" test --jit language_tests core_tests core_derive_sexp_tests semantics_tests
+echo 'All adopted language, Core, and semantic parity test suites passed under --jit'
 if [[ -n ${STAG_ROOT:-} ]]; then
   root=$(cd "$STAG_ROOT" && pwd)
   test "$(git -C "$root" rev-parse HEAD)" = "$stag"

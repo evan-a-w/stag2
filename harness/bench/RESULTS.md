@@ -27,7 +27,7 @@ Each cell uses three warm-up batches followed by five timed batches. All batch r
 
 ## Stag 2 LLVM emission
 
-On the current Stag 2 CLI both experimental backends passed all 21 quick checks, including the two staged power workloads. Each generated module used the [private Stag 2 representation](../../backends/native_emit_test/README.md) and the conservative collector. The ORC worker and Clang consumed the same LLVM IR format.
+These historical results predate the C11 runtime cutover. Both experimental backends passed all 21 quick checks, including the two staged power workloads, with the former conservative collector. The ORC worker and Clang consumed the same LLVM IR format.
 
 The table shows median milliseconds per operation on x86-64 Linux. Each row uses one warm-up batch and three measured batches with the full benchmark definitions. The quick mode targets verification. Short batches, automatic retries on coalesced output markers and concurrent builds make small timing differences unreliable.
 

@@ -19,7 +19,7 @@ Use repeated `--backend` flags to select runners. With no selection the default 
 nix develop "$STAG_ROOT" -c bash harness/bench/run.sh --quick --backend jit2 --backend llvm2 --jit _build/stag-jit
 ```
 
-Build the [worker](../../backends/native/jit/README.md) first. The [Stag 2 native emitter](../../backends/native_emit_test/README.md) uses a conservative, nonmoving collector. Its timings include any collection work during each batch.
+Build the [worker](../../backends/native/jit/README.md) and C11 runtime first with `nix develop -c make _build/stag-jit _build/libstag_rt.a _build/stag_rt.bc`. `llvm2` links the archive and `jit2` loads the bitcode. Set `STAG2_RUNTIME_A` and `STAG2_RUNTIME_BC` to override those paths. Timings include collection work by the precise, non-moving collector.
 
 | Runner | Execution |
 | --- | --- |

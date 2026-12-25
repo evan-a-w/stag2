@@ -137,7 +137,6 @@ void *stag_rt_heap_block_start(const stag_rt_t *rt, const void *p) {
 
 /* Exact through eight words, then four equal steps per doubling.
    Index words - 1 so a boundary belongs to the smaller class. */
-_Static_assert(sizeof(unsigned long long) == 8, "64-bit unsigned long long");
 static unsigned word_class(size_t words) {
     if (words <= 8) return (unsigned)words - 1;
     if (words > 1024) return CLASSES;

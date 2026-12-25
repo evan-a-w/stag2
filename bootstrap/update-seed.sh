@@ -34,7 +34,7 @@ fi
 STAG_CACHE=0 "$host" "$fixed" compile --target=js -o "$verify1" stag2_build
 STAG_CACHE=0 "$host" "$verify1" compile --target=js -o "$verify2" stag2_build
 cmp "$verify1" "$verify2"
-grep -Fq '"../../build_system/build_app/host.mjs"' "$verify1"
+grep -Fq '"../../cli/host/node/platform.mjs"' "$verify1"
 
 chmod 644 "$verify1"
 mv "$verify1" "$target"

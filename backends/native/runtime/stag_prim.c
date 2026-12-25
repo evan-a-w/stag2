@@ -64,11 +64,31 @@ static char *terminated(stag_rt_t *rt, stag_str_t x) {
 /* The POSIX adapter prefixes its output with a length. Keep that
    transient representation outside the traced heap. */
 static uint64_t scratch(uint64_t n) { return (uintptr_t)malloc(n); }
+/* Consume the C path before raising through the Stag exception frame. */
+static void finish_io(stag_rt_t *rt, char *path, int err) {
+    if (!path) {
+        io(rt, err);
+        return;
+    }
+    if (!err) {
+        free(path);
+        return;
+    }
+    const char *reason = strerror(err);
+    size_t n = strlen(path), m = strlen(reason);
+    if (m > PTRDIFF_MAX - 2 || n > PTRDIFF_MAX - 2 - m) abort();
+    path = resize(path, n + 2 + m, 1);
+    memcpy(path + n, ": ", 2);
+    if (m) memcpy(path + n + 2, reason, m);
+    stag_str_t message = stag_str_new((const uint8_t *)path, n + 2 + m);
+    free(path);
+    fail(rt, STAG_SYS_ERROR, message);
+}
+
 static stag_str_t input(stag_rt_t *rt, char *path) {
     uint64_t result = 0;
     int err = stag_input(path, scratch, &result);
-    free(path);
-    io(rt, err);
+    finish_io(rt, path, err);
     if (!result) return 0;
     uint64_t *buf = (void *)(uintptr_t)result;
     stag_str_t s = stag_str_new((const uint8_t *)(buf + 1), *buf);
@@ -80,8 +100,7 @@ stag_str_t stag_rt_read_file(stag_rt_t *rt, stag_str_t x) { return input(rt, ter
 void stag_rt_write_file(stag_rt_t *rt, stag_str_t x, stag_str_t y) {
     char *path = terminated(rt, x);
     int err = stag_write_file(path, stag_str_data(y), stag_str_len(y));
-    free(path);
-    io(rt, err);
+    finish_io(rt, path, err);
 }
 stag_str_t stag_rt_argv(stag_rt_t *rt) {
     uint64_t *pair = push_pair(rt, 0, 0);

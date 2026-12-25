@@ -1,6 +1,6 @@
 # Stag 2
 
-A compiler written in Stag, under development. See [the plan](PLAN.md) and [the code design](DESIGN.md). Stag 2 is self-hosted on Node from a checked-in JS seed ([bootstrap/seed/stag2_build.mjs](bootstrap/seed/stag2_build.mjs)); Stag 1 is optional and used only as a reference for compatibility and benchmarks.
+A compiler written in Stag, under development. See [the plan](PLAN.md) and [the code design](DESIGN.md). Stag 2 builds native tools from a checked-in JS seed ([bootstrap/seed/stag2_build.mjs](bootstrap/seed/stag2_build.mjs)). Stag 1 is optional and used only as a reference for compatibility and benchmarks.
 
 ## Getting the sources
 
@@ -22,7 +22,7 @@ nix build
 mkdir -p _build
 printf 'let _ = print_int 42\n' > _build/hello.stag
 ./result/bin/stag2 run _build/hello.stag
-./result/bin/stag2_build test --js project_test
+./result/bin/stag2_build test --jit project_test
 ```
 
 The package includes the LLVM 21 JIT worker and Clang linker. The installed commands `stag` and `stag-build` are aliases for `stag2` and `stag2_build`. They work outside a development shell. For example, using the file above:
@@ -35,52 +35,50 @@ The package includes the LLVM 21 JIT worker and Clang linker. The installed comm
 
 Both drivers accept one of `-O0`, `-O1`, `-O2` or `-O3` for native compilation and JIT execution. `compile --target=native` defaults to `-O2`. For faster startup, `run --jit`, `exec --jit` and `test --jit` default to `-O0`. For example, use `stag-build exec --jit -O2 demo` to run LLVM’s optimisation passes before execution. `compile --target=llvm` writes the original IR and rejects optimisation flags. Pass the desired level to Clang when compiling that IR separately.
 
-For a project executable named `demo`, use `stag-build exec --jit demo` or `stag-build compile --target=native -o ./demo demo`. Without `-o`, native project builds write to `_build/demo` under the project root. Use `--target=llvm` for textual LLVM IR. Native support is experimental and targets the local 64-bit host. Use trusted programs only. Native executables support guest arguments, binary files and standard streams. When linking emitted LLVM IR manually, include `backends/native/jit/host.c` and `-pthread` for POSIX I/O. The packaged linker and worker supply this adapter automatically.
+For a project executable named `demo`, use `stag-build exec --jit demo` or `stag-build compile --target=native -o ./demo demo`. Without `-o`, native project builds write to `_build/demo` under the project root. Use `--target=llvm` for textual LLVM IR. Native compilation targets the local 64-bit host. Use trusted programs only. Native executables support guest arguments, binary files and standard streams. When linking emitted LLVM IR manually, include `_build/libstag_rt.a -pthread -lm` for POSIX I/O. The packaged linker and worker supply this adapter automatically.
 
 For development, `nix develop` supplies Git, Make, Node.js 24, Clang 21 and the JIT worker. Run `make` in that shell to build into `_build/`. Outside Nix, set `STAG2_JIT` to the worker executable and `STAG2_CLANG` to Clang if it isn't on PATH.
 
 ## Running the compiler
 
-From the repository root, run `make` with Node.js 24 on PATH to build the compiler and project driver. Make checks that Node can load the host modules and, in Git checkouts, that both submodules match the revisions in the index. On macOS, `xcode-select --install` supplies Git and Make. If you use Homebrew, install Node with `brew install node@24` and run `export PATH="$(brew --prefix node@24)/bin:$PATH"`. No Stag 1 checkout is required.
+From the repository root, run `make` in `nix develop`. The build needs GNU Make 4.3 or later, Node.js 24, Clang and LLVM 21 (including `llvm-config`, `llvm-link` and `llvm-ar`). Make checks the Node host adapter and pinned submodules. The seed builds the native project driver, which then builds the compiler without Node. Both builds use `-O2`.
 
 ```sh
 make
 printf 'let twice f x = f (f x)\nlet _ = print_int (twice (Int.add 1) 40)\n' > _build/example.stag
-bootstrap/node _build/stag2.mjs check _build/example.stag
-bootstrap/node _build/stag2.mjs run _build/example.stag
-bootstrap/node _build/stag2.mjs compile --target=js -o _build/example.mjs _build/example.stag
+_build/stag2 check _build/example.stag
+_build/stag2 run _build/example.stag
+_build/stag2 compile --target=js -o _build/example.mjs _build/example.stag
 node _build/example.mjs
 ```
 
-[`bootstrap/node`](bootstrap/node) runs the JS-hosted tools with a deep stack and a default V8 old-space limit of 4096 MiB. Checking the compiler itself can exceed Node’s automatic limit on an 8 GB machine. The wrapper sets this per-process default through `NODE_OPTIONS`, so child Node processes such as JS test workers inherit it. Override it with `NODE_OPTIONS=--max-old-space-size=5120 make`. On memory-constrained machines, build serially with `make -j1`. Generated JS programs run under plain `node`.
+[`bootstrap/node`](bootstrap/node) sets a deep stack and a default V8 old-space limit of 4096 MiB. Make raises the bootstrap limit to 12288 MiB when building JS tools or bootstrapping the native driver unless `NODE_OPTIONS` explicitly overrides that limit. Allow memory for LLVM and the native compiler too. Use `make js` to build just the JS tools, then run them with `bootstrap/node _build/stag2.mjs` or `bootstrap/node _build/stag2_build.mjs`.
 
 Use `run [--jit] FILE... -- ARG...` or `exec [--jit] NAME -- ARG...` to pass arguments to a guest. Pass arguments directly to a compiled executable. Only arguments following the first `--` appear in `argv ()`. Both commands read standard input with `read_line ()`, which returns `None` at end of input.
 
-Commands accept explicit .stag and .stagi files. The parse command reports syntax errors without typechecking. The current subset supports functions, tuples, records, variants, pattern matching, lists, arrays, boxes, mutable bindings, writable pointers, exceptions, nested modules, aliases and signatures. The checker tracks stage, provenance, locality and access, including across module interfaces. Mode inference and layout checking are still under development. Stag 2 checks and applies functors, with gaps in recursive and cross-unit applications. It executes expression macros, evaluates splices, and checks generated declarations. Stag 2 builds and tests itself under Node, including the Sink bindings in `build_system/workspace/files.stag`, the generated mode tables in `frontend/mode/axis.stag` and `macros_test`. Stag 1 remains available as an optional reference for program validity. The interpreter, JS emitter and experimental LLVM emitter consume the same verified IR. The interpreter and JS emitter initialise globals on first demand and force the remaining bindings in source order.
+Commands accept explicit .stag and .stagi files. The parse command reports syntax errors without typechecking. The current subset supports functions, tuples, records, variants, pattern matching, lists, arrays, boxes, mutable bindings, writable pointers, exceptions, nested modules, aliases and signatures. The checker tracks stage, provenance, locality and access, including across module interfaces. Mode inference and layout checking are still under development. Stag 2 checks and applies functors, with gaps in recursive and cross-unit applications. It executes expression macros, evaluates splices, and checks generated declarations. Stag 2 builds and tests itself under Node, including the Sink bindings in `build_system/workspace/files.stag`, the generated mode tables in `frontend/mode/axis.stag` and `macros_test`. Stag 1 remains available as an optional reference for program validity. The interpreter and JS emitter share executable IR. Native compilation specialises typed bodies, verifies native IR and emits LLVM. The interpreter and JS emitter initialise globals on first demand and force the remaining bindings in source order.
 
 Files in the same library can refer to each other. For example, `a.stag` can define a function that calls `B.g` while `b.stag` defines `g` in terms of `A.f`. The checker infers the group together. Either file can have a `.stagi` interface, which limits what its peers can see. Dependencies between libraries must remain acyclic.
 
 A recursive group cannot force an uninitialised value. The `initialisation` diagnostic shows the dependency path across files. A quotation can refer to a function in a peer file, but a splice that needs to execute it during checking reports `splice-cycle`.
 
-Use `make stag2` or `make stag2_build` to build just one tool. `make clean` removes only `_build/stag2.mjs` and `_build/stag2_build.mjs`, preserving the project cache and other build outputs.
+`make stag2_build` builds the native project driver, worker and runtime. `make stag2` also builds the native compiler. `make clean` removes both native and JS tools, the worker, archive and bitcode, preserving the project cache and other build outputs.
 
-Run the freshly built project driver `_build/stag2_build.mjs` with `bootstrap/node` from a directory in a Stag project. It accepts `build`, `bench [FILTER ...]`, `test [--js [-j N]|--jit|-fuel N] [NAME ...]`, `promote`, `exec NAME [-- ARG...]`, `exec --jit NAME [-- ARG...]` and `compile --target=js|--target=browser|--target=llvm|--target=native -o OUT NAME`. The host library selects Node for bootstrap builds and POSIX for native tools. `build` checks every supported platform of a target with platform selections, including transitive ones. `bench` skips targets unavailable to the interpreter. Executable builds support per-file interfaces. Whole-library interfaces are available for separate checking only. JS compilation links `[@@js]` declarations using `js_externals` from the target and its dependencies. See the [standard library notes](bootstrap/stdlib.md) for Core coverage.
+Run the freshly built project driver `_build/stag2_build` from a directory in a Stag project. It accepts `build`, `bench [--interpreter] [FILTER ...]`, `test [--js [-j N]|--jit|-fuel N] [NAME ...]`, `promote`, `exec NAME [-- ARG...]`, `exec --jit NAME [-- ARG...]` and `compile --target=js|--target=browser|--target=llvm|--target=native -o OUT NAME`. The host library selects Node for bootstrap builds and POSIX for native tools. `build` checks every supported platform of a target with platform selections, including transitive ones. `bench` uses the native JIT by default. Executable builds support per-file interfaces. Whole-library interfaces are available for separate checking only. JS compilation links `[@@js]` declarations using `js_externals` from the target and its dependencies. See the [standard library notes](bootstrap/stdlib.md) for Core coverage.
 
 Run `test` without names for all libraries and test targets except those listed in `manual_tests`, or give specific target names. Each file starts with fresh globals. Tests in that file share state in source order. Use `-fuel N` to limit interpreter steps separately for initialisation and each test. A mismatch writes a proposed source file under `_stag/` with the suffix `.corrected`. Review the changes before running `promote`, which verifies both the original source and the proposed correction against their saved digests before replacing each file. Rerunning tests replaces old proposals for completed files. Skipped tests retain their proposals while their source is unchanged.
 
-The in-memory project planner and incremental workspace are also available as libraries. Use `Workspace.Files.against_interfaces` to check a target against the public interfaces of its dependencies. This skips implementations hidden by a file or library interface. A splice that needs a hidden implementation reports `interface-only`. The result cannot be executed. The CLI currently constructs a fresh workspace per invocation. Staging, the full mode and module systems, native emission and editor tooling remain future milestones.
+The in-memory project planner and incremental workspace are also available as libraries. Use `Workspace.Files.against_interfaces` to check a target against the public interfaces of its dependencies. This skips implementations hidden by a file or library interface. A splice that needs a hidden implementation reports `interface-only`. The result cannot be executed. The CLI currently constructs a fresh workspace per invocation.
 
 ### Native tools
 
-After `make`, build the standalone compiler and project driver in the development shell.
+After `make`, check the host adapters and exercise both native commands without Node on PATH.
 
 ```sh
-bootstrap/node _build/stag2_build.mjs compile --target=native -o _build/stag2 stag2
-bootstrap/node _build/stag2_build.mjs compile --target=native -o _build/stag2_build stag2_build
 bash bootstrap/test-host.sh
 ```
 
-Use `_build/stag2` and `_build/stag2_build` directly. Only `test --js` invokes Node, selected with `STAG2_NODE`. The tools look for assets in `../lib/stag2`, the parent directory, and the executable directory, in that order. Set `STAG2_LIBDIR` to the source root for tools built elsewhere.
+Use `_build/stag2` and `_build/stag2_build` directly. For `test --js` and resolving bare JavaScript package imports, put Node.js 24 on PATH or set `STAG2_NODE`. Native execution uses neither Node nor a JS launcher. The tools look for assets in `../lib/stag2`, the parent directory, and the executable directory, in that order. Set `STAG2_LIBDIR` to the source root for tools built elsewhere.
 
 ## Generated local bindings
 
@@ -218,7 +216,7 @@ Use this index to plan updates to views of a successfully checked program. Reche
 
 ## Benchmarks
 
-Use `bootstrap/node _build/stag2_build.mjs bench [FILTER ...]` in a Stag project. It selects `let%bench` cases by substring, evaluates each selected argument once and reports the median of five timed batches. The runner initialises targets with selected cases and discards program output during benchmarking. These timings measure the Stag 2 interpreter. See [the comparison harness](harness/bench/README.md) to compare the same workloads across interpreters, generated JS and LLVM.
+Use `_build/stag2_build bench [FILTER ...]` in a Stag project. It selects `let%bench` cases by substring, evaluates each selected argument once and reports the median of five timed batches. The runner initialises targets with selected cases and discards program output during benchmarking. Use `bench --interpreter` to measure the interpreter. See [the comparison harness](harness/bench/README.md) to compare the same workloads across interpreters, generated JS and LLVM.
 
 Stag checks the whole target, then lowers the selected cases and their argument expressions. A filter that matches nothing runs no initialisers. When cases are selected, observable top-level initialisers still run in source order. The cache distinguishes different filter lists.
 
@@ -228,7 +226,7 @@ A JavaScript external in a reachable function requires a JS target. The interpre
 
 ## LLVM JIT test host
 
-For the experimental native backend, build the worker and C11 runtime with
+To build just the LLVM worker and C11 runtime, use
 `nix develop -c make _build/stag-jit _build/libstag_rt.a _build/stag_rt.bc`.
 The development shell also sets `STAG2_RUNTIME_A` and `STAG2_RUNTIME_BC` to
 the artefacts from `nix build .#stag-runtime`. The archive includes POSIX
@@ -257,15 +255,15 @@ nix develop "$STAG_ROOT" -c node backends/native/jit/corpus.mjs _build/stag-jit 
 
 `_build/stag-jit RUNTIME.a PROGRAM.ll...` executes trusted, normally returning programs sequentially at code generation level O0. It writes guest output to stdout and per-program compilation time, execution time and status to stderr. A nonzero return stops the batch. Use the standalone executable path for process effects, callbacks that outlive a program, timeouts and crashes. JIT symbol isolation does not isolate process state.
 
-For Stag 2 programs, use the project driver with the built worker. Generated Stag 2 modules call libc directly, so no Stag 1 runtime archive is required (`STAG2_RUNTIME` is optional and defaults to `--no-runtime`).
+The project driver passes `stag_rt.bc` to the worker for execution and test batches. It discovers local build products or installed assets automatically.
 
 ```sh
 export STAG2_JIT="$PWD/_build/stag-jit"
-bootstrap/node _build/stag2_build.mjs test --jit
-bootstrap/node _build/stag2_build.mjs exec --jit my_executable
+_build/stag2_build test --jit
+_build/stag2_build exec --jit my_executable
 ```
 
-Use these commands in a project containing supported Stag 2 sources. The project driver emits LLVM IR and batches test files within a target. Each file gets its own globals and the same expectation checks and promotion workflow as interpreted tests. JIT tests use the project's test timeout for each target batch. The worker limit for `exec --jit` is two minutes. This experimental backend uses a private 64-bit representation and a [conservative, nonmoving collector](backends/native_emit_test/README.md). Use it only for trusted code.
+Use these commands in a project containing supported Stag 2 sources. The project driver emits LLVM IR and batches test files within a target. Each file gets its own globals and the same expectation checks and promotion workflow as interpreted tests. JIT tests use the project's test timeout for each target batch. The worker limit for `exec --jit` is two minutes. The C11 runtime uses precise pointer maps, a non-moving mark-and-sweep collector and lexical regions. Use it only for trusted code.
 
 The [reference JIT fixture suite](backends/native/jit/README.md) uses Stag 1 to emit IR. It checks both runtime archives and repeats programs in reverse order. Add `--aot` with Clang on PATH to compare against linked executables and time both paths.
 
@@ -273,17 +271,17 @@ The [reference JIT fixture suite](backends/native/jit/README.md) uses Stag 1 to 
 
 ```sh
 make stag2_build
-bootstrap/node _build/stag2_build.mjs build
-bootstrap/node _build/stag2_build.mjs test --js
+_build/stag2_build build
+_build/stag2_build test --js
 bootstrap/check.sh
 ```
 
-`bootstrap/check.sh` runs offline with the initialised submodules, Node, Bash and Python 3. It checks the self-hosted `stag2_build` fixed point (`Seed -> Gen1 -> Gen2 [-> Gen3]` with `STAG_CACHE=0`), verifies compiler layering, parses the syntax corpus, checks reproducible JS emission, builds all targets, runs the default library and test suites under `--js`, and exercises the project driver, binding macros, stdlib, JS backend and CLI smoke tests.
+`bootstrap/check.sh` runs offline with the initialised submodules, Node, Bash, Python 3, GNU Make and LLVM 21. It checks the self-hosted `stag2_build` fixed point (`Seed -> Gen1 -> Gen2 [-> Gen3]` with `STAG_CACHE=0`), verifies compiler layering, parses the syntax corpus, checks reproducible JS emission, builds all targets, runs the default library and test suites under `--js`, and exercises the project driver, binding macros, stdlib, JS backend and CLI smoke tests.
 
-With `STAG2_JIT` set, `bootstrap/check.sh` also exercises native LLVM emission and project JIT tests (using `--no-runtime` unless `STAG2_RUNTIME` is set). With `STAG_ROOT` optionally set to the pinned Stag 1 checkout in [bootstrap/pins](bootstrap/pins), it additionally compares emitted JS against Stag 1 on the shared fixtures; you can also compare the syntax corpus against Stag 1:
+`bootstrap/check.sh` also exercises the native layout, IR, LLVM and specialisation tests, differential suites and project JIT tests with the C11 runtime. With `STAG_ROOT` optionally set to the pinned Stag 1 checkout in [bootstrap/pins](bootstrap/pins), it additionally compares emitted JS against Stag 1 on the shared fixtures; you can also compare the syntax corpus against Stag 1:
 
 ```sh
-bootstrap/node _build/stag2_build.mjs compile --target=js -o _build/corpus.mjs syntax_corpus
+_build/stag2_build compile --target=js -o _build/corpus.mjs syntax_corpus
 node frontend/syntax_test/corpus/compare.mjs "$STAG_ROOT" _build/corpus.mjs
 node frontend/syntax_test/corpus/run.mjs _build/corpus.mjs > _build/corpus.json
 ```

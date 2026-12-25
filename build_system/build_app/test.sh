@@ -2,8 +2,6 @@
 set -euo pipefail
 compiler=$1
 host=$(cd "$(dirname "$0")/../.." && pwd)/bootstrap/node
-# Exercise the Node adapter directly so a broken limit cannot hang a Stag test.
-node "$(dirname "$0")/test_timeout.mjs"
 mkdir "$2"
 cd "$2"
 
@@ -57,8 +55,17 @@ cmp expected actual
 run_build compile demo --target=js
 node demo.mjs > actual
 cmp expected actual
-# Only the tail following -- belongs to the program, even on a cache hit.
 cp main.stag original-main
+# A flat array lowers to a long chain of lets. Emitting it must not consume
+# one native stack frame per element.
+(
+  node -e 'console.log("let _ = print_endline (Int.to_string (Array.length [|" + Array(3500).fill("1").join(";") + "|]))")' > main.stag
+  run_build compile --target=js -o flat.mjs demo
+  printf '3500\n' > flat.expected
+  node flat.mjs > flat.actual
+  cmp flat.expected flat.actual
+)
+# Only the tail following -- belongs to the program, even on a cache hit.
 printf 'let _ = Core.List.iter print_endline (argv ())\n' > main.stag
 run_build exec demo > actual
 test ! -s actual
@@ -125,6 +132,22 @@ run_build promote
   printf '(test_timeout slow interpreter 1ms)\n' > stag-project
   printf 'let loop n = match Int.equal n 0 with true -> () | false -> loop (Int.sub n 1)\nlet%%expect_test "bounded" = loop 100000\n' > slow/example.stag
   reject test-timeout test slow
+  run_build test --js slow
+
+  # A finite worker delay also bounds the test if the coordinator loses the deadline.
+  echo '(test (name slow) (js_externals delay.mjs))' > slow/stag
+  cat > slow/delay.mjs <<'JS'
+export function delay() {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000)
+}
+JS
+  cat > slow/example.stag <<'STAG'
+external delay : unit -> unit = "delay" [@@js]
+let%expect_test "bounded" = delay ()
+STAG
+  echo '(test_timeout slow js 2s)' > stag-project
+  reject 'JS test worker timed out (suite 0)' test --js slow
+  echo '(test_timeout slow js 60s)' > stag-project
   run_build test --js slow
 )
 

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Exercise the compiler-owned runtime separately from guest and user inputs.
 set -euo pipefail
-cd "$(dirname "$0")/../.."
+source "$(dirname "$0")/../../bootstrap/native-tools.sh"
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
-jit=_build/stag-jit
-runtime=(--runtime-bitcode _build/stag_rt.bc)
+jit="$STAG2_JIT"
+runtime=(--runtime-bitcode "$STAG2_RUNTIME_BC")
 reject() {
     local message=$1
     shift
@@ -55,8 +55,8 @@ int main(int argc, char **argv) { user_function(); return 0; }
 #endif
 EOF
     flags=(-std=c11 -O2 -Ibackends/native/include -Ibackends/native/runtime -emit-llvm)
-    clang "${flags[@]}" -DGUEST -S "$d/input.c" -o "$d/guest.ll"
-    clang "${flags[@]}" -c "$d/input.c" -o "$d/user.bc"
+    "$STAG2_CLANG" "${flags[@]}" -DGUEST -S "$d/input.c" -o "$d/guest.ll"
+    "$STAG2_CLANG" "${flags[@]}" -c "$d/input.c" -o "$d/user.bc"
     reject "$d/guest.ll: $symbol requires --exec" "${runtime[@]}" "$d/guest.ll"
     reject "$d/user.bc: $symbol requires --exec" --bitcode "$d/user.bc" "${runtime[@]}" "$d/main.ll"
     "$jit" --exec "${runtime[@]}" "$d/guest.ll"
@@ -66,7 +66,7 @@ EOF
 #include <stdlib.h>
 int main(int argc, char **argv) { $indirect return 0; }
 EOF
-    clang "${flags[@]}" -S "$d/indirect.c" -o "$d/indirect.ll"
+    "$STAG2_CLANG" "${flags[@]}" -S "$d/indirect.c" -o "$d/indirect.ll"
     reject "$d/indirect.ll: $symbol requires --exec" "${runtime[@]}" "$d/indirect.ll"
 done
 echo 'Worker argument and batch exit checks passed'

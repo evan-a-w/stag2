@@ -8,8 +8,9 @@ in `../native_mono_test/runner` demonstrates the Session and LLVM APIs.
 
 * `Mono_key` applies the use site's type witnesses, defaults unresolved
   variables and expands aliases for layout. Static access permissions
-  cannot distinguish specialisations. All placements currently use the
-  heap. Region and exclave boundaries are transparent in this pass.
+  cannot distinguish specialisations. Placement information selects heap or
+  region storage. Explicit region targets preserve the caller’s lifetime
+  across calls and exclave boundaries.
 * `Data` holds an optional SSA register. Unit and other zero-sized values
   have no register. Aggregates travel
   by address and use a caller-provided return destination. Reads copy the
@@ -44,13 +45,15 @@ in `../native_mono_test/runner` demonstrates the Session and LLVM APIs.
 
 The runtime owns GC policy. This library emits typed addresses, allocation
 headers, descriptors and slot bitmaps. Shadow frames are planned by the
-LLVM backend. Calls into C, exception handlers, coroutines and runtime code
-evaluation are outside the current lowering.
+LLVM backend. The lowering also handles C calls, exception handlers,
+coroutine frames and runtime code evaluation.
 
 ## Verification
 
-From the repository root with the bootstrapped tools available, run
+From the repository root, run `nix develop -c make js native-assets`, then
 `nix develop -c bash backends/native_mono_test/test.sh` for differential
 testing and `nix develop -c bash backends/native_mono_test/bench.sh` for
-the map benchmark. The benchmark includes process startup, discards one
+the map benchmark. The differential scripts also accept `STAG2_BUILD` and
+`STAG2` (JS modules or native executables), `STAG2_JIT`, `STAG2_RUNTIME_A`
+and `STAG2_RUNTIME_BC` overrides. The benchmark includes process startup, discards one
 warm-up run and reports the median of seven executions.

@@ -29,7 +29,7 @@ packaged=false
 if [[ $1 == --packaged ]]; then packaged=true; shift; fi
 driver() {
   if "$packaged"; then
-    (unset STAG2_JIT STAG2_CLANG STAG2_RUNTIME STAG2_RUNTIME_A STAG2_RUNTIME_BC; export PATH=/no-system-tools; "$@")
+    (unset STAG2_JIT STAG2_CLANG STAG2_LIBDIR STAG2_NODE STAG2_RUNTIME_A STAG2_RUNTIME_BC; export PATH=/no-system-tools; "$@")
   else
     "$@"
   fi

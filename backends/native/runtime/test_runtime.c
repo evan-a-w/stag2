@@ -649,6 +649,21 @@ static void primitives(stag_rt_t *rt) {
     stag_rt_exn_push(rt, &frame);
     if (!_setjmp(frame.state.env)) { stag_rt_write_file(rt, r[1], r[0]); abort(); }
     assert(stag_load_word(stag_rt_take_exn(rt)) == STAG_SYS_ERROR);
+    static const char bad_path[] = "/dev/null/child";
+    const size_t path_len = sizeof bad_path - 1;
+    r[1] = stag_str_new((const uint8_t *)bad_path, path_len);
+    for (int writing = 0; writing <= 1; ++writing) {
+        stag_rt_exn_push(rt, &frame);
+        if (!_setjmp(frame.state.env)) {
+            if (writing) stag_rt_write_file(rt, r[1], r[0]);
+            else stag_rt_read_file(rt, r[1]);
+            abort();
+        }
+        uint64_t *error = stag_rt_take_exn(rt);
+        assert(error[0] == STAG_SYS_ERROR && stag_str_len(error[1]) > path_len + 2);
+        assert(!memcmp(stag_str_data(error[1]), bad_path, path_len));
+        assert(!memcmp(stag_str_data(error[1]) + path_len, ": ", 2));
+    }
     stag_rt_unregister_roots(rt, r);
     stag_rt_set_args(rt, 0, NULL);
 }

@@ -5,10 +5,9 @@ cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 tmp=$(cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp"/{bootstrap,build_system/build_app,cli/driver}
+mkdir -p "$tmp"/{bootstrap,cli/host/node}
 cp bootstrap/prepare.sh "$tmp/bootstrap/"
-cp build_system/build_app/host.mjs "$tmp/build_system/build_app/"
-cp cli/driver/native.mjs "$tmp/cli/driver/"
+cp cli/host/node/platform.mjs "$tmp/cli/host/node/"
 cd "$tmp"
 
 # Keep the caller's repository, index, hooks and signing settings out of the fixtures.

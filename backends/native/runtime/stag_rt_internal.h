@@ -2,6 +2,8 @@
 #define STAG_RT_INTERNAL_H
 #include "stag_rt.h"
 
+_Static_assert(sizeof(unsigned long long) == 8, "64-bit unsigned long long");
+
 enum { PAGE_BITS = 16, PAGE = 1 << PAGE_BITS, CLASSES = 36, ARENA_PAGES = 64 };
 typedef unsigned char byte;
 typedef struct arena {

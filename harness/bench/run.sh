@@ -5,11 +5,13 @@ cd "$(dirname "$0")/../.."
 root=$(cd "${STAG_ROOT:?Set STAG_ROOT to the built Stag 1 checkout}" && pwd)
 host=$PWD/bootstrap/node
 seed=${STAG2_BUILD:-$PWD/bootstrap/seed/stag2_build.mjs}
+builder=("$seed")
+if [[ $seed == *.mjs ]]; then builder=("$host" "$seed"); fi
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 bash harness/bench/build-host.sh "$out/ref"
 export STAG_JIT_LIB="$out/ref/_build/default/lib/jit/runner/stag_jit_runner.so"
-timeout 600 "$host" "$seed" compile --target=js -o "$out/stag2_build.mjs" stag2_build
+timeout 600 "${builder[@]}" compile --target=js -o "$out/stag2_build.mjs" stag2_build
 timeout 600 "$host" "$out/stag2_build.mjs" compile --target=js -o "$out/stag2.mjs" stag2
 timeout 600 "$host" "$out/stag2_build.mjs" compile --target=js -o "$out/runner.mjs" bench_runner
 ulimit -v "${BENCH_KB:-5000000}"

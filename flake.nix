@@ -80,34 +80,43 @@
         in {
           stag-jit = workerFor pkgs;
           stag-runtime = runtimeFor pkgs;
-          default = pkgs.stdenvNoCC.mkDerivation {
+          default = pkgs.llvmPackages_21.stdenv.mkDerivation {
             name = "stag2";
             src = self;
-            env.NODE_OPTIONS = "--max-old-space-size=8192";
-            nativeBuildInputs = [ pkgs.nodejs_24 pkgs.makeWrapper ];
+            nativeBuildInputs = [ pkgs.nodejs_24 pkgs.makeWrapper pkgs.gnumake ];
+            disallowedRequisites = [ pkgs.nodejs_24 ];
+            env = {
+              STAG2_RUNTIME_A = "${runtimeFor pkgs}/lib/stag2/runtime/libstag_rt.a";
+              STAG2_RUNTIME_BC = "${runtimeFor pkgs}/lib/stag2/runtime/stag_rt.bc";
+              STAG2_JIT = "${workerFor pkgs}/bin/stag-jit";
+              STAG2_CLANG = "${pkgs.llvmPackages_21.clang}/bin/clang";
+            };
 
             postPatch = ''
               patchShebangs bootstrap/node
             '';
 
+            buildPhase = ''
+              runHook preBuild
+              export STAG_CACHE_DIR="$TMPDIR/cache"
+              # Make uses the separately built runtime and worker above.
+              make
+              runHook postBuild
+            '';
+
             installPhase = ''
               runHook preInstall
-              # Preserve the driver's relative import of the JS host and its workers.
-              mkdir -p "$out/lib/stag2/"{_build,build_system/build_app,cli/host/node} "$out/bin"
+              mkdir -p "$out/lib/stag2/"{bin,build_system/build_app} "$out/bin"
               install -Dm644 -t "$out/lib/stag2/backends/native/jit" backends/native/jit/host.{c,h}
               install -Dm644 -t "$out/lib/stag2/backends/native/include" backends/native/include/stag_ffi.h
               ln -s "${runtimeFor pkgs}/lib/stag2/runtime" "$out/lib/stag2/runtime"
-              cp cli/host/node/platform.mjs "$out/lib/stag2/cli/host/node/"
               cp build_system/build_app/{js_test_coord,js_test_worker}.mjs \
                 "$out/lib/stag2/build_system/build_app/"
-              cp bootstrap/node "$out/lib/stag2/node"
               for tool in stag2 stag2_build; do
-                cp "_build/$tool.mjs" "$out/lib/stag2/_build/"
-                makeWrapper "$out/lib/stag2/node" "$out/bin/$tool" \
-                  --prefix PATH : "${pkgs.nodejs_24}/bin" \
-                  --set-default STAG2_JIT "${workerFor pkgs}/bin/stag-jit" \
-                  --set-default STAG2_CLANG "${pkgs.llvmPackages_21.clang}/bin/clang" \
-                  --add-flags "$out/lib/stag2/_build/$tool.mjs"
+                install -m755 "_build/$tool" "$out/lib/stag2/bin/$tool"
+                makeWrapper "$out/lib/stag2/bin/$tool" "$out/bin/$tool" \
+                  --set-default STAG2_JIT "$STAG2_JIT" \
+                  --set-default STAG2_CLANG "$STAG2_CLANG"
               done
               ln -s stag2 "$out/bin/stag"
               ln -s stag2_build "$out/bin/stag-build"
