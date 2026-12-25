@@ -10,11 +10,19 @@
 typedef struct stag_rt stag_rt_t;
 stag_rt_t *stag_rt_init(void);
 stag_rt_t *stag_rt_current(void);
+/* ABI v2 entry point emitted by generated LLVM IR: requires the inline
+   call_args prefix at offset STAG_CALL_ARGS_OFFSET in struct stag_rt. */
+stag_rt_t *stag_rt_init_v2(void);
 /* Bracket calls to C. Store returned strings in traced slots before leaving.
    Marks are nested and must be released in reverse order. */
 size_t stag_rt_ffi_enter(stag_rt_t *rt);
 void stag_rt_ffi_leave(stag_rt_t *rt, size_t mark);
 void stag_rt_destroy(stag_rt_t *rt);
+/* Scratch buffer for tailcc overflow arguments. Not traced by GC and
+   overwritten by the next wide call; callers and callees must transfer
+   overflow words immediately with no intervening GC, allocation, or
+   re-entrant wide call. */
+uint64_t *stag_rt_call_args(stag_rt_t *rt, size_t count);
 void *stag_rt_empty_block(void);
 void *stag_rt_empty_bytes(void);
 void *stag_rt_gc_alloc(stag_rt_t *rt, uint64_t header);

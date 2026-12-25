@@ -32,12 +32,15 @@ stag_rt_t *stag_rt_init(void) {
     return rt;
 }
 
+stag_rt_t *stag_rt_init_v2(void) { return stag_rt_init(); }
+
 void stag_rt_destroy(stag_rt_t *rt) {
     if (!rt || current != rt) abort();
     stag_rt_sweep(rt, true);
     stag_rt_free_stacks(rt);
     while (rt->globals) stag_rt_unregister_roots(rt, rt->globals->base);
     for (size_t i = 0; i < rt->nnames; ++i) free(rt->names[i].name);
+    free(rt->overflow_args);
     free(rt->ffi_marks);
     free(rt->ffi_pins);
     free(rt->names);
@@ -46,6 +49,16 @@ void stag_rt_destroy(stag_rt_t *rt) {
     free(rt->work);
     free(rt);
     current = NULL;
+}
+
+uint64_t *stag_rt_call_args(stag_rt_t *rt, size_t count) {
+    if (!rt) abort();
+    if (count <= STAG_INLINE_CALL_ARGS) return rt->call_args;
+    if (count > rt->overflow_args_cap) {
+        rt->overflow_args = resize(rt->overflow_args, count, sizeof *rt->overflow_args);
+        rt->overflow_args_cap = count;
+    }
+    return rt->overflow_args;
 }
 
 size_t stag_rt_live_words(const stag_rt_t *rt) { return rt->live; }

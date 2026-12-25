@@ -45,8 +45,9 @@ let fresh c =
 let temp c xs =
   let name = cat ["%"; fresh c] in
   emit c [name; " = "; cat xs]; name
-let ty c x = match M.find I.compare c.types x with
-  | Some t -> D.ty t | None -> raise (Invalid_argument "undefined register")
+let ty_of c x = match M.find I.compare c.types x with
+  | Some t -> t | None -> raise (Invalid_argument "undefined register")
+let ty c x = D.ty (ty_of c x)
 let arg c x = cat [ty c x; " "; D.v x]
 let ptr c word = temp c [D.gep base_name (n (offset word))]
 let save c x =
@@ -56,15 +57,69 @@ let save c x =
     let address = ptr c index in
     emit c ["store ptr "; D.v x; ", ptr "; address; ", align "; n A.word_bytes]
 
+(* Keep every tailcc signature within 8 GPRs (ptr %rt + 7 non-float args,
+   matching AArch64 x0..x7) and 8 FPRs (d0..d7) so AArch64 passes all
+   register arguments with zero stack spill bytes (BytesToPop == 0) and
+   direct musttail jumps.
+   This works around the upstream LLVM AArch64 tailcc callee-pop
+   ADJCALLSTACKUP spill-reload miscompilation:
+     https://github.com/llvm/llvm-project/issues/247777
+     https://github.com/llvm/llvm-project/pull/250910
+   Reconsider this cap once all supported LLVM toolchains include the fix. *)
+let max_reg_gprs = 7
+let max_reg_fprs = 8
+
+let partition params =
+  let go gpr fpr reg overflow xs =
+    match xs with
+    | [] -> (L.rev reg, L.rev overflow)
+    | Cons *(pair, rest) ->
+      match pair with _, t ->
+      match T.float_ t with
+      | true ->
+        (match I.lt fpr max_reg_fprs with
+         | true -> go gpr (I.succ fpr) (Cons (Box.make (pair, reg))) overflow rest
+         | false -> go gpr fpr reg (Cons (Box.make (pair, overflow))) rest)
+      | false ->
+        (match I.lt gpr max_reg_gprs with
+         | true -> go (I.succ gpr) fpr (Cons (Box.make (pair, reg))) overflow rest
+         | false -> go gpr fpr reg (Cons (Box.make (pair, overflow))) rest)
+  in
+  go 0 0 [] [] params
+
+let overflow_base c count =
+  match I.le count A.inline_call_args with
+  | true -> ("%rt", A.call_args_offset)
+  | false -> (temp c ["call ptr @stag_rt_call_args(ptr %rt, i64 "; n count; ")"], 0)
+
+let load_overflow c overflow =
+  match overflow with
+  | [] -> ()
+  | _ ->
+    match overflow_base c (L.length overflow) with base, start ->
+    L.iteri (fun i pair -> match pair with x, t ->
+      let slot = temp c [D.gep base (n (K.add start (bytes_of i)))] in
+      emit c [D.v x; " = load "; D.ty t; ", ptr "; slot; ", align "; n A.word_bytes]) overflow
+
+let store_overflow c overflow =
+  match overflow with
+  | [] -> ()
+  | _ ->
+    match overflow_base c (L.length overflow) with base, start ->
+    L.iteri (fun i pair -> match pair with x, t ->
+      let slot = temp c [D.gep base (n (K.add start (bytes_of i)))] in
+      emit c ["store "; D.ty t; " "; D.v x; ", ptr "; slot; ", align "; n A.word_bytes]) overflow
+
 (* All pointers are non-moving. Give each live SSA definition a stable
    home across calls and returns_twice, with no reload on normal return. *)
-let enter c (f : F.t) =
-  let slots (s : Slot.t) =
-    emit c [D.slot s.id; " = alloca i8, i64 "; n s.size; ", align "; n s.align];
-    emit c ["call void @llvm.memset.p0.i64(ptr "; D.slot s.id; ", i8 0, i64 "; n s.size; ", i1 false)"]
-  in
-  L.iter slots c.roots.allocas;
-  L.iter (fun (e : Exn.t) -> emit c [D.handler e.id; " = alloca ["; n A.exn_frame_bytes; " x i8], align "; n A.exn_frame_align]) f.exceptions;
+let enter c (f : F.t) overflow =
+  L.iter (fun (s : Slot.t) ->
+    emit c [D.slot s.id; " = alloca i8, i64 "; n s.size; ", align "; n s.align]) c.roots.allocas;
+  L.iter (fun (e : Exn.t) ->
+    emit c [D.handler e.id; " = alloca ["; n A.exn_frame_bytes; " x i8], align "; n A.exn_frame_align]) f.exceptions;
+  load_overflow c overflow;
+  L.iter (fun (s : Slot.t) ->
+    emit c ["call void @llvm.memset.p0.i64(ptr "; D.slot s.id; ", i8 0, i64 "; n s.size; ", i1 false)"]) c.roots.allocas;
   match c.roots.words with
   | 0 -> None
   | count ->

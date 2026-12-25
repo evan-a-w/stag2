@@ -40,6 +40,9 @@ typedef struct {
 typedef struct { uint32_t id; char *name; } exn_name;
 struct stag_rt {
     stag_shadow_stack_abi_t shadow;
+    uint64_t call_args[STAG_INLINE_CALL_ARGS];
+    uint64_t *overflow_args;
+    size_t overflow_args_cap;
     int32_t argc;
     char **argv;
     struct chunk *spare;
@@ -71,6 +74,8 @@ struct stag_rt {
     int64_t next_fresh_tag;
 };
 _Static_assert(offsetof(struct stag_rt, shadow) == 0, "shadow stack ABI prefix");
+_Static_assert(sizeof(stag_shadow_stack_abi_t) == STAG_CALL_ARGS_OFFSET, "shadow stack ABI size");
+_Static_assert(offsetof(struct stag_rt, call_args) == STAG_CALL_ARGS_OFFSET, "call_args ABI offset");
 
 static inline void *resize(void *p, size_t n, size_t unit) {
     if (!n || n > PTRDIFF_MAX / unit) abort();

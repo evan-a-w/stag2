@@ -5,10 +5,12 @@
 
 static const stag_rt_symbol_t exported_symbols[] = {
     STAG_SYM(stag_rt_init),
+    STAG_SYM(stag_rt_init_v2),
     STAG_SYM(stag_rt_current),
     STAG_SYM(stag_rt_ffi_enter),
     STAG_SYM(stag_rt_ffi_leave),
     STAG_SYM(stag_rt_destroy),
+    STAG_SYM(stag_rt_call_args),
     STAG_SYM(stag_rt_empty_block),
     STAG_SYM(stag_rt_empty_bytes),
     STAG_SYM(stag_rt_gc_alloc),
