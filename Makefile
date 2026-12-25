@@ -1,11 +1,12 @@
 # Let the Stag project driver track source and dependency changes.
-.PHONY: all stag2 stag2_build js vm prepare clean
+.PHONY: all stag2 stag2_build js vm interop prepare clean
 
 all: stag2 stag2_build
 stag2: _build/stag2
 stag2_build: _build/stag2_build
 js: _build/stag2.mjs _build/stag2_build.mjs
 vm: _build/libstag_vm.a
+interop: _build/libstag_interop.a
 
 seed := bootstrap/node bootstrap/seed/stag2_build.mjs
 archive := _build/libstag_rt.a
@@ -46,6 +47,8 @@ runtime := $(native)/runtime
 jit := $(native)/jit
 vm_dir := $(native)/vm
 vm_archive := _build/libstag_vm.a
+interop_dir := $(native)/interop
+interop_archive := _build/libstag_interop.a
 
 $(worker): $(jit)/build.sh $(jit)/worker.cpp $(jit)/orc_common.hpp $(jit)/host.c $(jit)/host.h
 	mkdir -p $(@D)
@@ -60,5 +63,11 @@ $(vm_archive): $(vm_dir)/build.sh $(vm_dir)/stag_vm.c $(vm_dir)/stag_vm_abi.S $(
 	mkdir -p $(@D)
 	bash $(vm_dir)/build.sh $(@D)
 
+$(interop_archive): $(interop_dir)/build.sh $(interop_dir)/stag_interop.c $(interop_dir)/stag_interop.h \
+                    $(vm_dir)/stag_vm.h $(vm_dir)/stag_vm_format.h $(jit)/stag_orc.h \
+                    $(wildcard $(runtime)/*.h) $(native)/include/stag_ffi.h
+	mkdir -p $(@D)
+	bash $(interop_dir)/build.sh $(@D)
+
 clean:
-	rm -f _build/stag2 _build/stag2_build _build/stag2.mjs _build/stag2_build.mjs $(worker) $(archive) $(bitcode) $(vm_archive)
+	rm -f _build/stag2 _build/stag2_build _build/stag2.mjs _build/stag2_build.mjs $(worker) $(archive) $(bitcode) $(vm_archive) $(interop_archive)

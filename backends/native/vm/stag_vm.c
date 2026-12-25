@@ -20,8 +20,36 @@
 #define VM_FN_MAGIC UINT64_C(0x53544147564d464e) /* "STAGVMFN" */
 /* Matches payload_size() in stag_rt_internal.h (PAGE = 65536). */
 #define VM_MAX_TYPE_DESC_WORDS (((size_t)PTRDIFF_MAX - 65536u - 8u) / 8u)
-/* Hard cap on non-tail VM call recursion depth to prevent C stack overflow. */
+/* Hard cap on non-tail VM call recursion depth to prevent runaway recursion. */
 #define VM_MAX_CALL_DEPTH 16384u
+/* Hard cap on nested C-stack stag_vm_call re-entries (e.g. alternating
+   mixed-tier VM <-> Native tail bounces) to prevent OS stack overflow. */
+#define VM_MAX_REENTRY_DEPTH 256u
+
+_Static_assert(sizeof(stag_atomic_ptr_t) == sizeof(void *),
+               "stag_atomic_ptr_t must match pointer size");
+_Static_assert(_Alignof(stag_atomic_ptr_t) == _Alignof(void *),
+               "stag_atomic_ptr_t must match pointer alignment");
+_Static_assert(sizeof(stag_atomic_u64_t) == sizeof(uint64_t),
+               "stag_atomic_u64_t must match uint64_t size");
+_Static_assert(_Alignof(stag_atomic_u64_t) == _Alignof(uint64_t),
+               "stag_atomic_u64_t must match uint64_t alignment");
+
+void stag_atomic_ptr_init(stag_atomic_ptr_t *slot, void *val) {
+    atomic_init(&slot->raw, val);
+}
+void *stag_atomic_ptr_load(const stag_atomic_ptr_t *slot) {
+    return atomic_load_explicit(&((stag_atomic_ptr_t *)slot)->raw, memory_order_acquire);
+}
+void stag_atomic_ptr_store(stag_atomic_ptr_t *slot, void *val) {
+    atomic_store_explicit(&slot->raw, val, memory_order_release);
+}
+void stag_atomic_u64_init(stag_atomic_u64_t *slot, uint64_t val) {
+    atomic_init(&slot->raw, val);
+}
+uint64_t stag_atomic_u64_load(const stag_atomic_u64_t *slot) {
+    return atomic_load_explicit(&((stag_atomic_u64_t *)slot)->raw, memory_order_relaxed);
+}
 
 /* Arch-specific non-variadic C ABI trampoline (backends/native/vm/stag_vm_abi.S). */
 _Static_assert(VM_MAX_EXTERN_GPRS == 8u, "stag_vm_abi.S expects 8 GPR argument slots");
@@ -32,9 +60,10 @@ extern void stag_vm_abi_call(void *fn,
                              uint64_t *ret_gpr,
                              uint64_t *ret_fpr);
 
-/* Per-mutator-thread active VM execution depth (enforces quiescence for
-   stag_vm_set_fn_code_ptr / stag_vm_tier_up_fn / stag_vm_init). */
+/* Per-mutator-thread active VM C-stack re-entry depth and cumulative logical
+   VM call depth across nested stag_vm_call re-entries. */
 static _Thread_local uint32_t vm_rt_exec_depth = 0u;
+static _Thread_local uint32_t vm_rt_total_call_depth = 0u;
 
 /* ============================================================================
  * Module data structures
@@ -81,6 +110,7 @@ typedef struct {
     uint64_t *consts;
     uint32_t arg_pool_len;
     uint32_t *arg_pool;
+    uint8_t *arg_ty_pool;
     uint32_t num_switches;
     vm_switch_t *switches;
     uint32_t code_len;
@@ -148,6 +178,12 @@ typedef enum {
     VM_MOD_INITIALIZED = 2
 } vm_mod_state_t;
 
+typedef enum {
+    VM_INTEROP_NONE = 0,
+    VM_INTEROP_PENDING = 1,
+    VM_INTEROP_INSTALLED = 2
+} vm_interop_state_t;
+
 struct stag_vm_module {
     uint32_t entry_fn;
     uint8_t entry_ret_kind;
@@ -160,7 +196,7 @@ struct stag_vm_module {
 
     uint32_t num_statics;
     vm_static_t *statics;
-    const void **static_ptrs; /* payload pointers registered with stag_rt */
+    void **static_ptrs; /* payload pointers registered with stag_rt */
 
     uint32_t num_globals;
     vm_global_t *globals;
@@ -181,6 +217,8 @@ struct stag_vm_module {
     vm_fn_entry_t *fn_entries;
     void **fn_code_ptrs;
     bool *is_native;
+    stag_atomic_ptr_t **tier_targets;
+    stag_atomic_u64_t **tier_calls;
     vm_ptr_map_t custom_ptrs;
     /* Previously-published custom stubs / native targets retired when replaced
        or tiered up; reserved for mod's lifetime so stale dynamic closures
@@ -190,6 +228,9 @@ struct stag_vm_module {
     vm_mod_state_t state;
     bool in_module_list;
     stag_rt_t *rt;
+    vm_interop_state_t interop_state;
+    void *interop_owner;
+    stag_rt_t *interop_expected_rt;
 
     stag_vm_native_call_fn native_call_hook;
     void *native_call_ctx;
@@ -454,7 +495,7 @@ static bool reserved_extern_symbol(const char *name) {
         "stag_input", "stag_output", "stag_write_file"
     };
     static const char *const prefixes[] = {
-        "stag_rt_", "stag_str_", "stag_orc_", "stag2_", "stag_vm_"
+        "stag_rt_", "stag_str_", "stag_orc_", "stag2_", "stag_vm_", "stag_interop_"
     };
     for (size_t i = 0; i < sizeof exact / sizeof *exact; ++i) {
         if (strcmp(name, exact[i]) == 0) return true;
@@ -747,14 +788,26 @@ static stag_vm_status_t validate_module(const stag_vm_module_t *mod, char **err_
                 if (ins->sub == 1u && ins->dst >= nregs) goto bad_ins;
                 if (ins->b > fn->arg_pool_len || fn->arg_pool_len - ins->b < ins->aux)
                     goto bad_ins;
+                if (ins->aux > 0u &&
+                    memcmp(&fn->arg_ty_pool[ins->b], callee->param_tys, ins->aux) != 0)
+                    goto bad_ins;
                 break;
             }
-            case OP_INDIRECT_CALL:
-                if (ins->sub > 1u || ins->a >= nregs) goto bad_ins;
-                if (ins->sub == 1u && ins->dst >= nregs) goto bad_ins;
+            case OP_INDIRECT_CALL: {
+                if ((ins->sub & (uint8_t)~(VM_INDIRECT_HAS_DST_BIT | VM_INDIRECT_RET_TY_MASK)) != 0u)
+                    goto bad_ins;
+                bool has_dst = (ins->sub & VM_INDIRECT_HAS_DST_BIT) != 0u;
+                uint8_t ret_ty = (uint8_t)(ins->sub & VM_INDIRECT_RET_TY_MASK);
+                if (ret_ty > TY_PTR_GC || ins->a >= nregs) goto bad_ins;
+                if (has_dst) {
+                    if (ret_ty == TY_VOID || ins->dst >= nregs) goto bad_ins;
+                } else {
+                    if (ins->dst != 0u) goto bad_ins;
+                }
                 if (ins->b > fn->arg_pool_len || fn->arg_pool_len - ins->b < ins->aux)
                     goto bad_ins;
                 break;
+            }
             case OP_RUNTIME_CALL: {
                 uint8_t has_dst = (uint8_t)(ins->aux >> 8);
                 uint8_t argc = (uint8_t)(ins->aux & 0xffu);
@@ -818,6 +871,9 @@ static stag_vm_status_t validate_module(const stag_vm_module_t *mod, char **err_
                 const vm_func_t *callee = &mod->fns[ins->a];
                 if (ins->aux != callee->num_params || callee->ret_ty != fn->ret_ty) goto bad_ins;
                 if (ins->b > fn->arg_pool_len || fn->arg_pool_len - ins->b < ins->aux)
+                    goto bad_ins;
+                if (ins->aux > 0u &&
+                    memcmp(&fn->arg_ty_pool[ins->b], callee->param_tys, ins->aux) != 0)
                     goto bad_ins;
                 break;
             }
@@ -895,6 +951,7 @@ static void free_module_contents(stag_vm_module_t *mod) {
             free(fn->stack_slots);
             free(fn->consts);
             free(fn->arg_pool);
+            free(fn->arg_ty_pool);
             if (fn->switches) {
                 for (uint32_t j = 0; j < fn->num_switches; ++j) free(fn->switches[j].cases);
                 free(fn->switches);
@@ -906,6 +963,8 @@ static void free_module_contents(stag_vm_module_t *mod) {
     free(mod->fn_entries);
     free(mod->fn_code_ptrs);
     free(mod->is_native);
+    free(mod->tier_targets);
+    free(mod->tier_calls);
     free(mod->custom_ptrs.slots);
     free(mod->retired_ptrs.slots);
     free(mod);
@@ -1429,13 +1488,14 @@ stag_vm_status_t stag_vm_load(const uint8_t *bytes, size_t len,
             }
         }
 
-        if (!rd_u32(&r, &fn->arg_pool_len) || fn->arg_pool_len > rd_rem(&r) / 4u) {
+        if (!rd_u32(&r, &fn->arg_pool_len) || fn->arg_pool_len > rd_rem(&r) / 5u) {
             set_err(err_out, "truncated arg_pool in fn %" PRIu32, fi);
             goto fail;
         }
         if (fn->arg_pool_len > 0) {
             fn->arg_pool = calloc(fn->arg_pool_len, sizeof(uint32_t));
-            if (!fn->arg_pool) { status = STAG_VM_ERR_OOM; goto fail_oom; }
+            fn->arg_ty_pool = malloc(fn->arg_pool_len);
+            if (!fn->arg_pool || !fn->arg_ty_pool) { status = STAG_VM_ERR_OOM; goto fail_oom; }
             for (uint32_t k = 0; k < fn->arg_pool_len; ++k) {
                 uint32_t arg_reg = 0;
                 if (!rd_u32(&r, &arg_reg) || arg_reg >= fn->num_regs) {
@@ -1443,6 +1503,16 @@ stag_vm_status_t stag_vm_load(const uint8_t *bytes, size_t len,
                     goto fail;
                 }
                 fn->arg_pool[k] = arg_reg;
+            }
+            if (!rd_bytes(&r, fn->arg_ty_pool, fn->arg_pool_len)) {
+                set_err(err_out, "truncated arg_ty_pool in fn %" PRIu32, fi);
+                goto fail;
+            }
+            for (uint32_t k = 0; k < fn->arg_pool_len; ++k) {
+                if (fn->arg_ty_pool[k] == TY_VOID || fn->arg_ty_pool[k] > TY_PTR_GC) {
+                    set_err(err_out, "invalid arg_ty_pool entry in fn %" PRIu32, fi);
+                    goto fail;
+                }
             }
         }
 
@@ -1577,9 +1647,173 @@ uint32_t stag_vm_fn_count(const stag_vm_module_t *mod) {
     return mod ? mod->num_fns : 0u;
 }
 
+uint32_t stag_vm_entry_fn(const stag_vm_module_t *mod) {
+    return mod ? mod->entry_fn : 0u;
+}
+
+bool stag_vm_is_initialized(const stag_vm_module_t *mod) {
+    if (!mod) return false;
+    pthread_mutex_lock(&vm_modules_mu);
+    bool init = (mod->state == VM_MOD_INITIALIZED);
+    pthread_mutex_unlock(&vm_modules_mu);
+    return init;
+}
+
+bool stag_vm_fn_sig(const stag_vm_module_t *mod, uint32_t fn_idx,
+                    uint16_t *num_params_out,
+                    const uint8_t **param_tys_out,
+                    uint8_t *ret_ty_out) {
+    if (!mod || fn_idx >= mod->num_fns) return false;
+    const vm_func_t *fn = &mod->fns[fn_idx];
+    if (num_params_out) *num_params_out = fn->num_params;
+    if (param_tys_out) *param_tys_out = fn->param_tys;
+    if (ret_ty_out) *ret_ty_out = fn->ret_ty;
+    return true;
+}
+
 void *stag_vm_fn_code_ptr(const stag_vm_module_t *mod, uint32_t fn_idx) {
     if (!mod || fn_idx >= mod->num_fns) return NULL;
     return mod->fn_code_ptrs[fn_idx];
+}
+
+void *const *stag_vm_fn_code_ptrs(const stag_vm_module_t *mod, uint32_t *count_out) {
+    if (!mod) {
+        if (count_out) *count_out = 0u;
+        return NULL;
+    }
+    if (count_out) *count_out = mod->num_fns;
+    return mod->num_fns > 0u ? (void *const *)mod->fn_code_ptrs : NULL;
+}
+
+uint32_t stag_vm_global_count(const stag_vm_module_t *mod) {
+    return mod ? mod->num_globals : 0u;
+}
+
+void *stag_vm_global_ptr(const stag_vm_module_t *mod, uint32_t idx) {
+    if (!mod || mod->state != VM_MOD_INITIALIZED || idx >= mod->num_globals) return NULL;
+    return mod->globals[idx].mem;
+}
+
+void *const *stag_vm_static_ptrs(const stag_vm_module_t *mod, uint32_t *count_out) {
+    if (!mod || mod->state != VM_MOD_INITIALIZED) {
+        if (count_out) *count_out = 0u;
+        return NULL;
+    }
+    if (count_out) *count_out = mod->num_statics;
+    return mod->num_statics > 0u ? (void *const *)mod->static_ptrs : NULL;
+}
+
+const uint32_t *stag_vm_exn_ids(const stag_vm_module_t *mod, uint32_t *count_out) {
+    if (!mod || mod->state != VM_MOD_INITIALIZED) {
+        if (count_out) *count_out = 0u;
+        return NULL;
+    }
+    if (count_out) *count_out = mod->num_exns;
+    return mod->num_exns > 0u ? mod->exn_tags : NULL;
+}
+
+static inline uint64_t vm_fnv1a_byte(uint64_t h, uint8_t b) {
+    h ^= (uint64_t)b;
+    h *= UINT64_C(1099511628211);
+    return h;
+}
+
+static inline uint64_t vm_fnv1a_u32(uint64_t h, uint32_t v) {
+    h = vm_fnv1a_byte(h, (uint8_t)(v & 0xffu));
+    h = vm_fnv1a_byte(h, (uint8_t)((v >> 8) & 0xffu));
+    h = vm_fnv1a_byte(h, (uint8_t)((v >> 16) & 0xffu));
+    h = vm_fnv1a_byte(h, (uint8_t)((v >> 24) & 0xffu));
+    return h;
+}
+
+static inline uint64_t vm_fnv1a_bytes(uint64_t h, const uint8_t *data, uint32_t len) {
+    h = vm_fnv1a_u32(h, len);
+    for (uint32_t i = 0; i < len; ++i) {
+        h = vm_fnv1a_byte(h, data[i]);
+    }
+    return h;
+}
+
+uint64_t stag_vm_module_sig_hash(const stag_vm_module_t *mod) {
+    if (!mod) return 0u;
+    uint64_t h = UINT64_C(14695981039346656037);
+    h = vm_fnv1a_u32(h, mod->num_fns);
+    h = vm_fnv1a_u32(h, mod->entry_fn);
+    h = vm_fnv1a_u32(h, mod->num_globals);
+    h = vm_fnv1a_u32(h, mod->num_statics);
+    h = vm_fnv1a_u32(h, mod->num_exns);
+    for (uint32_t i = 0; i < mod->num_globals; ++i) {
+        const vm_global_t *g = &mod->globals[i];
+        h = vm_fnv1a_u32(h, g->size);
+        h = vm_fnv1a_u32(h, g->num_ptrs);
+        for (uint32_t j = 0; j < g->num_ptrs; ++j) {
+            h = vm_fnv1a_u32(h, g->ptr_words[j]);
+        }
+    }
+    for (uint32_t i = 0; i < mod->num_statics; ++i) {
+        const vm_static_t *st = &mod->statics[i];
+        h = vm_fnv1a_byte(h, st->kind);
+        if (st->kind == 0u) {
+            h = vm_fnv1a_bytes(h, st->bytes, st->len_or_fn);
+        } else {
+            h = vm_fnv1a_u32(h, st->len_or_fn);
+        }
+    }
+    for (uint32_t i = 0; i < mod->num_exns; ++i) {
+        const char *name = mod->exn_names[i];
+        uint32_t nlen = name ? (uint32_t)strlen(name) : 0u;
+        h = vm_fnv1a_bytes(h, (const uint8_t *)name, nlen);
+    }
+    for (uint32_t i = 0; i < mod->num_fns; ++i) {
+        const vm_func_t *fn = &mod->fns[i];
+        h = vm_fnv1a_u32(h, fn->num_params);
+        for (uint16_t j = 0; j < fn->num_params; ++j) {
+            h = vm_fnv1a_byte(h, fn->param_tys[j]);
+        }
+        h = vm_fnv1a_byte(h, fn->ret_ty);
+        h = vm_fnv1a_byte(h, fn->uses_caller_region);
+    }
+    return h;
+}
+
+stag_vm_status_t stag_vm_bind_tier_slot(stag_vm_module_t *mod,
+                                        uint32_t fn_idx,
+                                        stag_atomic_ptr_t *target_slot,
+                                        stag_atomic_u64_t *calls_slot) {
+    if (!mod || fn_idx >= mod->num_fns) return STAG_VM_ERR_INVALID_ARG;
+    pthread_mutex_lock(&vm_modules_mu);
+    if (mod->state == VM_MOD_INITIALIZING || mod->interop_state != VM_INTEROP_NONE) {
+        pthread_mutex_unlock(&vm_modules_mu);
+        return STAG_VM_ERR_BUSY;
+    }
+    if (mod->state == VM_MOD_INITIALIZED) {
+        if (stag_rt_current() != mod->rt) {
+            pthread_mutex_unlock(&vm_modules_mu);
+            return STAG_VM_ERR_INVALID_ARG;
+        }
+        if (vm_rt_exec_depth > 0u) {
+            pthread_mutex_unlock(&vm_modules_mu);
+            return STAG_VM_ERR_BUSY;
+        }
+    }
+    if (!mod->tier_targets && target_slot) {
+        mod->tier_targets = calloc(mod->num_fns, sizeof *mod->tier_targets);
+        if (!mod->tier_targets) {
+            pthread_mutex_unlock(&vm_modules_mu);
+            return STAG_VM_ERR_OOM;
+        }
+    }
+    if (!mod->tier_calls && calls_slot) {
+        mod->tier_calls = calloc(mod->num_fns, sizeof *mod->tier_calls);
+        if (!mod->tier_calls) {
+            pthread_mutex_unlock(&vm_modules_mu);
+            return STAG_VM_ERR_OOM;
+        }
+    }
+    if (mod->tier_targets) mod->tier_targets[fn_idx] = target_slot;
+    if (mod->tier_calls) mod->tier_calls[fn_idx] = calls_slot;
+    pthread_mutex_unlock(&vm_modules_mu);
+    return STAG_VM_OK;
 }
 
 static bool vm_ptr_in_fn_entries_range(const stag_vm_module_t *mod, void *ptr) {
@@ -1658,12 +1892,148 @@ static void vm_update_static_closures_locked(stag_vm_module_t *mod, uint32_t fn_
     }
 }
 
+bool stag_vm_owns_entry_ptr(const stag_vm_module_t *mod, void *ptr) {
+    if (!mod || !ptr) return false;
+    pthread_mutex_lock(&vm_modules_mu);
+    bool owned = vm_module_owns_ptr(mod, ptr, NULL, 0u, /*check_native_targets=*/false);
+    pthread_mutex_unlock(&vm_modules_mu);
+    return owned;
+}
+
+stag_vm_status_t stag_vm_claim_interop_owner(stag_vm_module_t *mod,
+                                             void *owner,
+                                             stag_rt_t *expected_rt) {
+    if (!mod || !owner || !expected_rt) return STAG_VM_ERR_INVALID_ARG;
+    pthread_mutex_lock(&vm_modules_mu);
+    if (mod->state == VM_MOD_INITIALIZED) {
+        pthread_mutex_unlock(&vm_modules_mu);
+        return STAG_VM_ERR_ALREADY_INIT;
+    }
+    if (mod->state == VM_MOD_INITIALIZING || mod->interop_state != VM_INTEROP_NONE) {
+        pthread_mutex_unlock(&vm_modules_mu);
+        return STAG_VM_ERR_BUSY;
+    }
+    mod->interop_state = VM_INTEROP_PENDING;
+    mod->interop_owner = owner;
+    mod->interop_expected_rt = expected_rt;
+    pthread_mutex_unlock(&vm_modules_mu);
+    return STAG_VM_OK;
+}
+
+stag_vm_status_t stag_vm_release_interop_owner(stag_vm_module_t *mod, void *owner) {
+    if (!mod || !owner) return STAG_VM_ERR_INVALID_ARG;
+    pthread_mutex_lock(&vm_modules_mu);
+    if (mod->interop_state == VM_INTEROP_INSTALLED) {
+        pthread_mutex_unlock(&vm_modules_mu);
+        return STAG_VM_ERR_BUSY;
+    }
+    if (mod->interop_state != VM_INTEROP_PENDING ||
+        mod->interop_owner != owner ||
+        mod->state != VM_MOD_UNINIT) {
+        pthread_mutex_unlock(&vm_modules_mu);
+        return STAG_VM_ERR_INVALID_ARG;
+    }
+    mod->interop_state = VM_INTEROP_NONE;
+    mod->interop_owner = NULL;
+    mod->interop_expected_rt = NULL;
+    pthread_mutex_unlock(&vm_modules_mu);
+    return STAG_VM_OK;
+}
+
+stag_vm_status_t stag_vm_install_interop(stag_vm_module_t *mod,
+                                         void *owner,
+                                         void *const *stub_ptrs,
+                                         stag_atomic_ptr_t *const *target_slots,
+                                         stag_atomic_u64_t *const *calls_slots,
+                                         stag_vm_native_call_fn hook,
+                                         void *hook_ctx) {
+    if (!mod || !owner || !stub_ptrs || !target_slots || !calls_slots || !hook) {
+        return STAG_VM_ERR_INVALID_ARG;
+    }
+    pthread_mutex_lock(&vm_modules_mu);
+    if (mod->state == VM_MOD_INITIALIZED) {
+        pthread_mutex_unlock(&vm_modules_mu);
+        return STAG_VM_ERR_ALREADY_INIT;
+    }
+    if (mod->interop_state == VM_INTEROP_INSTALLED) {
+        pthread_mutex_unlock(&vm_modules_mu);
+        return STAG_VM_ERR_BUSY;
+    }
+    if (mod->state != VM_MOD_UNINIT ||
+        mod->interop_state != VM_INTEROP_PENDING ||
+        mod->interop_owner != owner) {
+        pthread_mutex_unlock(&vm_modules_mu);
+        return STAG_VM_ERR_INVALID_ARG;
+    }
+    /* Require a clean freshly-loaded VM module with no pre-installed custom stubs. */
+    if (mod->custom_ptrs.count != 0u || mod->retired_ptrs.count != 0u) {
+        pthread_mutex_unlock(&vm_modules_mu);
+        return STAG_VM_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0; i < mod->num_fns; ++i) {
+        if (mod->is_native[i] || mod->fn_code_ptrs[i] != &mod->fn_entries[i]) {
+            pthread_mutex_unlock(&vm_modules_mu);
+            return STAG_VM_ERR_INVALID_ARG;
+        }
+    }
+
+    /* Validate all stub pointers and build new tables off-line before mutating mod. */
+    vm_ptr_map_t new_custom = {0};
+    stag_atomic_ptr_t **new_targets = calloc(mod->num_fns, sizeof *new_targets);
+    stag_atomic_u64_t **new_calls = calloc(mod->num_fns, sizeof *new_calls);
+    if (!new_targets || !new_calls) {
+        free(new_targets);
+        free(new_calls);
+        pthread_mutex_unlock(&vm_modules_mu);
+        return STAG_VM_ERR_OOM;
+    }
+
+    stag_vm_status_t st = STAG_VM_OK;
+    for (uint32_t i = 0; i < mod->num_fns; ++i) {
+        void *sp = stub_ptrs[i];
+        if (!sp || !target_slots[i] || !calls_slots[i] ||
+            vm_rt_ptr_conflict_locked(mod, mod->interop_expected_rt, sp, NULL, 0u, /*check_native_targets=*/true)) {
+            st = STAG_VM_ERR_INVALID_ARG;
+            break;
+        }
+        st = vm_ptr_map_insert(&new_custom, (uintptr_t)sp, i);
+        if (st != STAG_VM_OK) break;
+        new_targets[i] = target_slots[i];
+        new_calls[i] = calls_slots[i];
+    }
+
+    if (st != STAG_VM_OK) {
+        free(new_custom.slots);
+        free(new_targets);
+        free(new_calls);
+        pthread_mutex_unlock(&vm_modules_mu);
+        return st;
+    }
+
+    /* Commit atomically: zero fallible operations past this point. */
+    free(mod->custom_ptrs.slots);
+    mod->custom_ptrs = new_custom;
+    free(mod->tier_targets);
+    mod->tier_targets = new_targets;
+    free(mod->tier_calls);
+    mod->tier_calls = new_calls;
+    for (uint32_t i = 0; i < mod->num_fns; ++i) {
+        mod->fn_code_ptrs[i] = stub_ptrs[i];
+        mod->is_native[i] = false;
+    }
+    mod->native_call_hook = hook;
+    mod->native_call_ctx = hook_ctx;
+    mod->interop_state = VM_INTEROP_INSTALLED;
+    pthread_mutex_unlock(&vm_modules_mu);
+    return STAG_VM_OK;
+}
+
 stag_vm_status_t stag_vm_set_fn_code_ptr(stag_vm_module_t *mod,
                                          uint32_t fn_idx, void *code_ptr) {
     if (!mod || fn_idx >= mod->num_fns || !code_ptr) return STAG_VM_ERR_INVALID_ARG;
 
     pthread_mutex_lock(&vm_modules_mu);
-    if (mod->state == VM_MOD_INITIALIZING) {
+    if (mod->state == VM_MOD_INITIALIZING || mod->interop_state != VM_INTEROP_NONE) {
         pthread_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_BUSY;
     }
@@ -1719,7 +2089,7 @@ stag_vm_status_t stag_vm_tier_up_fn(stag_vm_module_t *mod,
     if (!mod || fn_idx >= mod->num_fns || !native_code_ptr) return STAG_VM_ERR_INVALID_ARG;
 
     pthread_mutex_lock(&vm_modules_mu);
-    if (mod->state == VM_MOD_INITIALIZING) {
+    if (mod->state == VM_MOD_INITIALIZING || mod->interop_state != VM_INTEROP_NONE) {
         pthread_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_BUSY;
     }
@@ -1774,11 +2144,15 @@ stag_vm_status_t stag_vm_init(stag_vm_module_t *mod, stag_rt_t *rt) {
         pthread_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_ALREADY_INIT;
     }
-    if (mod->state == VM_MOD_INITIALIZING) {
+    if (mod->state == VM_MOD_INITIALIZING || mod->interop_state == VM_INTEROP_PENDING) {
         pthread_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_BUSY;
     }
     if (stag_rt_current() != rt) {
+        pthread_mutex_unlock(&vm_modules_mu);
+        return STAG_VM_ERR_INVALID_ARG;
+    }
+    if (mod->interop_state == VM_INTEROP_INSTALLED && mod->interop_expected_rt != rt) {
         pthread_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_INVALID_ARG;
     }
@@ -1865,7 +2239,7 @@ stag_vm_status_t stag_vm_init(stag_vm_module_t *mod, stag_rt_t *rt) {
 
     /* 2. Register static blocks, global GC roots, and dynamic exception tags. */
     if (mod->num_statics > 0) {
-        stag_rt_register_static_blocks(rt, mod->static_ptrs, mod->num_statics);
+        stag_rt_register_static_blocks(rt, (const void *const *)mod->static_ptrs, mod->num_statics);
     }
     for (uint32_t i = 0; i < mod->num_globals; ++i) {
         vm_global_t *g = &mod->globals[i];
@@ -2001,6 +2375,7 @@ typedef struct {
     size_t tail_args_cap;
     vm_frame_t *cur_frame;
     uint32_t call_depth;
+    uint32_t base_total_call_depth;
 } vm_exec_ctx_t;
 
 typedef struct {
@@ -2476,20 +2851,35 @@ typedef enum {
     VM_MATCH_TIERED_UP = 2
 } vm_match_kind_t;
 
+static inline void *vm_fn_native_target(const stag_vm_module_t *m, uint32_t fn_idx) {
+    if (m->tier_targets && m->tier_targets[fn_idx]) {
+        void *t = atomic_load_explicit(&m->tier_targets[fn_idx]->raw, memory_order_acquire);
+        if (t) return t;
+    }
+    if (m->is_native[fn_idx]) return m->fn_code_ptrs[fn_idx];
+    return NULL;
+}
+
 static vm_match_kind_t vm_match_in_module(stag_vm_module_t *m, void **callee_ptr_io,
                                           uint32_t *fn_idx_out) {
     void *callee_ptr = *callee_ptr_io;
     uint32_t idx = 0;
     if (vm_ptr_in_fn_entries(m, callee_ptr, &idx)) {
-        if (m->is_native[idx]) {
-            *callee_ptr_io = m->fn_code_ptrs[idx];
+        *fn_idx_out = idx;
+        void *nt = vm_fn_native_target(m, idx);
+        if (nt) {
+            *callee_ptr_io = nt;
             return VM_MATCH_TIERED_UP;
         }
-        *fn_idx_out = idx;
         return VM_MATCH_TIER0;
     }
     if (vm_ptr_map_find(&m->custom_ptrs, (uintptr_t)callee_ptr, &idx)) {
         *fn_idx_out = idx;
+        void *nt = vm_fn_native_target(m, idx);
+        if (nt) {
+            *callee_ptr_io = nt;
+            return VM_MATCH_TIERED_UP;
+        }
         return VM_MATCH_TIER0;
     }
     return VM_MATCH_NONE;
@@ -2545,33 +2935,25 @@ static VM_NOINLINE stag_vm_status_t vm_exec_runtime_call(stag_rt_t *rt,
     return STAG_VM_OK;
 }
 
-static VM_NOINLINE bool vm_resolve_callee(stag_vm_module_t *cur_mod, void **callee_ptr_io,
-                                          stag_vm_module_t **mod_out, uint32_t *fn_idx_out) {
-    if (!callee_ptr_io || !*callee_ptr_io) return false;
+static VM_NOINLINE vm_match_kind_t vm_resolve_callee(stag_vm_module_t *cur_mod, void **callee_ptr_io,
+                                                     stag_vm_module_t **mod_out, uint32_t *fn_idx_out) {
+    if (!callee_ptr_io || !*callee_ptr_io) return VM_MATCH_NONE;
     vm_match_kind_t mk = vm_match_in_module(cur_mod, callee_ptr_io, fn_idx_out);
-    if (mk == VM_MATCH_TIER0) {
+    if (mk != VM_MATCH_NONE) {
         *mod_out = cur_mod;
-        return true;
+        return mk;
     }
-    if (mk == VM_MATCH_TIERED_UP) {
-        return false;
-    }
-    bool found = false;
     pthread_mutex_lock(&vm_modules_mu);
     for (stag_vm_module_t *m = vm_modules_head; m; m = m->list_next) {
         if (m == cur_mod || m->rt != cur_mod->rt) continue;
         mk = vm_match_in_module(m, callee_ptr_io, fn_idx_out);
-        if (mk == VM_MATCH_TIER0) {
+        if (mk != VM_MATCH_NONE) {
             *mod_out = m;
-            found = true;
-            break;
-        }
-        if (mk == VM_MATCH_TIERED_UP) {
             break;
         }
     }
     pthread_mutex_unlock(&vm_modules_mu);
-    return found;
+    return mk;
 }
 
 static inline bool vm_exn_top_armed(const vm_frame_t *f) {
@@ -2599,6 +2981,7 @@ static stag_vm_status_t vm_exec(vm_exec_ctx_t *const ctx,
 
     ctx->cur_frame = NULL;
     ctx->call_depth = 1u;
+    vm_rt_total_call_depth = ctx->base_total_call_depth + 1u;
 
     stag_vm_status_t status = STAG_VM_OK;
     stag_rt_t *rt = ctx->rt;
@@ -2621,6 +3004,10 @@ enter_frame:
         status = STAG_VM_ERR_RUNTIME;
         vm_arena_restore(&ctx->arena, next_entry_mark);
         goto unwind;
+    }
+
+    if (cur_mod->tier_calls && cur_mod->tier_calls[next_fn_idx]) {
+        atomic_fetch_add_explicit(&cur_mod->tier_calls[next_fn_idx]->raw, 1u, memory_order_relaxed);
     }
 
     f = vm_arena_alloc(&ctx->arena, sizeof *f, 16u);
@@ -2966,13 +3353,16 @@ enter_frame:
                     status = STAG_VM_ERR_OOM;
                     goto unwind;
                 }
-                if (cur_mod->is_native[ins.a]) {
+                void *native_target = vm_fn_native_target(cur_mod, ins.a);
+                if (native_target) {
+                    const vm_func_t *cf = &cur_mod->fns[ins.a];
                     uint64_t rv = 0;
                     stag_vm_status_t cst;
                     if (cur_mod->native_call_hook) {
                         cst = cur_mod->native_call_hook(cur_mod->native_call_ctx, rt,
-                                                        cur_mod->fn_code_ptrs[ins.a],
-                                                        argc, call_args, ins.sub == 1u, &rv);
+                                                        native_target,
+                                                        argc, call_args,
+                                                        cf->param_tys, cf->ret_ty, &rv);
                     } else {
                         cst = STAG_VM_ERR_RUNTIME;
                     }
@@ -2981,7 +3371,7 @@ enter_frame:
                     pc++;
                     break;
                 }
-                if (ctx->call_depth >= VM_MAX_CALL_DEPTH) {
+                if (vm_rt_total_call_depth >= VM_MAX_CALL_DEPTH) {
                     status = STAG_VM_ERR_STACK_OVERFLOW;
                     goto unwind;
                 }
@@ -2995,6 +3385,7 @@ enter_frame:
                 next_argc = argc;
                 next_args = call_args;
                 ctx->call_depth++;
+                vm_rt_total_call_depth = ctx->base_total_call_depth + ctx->call_depth;
                 goto enter_frame;
             }
 
@@ -3004,6 +3395,9 @@ enter_frame:
                 void *callee_ptr = (void *)(uintptr_t)regs[ins.a];
                 if (!callee_ptr) { status = STAG_VM_ERR_RUNTIME; goto unwind; }
                 uint32_t argc = ins.aux;
+                bool has_dst = (ins.sub & VM_INDIRECT_HAS_DST_BIT) != 0u;
+                uint8_t ret_ty = (uint8_t)(ins.sub & VM_INDIRECT_RET_TY_MASK);
+                const uint8_t *arg_tys = argc > 0u ? &cur_fn->arg_ty_pool[ins.b] : NULL;
                 uint64_t *call_args = NULL;
                 if (!vm_copy_call_args(ctx, regs, cur_fn->arg_pool, ins.b, argc, &call_args)) {
                     status = STAG_VM_ERR_OOM;
@@ -3011,19 +3405,22 @@ enter_frame:
                 }
                 stag_vm_module_t *target_mod = NULL;
                 uint32_t target_fn_idx = 0;
-                if (vm_resolve_callee(cur_mod, &callee_ptr, &target_mod, &target_fn_idx)) {
+                vm_match_kind_t mk = vm_resolve_callee(cur_mod, &callee_ptr, &target_mod, &target_fn_idx);
+                if (mk != VM_MATCH_NONE) {
                     const vm_func_t *tf = &target_mod->fns[target_fn_idx];
-                    uint8_t expect_ret = tf->ret_ty != TY_VOID ? 1u : 0u;
-                    if (argc != tf->num_params || ins.sub != expect_ret) {
+                    if (argc != tf->num_params || ret_ty != tf->ret_ty ||
+                        (argc > 0u && memcmp(arg_tys, tf->param_tys, argc) != 0)) {
                         status = STAG_VM_ERR_RUNTIME;
                         goto unwind;
                     }
-                    if (ctx->call_depth >= VM_MAX_CALL_DEPTH) {
+                }
+                if (mk == VM_MATCH_TIER0) {
+                    if (vm_rt_total_call_depth >= VM_MAX_CALL_DEPTH) {
                         status = STAG_VM_ERR_STACK_OVERFLOW;
                         goto unwind;
                     }
                     f->resume_pc = pc + 1u;
-                    f->has_ret_dst = ins.sub;
+                    f->has_ret_dst = has_dst ? 1u : 0u;
                     f->ret_dst = ins.dst;
                     next_parent = f;
                     next_entry_mark = vm_arena_mark(&ctx->arena);
@@ -3032,18 +3429,19 @@ enter_frame:
                     next_argc = argc;
                     next_args = call_args;
                     ctx->call_depth++;
+                    vm_rt_total_call_depth = ctx->base_total_call_depth + ctx->call_depth;
                     goto enter_frame;
                 }
                 uint64_t rv = 0;
                 stag_vm_status_t cst;
                 if (cur_mod->native_call_hook) {
                     cst = cur_mod->native_call_hook(cur_mod->native_call_ctx, rt, callee_ptr,
-                                                    argc, call_args, ins.sub == 1u, &rv);
+                                                    argc, call_args, arg_tys, ret_ty, &rv);
                 } else {
                     cst = STAG_VM_ERR_RUNTIME;
                 }
                 if (cst != STAG_VM_OK) { status = cst; goto unwind; }
-                if (ins.sub == 1u) SET_REG(ins.dst, rv);
+                if (has_dst) SET_REG(ins.dst, rv);
                 pc++;
                 break;
             }
@@ -3143,6 +3541,7 @@ enter_frame:
                     vm_arena_restore(&ctx->arena, meta->saved_arena);
                     ctx->region_top = meta->saved_region_top;
                     ctx->call_depth = meta->saved_call_depth;
+                    vm_rt_total_call_depth = ctx->base_total_call_depth + ctx->call_depth;
                     SET_REG(meta->setjmp_dst, (uint64_t)(uint32_t)sj);
                     pc = meta->setjmp_pc + 1u;
                 }
@@ -3198,6 +3597,7 @@ enter_frame:
                 ctx->cur_frame = parent;
                 vm_arena_restore(&ctx->arena, emark);
                 --ctx->call_depth;
+                vm_rt_total_call_depth = ctx->base_total_call_depth + ctx->call_depth;
                 if (!parent) {
                     if (ret_out) *ret_out = rv;
                     return STAG_VM_OK;
@@ -3233,10 +3633,13 @@ enter_frame:
                 uint32_t target_fn_idx = ins.a;
                 bool call_native = false;
                 void *native_callee_ptr = NULL;
+                const uint8_t *t_arg_tys = argc > 0u ? &cur_fn->arg_ty_pool[ins.b] : NULL;
                 if (ins.op == OP_TAIL_CALL_DIRECT) {
-                    if (cur_mod->is_native[ins.a]) {
+                    void *nt = vm_fn_native_target(cur_mod, ins.a);
+                    if (nt) {
                         call_native = true;
-                        native_callee_ptr = cur_mod->fn_code_ptrs[ins.a];
+                        native_callee_ptr = nt;
+                        t_arg_tys = cur_mod->fns[ins.a].param_tys;
                     }
                 } else {
                     void *callee_ptr = (void *)(uintptr_t)regs[ins.a];
@@ -3244,22 +3647,27 @@ enter_frame:
                         status = STAG_VM_ERR_RUNTIME;
                         goto unwind;
                     }
-                    if (!vm_resolve_callee(cur_mod, &callee_ptr, &target_mod, &target_fn_idx)) {
-                        call_native = true;
-                        native_callee_ptr = callee_ptr;
-                    } else {
+                    vm_match_kind_t mk = vm_resolve_callee(cur_mod, &callee_ptr, &target_mod, &target_fn_idx);
+                    if (mk != VM_MATCH_NONE) {
                         const vm_func_t *tf = &target_mod->fns[target_fn_idx];
-                        if (argc != tf->num_params || tf->ret_ty != cur_fn->ret_ty) {
+                        if (argc != tf->num_params || tf->ret_ty != cur_fn->ret_ty ||
+                            (argc > 0u && memcmp(t_arg_tys, tf->param_tys, argc) != 0)) {
                             status = STAG_VM_ERR_RUNTIME;
                             goto unwind;
                         }
+                    }
+                    if (mk != VM_MATCH_TIER0) {
+                        call_native = true;
+                        native_callee_ptr = callee_ptr;
                     }
                 }
 
                 if (call_native) {
                     if (cur_mod->native_call_hook) {
-                        /* Pop current shadow frame before tail-calling native hook. */
-                        bool has_ret = cur_fn->ret_ty != TY_VOID;
+                        /* Pop current shadow frame before tail-calling native hook.
+                           Keep vm_rt_total_call_depth live across hook(...) so
+                           alternating VM <-> Native tail recursion is strictly bounded. */
+                        uint8_t t_ret_ty = cur_fn->ret_ty;
                         stag_vm_native_call_fn hook = cur_mod->native_call_hook;
                         void *hctx = cur_mod->native_call_ctx;
                         if (f->has_shadow) {
@@ -3270,10 +3678,11 @@ enter_frame:
                         vm_arena_mark_t emark = f->entry_arena_mark;
                         ctx->cur_frame = parent;
                         vm_arena_restore(&ctx->arena, emark);
-                        --ctx->call_depth;
                         uint64_t rv = 0;
                         stag_vm_status_t nst = hook(hctx, rt, native_callee_ptr,
-                                                    argc, targs, has_ret, &rv);
+                                                    argc, targs, t_arg_tys, t_ret_ty, &rv);
+                        --ctx->call_depth;
+                        vm_rt_total_call_depth = ctx->base_total_call_depth + ctx->call_depth;
                         if (nst != STAG_VM_OK) {
                             status = nst;
                             goto unwind;
@@ -3360,22 +3769,75 @@ unwind:
  * Public entry points
  * ============================================================================ */
 
-stag_vm_status_t stag_vm_call(stag_vm_module_t *mod,
-                              uint32_t fn_idx,
-                              uint32_t argc,
-                              const uint64_t *args,
-                              uint64_t *fuel,
-                              uint64_t *ret_out) {
-    if (!mod || fn_idx >= mod->num_fns || (argc > 0 && !args)) {
+static inline uint64_t vm_read_overflow_arg(const uint64_t *slot, uint8_t ty) {
+    switch (ty) {
+    case TY_I8: {
+        uint8_t v = 0;
+        memcpy(&v, slot, sizeof v);
+        return (uint64_t)v;
+    }
+    case TY_I16: {
+        uint16_t v = 0;
+        memcpy(&v, slot, sizeof v);
+        return (uint64_t)v;
+    }
+    case TY_I32:
+    case TY_F32: {
+        uint32_t v = 0;
+        memcpy(&v, slot, sizeof v);
+        return (uint64_t)v;
+    }
+    default:
+        return *slot;
+    }
+}
+
+static stag_vm_status_t vm_call_internal(stag_vm_module_t *mod,
+                                         uint32_t fn_idx,
+                                         uint32_t argc,
+                                         const uint64_t *flat_args,
+                                         uint32_t reg_count,
+                                         const uint64_t *reg_args,
+                                         uint32_t ovf_count,
+                                         const uint64_t *ovf_args,
+                                         uint64_t *fuel,
+                                         uint64_t *ret_out) {
+    if (!mod || fn_idx >= mod->num_fns) {
         return STAG_VM_ERR_INVALID_ARG;
     }
     if (mod->state != VM_MOD_INITIALIZED || !mod->rt) return STAG_VM_ERR_NOT_INIT;
     if (stag_rt_current() != mod->rt) return STAG_VM_ERR_INVALID_ARG;
-    if (argc != mod->fns[fn_idx].num_params) return STAG_VM_ERR_INVALID_ARG;
+    const vm_func_t *fn = &mod->fns[fn_idx];
+    if (argc != fn->num_params) return STAG_VM_ERR_INVALID_ARG;
+    if (flat_args != NULL) {
+        /* Flat mode: flat_args[0..argc-1] already assembled. */
+    } else if (argc > 0u) {
+        if ((reg_count > 0u && !reg_args) || (ovf_count > 0u && !ovf_args)) {
+            return STAG_VM_ERR_INVALID_ARG;
+        }
+        uint32_t exp_gpr = 0u, exp_fpr = 0u;
+        for (uint32_t i = 0u; i < argc; ++i) {
+            uint8_t t = fn->param_tys[i];
+            if (t == TY_F32 || t == TY_F64) {
+                if (exp_fpr < 8u) exp_fpr++;
+            } else {
+                if (exp_gpr < 7u) exp_gpr++;
+            }
+        }
+        if (reg_count != exp_gpr + exp_fpr || ovf_count != argc - reg_count) {
+            return STAG_VM_ERR_INVALID_ARG;
+        }
+    }
     if (fuel && *fuel == 0) return STAG_VM_OUT_OF_FUEL;
+    if (vm_rt_exec_depth >= VM_MAX_REENTRY_DEPTH ||
+        vm_rt_total_call_depth >= VM_MAX_CALL_DEPTH) {
+        return STAG_VM_ERR_STACK_OVERFLOW;
+    }
 
     stag_rt_t *const rt = mod->rt;
     const stag_region_mark_t entry_region_mark = stag_rt_region_current(rt);
+    const uint32_t prev_exec_depth = vm_rt_exec_depth;
+    const uint32_t prev_total_depth = vm_rt_total_call_depth;
 
     /* Allocate execution context & initial arena chunk BEFORE _setjmp so
        nothing modified between _setjmp and _longjmp is an automatic local. */
@@ -3383,6 +3845,7 @@ stag_vm_status_t stag_vm_call(stag_vm_module_t *mod,
     if (!ctx) return STAG_VM_ERR_OOM;
     ctx->rt = rt;
     ctx->fuel = fuel;
+    ctx->base_total_call_depth = prev_total_depth;
     ctx->arena.head = vm_arena_new_chunk(VM_ARENA_DEFAULT_CHUNK);
     if (!ctx->arena.head) {
         free(ctx);
@@ -3390,13 +3853,47 @@ stag_vm_status_t stag_vm_call(stag_vm_module_t *mod,
     }
     ctx->arena.cur = ctx->arena.head;
 
-    vm_rt_exec_depth++;
+    const uint64_t *init_args = flat_args;
+    if (!flat_args && argc > 0u) {
+        if (ovf_count == 0u) {
+            init_args = reg_args;
+        } else {
+            size_t abytes = 0u;
+            if (!checked_mul_size(argc, sizeof(uint64_t), &abytes)) {
+                vm_arena_free_all(ctx->arena.head);
+                free(ctx);
+                return STAG_VM_ERR_OOM;
+            }
+            uint64_t *assembled = vm_arena_alloc(&ctx->arena, abytes, 8u);
+            if (!assembled) {
+                vm_arena_free_all(ctx->arena.head);
+                free(ctx);
+                return STAG_VM_ERR_OOM;
+            }
+            uint32_t gpr = 0u, fpr = 0u, r_i = 0u, o_i = 0u;
+            for (uint32_t i = 0u; i < argc; ++i) {
+                uint8_t t = fn->param_tys[i];
+                bool is_flt = (t == TY_F32 || t == TY_F64);
+                bool in_reg = is_flt ? (fpr < 8u) : (gpr < 7u);
+                if (in_reg) {
+                    if (is_flt) fpr++; else gpr++;
+                    assembled[i] = reg_args[r_i++];
+                } else {
+                    assembled[i] = vm_read_overflow_arg(&ovf_args[o_i++], t);
+                }
+            }
+            init_args = assembled;
+        }
+    }
+
+    vm_rt_exec_depth = prev_exec_depth + 1u;
     stag_exn_frame_t run_guard;
     stag_rt_exn_push(rt, &run_guard);
     if (_setjmp(run_guard.state.env) != 0) {
         /* Uncaught Stag exception escaped this VM run: free all VM-owned
            execution buffers cleanly before re-raising to any outer handler. */
-        --vm_rt_exec_depth;
+        vm_rt_exec_depth = prev_exec_depth;
+        vm_rt_total_call_depth = prev_total_depth;
         void *exn = stag_rt_take_exn(rt);
         vm_arena_free_all(ctx->arena.head);
         free(ctx->region_stack);
@@ -3406,9 +3903,10 @@ stag_vm_status_t stag_vm_call(stag_vm_module_t *mod,
     }
 
     uint64_t rv = 0;
-    stag_vm_status_t st = vm_exec(ctx, mod, fn_idx, argc, args, &rv);
+    stag_vm_status_t st = vm_exec(ctx, mod, fn_idx, argc, init_args, &rv);
     stag_rt_exn_pop(rt, &run_guard);
-    --vm_rt_exec_depth;
+    vm_rt_exec_depth = prev_exec_depth;
+    vm_rt_total_call_depth = prev_total_depth;
 
     if (st != STAG_VM_OK) {
         stag_rt_region_set(rt, entry_region_mark);
@@ -3420,6 +3918,31 @@ stag_vm_status_t stag_vm_call(stag_vm_module_t *mod,
 
     if (st == STAG_VM_OK && ret_out) *ret_out = rv;
     return st;
+}
+
+stag_vm_status_t stag_vm_call(stag_vm_module_t *mod,
+                              uint32_t fn_idx,
+                              uint32_t argc,
+                              const uint64_t *args,
+                              uint64_t *fuel,
+                              uint64_t *ret_out) {
+    if (argc > 0u && !args) return STAG_VM_ERR_INVALID_ARG;
+    return vm_call_internal(mod, fn_idx, argc, args, 0u, NULL, 0u, NULL, fuel, ret_out);
+}
+
+stag_vm_status_t stag_vm_call_split(stag_vm_module_t *mod,
+                                    uint32_t fn_idx,
+                                    uint32_t reg_count,
+                                    const uint64_t *reg_args,
+                                    uint32_t ovf_count,
+                                    const uint64_t *ovf_args,
+                                    uint64_t *fuel,
+                                    uint64_t *ret_out) {
+    if (reg_count > UINT32_MAX - ovf_count) return STAG_VM_ERR_INVALID_ARG;
+    uint32_t argc = reg_count + ovf_count;
+    return vm_call_internal(mod, fn_idx, argc, NULL,
+                            reg_count, reg_args, ovf_count, ovf_args,
+                            fuel, ret_out);
 }
 
 stag_vm_status_t stag_vm_run_entry(stag_vm_module_t *mod,

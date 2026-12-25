@@ -8,7 +8,21 @@
 
 #ifdef __cplusplus
 extern "C" {
+/* Opaque C11-ABI atomic slot wrappers: C++ callers access these via the
+   extern "C" helpers below without assuming std::atomic layout compatibility. */
+typedef struct { void *opaque_; } stag_atomic_ptr_t;
+typedef struct { uint64_t opaque_; } stag_atomic_u64_t;
+#else
+#include <stdatomic.h>
+typedef struct { _Atomic(void *) raw; } stag_atomic_ptr_t;
+typedef struct { _Atomic(uint64_t) raw; } stag_atomic_u64_t;
 #endif
+
+void stag_atomic_ptr_init(stag_atomic_ptr_t *slot, void *val);
+void *stag_atomic_ptr_load(const stag_atomic_ptr_t *slot);
+void stag_atomic_ptr_store(stag_atomic_ptr_t *slot, void *val);
+void stag_atomic_u64_init(stag_atomic_u64_t *slot, uint64_t val);
+uint64_t stag_atomic_u64_load(const stag_atomic_u64_t *slot);
 
 typedef struct stag_vm_module stag_vm_module_t;
 
@@ -43,7 +57,8 @@ typedef stag_vm_status_t (*stag_vm_native_call_fn)(
     void *callee_code_ptr,
     uint32_t argc,
     const uint64_t *args,
-    bool has_ret,
+    const uint8_t *arg_tys,
+    uint8_t ret_ty,
     uint64_t *ret_out);
 
 /* Optional hook for Native_ir Checkpoint instructions.
@@ -94,11 +109,66 @@ void stag_vm_set_checkpoint_hook(stag_vm_module_t *mod,
        fn_code_ptrs[fn_idx]). Rejects native_code_ptr if any function on rt
        already owns it as a VM entry or custom stub. */
 uint32_t stag_vm_fn_count(const stag_vm_module_t *mod);
+uint32_t stag_vm_entry_fn(const stag_vm_module_t *mod);
+bool stag_vm_is_initialized(const stag_vm_module_t *mod);
+bool stag_vm_fn_sig(const stag_vm_module_t *mod, uint32_t fn_idx,
+                    uint16_t *num_params_out,
+                    const uint8_t **param_tys_out,
+                    uint8_t *ret_ty_out);
 void *stag_vm_fn_code_ptr(const stag_vm_module_t *mod, uint32_t fn_idx);
+void *const *stag_vm_fn_code_ptrs(const stag_vm_module_t *mod, uint32_t *count_out);
+
+/* Read-only authoritative module state accessors for Tier-1 ORC upgrades
+   (globals, immortal static blocks, and dynamic user exception tags are valid
+   once stag_vm_init(mod, rt) has succeeded). */
+uint32_t stag_vm_global_count(const stag_vm_module_t *mod);
+void *stag_vm_global_ptr(const stag_vm_module_t *mod, uint32_t idx);
+void *const *stag_vm_static_ptrs(const stag_vm_module_t *mod, uint32_t *count_out);
+const uint32_t *stag_vm_exn_ids(const stag_vm_module_t *mod, uint32_t *count_out);
+/* Canonical 64-bit FNV-1a signature hash matching Native_ir.Program.sig_hash. */
+uint64_t stag_vm_module_sig_hash(const stag_vm_module_t *mod);
+/* True if ptr is owned/reserved as a VM entry, custom stub, or retired pointer in mod. */
+bool stag_vm_owns_entry_ptr(const stag_vm_module_t *mod, void *ptr);
+
+/* Unique interop-session ownership & transactional stub installation.
+   3-state lifecycle: NONE -> PENDING (claim) -> INSTALLED (install).
+   - Must be claimed & installed STRICTLY BEFORE stag_vm_init(mod, rt) so no
+     default VM entry pointer can escape into heap closures before executable
+     tailcc stubs are installed.
+   - stag_vm_release_interop_owner is ONLY permitted while PENDING (rollback
+     on failed registration); it fails with STAG_VM_ERR_BUSY once INSTALLED.
+   - Once claimed (PENDING or INSTALLED), legacy setters
+     (stag_vm_set_fn_code_ptr, stag_vm_tier_up_fn, stag_vm_bind_tier_slot) are
+     rejected with STAG_VM_ERR_BUSY, and stag_vm_init requires
+     INSTALLED + rt == expected_rt. */
+stag_vm_status_t stag_vm_claim_interop_owner(stag_vm_module_t *mod,
+                                             void *owner,
+                                             stag_rt_t *expected_rt);
+stag_vm_status_t stag_vm_release_interop_owner(stag_vm_module_t *mod, void *owner);
+stag_vm_status_t stag_vm_install_interop(stag_vm_module_t *mod,
+                                         void *owner,
+                                         void *const *stub_ptrs,
+                                         stag_atomic_ptr_t *const *target_slots,
+                                         stag_atomic_u64_t *const *calls_slots,
+                                         stag_vm_native_call_fn hook,
+                                         void *hook_ctx);
+
 stag_vm_status_t stag_vm_set_fn_code_ptr(stag_vm_module_t *mod,
                                          uint32_t fn_idx, void *code_ptr);
 stag_vm_status_t stag_vm_tier_up_fn(stag_vm_module_t *mod,
                                     uint32_t fn_idx, void *native_code_ptr);
+/* Bind optional lock-free atomic dispatch/counter slots for fn_idx (installed
+   quiescently during interop registration). Once bound:
+   - Storing a non-NULL compiled tailcc pointer into *target_slot with
+     memory_order_release atomically redirects subsequent direct and indirect
+     VM calls for fn_idx straight to native_call_hook even while vm_exec runs.
+   - Each Tier-0 invocation of fn_idx increments *calls_slot with
+     memory_order_relaxed.
+   Target/counter pointers must outlive execution on mod. */
+stag_vm_status_t stag_vm_bind_tier_slot(stag_vm_module_t *mod,
+                                        uint32_t fn_idx,
+                                        stag_atomic_ptr_t *target_slot,
+                                        stag_atomic_u64_t *calls_slot);
 
 /* Initialise module against rt:
    - Materializes static blocks into immortal blocks and registers them via
@@ -132,6 +202,20 @@ stag_vm_status_t stag_vm_call(stag_vm_module_t *mod,
                               const uint64_t *args,
                               uint64_t *fuel,
                               uint64_t *ret_out);
+
+/* Execute a specific function in mod with arguments split into PR #30 tailcc
+   register-order words (reg_args[0..reg_count-1], <= 7 GPRs + <= 8 FPRs) and
+   overflow-buffer words (ovf_args[0..ovf_count-1], from rt->call_args /
+   stag_rt_call_args). Unpacks directly into the VM's execution arena under its
+   exception unwind guard so callers hold zero heap buffers across execution. */
+stag_vm_status_t stag_vm_call_split(stag_vm_module_t *mod,
+                                    uint32_t fn_idx,
+                                    uint32_t reg_count,
+                                    const uint64_t *reg_args,
+                                    uint32_t ovf_count,
+                                    const uint64_t *ovf_args,
+                                    uint64_t *fuel,
+                                    uint64_t *ret_out);
 
 /* Destroy a loaded module and free all VM-owned memory. NULL is a no-op.
    If initialized, stag_rt_destroy(rt) MUST have been called first. */

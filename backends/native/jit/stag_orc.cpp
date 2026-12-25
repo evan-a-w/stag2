@@ -34,7 +34,11 @@ struct stag_orc {
   std::optional<JITTargetMachineBuilder> jtmb;
   std::unique_ptr<LLJIT> jit;
   JITDylib *runtime_jd = nullptr;
+  JITDylib *host_jd = nullptr;
   std::mutex mu;
+  void *owner = nullptr;
+  std::unordered_map<std::string, void *> runtime_symbols;
+  std::unordered_map<std::string, void *> host_symbols;
   std::unordered_map<std::string, JITDylib *> modules;
   std::vector<JITDylib *> module_order;
 };
@@ -99,14 +103,27 @@ stag_orc_t *stag_orc_create(int opt_level, char **err_out) {
   }
   orc->runtime_jd = &*runtime_jd;
 
+  auto host_jd = orc->jit->createJITDylib("__stag_host__");
+  if (!host_jd) {
+    set_error(err_out, "stag_orc_create: " + take_error_string(host_jd.takeError()));
+    return nullptr;
+  }
+  orc->host_jd = &*host_jd;
+
   SymbolMap symbols;
   size_t rt_count = 0;
   const stag_rt_symbol_t *rt_syms = stag_rt_exported_symbols(&rt_count);
   for (size_t i = 0; i < rt_count; ++i) {
+    void *addr = reinterpret_cast<void *>(rt_syms[i].addr);
     symbols[orc->jit->mangleAndIntern(rt_syms[i].name)] = ExecutorSymbolDef(
-        ExecutorAddr::fromPtr(rt_syms[i].addr), JITSymbolFlags::Exported);
+        ExecutorAddr::fromPtr(addr), JITSymbolFlags::Exported);
+    orc->runtime_symbols.emplace(rt_syms[i].name, addr);
   }
   stag_orc_common::exposeHostCallbacks(*orc->jit, symbols);
+  for (const auto &kv : symbols) {
+    orc->runtime_symbols.emplace(std::string(*kv.first),
+                                 kv.second.getAddress().toPtr<void *>());
+  }
 
   if (auto err = orc->runtime_jd->define(absoluteSymbols(std::move(symbols)))) {
     set_error(err_out, "stag_orc_create: " + take_error_string(std::move(err)));
@@ -176,11 +193,13 @@ int stag_orc_load_ir(stag_orc_t *orc, const char *module_name,
     return -1;
   }
   JITDylib &jd = *jd_or_err;
-  // Place __stag_rt__ ahead of LLJIT's default link order (Platform /
-  // ProcessSymbols) so authoritative runtime exports cannot be shadowed by
-  // host dlsym, while libc symbols still resolve via ProcessSymbols.
+  // Place __stag_rt__ then __stag_host__ ahead of LLJIT's default link order
+  // (Platform / ProcessSymbols) so authoritative runtime exports and
+  // registered interop/host symbols cannot be shadowed by host dlsym, while
+  // libc symbols still resolve via ProcessSymbols.
   JITDylibSearchOrder order;
   order.emplace_back(orc->runtime_jd, JITDylibLookupFlags::MatchExportedSymbolsOnly);
+  order.emplace_back(orc->host_jd, JITDylibLookupFlags::MatchExportedSymbolsOnly);
   for (const auto &entry : orc->jit->defaultLinkOrder())
     order.push_back(entry);
   jd.setLinkOrder(std::move(order));
@@ -224,6 +243,54 @@ void *stag_orc_lookup(stag_orc_t *orc, const char *module_name,
     return nullptr;
   }
   return sym->getAddress().toPtr<void *>();
+}
+
+int stag_orc_define_symbol(stag_orc_t *orc, const char *name,
+                           void *addr, char **err_out) {
+  clear_error(err_out);
+  if (!orc || !name || !*name || !addr) {
+    set_error(err_out, "stag_orc_define_symbol: invalid arguments");
+    return -1;
+  }
+  std::lock_guard<std::mutex> lock(orc->mu);
+  std::string key(name);
+  auto mangled = orc->jit->mangleAndIntern(key);
+  if (orc->runtime_symbols.find(key) != orc->runtime_symbols.end() ||
+      orc->runtime_symbols.find(std::string(*mangled)) != orc->runtime_symbols.end()) {
+    set_error(err_out, "stag_orc_define_symbol: cannot shadow runtime symbol: " + key);
+    return -1;
+  }
+  auto it = orc->host_symbols.find(key);
+  if (it != orc->host_symbols.end()) {
+    if (it->second == addr) return 0;
+    set_error(err_out, "stag_orc_define_symbol: conflicting definition for symbol: " + key);
+    return -1;
+  }
+  SymbolMap symbols;
+  symbols[mangled] = ExecutorSymbolDef(
+      ExecutorAddr::fromPtr(addr), JITSymbolFlags::Exported);
+  if (auto err = orc->host_jd->define(absoluteSymbols(std::move(symbols)))) {
+    set_error(err_out, "stag_orc_define_symbol: " + take_error_string(std::move(err)));
+    return -1;
+  }
+  orc->host_symbols.emplace(std::move(key), addr);
+  return 0;
+}
+
+int stag_orc_claim_owner(stag_orc_t *orc, void *owner) {
+  if (!orc || !owner) return -1;
+  std::lock_guard<std::mutex> lock(orc->mu);
+  if (orc->owner != nullptr) return -1;
+  orc->owner = owner;
+  return 0;
+}
+
+int stag_orc_release_owner(stag_orc_t *orc, void *owner) {
+  if (!orc || !owner) return -1;
+  std::lock_guard<std::mutex> lock(orc->mu);
+  if (orc->owner != owner) return -1;
+  orc->owner = nullptr;
+  return 0;
 }
 
 void stag_orc_destroy(stag_orc_t *orc) {

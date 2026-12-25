@@ -150,7 +150,7 @@ static void test_malformed_bytecode(void) {
     /* Corrupt version */
     buf_t bad = {0};
     put_bytes(&bad, valid.data, valid.len);
-    bad.data[8] = 2;
+    bad.data[8] = (uint8_t)(VM_VERSION + 1u);
     expect_load_fail(bad.data, bad.len, STAG_VM_ERR_FORMAT);
 
     /* Corrupt flags */
@@ -288,6 +288,7 @@ static void test_tail_recursion_200k(void) {
     put_u32(&b, NO_SHADOW); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
     put_u32(&b, 2); put_u64(&b, 200000); put_u64(&b, 0);
     put_u32(&b, 3); put_u32(&b, 0); put_u32(&b, 1); put_u32(&b, 2);
+    put_u8(&b, TY_I64); put_u8(&b, TY_I64); put_u8(&b, TY_PTR_GC);
     put_u32(&b, 0); /* switches */
     put_u32(&b, 6); /* code_len */
     put_instr(&b, OP_CONST64, 0, 0, 0, 0, 0);
@@ -310,6 +311,7 @@ static void test_tail_recursion_200k(void) {
     put_u32(&b, 0); put_u32(&b, 0);
     put_u32(&b, 3); put_u64(&b, 0); put_u64(&b, 1023); put_u64(&b, hdr_pair);
     put_u32(&b, 3); put_u32(&b, 0); put_u32(&b, 1); put_u32(&b, 2);
+    put_u8(&b, TY_I64); put_u8(&b, TY_I64); put_u8(&b, TY_PTR_GC);
     put_u32(&b, 0);
     put_u32(&b, 13);
     /* pc 0 */ put_instr(&b, OP_CONST64, 0, 0, 3, 0, 0);         /* r3 = 0 */
@@ -335,6 +337,7 @@ static void test_tail_recursion_200k(void) {
     put_u32(&b, 0); put_u32(&b, 0);
     put_u32(&b, 1); put_u64(&b, 1);
     put_u32(&b, 3); put_u32(&b, 4); put_u32(&b, 5); put_u32(&b, 2);
+    put_u8(&b, TY_I64); put_u8(&b, TY_I64); put_u8(&b, TY_PTR_GC);
     put_u32(&b, 0);
     put_u32(&b, 4);
     put_instr(&b, OP_CONST64, 0, 0, 3, 0, 0);                    /* r3 = 1 */
@@ -384,7 +387,7 @@ static void test_fuel_exhaustion_unwind(void) {
     put_u32(&b, 0); /* stack_slots */
     put_u32(&b, 1); /* 1 exn slot */
     put_u32(&b, 1); put_u64(&b, 50); /* depth = 50 */
-    put_u32(&b, 1); put_u32(&b, 2);
+    put_u32(&b, 1); put_u32(&b, 2); put_u8(&b, TY_I64);
     put_u32(&b, 0);
     put_u32(&b, 11);
     /* 0 */ put_instr(&b, OP_REGION_ENTER, 0, 0, 0, 0, 0);
@@ -408,7 +411,7 @@ static void test_fuel_exhaustion_unwind(void) {
     put_u32(&b, 0);
     put_u32(&b, 1); /* 1 exn slot */
     put_u32(&b, 3); put_u64(&b, 0); put_u64(&b, 1); put_u64(&b, hdr_bytes);
-    put_u32(&b, 1); put_u32(&b, 7);
+    put_u32(&b, 1); put_u32(&b, 7); put_u8(&b, TY_I64);
     put_u32(&b, 0);
     put_u32(&b, 18);
     /* 0  */ put_instr(&b, OP_REGION_ENTER, 0, 0, 1, 0, 0);
@@ -581,10 +584,11 @@ static void test_checkpoint_cb(void *ctx, int64_t id) {
 
 static stag_vm_status_t test_native_hook(void *ctx, stag_rt_t *rt, void *callee,
                                          uint32_t argc, const uint64_t *args,
-                                         bool has_ret, uint64_t *ret_out) {
+                                         const uint8_t *arg_tys, uint8_t ret_ty,
+                                         uint64_t *ret_out) {
     (void)rt;
     assert(callee == ctx);
-    assert(argc == 1 && has_ret);
+    assert(argc == 1 && arg_tys && arg_tys[0] == TY_I64 && ret_ty == TY_I64);
     *ret_out = args[0] + 1000u;
     return STAG_VM_OK;
 }
@@ -630,6 +634,9 @@ static void test_multimodule_ffi_and_hooks(void) {
     put_u32(&ba, 0); put_u32(&ba, 1); put_u32(&ba, 2);
     put_u32(&ba, 3); put_u32(&ba, 4);
     put_u32(&ba, 6); put_u32(&ba, 7);
+    put_u8(&ba, TY_I8); put_u8(&ba, TY_I8); put_u8(&ba, TY_F64);
+    put_u8(&ba, TY_PTR_GC); put_u8(&ba, TY_PTR_GC);
+    put_u8(&ba, TY_I64); put_u8(&ba, TY_PTR_RAW);
     put_u32(&ba, 0);
     put_u32(&ba, 15);
     /* 0  */ put_instr(&ba, OP_CONST32, 1, 0, 0, 5, 0);              /* Bool arg = 5 -> normalized 1 */
@@ -664,7 +671,7 @@ static void test_multimodule_ffi_and_hooks(void) {
     put_u8(&ba, 7); put_u8(&ba, 4);
     put_u32(&ba, NO_SHADOW); put_u32(&ba, 0); put_u32(&ba, 0); put_u32(&ba, 0);
     put_u32(&ba, 0);
-    put_u32(&ba, 1); put_u32(&ba, 1);
+    put_u32(&ba, 1); put_u32(&ba, 1); put_u8(&ba, TY_I64);
     put_u32(&ba, 0);
     put_u32(&ba, 1);
     put_instr(&ba, OP_TAIL_CALL_INDIRECT, 0, 1, 0, 0, 0);
@@ -687,9 +694,10 @@ static void test_multimodule_ffi_and_hooks(void) {
     put_u32(&bb, NO_SHADOW); put_u32(&bb, 0); put_u32(&bb, 0); put_u32(&bb, 0);
     put_u32(&bb, 0);
     put_u32(&bb, 2); put_u32(&bb, 1); put_u32(&bb, 2);
+    put_u8(&bb, TY_PTR_GC); put_u8(&bb, TY_I64);
     put_u32(&bb, 0);
     put_u32(&bb, 2);
-    put_instr(&bb, OP_INDIRECT_CALL, 1, 2, 3, 0, 0);
+    put_instr(&bb, OP_INDIRECT_CALL, VM_INDIRECT_HAS_DST_BIT | TY_I64, 2, 3, 0, 0);
     put_instr(&bb, OP_RET, 1, 0, 0, 3, 0);
 
     stag_vm_module_t *mod_a = NULL, *mod_b = NULL;
@@ -1231,6 +1239,9 @@ static void test_ffi_mixed_abi_dispatch(void) {
     put_u32(&b, 0); put_u32(&b, 1); put_u32(&b, 2);
     put_u32(&b, 3); put_u32(&b, 0); put_u32(&b, 1); put_u32(&b, 4); put_u32(&b, 2);
     for (uint32_t k = 5; k < 13; ++k) put_u32(&b, k);
+    put_u8(&b, TY_F32); put_u8(&b, TY_F64); put_u8(&b, TY_F64);
+    put_u8(&b, TY_I64); put_u8(&b, TY_F32); put_u8(&b, TY_F64); put_u8(&b, TY_F32); put_u8(&b, TY_F64);
+    for (uint32_t k = 0; k < 8; ++k) put_u8(&b, TY_I64);
     put_u32(&b, 0); /* switches */
     put_u32(&b, 22);
     /* 0  */ put_instr(&b, OP_CONST32, 4, 0, 0, f15_bits, 0);
@@ -1290,11 +1301,12 @@ typedef struct {
 
 static stag_vm_status_t tier_up_native_hook(void *ctx, stag_rt_t *rt, void *callee,
                                             uint32_t argc, const uint64_t *args,
-                                            bool has_ret, uint64_t *ret_out) {
+                                            const uint8_t *arg_tys, uint8_t ret_ty,
+                                            uint64_t *ret_out) {
     (void)rt;
     tier_up_hook_ctx_t *h = (tier_up_hook_ctx_t *)ctx;
     assert(callee == h->expected_native_ptr);
-    assert(argc == 2u && has_ret);
+    assert(argc == 2u && arg_tys && arg_tys[0] == TY_PTR_GC && arg_tys[1] == TY_I64 && ret_ty == TY_I64);
     h->calls++;
     /* Tiered-up native version adds 9000 instead of Tier-0's +10! */
     *ret_out = args[1] + 9000u;
@@ -1338,10 +1350,11 @@ static void test_tier_up_routing(void) {
     put_u32(&b, NO_SHADOW); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
     put_u32(&b, 0);
     put_u32(&b, 2); put_u32(&b, 2); put_u32(&b, 1);
+    put_u8(&b, TY_PTR_GC); put_u8(&b, TY_I64);
     put_u32(&b, 0);
     put_u32(&b, 3);
     put_instr(&b, OP_CONST32, 8, 0, 2, 0, 0);
-    put_instr(&b, OP_INDIRECT_CALL, 1, 2, 3, 0, 0);
+    put_instr(&b, OP_INDIRECT_CALL, VM_INDIRECT_HAS_DST_BIT | TY_I64, 2, 3, 0, 0);
     put_instr(&b, OP_RET, 1, 0, 0, 3, 0);
 
     /* fn 3(x: i64) -> i64: r1 = static_addr(0); r2 = load[r1+0]; r3 = indirect_call r2(r1, x) */
@@ -1350,11 +1363,12 @@ static void test_tier_up_routing(void) {
     put_u32(&b, NO_SHADOW); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
     put_u32(&b, 0);
     put_u32(&b, 2); put_u32(&b, 1); put_u32(&b, 0);
+    put_u8(&b, TY_PTR_GC); put_u8(&b, TY_I64);
     put_u32(&b, 0);
     put_u32(&b, 4);
     put_instr(&b, OP_STATIC_ADDR, 0, 0, 1, 0, 0);
     put_instr(&b, OP_LOAD, 8, 0, 2, 1, 0);
-    put_instr(&b, OP_INDIRECT_CALL, 1, 2, 3, 2, 0);
+    put_instr(&b, OP_INDIRECT_CALL, VM_INDIRECT_HAS_DST_BIT | TY_I64, 2, 3, 2, 0);
     put_instr(&b, OP_RET, 1, 0, 0, 3, 0);
 
     stag_vm_module_t *mod = NULL;
@@ -1447,10 +1461,10 @@ static void *concurrency_worker(void *arg) {
         put_u8(&bb, TY_PTR_RAW); put_u8(&bb, TY_I64);
         put_u32(&bb, NO_SHADOW); put_u32(&bb, 0); put_u32(&bb, 0); put_u32(&bb, 0);
         put_u32(&bb, 0);
-        put_u32(&bb, 1); put_u32(&bb, 1);
+        put_u32(&bb, 1); put_u32(&bb, 1); put_u8(&bb, TY_I64);
         put_u32(&bb, 0);
         put_u32(&bb, 2);
-        put_instr(&bb, OP_INDIRECT_CALL, 1, 1, 2, 0, 0);
+        put_instr(&bb, OP_INDIRECT_CALL, VM_INDIRECT_HAS_DST_BIT | TY_I64, 1, 2, 0, 0);
         put_instr(&bb, OP_RET, 1, 0, 0, 2, 0);
 
         stag_vm_module_t *ma = NULL, *mb = NULL;
@@ -1506,7 +1520,7 @@ static void test_deep_nontail_and_region_exit_guard(void) {
         put_u32(&b, 3); put_u16(&b, 0); put_u8(&b, TY_I32); put_u8(&b, 0);
         put_u32(&b, NO_SHADOW); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
         put_u32(&b, 1); put_u64(&b, 4000);
-        put_u32(&b, 1); put_u32(&b, 0);
+        put_u32(&b, 1); put_u32(&b, 0); put_u8(&b, TY_I64);
         put_u32(&b, 0);
         put_u32(&b, 4);
         put_instr(&b, OP_CONST64, 0, 0, 0, 0, 0);
@@ -1519,7 +1533,7 @@ static void test_deep_nontail_and_region_exit_guard(void) {
         put_u8(&b, TY_I64);
         put_u32(&b, NO_SHADOW); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
         put_u32(&b, 2); put_u64(&b, 0); put_u64(&b, 1);
-        put_u32(&b, 1); put_u32(&b, 4);
+        put_u32(&b, 1); put_u32(&b, 4); put_u8(&b, TY_I64);
         put_u32(&b, 0);
         put_u32(&b, 9);
         /* 0 */ put_instr(&b, OP_CONST64, 0, 0, 1, 0, 0);
@@ -1555,7 +1569,7 @@ static void test_deep_nontail_and_region_exit_guard(void) {
         put_u32(&b, 1); put_u16(&b, 0); put_u8(&b, TY_VOID); put_u8(&b, 0);
         put_u32(&b, NO_SHADOW); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
         put_u32(&b, 0);
-        put_u32(&b, 1); put_u32(&b, 0);
+        put_u32(&b, 1); put_u32(&b, 0); put_u8(&b, TY_I64);
         put_u32(&b, 0);
         put_u32(&b, 4);
         put_instr(&b, OP_REGION_ENTER, 0, 0, 0, 0, 0);
@@ -1682,6 +1696,13 @@ static void test_ffi_trampoline_full_abi(void) {
     for (uint32_t k = 0; k < 4; ++k) {
         put_u32(&b, 8 + 2 * k);     put_u32(&b, k);
         put_u32(&b, 8 + 2 * k + 1); put_u32(&b, 4 + k);
+    }
+    put_u8(&b, TY_F64); put_u8(&b, TY_I64);
+    put_u8(&b, TY_F32); put_u8(&b, TY_I8); put_u8(&b, TY_F64); put_u8(&b, TY_I16);
+    put_u8(&b, TY_I32); put_u8(&b, TY_F32); put_u8(&b, TY_PTR_RAW); put_u8(&b, TY_F64);
+    for (uint32_t k = 0; k < 4; ++k) {
+        put_u8(&b, TY_I64); put_u8(&b, TY_F64);
+        put_u8(&b, TY_I64); put_u8(&b, TY_F32);
     }
 
     put_u32(&b, 0); /* switches */
@@ -1925,7 +1946,7 @@ static void test_same_frame_region_exit_and_depth_limit(void) {
         put_u32(&b, 3); put_u16(&b, 0); put_u8(&b, TY_I32); put_u8(&b, 0);
         put_u32(&b, NO_SHADOW); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
         put_u32(&b, 1); put_u64(&b, 20000);
-        put_u32(&b, 1); put_u32(&b, 0);
+        put_u32(&b, 1); put_u32(&b, 0); put_u8(&b, TY_I64);
         put_u32(&b, 0);
         put_u32(&b, 4);
         put_instr(&b, OP_CONST64, 0, 0, 0, 0, 0);
@@ -1939,7 +1960,7 @@ static void test_same_frame_region_exit_and_depth_limit(void) {
         put_u32(&b, 0); /* shadow frame */
         put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
         put_u32(&b, 2); put_u64(&b, 0); put_u64(&b, 1);
-        put_u32(&b, 1); put_u32(&b, 4);
+        put_u32(&b, 1); put_u32(&b, 4); put_u8(&b, TY_I64);
         put_u32(&b, 0);
         put_u32(&b, 12);
         /* 0  */ put_instr(&b, OP_REGION_ENTER, 0, 0, 7, 0, 0);
@@ -1982,7 +2003,7 @@ static void test_same_frame_region_exit_and_depth_limit(void) {
         put_u32(&b, NO_SHADOW); put_u32(&b, 0); put_u32(&b, 0);
         put_u32(&b, 1); /* 1 exn slot */
         put_u32(&b, 3); put_u64(&b, 50); put_u64(&b, 500); put_u64(&b, 1);
-        put_u32(&b, 1); put_u32(&b, 1);
+        put_u32(&b, 1); put_u32(&b, 1); put_u8(&b, TY_I64);
         put_u32(&b, 0);
         put_u32(&b, 16);
         /* 0  */ put_instr(&b, OP_CONST64, 0, 0, 0, 0, 0);       /* r0 = 50 (iters) */
@@ -2008,7 +2029,7 @@ static void test_same_frame_region_exit_and_depth_limit(void) {
         put_u8(&b, TY_I64);
         put_u32(&b, NO_SHADOW); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
         put_u32(&b, 3); put_u64(&b, 0); put_u64(&b, 1); put_u64(&b, hdr);
-        put_u32(&b, 1); put_u32(&b, 4);
+        put_u32(&b, 1); put_u32(&b, 4); put_u8(&b, TY_I64);
         put_u32(&b, 0);
         put_u32(&b, 10);
         /* 0 */ put_instr(&b, OP_CONST64, 0, 0, 1, 0, 0);
@@ -2051,13 +2072,15 @@ typedef struct {
 
 static stag_vm_status_t nested_reentry_hook(void *ctx, stag_rt_t *rt, void *callee,
                                             uint32_t argc, const uint64_t *args,
-                                            bool has_ret, uint64_t *ret_out) {
+                                            const uint8_t *arg_tys, uint8_t ret_ty,
+                                            uint64_t *ret_out) {
     (void)rt;
     (void)args;
+    (void)arg_tys;
     (void)ret_out;
     nested_reentry_ctx_t *nc = (nested_reentry_ctx_t *)ctx;
     assert(callee == nc->expected_callee);
-    assert(argc == 0u && !has_ret);
+    assert(argc == 0u && ret_ty == TY_VOID);
     nc->calls++;
     /* Re-enter stag_vm_call on fn 1, which raises an uncaught exception.
        Inner stag_vm_call must clean up its ctx, decrement vm_rt_exec_depth,
@@ -2162,6 +2185,108 @@ static void test_nested_reentry_exn_rethrow(void) {
     puts("  [ok] nested native-hook re-entry & uncaught exception rethrow");
 }
 
+static void test_fn_sig_and_atomic_tier_slot(void) {
+    /* Module with fn 0 (entry -> void), fn 1(x: i64, y: f64) -> i64: Tier-0 returns x + 1,
+       fn 2(callee: raw, x: i64, y: f64) -> i64: indirect_call callee(x, y),
+       fn 3(x: i64, y: f64) -> i64: direct_call fn 1(x, y). */
+    buf_t b = {0};
+    put_header(&b, 0, 0, 0);
+    put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
+    put_u32(&b, 4);
+
+    /* fn 0 */
+    put_u32(&b, 0); put_u16(&b, 0); put_u8(&b, TY_VOID); put_u8(&b, 0);
+    put_u32(&b, NO_SHADOW); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
+    put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
+    put_u32(&b, 1); put_instr(&b, OP_RET, 0, 0, 0, 0, 0);
+
+    /* fn 1(x: i64, y: f64) -> i64: x + 1 */
+    put_u32(&b, 4); put_u16(&b, 2); put_u8(&b, TY_I64); put_u8(&b, 0);
+    put_u8(&b, TY_I64); put_u8(&b, TY_F64);
+    put_u32(&b, NO_SHADOW); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
+    put_u32(&b, 1); put_u64(&b, 1);
+    put_u32(&b, 0); put_u32(&b, 0);
+    put_u32(&b, 3);
+    put_instr(&b, OP_CONST64, 0, 0, 2, 0, 0);
+    put_instr(&b, OP_BINOP, BIN_ADD, 8, 3, 0, 2);
+    put_instr(&b, OP_RET, 1, 0, 0, 3, 0);
+
+    /* fn 2(callee: raw, x: i64, y: f64) -> i64 */
+    put_u32(&b, 4); put_u16(&b, 3); put_u8(&b, TY_I64); put_u8(&b, 0);
+    put_u8(&b, TY_PTR_RAW); put_u8(&b, TY_I64); put_u8(&b, TY_F64);
+    put_u32(&b, NO_SHADOW); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
+    put_u32(&b, 0);
+    put_u32(&b, 2); put_u32(&b, 1); put_u32(&b, 2);
+    put_u8(&b, TY_I64); put_u8(&b, TY_F64);
+    put_u32(&b, 0);
+    put_u32(&b, 2);
+    put_instr(&b, OP_INDIRECT_CALL, VM_INDIRECT_HAS_DST_BIT | TY_I64, 2, 3, 0, 0);
+    put_instr(&b, OP_RET, 1, 0, 0, 3, 0);
+
+    /* fn 3(x: i64, y: f64) -> i64: direct call fn 1 */
+    put_u32(&b, 3); put_u16(&b, 2); put_u8(&b, TY_I64); put_u8(&b, 0);
+    put_u8(&b, TY_I64); put_u8(&b, TY_F64);
+    put_u32(&b, NO_SHADOW); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
+    put_u32(&b, 0);
+    put_u32(&b, 2); put_u32(&b, 0); put_u32(&b, 1);
+    put_u8(&b, TY_I64); put_u8(&b, TY_F64);
+    put_u32(&b, 0);
+    put_u32(&b, 2);
+    put_instr(&b, OP_DIRECT_CALL, 1, 2, 2, 1, 0);
+    put_instr(&b, OP_RET, 1, 0, 0, 2, 0);
+
+    stag_vm_module_t *mod = NULL;
+    char *err = NULL;
+    assert(stag_vm_load(b.data, b.len, &mod, &err) == STAG_VM_OK);
+    free(b.data);
+
+    assert(stag_vm_entry_fn(mod) == 0u);
+    uint16_t np = 0;
+    const uint8_t *ptys = NULL;
+    uint8_t rty = 0;
+    assert(stag_vm_fn_sig(mod, 1, &np, &ptys, &rty));
+    assert(np == 2u && ptys[0] == TY_I64 && ptys[1] == TY_F64 && rty == TY_I64);
+    assert(!stag_vm_fn_sig(mod, 99, &np, &ptys, &rty));
+
+    int stub_marker = 0, native_marker = 0;
+    stag_atomic_ptr_t slot_target;
+    stag_atomic_u64_t slot_calls;
+    stag_atomic_ptr_init(&slot_target, NULL);
+    stag_atomic_u64_init(&slot_calls, 0u);
+    assert(!stag_vm_is_initialized(mod));
+    assert(stag_vm_module_sig_hash(mod) != 0u);
+    assert(stag_vm_set_fn_code_ptr(mod, 1, &stub_marker) == STAG_VM_OK);
+    assert(stag_vm_bind_tier_slot(mod, 1, &slot_target, &slot_calls) == STAG_VM_OK);
+
+    stag_rt_t *rt = stag_rt_init();
+    assert(stag_vm_init(mod, rt) == STAG_VM_OK);
+    assert(stag_vm_is_initialized(mod));
+
+    uint64_t rv = 0;
+    uint64_t args_direct[2] = {41u, 0u};
+    uint64_t args_indirect[3] = {(uintptr_t)&stub_marker, 41u, 0u};
+    assert(stag_vm_call(mod, 3, 2, args_direct, NULL, &rv) == STAG_VM_OK);
+    assert(rv == 42u && stag_atomic_u64_load(&slot_calls) == 1u);
+    assert(stag_vm_call(mod, 2, 3, args_indirect, NULL, &rv) == STAG_VM_OK);
+    assert(rv == 42u && stag_atomic_u64_load(&slot_calls) == 2u);
+
+    /* Flip atomic target to native_marker without mutating mod!
+       With no hook installed, both direct & indirect calls MUST see tiered-up
+       target and fail with STAG_VM_ERR_RUNTIME without incrementing slot_calls. */
+    stag_atomic_ptr_store(&slot_target, &native_marker);
+    assert(stag_vm_call(mod, 3, 2, args_direct, NULL, &rv) == STAG_VM_ERR_RUNTIME);
+    assert(stag_vm_call(mod, 2, 3, args_indirect, NULL, &rv) == STAG_VM_ERR_RUNTIME);
+    assert(stag_atomic_u64_load(&slot_calls) == 2u);
+
+    /* Post-init interop owner claim MUST be rejected with STAG_VM_ERR_ALREADY_INIT. */
+    int dummy_owner = 0;
+    assert(stag_vm_claim_interop_owner(mod, &dummy_owner, rt) == STAG_VM_ERR_ALREADY_INIT);
+
+    stag_rt_destroy(rt);
+    stag_vm_destroy(mod);
+    puts("  [ok] stag_vm_fn_sig & lock-free atomic stag_vm_bind_tier_slot");
+}
+
 int main(void) {
     puts("Running C11 Tier-0 VM unit & stress tests...");
     test_malformed_bytecode();
@@ -2182,6 +2307,7 @@ int main(void) {
     test_pointer_conflicts_and_mutator_guards();
     test_same_frame_region_exit_and_depth_limit();
     test_nested_reentry_exn_rethrow();
+    test_fn_sig_and_atomic_tier_slot();
     puts("All C11 Tier-0 VM unit & stress tests passed!");
     return 0;
 }

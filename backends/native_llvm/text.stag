@@ -28,6 +28,9 @@ let handler i = cat ["%handler"; n i]
 let global i = cat ["@stag.global."; n i]
 let data i = cat ["@stag.static."; n i]
 let exn_id i = cat ["@stag.exn_id."; n i]
+let shared_global i = cat ["@stag.shared.g."; n i]
+let shared_static i = cat ["@stag.shared.s."; n i]
+let shared_stub i = cat ["@stag.shared.stub."; n i]
 let gep base offset = cat ["getelementptr i8, ptr "; base; ", i64 "; offset]
 let address base bytes = cat ["getelementptr (i8, ptr "; base; ", i64 "; n bytes; ")"]
 let c_ty abi = match X.abi_ty abi with T.Ptr T.Gc -> "i64" | t -> ty t
@@ -39,7 +42,11 @@ let bytes s =
   let escape c = let k = Core.Char.code c in cat ["\\"; hex (I.div k 16); hex (I.rem k 16)] in
   cat ["["; n (S.length s); " x i8] c\""; cat (L.map escape (S.to_list s)); "\""]
 
-type mode = Standalone | Module of string
+type mode = Standalone | Module of string | Tiered of string
+
+let module_reserved_names prefix =
+  [cat [prefix; "_init"]; cat [prefix; "_entry"]; cat [prefix; "_fns"];
+   cat [prefix; "_bind"]; cat [prefix; "_meta"]]
 
 let standalone_declarations = {|
 declare ptr @stag_rt_init_v2()
@@ -48,9 +55,12 @@ declare void @stag_rt_destroy(ptr)
 declare void @stag_rt_register_exn(ptr, i32, ptr)
 |}
 
-let common_declarations = {|
+let owning_declarations = {|
 declare void @stag_rt_register_roots(ptr, ptr, i64)
 declare void @stag_rt_register_static_blocks(ptr, ptr, i64)
+|}
+
+let common_declarations = {|
 declare void @stag_rt_shadow_enter_chunk(ptr, i64) cold
 declare void @stag_rt_shadow_leave_chunk(ptr) cold
 declare ptr @stag_rt_call_args(ptr, i64)
@@ -88,7 +98,12 @@ let runtime_params op xs =
   | false -> xs
 let create mode =
   let buf = Core.Buffer.create () in
-  (match mode with Standalone -> Core.Buffer.add_string buf standalone_declarations | Module _ -> ());
+  (match mode with
+   | Standalone ->
+     Core.Buffer.add_string buf standalone_declarations;
+     Core.Buffer.add_string buf owning_declarations
+   | Module _ -> Core.Buffer.add_string buf owning_declarations
+   | Tiered _ -> ());
   Core.Buffer.add_string buf common_declarations;
   L.iter (fun op ->
     match X.signature op with params, _ ->
@@ -116,10 +131,7 @@ let declare_once m name (a : X.c_sig) =
 let reserved_for_mode mode name =
   match mode with
   | Standalone -> false
-  | Module prefix ->
-    match S.equal name (cat [prefix; "_init"]), S.equal name (cat [prefix; "_entry"]) with
-    | false, false -> false
-    | _ -> true
+  | Module prefix | Tiered prefix -> L.mem S.equal name (module_reserved_names prefix)
 
 let declare m name abi =
   match X.valid_c_signature name abi, reserved_for_mode m.mode name with
@@ -153,76 +165,137 @@ let descriptor m array size bits =
     name
 
 let startup m (p : P.t) =
-  let static pair =
-    match pair with
-    | id, value ->
-      let emit fields h body =
-        line m (cat [data id; " = private constant { i64, "; fields; " } { i64 ";
-          n (H.encode H.Immortal h); ", "; body; " }, align "; n A.word_bytes])
-      in
-      (match value with
-       | P.Bytes s ->
-         let len = S.length s in
-         let storage = match len with 0 -> "\000" | _ -> s in
-         emit (cat ["["; n (S.length storage); " x i8]"]) (H.Byte_length len) (bytes storage)
-       | P.Closure k -> emit "ptr" (H.Inline (1,0)) (cat ["ptr "; fn k]));
-      cat ["ptr "; address (data id) A.header_bytes]
-  in
-  let statics = L.map static p.statics in
-  let count = L.length statics in
-  line m (cat ["@stag.blocks = private constant ["; n count; " x ptr] ["; comma statics; "]"]);
-  L.iter (fun (g : P.global) -> line m (cat [global g.id; " = private global ["; n g.size; " x i8] zeroinitializer, align "; n A.word_bytes])) p.globals;
-  let exn_name id = cat ["@stag.exn."; n id] in
-  L.iter (fun pair -> match pair with id, name ->
-    line m (cat [exn_name id; " = private constant "; bytes (cat [name; "\000"])])) p.exceptions;
-  let register_data (_ : unit) =
-    line m (cat ["  call void @stag_rt_register_static_blocks(ptr %rt, ptr @stag.blocks, i64 "; n count; ")"]);
-    L.iter (fun (g : P.global) ->
-      L.iter (fun i -> line m (cat ["  call void @stag_rt_register_roots(ptr %rt, ptr ";
-        address (global g.id) (I.mul A.word_bytes i); ", i64 1)"])) (Bits.indices g.bitmap)) p.globals
-  in
-  let result = (P.fn p p.entry).ret_ty in
   match m.mode with
-  | Standalone ->
-    line m "define i32 @main(i32 %argc, ptr %argv) {";
-    line m "  %rt = call ptr @stag_rt_init_v2()";
-    line m "  call void @stag_rt_set_args(ptr %rt, i32 signext %argc, ptr %argv)";
-    register_data ();
+  | Tiered prefix ->
+    L.iter (fun (g : P.global) ->
+      line m (cat [shared_global g.id; " = private global ptr null, align "; n A.word_bytes])) p.globals;
     L.iter (fun pair -> match pair with id, _ ->
-      line m (cat ["  call void @stag_rt_register_exn(ptr %rt, i32 "; n id; ", ptr "; exn_name id; ")"])) p.exceptions;
-    let status = match result with None -> "0" | Some _ -> "%status" in
-    let assign = match result with None -> "" | Some _ -> "%status = " in
-    line m (cat ["  "; assign; "call tailcc "; ret result; " "; fn p.entry; "(ptr %rt)"]);
-    line m "  call void @stag_rt_destroy(ptr %rt)";
-    line m (cat ["  ret i32 "; status; "\n}"])
-  | Module prefix ->
-    (match p.exceptions with
-     | [] -> ()
-     | _ ->
-       line m "declare i32 @stag_rt_alloc_exn_tag(ptr, ptr)";
-       L.iter (fun pair -> match pair with id, _ ->
-         line m (cat [exn_id id; " = private global i32 0, align 4"])) p.exceptions);
+      line m (cat [shared_static id; " = private global ptr null, align "; n A.word_bytes])) p.statics;
+    L.iter (fun pair -> match pair with id, _ ->
+      line m (cat [exn_id id; " = private global i32 0, align 4"])) p.exceptions;
+    L.iter (fun (f : F.t) ->
+      line m (cat [shared_stub f.id; " = private global ptr null, align "; n A.word_bytes])) p.functions;
     line m "declare void @llvm.trap() cold noreturn";
-    line m "@stag.init_done = private global i1 false";
-    line m (cat ["define void @"; prefix; "_init(ptr %rt) {"]);
-    line m "  %done = load i1, ptr @stag.init_done";
-    line m "  br i1 %done, label %already_init, label %do_init";
-    line m "already_init:";
+    line m "@stag.bind_done = private global i1 false";
+    line m (cat ["define void @"; prefix; "_bind(ptr %globals_ptrs, ptr %statics_ptrs, ptr %exn_ids, ptr %stub_ptrs) {"]);
+    line m "  %done = load i1, ptr @stag.bind_done";
+    line m "  br i1 %done, label %already_bound, label %do_bind";
+    line m "already_bound:";
     line m "  call void @llvm.trap()";
     line m "  unreachable";
-    line m "do_init:";
-    line m "  store i1 true, ptr @stag.init_done";
-    register_data ();
-    L.iter (fun pair -> match pair with id, _ ->
-      let slot = cat ["%exn."; n id] in
-      line m (cat ["  "; slot; " = call i32 @stag_rt_alloc_exn_tag(ptr %rt, ptr "; exn_name id; ")"]);
-      line m (cat ["  store i32 "; slot; ", ptr "; exn_id id; ", align 4"])) p.exceptions;
+    line m "do_bind:";
+    line m "  store i1 true, ptr @stag.bind_done";
+    L.iteri (fun idx (g : P.global) ->
+      let ptr_v = cat ["%gp."; n idx] in
+      let val_v = cat ["%gv."; n idx] in
+      line m (cat ["  "; ptr_v; " = getelementptr ptr, ptr %globals_ptrs, i64 "; n idx]);
+      line m (cat ["  "; val_v; " = load ptr, ptr "; ptr_v; ", align "; n A.word_bytes]);
+      line m (cat ["  store ptr "; val_v; ", ptr "; shared_global g.id; ", align "; n A.word_bytes])) p.globals;
+    L.iteri (fun idx pair -> match pair with id, _ ->
+      let ptr_v = cat ["%sp."; n idx] in
+      let val_v = cat ["%sv."; n idx] in
+      line m (cat ["  "; ptr_v; " = getelementptr ptr, ptr %statics_ptrs, i64 "; n idx]);
+      line m (cat ["  "; val_v; " = load ptr, ptr "; ptr_v; ", align "; n A.word_bytes]);
+      line m (cat ["  store ptr "; val_v; ", ptr "; shared_static id; ", align "; n A.word_bytes])) p.statics;
+    L.iteri (fun idx pair -> match pair with id, _ ->
+      let ptr_v = cat ["%ep."; n idx] in
+      let val_v = cat ["%ev."; n idx] in
+      line m (cat ["  "; ptr_v; " = getelementptr i32, ptr %exn_ids, i64 "; n idx]);
+      line m (cat ["  "; val_v; " = load i32, ptr "; ptr_v; ", align 4"]);
+      line m (cat ["  store i32 "; val_v; ", ptr "; exn_id id; ", align 4"])) p.exceptions;
+    L.iteri (fun idx (f : F.t) ->
+      let ptr_v = cat ["%fp."; n idx] in
+      let val_v = cat ["%fv."; n idx] in
+      line m (cat ["  "; ptr_v; " = getelementptr ptr, ptr %stub_ptrs, i64 "; n idx]);
+      line m (cat ["  "; val_v; " = load ptr, ptr "; ptr_v; ", align "; n A.word_bytes]);
+      line m (cat ["  store ptr "; val_v; ", ptr "; shared_stub f.id; ", align "; n A.word_bytes])) p.functions;
     line m "  ret void\n}";
-    line m (cat ["define "; ret result; " @"; prefix; "_entry(ptr %rt) {"]);
-    (match result with
-     | None ->
-       line m (cat ["  call tailcc void "; fn p.entry; "(ptr %rt)"]);
-       line m "  ret void\n}"
-     | Some t ->
-       line m (cat ["  %result = call tailcc "; ty t; " "; fn p.entry; "(ptr %rt)"]);
-       line m (cat ["  ret "; ty t; " %result\n}"]))
+    let sig_hash = U64.to_string (P.sig_hash p) in
+    let fn_count = L.length p.functions in
+    let global_count = L.length p.globals in
+    let static_count = L.length p.statics in
+    let exn_count = L.length p.exceptions in
+    line m (cat ["@"; prefix; "_meta = constant { i64, i32, i32, i32, i32 } { i64 "; sig_hash;
+      ", i32 "; n fn_count; ", i32 "; n global_count; ", i32 "; n static_count;
+      ", i32 "; n exn_count; " }, align "; n A.word_bytes]);
+    let fn_ptrs = L.map (fun (f : F.t) -> cat ["ptr "; fn f.id]) p.functions in
+    line m (cat ["@"; prefix; "_fns = constant ["; n fn_count; " x ptr] [";
+      comma fn_ptrs; "], align "; n A.word_bytes])
+  | Standalone | Module _ ->
+    let static pair =
+      match pair with
+      | id, value ->
+        let emit fields h body =
+          line m (cat [data id; " = private constant { i64, "; fields; " } { i64 ";
+            n (H.encode H.Immortal h); ", "; body; " }, align "; n A.word_bytes])
+        in
+        (match value with
+         | P.Bytes s ->
+           let len = S.length s in
+           let storage = match len with 0 -> "\000" | _ -> s in
+           emit (cat ["["; n (S.length storage); " x i8]"]) (H.Byte_length len) (bytes storage)
+         | P.Closure k -> emit "ptr" (H.Inline (1,0)) (cat ["ptr "; fn k]));
+        cat ["ptr "; address (data id) A.header_bytes]
+    in
+    let statics = L.map static p.statics in
+    let count = L.length statics in
+    line m (cat ["@stag.blocks = private constant ["; n count; " x ptr] ["; comma statics; "]"]);
+    L.iter (fun (g : P.global) -> line m (cat [global g.id; " = private global ["; n g.size; " x i8] zeroinitializer, align "; n A.word_bytes])) p.globals;
+    let exn_name id = cat ["@stag.exn."; n id] in
+    L.iter (fun pair -> match pair with id, name ->
+      line m (cat [exn_name id; " = private constant "; bytes (cat [name; "\000"])])) p.exceptions;
+    let register_data (_ : unit) =
+      line m (cat ["  call void @stag_rt_register_static_blocks(ptr %rt, ptr @stag.blocks, i64 "; n count; ")"]);
+      L.iter (fun (g : P.global) ->
+        L.iter (fun i -> line m (cat ["  call void @stag_rt_register_roots(ptr %rt, ptr ";
+          address (global g.id) (I.mul A.word_bytes i); ", i64 1)"])) (Bits.indices g.bitmap)) p.globals
+    in
+    let result = (P.fn p p.entry).ret_ty in
+    match m.mode with
+    | Standalone ->
+      line m "define i32 @main(i32 %argc, ptr %argv) {";
+      line m "  %rt = call ptr @stag_rt_init_v2()";
+      line m "  call void @stag_rt_set_args(ptr %rt, i32 signext %argc, ptr %argv)";
+      register_data ();
+      L.iter (fun pair -> match pair with id, _ ->
+        line m (cat ["  call void @stag_rt_register_exn(ptr %rt, i32 "; n id; ", ptr "; exn_name id; ")"])) p.exceptions;
+      let status = match result with None -> "0" | Some _ -> "%status" in
+      let assign = match result with None -> "" | Some _ -> "%status = " in
+      line m (cat ["  "; assign; "call tailcc "; ret result; " "; fn p.entry; "(ptr %rt)"]);
+      line m "  call void @stag_rt_destroy(ptr %rt)";
+      line m (cat ["  ret i32 "; status; "\n}"])
+    | Module prefix ->
+      (match p.exceptions with
+       | [] -> ()
+       | _ ->
+         line m "declare i32 @stag_rt_alloc_exn_tag(ptr, ptr)";
+         L.iter (fun pair -> match pair with id, _ ->
+           line m (cat [exn_id id; " = private global i32 0, align 4"])) p.exceptions);
+      line m "declare void @llvm.trap() cold noreturn";
+      line m "@stag.init_done = private global i1 false";
+      line m (cat ["define void @"; prefix; "_init(ptr %rt) {"]);
+      line m "  %done = load i1, ptr @stag.init_done";
+      line m "  br i1 %done, label %already_init, label %do_init";
+      line m "already_init:";
+      line m "  call void @llvm.trap()";
+      line m "  unreachable";
+      line m "do_init:";
+      line m "  store i1 true, ptr @stag.init_done";
+      register_data ();
+      L.iter (fun pair -> match pair with id, _ ->
+        let slot = cat ["%exn."; n id] in
+        line m (cat ["  "; slot; " = call i32 @stag_rt_alloc_exn_tag(ptr %rt, ptr "; exn_name id; ")"]);
+        line m (cat ["  store i32 "; slot; ", ptr "; exn_id id; ", align 4"])) p.exceptions;
+      line m "  ret void\n}";
+      let fn_ptrs = L.map (fun (f : F.t) -> cat ["ptr "; fn f.id]) p.functions in
+      line m (cat ["@"; prefix; "_fns = constant ["; n (L.length fn_ptrs); " x ptr] [";
+        comma fn_ptrs; "], align "; n A.word_bytes]);
+      line m (cat ["define "; ret result; " @"; prefix; "_entry(ptr %rt) {"]);
+      (match result with
+       | None ->
+         line m (cat ["  call tailcc void "; fn p.entry; "(ptr %rt)"]);
+         line m "  ret void\n}"
+       | Some t ->
+         line m (cat ["  %result = call tailcc "; ty t; " "; fn p.entry; "(ptr %rt)"]);
+         line m (cat ["  ret "; ty t; " %result\n}"]))
+    | Tiered _ -> ()
