@@ -1,0 +1,648 @@
+module I = Core.Int
+module L = Core.List
+module M = Core.Map
+module S = Core.String
+module B = Core.Buffer
+module X = Native_ir.Instr
+module T = Native_ir.Ty
+module E = Native_ir.Terminator
+module Blk = Native_ir.Block
+module F = Native_ir.Func
+module P = Native_ir.Program
+module Bits = Native_layout.Bitmap
+module Slot = Native_ir.Stack_slot
+module Exn = Native_ir.Exn_slot
+module A = Native_layout.Abi_header
+module K = Native_layout.Checked
+module Fmt = Format
+
+type type_desc_entry = {
+  size_words : int;
+  ptrdata_words : int;
+  bitmap : list[int];
+}
+
+type array_desc_entry = {
+  elem_size : int;
+  elem_words : int;
+  ptrdata_words : int;
+  bitmap : list[int];
+}
+
+type extern_entry = {
+  name : string;
+  abi : X.c_sig;
+}
+
+type mod_ctx = {
+  fn_map : M.t[int, int, gc];
+  static_map : M.t[int, int, gc];
+  global_map : M.t[int, int, gc];
+  exn_map : M.t[int, int, gc];
+  type_descs : array[type_desc_entry];
+  type_desc_map : ptr[M.t[list[int], int, gc]];
+  array_descs : array[array_desc_entry];
+  array_desc_map : ptr[M.t[list[int], int, gc]];
+  externs : array[extern_entry];
+  extern_map : ptr[M.t[string, int, gc]];
+}
+
+type raw_instr = {
+  op : int;
+  sub : int;
+  aux : int;
+  dst : int;
+  a : int;
+  b : int;
+}
+
+type target_ref =
+  | Block_target of int
+  | Tramp_target of int
+
+type switch_table = {
+  width : int;
+  default_target : target_ref;
+  cases : list[int * target_ref];
+}
+
+type compiled_fn = {
+  num_regs : int;
+  num_params : int;
+  ret_ty : option[T.t];
+  uses_caller_region : bool;
+  param_tys : list[T.t];
+  shadow_desc_idx : int;
+  rooted_regs : list[int * int];
+  stack_slots : list[int * int];
+  num_exn_slots : int;
+  consts : array[int];
+  arg_pool : array[int];
+  switches : list[int * int * list[int * int]];
+  code : array[raw_instr];
+}
+
+let find_exn cmp m k msg =
+  match M.find cmp m k with
+  | Some v -> v
+  | None -> raise (Invalid_argument msg)
+
+let intern_type_desc_words (mc : mod_ctx) size_words bitmap =
+  let ptrdata = Bits.ptrdata_words bitmap in
+  let words = Bits.words bitmap in
+  let key = Cons (Box.make (size_words, Cons (Box.make (ptrdata, words)))) in
+  match M.find (L.compare I.compare) mc.type_desc_map.* key with
+  | Some idx -> idx
+  | None ->
+    let idx = Array.length mc.type_descs in
+    Array.push mc.type_descs {size_words = size_words; ptrdata_words = ptrdata; bitmap = words};
+    mc.type_desc_map.* <- M.add (L.compare I.compare) mc.type_desc_map.* key idx;
+    idx
+
+let intern_type_desc (mc : mod_ctx) (d : X.descriptor) =
+  intern_type_desc_words mc (A.words_for_bytes d.bytes) d.bitmap
+
+let intern_array_desc (mc : mod_ctx) (d : X.descriptor) =
+  let elem_words = A.words_for_bytes d.bytes in
+  let ptrdata = Bits.ptrdata_words d.bitmap in
+  let words = Bits.words d.bitmap in
+  let key = Cons (Box.make (d.bytes, Cons (Box.make (elem_words, Cons (Box.make (ptrdata, words)))))) in
+  match M.find (L.compare I.compare) mc.array_desc_map.* key with
+  | Some idx -> idx
+  | None ->
+    let idx = Array.length mc.array_descs in
+    Array.push mc.array_descs {elem_size = d.bytes; elem_words = elem_words; ptrdata_words = ptrdata; bitmap = words};
+    mc.array_desc_map.* <- M.add (L.compare I.compare) mc.array_desc_map.* key idx;
+    idx
+
+let intern_extern (mc : mod_ctx) name (abi : X.c_sig) =
+  let _ = Fmt.abi_code abi.result in
+  let count_regs xs gprs fprs =
+    match xs with
+    | [] -> (gprs, fprs)
+    | Cons *(a, rest) ->
+      let _ = Fmt.abi_code (Some a) in
+      match a with
+      | X.Plain T.F32 | X.Plain T.F64 -> count_regs rest gprs (I.succ fprs)
+      | _ -> count_regs rest (I.succ gprs) fprs
+  in
+  (match count_regs abi.params 0 0 with
+   | gprs, fprs ->
+     match I.gt gprs Fmt.max_extern_gprs, I.gt fprs Fmt.max_extern_fprs with
+     | false, false -> ()
+     | _ -> raise (Invalid_argument "extern C signature exceeds VM ABI register limits"));
+  match M.find S.compare mc.extern_map.* name with
+  | Some idx -> idx
+  | None ->
+    let idx = Array.length mc.externs in
+    Array.push mc.externs {name = name; abi = abi};
+    mc.extern_map.* <- M.add S.compare mc.extern_map.* name idx;
+    idx
+
+let compile_fn (mc : mod_ctx) (orig : F.t) : compiled_fn =
+  let f = {orig with blocks = Native_ir.Cfg.rpo orig} in
+  let roots = Native_ir.Roots.plan_with 0 f in
+  let entry = L.hd_exn f.blocks in
+  let next_reg = Ptr.make 0 in
+  let reg_map = Ptr.make M.empty in
+  let ty_map = Ptr.make M.empty in
+  let bind pair =
+    match pair with
+    | v, t ->
+      let idx = next_reg.* in
+      next_reg.* <- I.succ idx;
+      reg_map.* <- M.add I.compare reg_map.* v idx;
+      ty_map.* <- M.add I.compare ty_map.* v t
+  in
+  L.iter bind entry.params;
+  let num_params = next_reg.* in
+  (match I.gt num_params 65535 with
+   | true -> raise (Invalid_argument "too many function parameters")
+   | false -> ());
+  let param_tys = L.map (fun pair -> match pair with _, t -> t) entry.params in
+  L.iter (fun (b : Blk.t) ->
+    (match I.equal b.id entry.id with true -> () | false -> L.iter bind b.params);
+    L.iter (fun (i : X.t) -> match i.dst with None -> () | Some pair -> bind pair) b.body) f.blocks;
+  let num_ssa = next_reg.* in
+  let temp_reg = num_ssa in
+  let used_temp = Ptr.make false in
+  let reg_of v = find_exn I.compare reg_map.* v "undefined register" in
+  let ty_of v = find_exn I.compare ty_map.* v "undefined register type" in
+
+  let shadow_desc_idx =
+    match roots.words with
+    | 0 -> Fmt.no_shadow_desc
+    | w ->
+      (match I.gt w Fmt.max_shadow_frame_words with
+       | true -> raise (Invalid_argument "shadow frame exceeds VM size limit")
+       | false -> ());
+      intern_type_desc_words mc w roots.bitmap
+  in
+  let rooted_regs =
+    L.map (fun pair -> match pair with v, word -> (reg_of v, word)) roots.registers
+  in
+  let slot_info = M.of_list I.compare (L.map (fun (s : Slot.t) -> (s.id, s)) f.slots) in
+  let slot_map = Ptr.make M.empty in
+  let stack_slots =
+    L.mapi (fun idx pair ->
+      match pair with
+      | id, word ->
+        slot_map.* <- M.add I.compare slot_map.* id idx;
+        let s = find_exn I.compare slot_info id "unknown stack slot" in
+        (word, s.align)) roots.slots
+  in
+  let exn_slot_map =
+    M.of_list I.compare (L.mapi (fun idx (e : Exn.t) -> (e.id, idx)) f.exceptions)
+  in
+  let block_by_id = M.of_list I.compare (L.map (fun (b : Blk.t) -> (b.id, b)) f.blocks) in
+
+  let consts : array[int] = [||] in
+  let const_map = Ptr.make M.empty in
+  let add_const k =
+    match M.find I.compare const_map.* k with
+    | Some idx -> idx
+    | None ->
+      let idx = Array.length consts in
+      Array.push consts k;
+      const_map.* <- M.add I.compare const_map.* k idx;
+      idx
+  in
+  let arg_pool : array[int] = [||] in
+  let push_args xs =
+    (match I.gt (L.length xs) 65535 with
+     | true -> raise (Invalid_argument "too many call arguments")
+     | false -> ());
+    let start = Array.length arg_pool in
+    L.iter (fun v -> Array.push arg_pool (reg_of v)) xs;
+    start
+  in
+  let code : array[raw_instr] = [||] in
+  let emit op sub aux dst a b =
+    let pc = Array.length code in
+    Array.push code {op = op; sub = sub; aux = aux; dst = dst; a = a; b = b};
+    pc
+  in
+  let tramps : array[E.edge] = [||] in
+  let edge_target (e : E.edge) =
+    match e.args with
+    | [] -> Block_target e.target
+    | _ ->
+      let tid = Array.length tramps in
+      Array.push tramps e;
+      Tramp_target tid
+  in
+  let emit_parallel_moves (e : E.edge) =
+    let target = find_exn I.compare block_by_id e.target "unknown block" in
+    let raw_pairs =
+      L.filter_map (fun pair ->
+        match pair with
+        | (dv, _), sv ->
+          let d = reg_of dv in
+          let s = reg_of sv in
+          match I.equal d s with true -> None | false -> Some (d, s)) (L.zip_exn target.params e.args)
+    in
+    let step pending =
+      match pending with
+      | [] -> ()
+      | _ ->
+        let is_src d = L.exists (fun p -> match p with _, s -> I.equal d s) pending in
+        let find_ready xs =
+          match xs with
+          | [] -> None
+          | Cons *(p, rest) ->
+            match p with d, _ ->
+              match is_src d with false -> Some p | true -> find_ready rest
+        in
+        match find_ready pending with
+        | Some (d, s) ->
+          let _ = emit Fmt.op_mov 0 0 d s 0 in
+          let rest = L.filter (fun p -> match p with pd, _ -> Core.Bool.not (I.equal pd d)) pending in
+          step rest
+        | None ->
+          used_temp.* <- true;
+          match pending with
+          | Cons *((d0, _), _) ->
+            let _ = emit Fmt.op_mov 0 0 temp_reg d0 0 in
+            let updated = L.map (fun p ->
+              match p with pd, ps ->
+                match I.equal ps d0 with true -> (pd, temp_reg) | false -> p) pending in
+            step updated
+          | [] -> ()
+    in
+    step raw_pairs
+  in
+  let emit_offset off =
+    match I.ge off (-2147483648), I.le off 2147483647 with
+    | true, true -> (0, I.band off 4294967295)
+    | _ -> (1, add_const off)
+  in
+  let emit_instr (i : X.t) =
+    let dst_req (_ : unit) =
+      match i.dst with
+      | Some (v, _) -> reg_of v
+      | None -> raise (Invalid_argument "expected destination register")
+    in
+    let dst_opt (_ : unit) =
+      match i.dst with
+      | None -> (0, 0)
+      | Some (v, _) -> (1, reg_of v)
+    in
+    let _ = match i.op with
+    | X.Const_i8 k -> emit Fmt.op_const32 1 0 (dst_req ()) (I.band k 255) 0
+    | X.Const_i16 k -> emit Fmt.op_const32 2 0 (dst_req ()) (I.band k 65535) 0
+    | X.Const_i32 k -> emit Fmt.op_const32 4 0 (dst_req ()) (I.band k 4294967295) 0
+    | X.Const_i64 k -> emit Fmt.op_const64 0 0 (dst_req ()) (add_const k) 0
+    | X.Const_f32 k -> emit Fmt.op_const32 4 0 (dst_req ()) (I.band k 4294967295) 0
+    | X.Const_f64 k -> emit Fmt.op_const64 0 0 (dst_req ()) (add_const k) 0
+    | X.Null_ptr _ -> emit Fmt.op_const32 8 0 (dst_req ()) 0 0
+    | X.Static_addr id -> emit Fmt.op_static_addr 0 0 (dst_req ()) (find_exn I.compare mc.static_map id "unknown static") 0
+    | X.Fn_addr id -> emit Fmt.op_fn_addr 0 0 (dst_req ()) (find_exn I.compare mc.fn_map id "unknown fn") 0
+    | X.Global_addr id -> emit Fmt.op_global_addr 0 0 (dst_req ()) (find_exn I.compare mc.global_map id "unknown global") 0
+    | X.Exn_tag id ->
+      (match I.lt id X.first_user_exn_tag with
+       | true -> emit Fmt.op_const32 8 0 (dst_req ()) id 0
+       | false -> emit Fmt.op_exn_tag 0 0 (dst_req ()) (find_exn I.compare mc.exn_map id "unknown exn") 0)
+    | X.Stack_slot_addr id -> emit Fmt.op_stack_slot_addr 0 0 (dst_req ()) (find_exn I.compare slot_map.* id "unknown slot") 0
+    | X.Exn_slot_addr id -> emit Fmt.op_exn_slot_addr 0 0 (dst_req ()) (find_exn I.compare exn_slot_map id "unknown exn slot") 0
+    | X.Binop (k, a, b) -> emit Fmt.op_binop (Fmt.binop_code k) (T.bytes (ty_of a)) (dst_req ()) (reg_of a) (reg_of b)
+    | X.Fbinop (k, a, b) -> emit Fmt.op_fbinop (Fmt.fbinop_code k) (T.bytes (ty_of a)) (dst_req ()) (reg_of a) (reg_of b)
+    | X.Icmp (k, a, b) -> emit Fmt.op_icmp (Fmt.icmp_code k) (T.bytes (ty_of a)) (dst_req ()) (reg_of a) (reg_of b)
+    | X.Fcmp (k, a, b) -> emit Fmt.op_fcmp (Fmt.fcmp_code k) (T.bytes (ty_of a)) (dst_req ()) (reg_of a) (reg_of b)
+    | X.Neg a -> emit Fmt.op_unary Fmt.unary_neg (T.bytes (ty_of a)) (dst_req ()) (reg_of a) 0
+    | X.Not a -> emit Fmt.op_unary Fmt.unary_not (T.bytes (ty_of a)) (dst_req ()) (reg_of a) 0
+    | X.Fneg a -> emit Fmt.op_unary Fmt.unary_fneg (T.bytes (ty_of a)) (dst_req ()) (reg_of a) 0
+    | X.Cast (k, a, dst_ty) ->
+      let aux = I.bor (K.left (T.bytes (ty_of a)) 8) (T.bytes dst_ty) in
+      emit Fmt.op_cast (Fmt.cast_code k) aux (dst_req ()) (reg_of a) 0
+    | X.Ptr_add (p, off) -> emit Fmt.op_ptr_add 0 0 (dst_req ()) (reg_of p) (reg_of off)
+    | X.Load (p, off, t) ->
+      (match emit_offset off with mode, b -> emit Fmt.op_load (T.bytes t) mode (dst_req ()) (reg_of p) b)
+    | X.Store (p, off, v, t) ->
+      (match emit_offset off with mode, b -> emit Fmt.op_store (T.bytes t) mode (reg_of v) (reg_of p) b)
+    | X.Memcpy (d, s, len) -> emit Fmt.op_memcpy 0 0 (reg_of d) (reg_of s) (reg_of len)
+    | X.Memzero (d, len) -> emit Fmt.op_memzero 0 0 0 (reg_of d) (reg_of len)
+    | X.Gc_alloc h -> emit Fmt.op_gc_alloc 0 0 (dst_req ()) (reg_of h) 0
+    | X.Gc_alloc_fixed d -> emit Fmt.op_gc_alloc_fixed 0 0 (dst_req ()) (intern_type_desc mc d) 0
+    | X.Gc_alloc_array (d, cap) -> emit Fmt.op_gc_alloc_array 0 0 (dst_req ()) (intern_array_desc mc d) (reg_of cap)
+    | X.Region_enter -> emit Fmt.op_region_enter 0 0 (dst_req ()) 0 0
+    | X.Region_exit m -> emit Fmt.op_region_exit 0 0 0 (reg_of m) 0
+    | X.Region_current -> emit Fmt.op_region_current 0 0 (dst_req ()) 0 0
+    | X.Region_set m -> emit Fmt.op_region_set 0 0 (dst_req ()) (reg_of m) 0
+    | X.Region_alloc (m, h) -> emit Fmt.op_region_alloc 0 0 (dst_req ()) (reg_of m) (reg_of h)
+    | X.Region_alloc_fixed (m, d) -> emit Fmt.op_region_alloc_fixed 0 0 (dst_req ()) (reg_of m) (intern_type_desc mc d)
+    | X.Region_alloc_array (m, d, cap) ->
+      let start = push_args [m; cap] in
+      emit Fmt.op_region_alloc_array 0 0 (dst_req ()) start (intern_array_desc mc d)
+    | X.Checkpoint x -> emit Fmt.op_checkpoint 0 0 0 (reg_of x) 0
+    | X.Direct_call (id, xs, _) ->
+      (match dst_opt () with has_dst, dst ->
+        let start = push_args xs in
+        emit Fmt.op_direct_call has_dst (L.length xs) dst (find_exn I.compare mc.fn_map id "unknown callee") start)
+    | X.Indirect_call (callee, xs, _) ->
+      (match dst_opt () with has_dst, dst ->
+        let start = push_args xs in
+        emit Fmt.op_indirect_call has_dst (L.length xs) dst (reg_of callee) start)
+    | X.Runtime_call (op, xs) ->
+      (match dst_opt () with has_dst, dst ->
+        let start = push_args xs in
+        let aux = I.bor (K.left has_dst 8) (L.length xs) in
+        emit Fmt.op_runtime_call (Fmt.runtime_code op) aux dst start 0)
+    | X.Extern_c_call (name, abi, xs) ->
+      (match dst_opt () with has_dst, dst ->
+        let start = push_args xs in
+        let idx = intern_extern mc name abi in
+        emit Fmt.op_extern_c_call has_dst (L.length xs) dst idx start)
+    | X.Exn_push id -> emit Fmt.op_exn_push 0 0 0 (find_exn I.compare exn_slot_map id "unknown exn slot") 0
+    | X.Exn_pop id -> emit Fmt.op_exn_pop 0 0 0 (find_exn I.compare exn_slot_map id "unknown exn slot") 0
+    | X.Exn_setjmp id -> emit Fmt.op_exn_setjmp 0 0 (dst_req ()) (find_exn I.compare exn_slot_map id "unknown exn slot") 0
+    | X.Take_pending_exn -> emit Fmt.op_take_pending_exn 0 0 (dst_req ()) 0 0
+    | X.Opaque x -> emit Fmt.op_opaque 0 0 0 (reg_of x) 0
+    in ()
+  in
+
+  let block_pc = Ptr.make M.empty in
+  let jmp_patches : array[int * target_ref] = [||] in
+  let br_patches : array[int * target_ref * target_ref] = [||] in
+  let switches : array[switch_table] = [||] in
+
+  let check_exn_adjacency (xs : list[X.t]) =
+    match xs with
+    | [] -> ()
+    | Cons *(i, rest) ->
+      match i.op with
+      | X.Exn_push id ->
+        (match rest with
+         | Cons *(next, tail) ->
+           (match next.op with
+            | X.Exn_setjmp id2 ->
+              (match I.equal id id2 with
+               | true -> check_exn_adjacency tail
+               | false -> raise (Invalid_argument "Exn_push must be immediately followed by matching Exn_setjmp"))
+            | _ -> raise (Invalid_argument "Exn_push must be immediately followed by matching Exn_setjmp"))
+         | [] -> raise (Invalid_argument "Exn_push must be immediately followed by matching Exn_setjmp"))
+      | X.Exn_setjmp _ ->
+        raise (Invalid_argument "Exn_setjmp must be immediately preceded by matching Exn_push")
+      | _ -> check_exn_adjacency rest
+  in
+
+  let emit_block (b : Blk.t) =
+    block_pc.* <- M.add I.compare block_pc.* b.id (Array.length code);
+    check_exn_adjacency b.body;
+    L.iter emit_instr b.body;
+    match b.term with
+    | E.Jump e ->
+      emit_parallel_moves e;
+      let pc = emit Fmt.op_jmp 0 0 0 0 0 in
+      Array.push jmp_patches (pc, Block_target e.target)
+    | E.Branch (cond, then_e, else_e) ->
+      let t1 = edge_target then_e in
+      let t2 = edge_target else_e in
+      let pc = emit Fmt.op_br 0 0 (reg_of cond) 0 0 in
+      Array.push br_patches (pc, t1, t2)
+    | E.Switch (x, cases, default_e) ->
+      let t = ty_of x in
+      let mask = T.mask t in
+      let sw_cases = L.map (fun pair ->
+        match pair with k, e -> (I.band k mask, edge_target e)) cases in
+      let def_t = edge_target default_e in
+      let sw_idx = Array.length switches in
+      Array.push switches {width = T.bytes t; default_target = def_t; cases = sw_cases};
+      let _ = emit Fmt.op_switch 0 0 0 (reg_of x) sw_idx in
+      ()
+    | E.Return None -> let _ = emit Fmt.op_ret 0 0 0 0 0 in ()
+    | E.Return (Some v) -> let _ = emit Fmt.op_ret 1 0 0 (reg_of v) 0 in ()
+    | E.Tail_call (E.Direct id, xs) ->
+      let start = push_args xs in
+      let _ = emit Fmt.op_tail_call_direct 0 (L.length xs) 0 (find_exn I.compare mc.fn_map id "unknown callee") start in
+      ()
+    | E.Tail_call (E.Indirect (callee, _), xs) ->
+      let start = push_args xs in
+      let _ = emit Fmt.op_tail_call_indirect 0 (L.length xs) 0 (reg_of callee) start in
+      ()
+    | E.Raise v -> let _ = emit Fmt.op_raise 0 0 0 (reg_of v) 0 in ()
+    | E.Unreachable -> let _ = emit Fmt.op_unreachable 0 0 0 0 0 in ()
+  in
+  L.iter emit_block f.blocks;
+
+  let tramp_pc = Array.make (Array.length tramps) 0 in
+  let emit_tramps i =
+    match I.lt i (Array.length tramps) with
+    | false -> ()
+    | true ->
+      tramp_pc.[i] <- Array.length code;
+      let e = tramps.[i] in
+      emit_parallel_moves e;
+      let pc = emit Fmt.op_jmp 0 0 0 0 0 in
+      Array.push jmp_patches (pc, Block_target e.target);
+      emit_tramps (I.succ i)
+  in
+  emit_tramps 0;
+
+  let resolve t =
+    match t with
+    | Block_target id -> find_exn I.compare block_pc.* id "unresolved block target"
+    | Tramp_target tid -> tramp_pc.[tid]
+  in
+  let patch_jmps i =
+    match I.lt i (Array.length jmp_patches) with
+    | false -> ()
+    | true ->
+      (match jmp_patches.[i] with pc, target ->
+        let cur = code.[pc] in
+        code.[pc] <- {cur with a = resolve target});
+      patch_jmps (I.succ i)
+  in
+  patch_jmps 0;
+  let patch_brs i =
+    match I.lt i (Array.length br_patches) with
+    | false -> ()
+    | true ->
+      (match br_patches.[i] with pc, t1, t2 ->
+        let cur = code.[pc] in
+        code.[pc] <- {cur with a = resolve t1; b = resolve t2});
+      patch_brs (I.succ i)
+  in
+  patch_brs 0;
+
+  let resolved_switches =
+    L.map (fun (sw : switch_table) ->
+      (sw.width, resolve sw.default_target,
+       L.map (fun pair -> match pair with k, t -> (k, resolve t)) sw.cases))
+      (Array.to_list switches)
+  in
+  let num_regs = match used_temp.* with true -> I.succ num_ssa | false -> num_ssa in
+  {
+    num_regs = num_regs;
+    num_params = num_params;
+    ret_ty = f.ret_ty;
+    uses_caller_region = f.uses_caller_region;
+    param_tys = param_tys;
+    shadow_desc_idx = shadow_desc_idx;
+    rooted_regs = rooted_regs;
+    stack_slots = stack_slots;
+    num_exn_slots = L.length f.exceptions;
+    consts = consts;
+    arg_pool = arg_pool;
+    switches = resolved_switches;
+    code = code;
+  }
+
+let module_ (p : P.t) =
+  Native_ir.Verify.verify p;
+  let fn_map = M.of_list I.compare (L.mapi (fun idx (f : F.t) -> (f.id, idx)) p.functions) in
+  let static_map = M.of_list I.compare (L.mapi (fun idx pair -> match pair with id, _ -> (id, idx)) p.statics) in
+  let global_map = M.of_list I.compare (L.mapi (fun idx (g : P.global) -> (g.id, idx)) p.globals) in
+  let exn_map = M.of_list I.compare (L.mapi (fun idx pair -> match pair with id, _ -> (id, idx)) p.exceptions) in
+  let mc = {
+    fn_map = fn_map;
+    static_map = static_map;
+    global_map = global_map;
+    exn_map = exn_map;
+    type_descs = [||];
+    type_desc_map = Ptr.make M.empty;
+    array_descs = [||];
+    array_desc_map = Ptr.make M.empty;
+    externs = [||];
+    extern_map = Ptr.make M.empty;
+  } in
+  let compiled_fns = L.map (compile_fn mc) p.functions in
+  let entry_idx = find_exn I.compare fn_map p.entry "unknown entry function" in
+  let entry_ret_kind =
+    match (P.fn p p.entry).ret_ty with
+    | None -> 0
+    | Some T.I32 -> 1
+    | _ -> raise (Invalid_argument "unsupported entry return type")
+  in
+
+  let buf = B.create () in
+  (* Header: 24 bytes *)
+  Fmt.put_bytes buf Fmt.magic;
+  Fmt.put_u32 buf Fmt.version;
+  Fmt.put_u32 buf entry_idx;
+  Fmt.put_u8 buf entry_ret_kind;
+  Fmt.put_u8 buf 0;
+  Fmt.put_u16 buf 0;
+  Fmt.put_u32 buf (Array.length mc.type_descs);
+
+  (* Section 1: Fixed/shadow type descriptors *)
+  let write_type_descs i =
+    match I.lt i (Array.length mc.type_descs) with
+    | false -> ()
+    | true ->
+      let d = mc.type_descs.[i] in
+      Fmt.put_u64 buf d.size_words;
+      Fmt.put_u64 buf d.ptrdata_words;
+      Fmt.put_u32 buf (L.length d.bitmap);
+      L.iter (Fmt.put_u64 buf) d.bitmap;
+      write_type_descs (I.succ i)
+  in
+  write_type_descs 0;
+
+  (* Section 2: Array descriptors *)
+  Fmt.put_u32 buf (Array.length mc.array_descs);
+  let write_array_descs i =
+    match I.lt i (Array.length mc.array_descs) with
+    | false -> ()
+    | true ->
+      let d = mc.array_descs.[i] in
+      Fmt.put_u64 buf d.elem_size;
+      Fmt.put_u64 buf d.elem_words;
+      Fmt.put_u64 buf d.ptrdata_words;
+      Fmt.put_u32 buf (L.length d.bitmap);
+      L.iter (Fmt.put_u64 buf) d.bitmap;
+      write_array_descs (I.succ i)
+  in
+  write_array_descs 0;
+
+  (* Section 3: Static blocks *)
+  Fmt.put_u32 buf (L.length p.statics);
+  L.iter (fun pair ->
+    match pair with
+    | _, P.Bytes s ->
+      Fmt.put_u8 buf 0;
+      Fmt.put_u32 buf (S.length s);
+      Fmt.put_bytes buf s
+    | _, P.Closure fn_id ->
+      Fmt.put_u8 buf 1;
+      Fmt.put_u32 buf (find_exn I.compare fn_map fn_id "unknown closure fn")) p.statics;
+
+  (* Section 4: Globals *)
+  Fmt.put_u32 buf (L.length p.globals);
+  L.iter (fun (g : P.global) ->
+    let ptrs = Bits.indices g.bitmap in
+    Fmt.put_u32 buf g.size;
+    Fmt.put_u32 buf (L.length ptrs);
+    L.iter (Fmt.put_u32 buf) ptrs) p.globals;
+
+  (* Section 5: User exceptions *)
+  Fmt.put_u32 buf (L.length p.exceptions);
+  L.iter (fun pair ->
+    match pair with
+    | _, name ->
+      Fmt.put_u32 buf (S.length name);
+      Fmt.put_bytes buf name) p.exceptions;
+
+  (* Section 6: External C signatures *)
+  Fmt.put_u32 buf (Array.length mc.externs);
+  let write_externs i =
+    match I.lt i (Array.length mc.externs) with
+    | false -> ()
+    | true ->
+      let ex = mc.externs.[i] in
+      Fmt.put_u32 buf (S.length ex.name);
+      Fmt.put_bytes buf ex.name;
+      Fmt.put_u8 buf (L.length ex.abi.params);
+      Fmt.put_u8 buf (Fmt.abi_code ex.abi.result);
+      L.iter (fun a -> Fmt.put_u8 buf (Fmt.abi_code (Some a))) ex.abi.params;
+      write_externs (I.succ i)
+  in
+  write_externs 0;
+
+  (* Section 7: Functions *)
+  Fmt.put_u32 buf (L.length compiled_fns);
+  L.iter (fun (cf : compiled_fn) ->
+    Fmt.put_u32 buf cf.num_regs;
+    Fmt.put_u16 buf cf.num_params;
+    Fmt.put_u8 buf (Fmt.ty_code cf.ret_ty);
+    Fmt.put_u8 buf (match cf.uses_caller_region with true -> 1 | false -> 0);
+    L.iter (fun t -> Fmt.put_u8 buf (Fmt.ty_code (Some t))) cf.param_tys;
+    Fmt.put_u32 buf cf.shadow_desc_idx;
+    Fmt.put_u32 buf (L.length cf.rooted_regs);
+    L.iter (fun pair -> match pair with r, w -> Fmt.put_u32 buf r; Fmt.put_u32 buf w) cf.rooted_regs;
+    Fmt.put_u32 buf (L.length cf.stack_slots);
+    L.iter (fun pair -> match pair with w, align -> Fmt.put_u32 buf w; Fmt.put_u32 buf align) cf.stack_slots;
+    Fmt.put_u32 buf cf.num_exn_slots;
+    Fmt.put_u32 buf (Array.length cf.consts);
+    let write_consts i =
+      match I.lt i (Array.length cf.consts) with
+      | false -> ()
+      | true -> Fmt.put_u64 buf cf.consts.[i]; write_consts (I.succ i)
+    in
+    write_consts 0;
+    Fmt.put_u32 buf (Array.length cf.arg_pool);
+    let write_args i =
+      match I.lt i (Array.length cf.arg_pool) with
+      | false -> ()
+      | true -> Fmt.put_u32 buf cf.arg_pool.[i]; write_args (I.succ i)
+    in
+    write_args 0;
+    Fmt.put_u32 buf (L.length cf.switches);
+    L.iter (fun triple ->
+      match triple with
+      | width, def_pc, cases ->
+        Fmt.put_u32 buf (L.length cases);
+        Fmt.put_u32 buf def_pc;
+        Fmt.put_u8 buf width;
+        L.iter (fun pair -> match pair with k, pc -> Fmt.put_u64 buf k; Fmt.put_u32 buf pc) cases) cf.switches;
+    Fmt.put_u32 buf (Array.length cf.code);
+    let write_code i =
+      match I.lt i (Array.length cf.code) with
+      | false -> ()
+      | true ->
+        let ins = cf.code.[i] in
+        Fmt.put_instr buf ins.op ins.sub ins.aux ins.dst ins.a ins.b;
+        write_code (I.succ i)
+    in
+    write_code 0) compiled_fns;
+
+  B.contents buf

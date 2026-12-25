@@ -1,0 +1,272 @@
+module I = Core.Int
+module L = Core.List
+module S = Core.String
+module X = Native_ir.Instr
+module T = Native_ir.Ty
+module E = Native_ir.Terminator
+module B = Native_ir.Block
+module F = Native_ir.Func
+module P = Native_ir.Program
+module Bits = Native_layout.Bitmap
+module Slot = Native_ir.Stack_slot
+module Exn = Native_ir.Exn_slot
+module K = Native_layout.Checked
+module Fmt = Native_vm.Format
+
+let check msg ok = match ok with true -> () | false -> raise (Failure msg)
+
+let u8 s i = Core.Char.code (S.get s i)
+let u16 s i = I.bor (u8 s i) (K.left (u8 s (I.add i 1)) 8)
+let u32 s i =
+  I.bor (u16 s i) (K.left (u16 s (I.add i 2)) 16)
+
+let d id ty op = X.def id ty op
+let eff op = X.effect op
+let blk id params body term : B.t = {id = id; params = params; body = body; term = term}
+let fn id ret blocks : F.t = {
+  id = id; blocks = blocks; ret_ty = ret;
+  slots = []; exceptions = []; uses_caller_region = false;
+}
+let prog fns entry : P.t = {
+  functions = fns; entry = entry; statics = []; globals = []; exceptions = [];
+}
+
+let%expect_test "generated VM format header matches C runtime" =
+  check "regenerate with native_vm_gen"
+    (Fixture.matches (Fmt.render_c_header ()));
+  [%expect {||}]
+
+let%expect_test "put_u32 rejects out-of-range values" =
+  let reject f =
+    match f () with
+    | _ -> false
+    | exception Invalid_argument _ -> true
+  in
+  let buf = Core.Buffer.create () in
+  Fmt.put_u32 buf 0;
+  Fmt.put_u32 buf 4294967295;
+  check "valid u32 length" (I.equal (S.length (Core.Buffer.contents buf)) 8);
+  check "reject negative u32" (reject (fun _ -> Fmt.put_u32 buf (-1)));
+  check "reject overflow u32" (reject (fun _ -> Fmt.put_u32 buf 4294967296));
+  check "reject negative u16" (reject (fun _ -> Fmt.put_u16 buf (-1)));
+  check "reject overflow u16" (reject (fun _ -> Fmt.put_u16 buf 65536));
+  check "reject negative u8" (reject (fun _ -> Fmt.put_u8 buf (-1)));
+  check "reject overflow u8" (reject (fun _ -> Fmt.put_u8 buf 256));
+  [%expect {||}]
+
+let%expect_test "bytecode header, determinism, and verification" =
+  let f = fn 0 (Some T.I32) [
+    blk 0 [] [d 0 T.I32 (X.Const_i32 42)] (E.Return (Some 0))
+  ] in
+  let p = prog [f] 0 in
+  let bc1 = Native_vm.Emit.module_ p in
+  let bc2 = Native_vm.Emit.module_ p in
+  check "deterministic" (S.equal bc1 bc2);
+  check "magic" (S.equal (S.sub bc1 0 8) Fmt.magic);
+  check "version" (I.equal (u32 bc1 8) Fmt.version);
+  check "entry_fn" (I.equal (u32 bc1 12) 0);
+  check "entry_ret_i32" (I.equal (u8 bc1 16) 1);
+  check "flags_zero" (I.equal (u8 bc1 17) 0);
+  check "reserved_zero" (I.equal (u16 bc1 18) 0);
+  let bad = prog [fn 0 (Some T.I64) [blk 0 [] [d 0 T.I64 (X.Const_i64 1)] (E.Return (Some 0))]] 0 in
+  let rejected =
+    match Native_vm.Emit.module_ bad with
+    | _ -> false
+    | exception Invalid_argument _ -> true
+  in
+  check "verify runs first" rejected;
+  [%expect {||}]
+
+let%expect_test "parallel cyclic edge moves allocate temp register" =
+  (* Loop swapping (a, b) <- (b, a) on a back-edge. *)
+  let b0 = blk 0 [] [
+    d 0 T.I64 (X.Const_i64 1);
+    d 1 T.I64 (X.Const_i64 2);
+    d 2 T.I64 (X.Const_i64 10);
+  ] (E.Jump (E.edge 1 [0; 1; 2])) in
+  let b1 = blk 1 [(3, T.I64); (4, T.I64); (5, T.I64)] [
+    d 6 T.I64 (X.Const_i64 0);
+    d 7 T.I8 (X.Icmp (X.Eq, 5, 6));
+    d 8 T.I64 (X.Const_i64 1);
+    d 9 T.I64 (X.Binop (X.Sub, 5, 8));
+  ] (E.Branch (7, E.edge 2 [], E.edge 1 [4; 3; 9])) in
+  let b2 = blk 2 [] [
+    d 10 T.I32 (X.Cast (X.Trunc, 3, T.I32));
+  ] (E.Return (Some 10)) in
+  let p = prog [fn 0 (Some T.I32) [b0; b1; b2]] 0 in
+  let bc = Native_vm.Emit.module_ p in
+  check "magic" (S.equal (S.sub bc 0 8) Fmt.magic);
+  (* 11 SSA regs (0..10) + 1 cycle-breaking temp = 12 regs.
+     With 0 type_descs, 0 array_descs, 0 statics, 0 globals, 0 exns, 0 externs, 1 func:
+     Header=24, arr_cnt=4, stat_cnt=4, glob_cnt=4, exn_cnt=4, ext_cnt=4, fn_cnt=4 => fn starts at 48. *)
+  check "num_regs includes temp" (I.equal (u32 bc 48) 12);
+  [%expect {||}]
+
+let%expect_test "shared Roots.plan_with places all VM slots in shadow frame" =
+  let scalar : Slot.t = {id = 1; size = 16; align = 16; bitmap = Bits.empty} in
+  let ptr_slot : Slot.t = {id = 2; size = 8; align = 8; bitmap = Bits.single_ptr} in
+  let f : F.t = {
+    id = 0; ret_ty = None;
+    slots = [scalar; ptr_slot];
+    exceptions = [{id = 0}];
+    uses_caller_region = false;
+    blocks = [
+      blk 0 [] [
+        d 0 (T.Ptr T.Raw) (X.Stack_slot_addr 1);
+        d 1 (T.Ptr T.Raw) (X.Stack_slot_addr 2);
+        d 2 (T.Ptr T.Gc) (X.Null_ptr T.Gc);
+        eff (X.Store (1, 0, 2, T.Ptr T.Gc));
+        eff (X.Runtime_call (X.Collect, []));
+        d 3 (T.Ptr T.Gc) (X.Load (1, 0, T.Ptr T.Gc));
+        eff (X.Opaque 0);
+        eff (X.Opaque 3);
+      ] (E.Return None);
+    ];
+  } in
+  let vm_plan = Native_ir.Roots.plan_with 0 f in
+  let llvm_plan = Native_ir.Roots.plan f in
+  check "vm has no allocas" (L.is_empty vm_plan.allocas);
+  check "llvm keeps small scalar alloca" (I.equal (L.length llvm_plan.allocas) 1);
+  check "vm places both slots in shadow frame" (I.equal (L.length vm_plan.slots) 2);
+  (* Scalar align 16 needs 1 padding word + 2 payload words = 3; ptr_slot needs 1 word => 4 words *)
+  check "vm shadow frame words" (I.equal vm_plan.words 4);
+  check "ptr slot bit set" (Bits.bit_at vm_plan.bitmap 3);
+  check "scalar slot bits clear" (Core.Bool.not (Bits.bit_at vm_plan.bitmap 0));
+  let bc = Native_vm.Emit.module_ (prog [f] 0) in
+  check "type desc emitted for shadow frame" (I.equal (u32 bc 20) 1);
+  [%expect {||}]
+
+let%expect_test "emits all ops, statics, globals, exceptions, and externs" =
+  let helper = fn 1 (Some T.I64) [
+    blk 0 [(0, T.Ptr T.Gc); (1, T.I64)] [
+      d 2 T.I64 (X.Binop (X.Add, 1, 1));
+    ] (E.Return (Some 2))
+  ] in
+  let ext_sig : X.c_sig = {params = [X.Plain T.I64]; result = Some (X.Plain (T.Ptr T.Raw))} in
+  let free_sig : X.c_sig = {params = [X.Plain (T.Ptr T.Raw)]; result = None} in
+  let desc : X.descriptor = {bytes = 16; bitmap = Bits.single_ptr} in
+  let entry = fn 0 (Some T.I32) [
+    blk 0 [] [
+      d 0 T.I8 (X.Const_i8 (-1));
+      d 1 T.I16 (X.Const_i16 (-2));
+      d 2 T.I32 (X.Const_i32 7);
+      d 3 T.I64 (X.Const_i64 16);
+      d 4 T.F32 (X.Const_f32 1065353216);
+      d 5 T.F64 (X.Const_f64 4607182418800017408);
+      d 6 (T.Ptr T.Gc) (X.Static_addr 1);
+      d 7 (T.Ptr T.Gc) (X.Static_addr 2);
+      d 8 (T.Ptr T.Raw) (X.Global_addr 1);
+      d 9 T.I64 (X.Exn_tag 0);
+      d 10 T.I64 (X.Exn_tag 4);
+      d 11 (T.Ptr T.Raw) (X.Fn_addr 1);
+      d 12 (T.Ptr T.Gc) (X.Gc_alloc_fixed desc);
+      d 13 (T.Ptr T.Gc) (X.Gc_alloc_array (desc, 3));
+      d 14 T.I64 X.Region_enter;
+      d 15 (T.Ptr T.Gc) (X.Region_alloc_fixed (14, desc));
+      d 16 (T.Ptr T.Gc) (X.Region_alloc_array (14, desc, 3));
+      eff (X.Region_exit 14);
+      d 17 T.I64 (X.Runtime_call (X.Fresh_tag, []));
+      d 18 (T.Ptr T.Raw) (X.Extern_c_call ("malloc", ext_sig, [3]));
+      eff (X.Extern_c_call ("free", free_sig, [18]));
+      d 19 T.I64 (X.Direct_call (1, [7; 3], Some T.I64));
+      d 20 T.I64 (X.Indirect_call (11, [7; 19], Some T.I64));
+      d 21 T.I32 (X.Cast (X.Trunc, 20, T.I32));
+    ] (E.Return (Some 21))
+  ] in
+  let p : P.t = {
+    functions = [entry; helper];
+    entry = 0;
+    statics = [(1, P.Bytes "hello"); (2, P.Closure 1)];
+    globals = [{id = 1; size = 16; bitmap = Bits.single_ptr}];
+    exceptions = [(4, "Test.Boom")];
+  } in
+  let bc = Native_vm.Emit.module_ p in
+  check "non-empty bytecode" (I.gt (S.length bc) 64);
+  check "magic" (S.equal (S.sub bc 0 8) Fmt.magic);
+  [%expect {||}]
+
+let%expect_test "extern C ABI limits accept 8 GPR + 8 FPR and reject > 8" =
+  let reject f =
+    match f () with
+    | _ -> false
+    | exception Invalid_argument _ -> true
+  in
+  let i64_8 = [
+    X.Plain T.I64; X.Plain T.I64; X.Plain T.I64; X.Plain T.I64;
+    X.Plain T.I64; X.Plain T.I64; X.Plain T.I64; X.Plain T.I64;
+  ] in
+  let f64_8 = [
+    X.Plain T.F64; X.Plain T.F64; X.Plain T.F64; X.Plain T.F64;
+    X.Plain T.F64; X.Plain T.F64; X.Plain T.F64; X.Plain T.F64;
+  ] in
+  let mk_extern_prog name params args =
+    let sig_ : X.c_sig = {params = params; result = Some (X.Plain T.I64)} in
+    let f = fn 0 None [
+      blk 0 [] [
+        d 0 T.I64 (X.Const_i64 1);
+        d 1 T.F64 (X.Const_f64 4607182418800017408);
+        d 2 T.I64 (X.Extern_c_call (name, sig_, args));
+        eff (X.Opaque 2);
+      ] (E.Return None)
+    ] in
+    prog [f] 0
+  in
+  let ok_16 = mk_extern_prog "c_ok_16" (L.append i64_8 f64_8) [0;0;0;0;0;0;0;0;1;1;1;1;1;1;1;1] in
+  check "8 GPR + 8 FPR accepted" (I.gt (S.length (Native_vm.Emit.module_ ok_16)) 32);
+  let bad_9_gpr = mk_extern_prog "c_bad_9g" (Cons (Box.make (X.Plain T.I64, i64_8))) [0;0;0;0;0;0;0;0;0] in
+  check "9 GPR rejected" (reject (fun _ -> Native_vm.Emit.module_ bad_9_gpr));
+  let bad_9_fpr = mk_extern_prog "c_bad_9f" (Cons (Box.make (X.Plain T.F64, f64_8))) [1;1;1;1;1;1;1;1;1] in
+  check "9 FPR rejected" (reject (fun _ -> Native_vm.Emit.module_ bad_9_fpr));
+  let bad_vm_sym = mk_extern_prog "stag_vm_load" [] [] in
+  check "stag_vm_ extern rejected" (reject (fun _ -> Native_vm.Emit.module_ bad_vm_sym));
+  [%expect {||}]
+
+let%expect_test "Exn_push and Exn_setjmp must be immediately adjacent" =
+  let reject f =
+    match f () with
+    | _ -> false
+    | exception Invalid_argument _ -> true
+  in
+  let mk_exn_prog body0 =
+    let f : F.t = {
+      id = 0; ret_ty = None; slots = []; exceptions = [{id = 0}];
+      uses_caller_region = false;
+      blocks = [
+        blk 0 [] body0 (E.Branch (2, E.edge 1 [], E.edge 2 []));
+        blk 1 [] [eff (X.Exn_pop 0)] (E.Return None);
+        blk 2 [] [d 3 (T.Ptr T.Gc) X.Take_pending_exn; eff (X.Opaque 3)] (E.Return None);
+      ];
+    } in
+    prog [f] 0
+  in
+  let ok = mk_exn_prog [
+    eff (X.Exn_push 0);
+    d 0 T.I32 (X.Exn_setjmp 0);
+    d 1 T.I32 (X.Const_i32 0);
+    d 2 T.I8 (X.Icmp (X.Eq, 0, 1));
+  ] in
+  check "adjacent Exn_push/Exn_setjmp accepted" (I.gt (S.length (Native_vm.Emit.module_ ok)) 32);
+  let gap = mk_exn_prog [
+    eff (X.Exn_push 0);
+    d 1 T.I32 (X.Const_i32 0);
+    d 0 T.I32 (X.Exn_setjmp 0);
+    d 2 T.I8 (X.Icmp (X.Eq, 0, 1));
+  ] in
+  check "separated Exn_push/Exn_setjmp rejected" (reject (fun _ -> Native_vm.Emit.module_ gap));
+  (* Also test split across blocks: Exn_push in block 0, Exn_setjmp in block 1 *)
+  let split : F.t = {
+    id = 0; ret_ty = None; slots = []; exceptions = [{id = 0}];
+    uses_caller_region = false;
+    blocks = [
+      blk 0 [] [eff (X.Exn_push 0)] (E.Jump (E.edge 1 []));
+      blk 1 [] [
+        d 0 T.I32 (X.Exn_setjmp 0);
+        d 1 T.I32 (X.Const_i32 0);
+        d 2 T.I8 (X.Icmp (X.Eq, 0, 1));
+      ] (E.Branch (2, E.edge 2 [], E.edge 3 []));
+      blk 2 [] [eff (X.Exn_pop 0)] (E.Return None);
+      blk 3 [] [d 3 (T.Ptr T.Gc) X.Take_pending_exn; eff (X.Opaque 3)] (E.Return None);
+    ];
+  } in
+  check "cross-block Exn_push/Exn_setjmp rejected" (reject (fun _ -> Native_vm.Emit.module_ (prog [split] 0)));
+  [%expect {||}]

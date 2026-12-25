@@ -1,10 +1,11 @@
 # Let the Stag project driver track source and dependency changes.
-.PHONY: all stag2 stag2_build js prepare clean
+.PHONY: all stag2 stag2_build js vm prepare clean
 
 all: stag2 stag2_build
 stag2: _build/stag2
 stag2_build: _build/stag2_build
 js: _build/stag2.mjs _build/stag2_build.mjs
+vm: _build/libstag_vm.a
 
 seed := bootstrap/node bootstrap/seed/stag2_build.mjs
 archive := _build/libstag_rt.a
@@ -43,6 +44,8 @@ prepare:
 native := backends/native
 runtime := $(native)/runtime
 jit := $(native)/jit
+vm_dir := $(native)/vm
+vm_archive := _build/libstag_vm.a
 
 $(worker): $(jit)/build.sh $(jit)/worker.cpp $(jit)/orc_common.hpp $(jit)/host.c $(jit)/host.h
 	mkdir -p $(@D)
@@ -52,5 +55,10 @@ $(archive) $(bitcode) &: $(runtime)/build.sh $(wildcard $(runtime)/stag_*.c $(ru
                                       $(native)/include/stag_ffi.h $(jit)/host.c $(jit)/host.h
 	bash $(runtime)/build.sh $(@D)
 
+$(vm_archive): $(vm_dir)/build.sh $(vm_dir)/stag_vm.c $(vm_dir)/stag_vm_abi.S $(vm_dir)/stag_vm.h \
+               $(vm_dir)/stag_vm_format.h $(wildcard $(runtime)/*.h) $(native)/include/stag_ffi.h
+	mkdir -p $(@D)
+	bash $(vm_dir)/build.sh $(@D)
+
 clean:
-	rm -f _build/stag2 _build/stag2_build _build/stag2.mjs _build/stag2_build.mjs $(worker) $(archive) $(bitcode)
+	rm -f _build/stag2 _build/stag2_build _build/stag2.mjs _build/stag2_build.mjs $(worker) $(archive) $(bitcode) $(vm_archive)
