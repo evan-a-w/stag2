@@ -18,9 +18,13 @@ let returns a b = match a, b with
   | _ -> invalid "return type"
 let unique label ids =
   require label (I.equal (L.length ids) (L.length (L.dedup I.compare ids)))
-let ids xs =
-  L.iter (fun id -> require "negative id" (I.ge id 0)) xs;
-  unique "duplicate id" xs
+let index key xs =
+  let add m x =
+    let id = key x in
+    require "negative id" (I.ge id 0);
+    require "duplicate id" (Core.Bool.not (M.mem I.compare m id));
+    M.add I.compare m id x
+  in L.fold_left add M.empty xs
 let storage bytes bitmap =
   require "storage size" (I.gt bytes 0);
   require "bitmap out of bounds" (I.le (Bits.ptrdata_words bitmap) (I.div bytes 8))
@@ -60,8 +64,8 @@ let check_extern seen name (abi : X.c_sig) =
   require "reserved symbol" (Core.Bool.not (X.reserved_symbol name));
   L.iter check_abi abi.params;
   (match abi.result with None -> () | Some a -> check_abi a);
-  match L.assoc String.equal name seen.* with
-  | None -> seen.* <- Cons (Box.make ((name, abi), seen.*))
+  match M.find String.compare seen.* name with
+  | None -> seen.* <- M.add String.compare seen.* name abi
   | Some prev ->
     require "C parameters" (L.equal abi_equal prev.params abi.params);
     match prev.result, abi.result with
@@ -72,9 +76,8 @@ let check_extern seen name (abi : X.c_sig) =
 (* A normal setjmp result leaves the frame installed. On the exceptional
    edge stag_rt_raise has already popped it. Require an explicit zero
    test so the two continuations cannot silently share a stack state. *)
-let check_handlers (f : F.t) =
+let check_handlers (f : F.t) (blocks : M.t[int,B.t,gc]) =
   let states = Ptr.make M.empty in
-  let blocks = M.of_list I.compare (L.map (fun (b : B.t) -> (b.id,b)) f.blocks) in
   let zero = L.concat_map (fun (b : B.t) -> L.filter_map (fun (i : X.t) ->
     match i.op, i.dst with X.Const_i32 0, Some (v,_) -> Some (v,()) | _ -> None) b.body) f.blocks in
   let zeros = M.of_list I.compare zero in
@@ -129,43 +132,42 @@ let check_handlers (f : F.t) =
   visit (L.hd_exn f.blocks).id []
 
 let verify (p : P.t) =
-  let seen = Ptr.make [] in
+  let seen = Ptr.make M.empty in
+  let functions = index (fun (f : F.t) -> f.id) p.functions in
   let fn id =
-    match L.find (fun (f : F.t) -> I.equal f.id id) p.functions with
+    match M.find I.compare functions id with
     | None -> invalid "unknown function"
     | Some f -> require "missing entry block" (Core.Bool.not (L.is_empty f.blocks)); f
   in
-  ids (L.map (fun (f : F.t) -> f.id) p.functions);
-  ids (L.map (fun (g : P.global) -> storage g.size g.bitmap; g.id) p.globals);
-  ids (L.map (fun pair -> match pair with
+  let globals = index (fun (g : P.global) -> storage g.size g.bitmap; g.id) p.globals in
+  let statics = index (fun pair -> match pair with
     | id, P.Bytes _ -> id
     | id, P.Closure k ->
       (match F.params (fn k) with Cons *(T.Ptr T.Gc, _) -> () | _ -> invalid "missing closure parameter");
-      id) p.statics);
-  ids (L.map (fun pair -> match pair with id, _ -> require "builtin exception" (I.ge id 4);
-    require "exception id" (I.le id 4294967295); id) p.exceptions);
+      id) p.statics in
+  let _ = index (fun pair -> match pair with id, _ -> require "builtin exception" (I.ge id 4);
+    require "exception id" (I.le id 4294967295); id) p.exceptions in
   let entry = fn p.entry in
   require "entry caller region" (Core.Bool.not entry.uses_caller_region);
   require "entry arguments" (L.is_empty (F.params entry));
   (match entry.ret_ty with None | Some T.I32 -> () | _ -> invalid "entry result");
   let check (f : F.t) =
     require "missing entry block" (Core.Bool.not (L.is_empty f.blocks));
-    let slots = L.map (fun (s : Stack_slot.t) ->
+    let slots = index (fun (s : Stack_slot.t) ->
       storage s.size s.bitmap;
       require "alignment" (I.gt s.align 0);
       require "alignment" (I.equal 0 (I.band s.align (I.pred s.align)));
       require "alignment" (I.le s.align 536870912);
       (match Bits.is_pointer_free s.bitmap with true -> () | false -> require "pointer alignment" (I.equal s.align 8));
       s.id) f.slots in
-    let handlers = L.map (fun (s : Exn_slot.t) -> s.id) f.exceptions in
-    ids slots; ids handlers;
-    let blocks = L.map (fun (b : B.t) -> b.id) f.blocks in
-    ids blocks;
-    let start = L.hd_exn blocks in
+    let handlers = index (fun (s : Exn_slot.t) -> s.id) f.exceptions in
+    let blocks = index (fun (b : B.t) -> b.id) f.blocks in
+    let target id = match M.find I.compare blocks id with
+      | Some b -> b | None -> invalid "unknown target" in
+    let start = (L.hd_exn f.blocks).id in
     let edge (e : E.edge) =
-      require "unknown target" (L.mem I.equal e.target blocks);
       require "jump to entry" (Core.Bool.not (I.equal start e.target));
-      require "edge arity" (I.equal (L.length e.args) (L.length (F.block f e.target).params))
+      require "edge arity" (I.equal (L.length e.args) (L.length (target e.target).params))
     in
     let defs = Ptr.make M.empty in
     let define b pos pair =
@@ -218,10 +220,10 @@ let verify (p : P.t) =
           | X.Const_f64 _ -> Some T.F64
           | X.Null_ptr a -> Some (T.Ptr a)
           | X.Fn_addr id -> let _ = fn id in Some raw
-          | X.Static_addr id -> require "static" (L.exists (fun pair -> match pair with k, _ -> I.equal id k) p.statics); Some gc
-          | X.Global_addr id -> require "global" (L.exists (fun (g : P.global) -> I.equal g.id id) p.globals); Some raw
-          | X.Stack_slot_addr id -> require "slot" (L.mem I.equal id slots); Some raw
-          | X.Exn_slot_addr id -> require "handler" (L.mem I.equal id handlers); Some raw
+          | X.Static_addr id -> require "static" (M.mem I.compare statics id); Some gc
+          | X.Global_addr id -> require "global" (M.mem I.compare globals id); Some raw
+          | X.Stack_slot_addr id -> require "slot" (M.mem I.compare slots id); Some raw
+          | X.Exn_slot_addr id -> require "handler" (M.mem I.compare handlers id); Some raw
           | X.Binop (_, x, y) -> bin T.integer x y
           | X.Fbinop (_, x, y) -> bin T.float_ x y
           | X.Icmp (k, x, y) ->
@@ -256,8 +258,8 @@ let verify (p : P.t) =
             check_extern seen name abi;
             call (L.map X.abi_ty abi.params) (L.map ty xs);
             Core.Option.map X.abi_ty abi.result
-          | X.Exn_push id | X.Exn_pop id -> require "handler" (L.mem I.equal id handlers); None
-          | X.Exn_setjmp id -> require "handler" (L.mem I.equal id handlers); Some T.I32
+          | X.Exn_push id | X.Exn_pop id -> require "handler" (M.mem I.compare handlers id); None
+          | X.Exn_setjmp id -> require "handler" (M.mem I.compare handlers id); Some T.I32
           | X.Take_pending_exn -> Some gc
           | X.Opaque x -> let _ = ty x in None
         in
@@ -266,7 +268,7 @@ let verify (p : P.t) =
       L.iteri instruction b.body;
       let ty = use (L.length b.body) in
       L.iter (fun (e : E.edge) ->
-        call (L.map (fun pair -> match pair with _, t -> t) (F.block f e.target).params) (L.map ty e.args)) (E.edges b.term);
+        call (L.map (fun pair -> match pair with _, t -> t) (target e.target).params) (L.map ty e.args)) (E.edges b.term);
       let escape x = match T.pointer (ty x) with false -> () | true -> require "escaping local" (Core.Bool.not (L.mem I.equal x local)) in
       match b.term with
       | E.Jump _ | E.Unreachable -> ()
@@ -291,7 +293,7 @@ let verify (p : P.t) =
         | E.Indirect (x, t) -> escape x; same (ty x) raw; returns t f.ret_ty
     in
     L.iter block f.blocks;
-    check_handlers f
+    check_handlers f blocks
   in
   L.iter check p.functions
 

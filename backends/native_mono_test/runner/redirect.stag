@@ -31,20 +31,14 @@ let _ = print_int (delayed 41)
 
 (* The source-level consumer only reads b locally. Request the longer
    lifetime explicitly to exercise a non-tail caller-directed application. *)
-let program (_ : unit) =
-  let b = Sample.check {|
-let make n = exclave_ stack_ Box.make n
-let relay n =
-  let tmp = stack_ Box.make 1 in
-  let b = make n in
-  Int.add tmp.* b.*
-let _ = print_int (relay 41)
-|} in
+let redirected source (specialise : E.t -> E.t) =
+  let b = Sample.check source in
   let redirect (body : E.t) = match body.desc.* with
     | E.Let (tmp,next) ->
       (match next.desc.* with
        | E.Let (item,rest) ->
-         let call = {item.value with placement = Typed.Placement.Caller_region} in
+         let value = specialise item.value in
+         let call = {value with placement = Typed.Placement.Caller_region} in
          let updated = {next with desc = Box.make (E.Let ({item with value = call},rest))} in
          {body with desc = Box.make (E.Let (tmp,updated))}
        | _ -> raise (Failure "expected call binding"))
@@ -60,7 +54,7 @@ let _ = print_int (relay 41)
   let bracket (body : list[X.t]) = match body with
     | Cons *(a,Cons *(call,Cons *(restore,_))) ->
       (match a.op,a.dst,call.op,restore.op with
-       | X.Region_set _,Some (saved,_),X.Direct_call (_,_,_),X.Region_set prev ->
+       | X.Region_set _,Some (saved,_),(X.Direct_call (_,_,_) | X.Indirect_call (_,_,_)),X.Region_set prev ->
          Core.Int.equal saved prev
        | _ -> bracket (L.tl_exn body))
     | _ -> false in
@@ -68,3 +62,67 @@ let _ = print_int (relay 41)
     L.exists (fun (block : Native_ir.Block.t) -> bracket block.body) f.blocks) ir.functions with
   | true -> ir
   | false -> raise (Failure "expected a bracketed caller-region call")
+
+let program (_ : unit) = redirected {|
+let make n = exclave_ stack_ Box.make n
+let relay n =
+  let tmp = stack_ Box.make 1 in
+  let b = make n in
+  Int.add tmp.* b.*
+let _ = print_int (relay 41)
+|} (fun x -> x)
+
+let code (_ : unit) = redirected {|
+let make = .< exclave_ stack_ Box.make 41 >.
+let relay n =
+  let tmp = stack_ Box.make n in
+  let b = Stag.Code.run make in
+  let _ = String.append "a" "b" in Int.add tmp.* b.*
+let _ = print_int (relay 1)
+|} (fun x -> x)
+
+(* Use the intrinsic directly at the checked resume_frame call site.
+   Otherwise the prelude wrapper hides the primitive behind a direct call. *)
+let resume (_ : unit) =
+  let intrinsic (call : E.t) = match call.desc.* with
+    | E.Apply (partial,arg) ->
+      (match partial.desc.* with
+       | E.Apply (fn,p) ->
+         let op = E.primitive Types.Primitive.Coroutine_resume in
+         let head = {fn with desc = Box.make op; fun_results = [Typed.Placement.Heap;Typed.Placement.Caller_region]} in
+         let applied = {partial with desc = Box.make (E.Apply (head,p))} in
+         {call with desc = Box.make (E.Apply (applied,arg))}
+       | _ -> raise (Failure "expected resume_frame argument"))
+    | _ -> raise (Failure "expected resume_frame call") in
+  redirected {|
+let make = Ptr.make (fun (n : int) => let _ = yield (Box.make n) in Box.make n)
+let relay n =
+  let tmp = stack_ Box.make n in
+  let b = resume_frame make n in
+  let _ = tmp.* in b
+let _ = let r = relay 42 in let _ = String.append "a" "b" in match r with Yield p -> print_int p.* | Return _ -> print_int 0
+|} intrinsic
+
+(* Same primitive and concrete signature in one scope, with two distinct
+   result lifetimes. The two static closures must use different wrappers. *)
+let wrappers (_ : unit) =
+  let b = Sample.check {|
+let pair : (int -> box[int]) * (int -> box[int]) = (Box.make, Box.make)
+let _ = match pair with f,g ->
+  let a = f 20 in let b = g 22 in
+  let _ = String.append "a" "b" in print_int (Int.add a.* b.*)
+|} in
+  match Typed.Body.Codec.scoped_bindings b with
+  | [(origin,pair);output] ->
+    (match pair.value.desc.* with
+     | E.Tuple [a;z] ->
+       let local = {a with fun_results = [Typed.Placement.Caller_region]} in
+       let global = {z with fun_results = [Typed.Placement.Heap]} in
+       let value = {pair.value with desc = Box.make (E.Tuple [local;global])} in
+       let ir = Sample.lower_bindings b [(origin,{pair with value = value});output] in
+       let closure item = match item with _,Native_ir.Program.Closure id -> Some id | _ -> None in
+       (match L.filter_map closure ir.statics with
+        | [x;y] -> (match Core.Int.equal x y with false -> ir | true -> raise (Failure "shared wrapper"))
+        | _ -> raise (Failure "expected two allocation wrappers"))
+     | _ -> raise (Failure "expected Box.make pair"))
+  | _ -> raise (Failure "expected wrapper fixture")

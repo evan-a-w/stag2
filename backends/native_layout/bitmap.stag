@@ -1,18 +1,60 @@
 module I = Core.Int
 module L = Core.List
 
-(* Canonical masks have no trailing zero words. All arrays are private. *)
-type t = {limit : int; masks : array[int]}
-let empty = {limit = 0; masks = [||]}
-let single_ptr = {limit = 1; masks = [|1|]}
+(* Only nonzero blocks, in increasing index order. A speculative placement
+   can shift a small pointer mask past an arbitrarily large scalar field.
+   Expand gaps only when the caller explicitly requests the ABI words. *)
+type block = {index : int; bits : int}
+type t = {limit : int; blocks : array[block]}
+let empty = {limit = 0; blocks = [||]}
+let single_ptr = {limit = 1; blocks = [|{index = 0; bits = 1}|]}
 let ptrdata_words t = t.limit
 let is_pointer_free t = I.equal t.limit 0
-let words t = Array.to_list t.masks
-let equal a b = L.equal I.equal (words a) (words b)
+let length t = Array.length t.blocks
+
+let lower_bound t index =
+  let search lo hi =
+    match I.lt lo hi with
+    | false -> lo
+    | true ->
+      let mid = I.add lo (I.div (I.sub hi lo) 2) in
+      match I.lt t.blocks.[mid].index index with
+      | true -> search (I.succ mid) hi
+      | false -> search lo mid
+  in
+  (* Dense masks have a direct array index. *)
+  match I.lt index (length t) with
+  | true -> (match I.equal t.blocks.[index].index index with
+             | true -> index | false -> search 0 index)
+  | false -> search 0 (length t)
+
+let block_at t index =
+  let i = lower_bound t index in
+  match I.lt i (length t) with
+  | false -> 0
+  | true ->
+    let b = t.blocks.[i] in
+    match I.equal b.index index with true -> b.bits | false -> 0
+
+let words t = L.init (I.div (Checked.add t.limit 63) 64) (block_at t)
+let equal a b =
+  let loop i =
+    match I.equal i (length a) with
+    | true -> true
+    | false ->
+      let x = a.blocks.[i] in
+      let y = b.blocks.[i] in
+      match I.equal x.index y.index, I.equal x.bits y.bits with
+      | true, true -> loop (I.succ i)
+      | _ -> false
+  in
+  match I.equal a.limit b.limit with
+  | false -> false
+  | true -> match I.equal (length a) (length b) with true -> loop 0 | false -> false
 
 let bit_at t i =
   match I.lt i 0, I.ge i t.limit with
-  | false, false -> I.equal (I.band (Checked.right t.masks.[I.div i 64] (I.rem i 64)) 1) 1
+  | false, false -> I.equal (I.band (Checked.right (block_at t (I.div i 64)) (I.rem i 64)) 1) 1
   | _ -> false
 
 let indices t =
@@ -20,10 +62,19 @@ let indices t =
     match I.lt i 0 with
     | true -> acc
     | false ->
-      let next = match bit_at t i with true -> Cons (Box.make (i, acc)) | false -> acc in
-      loop (I.pred i) next
+      let b = t.blocks.[i] in
+      let base = I.mul 64 b.index in
+      let add j xs =
+        match I.lt j 0 with
+        | true -> loop (I.pred i) xs
+        | false ->
+          match I.band (Checked.right b.bits j) 1 with
+          | 0 -> add (I.pred j) xs
+          | _ -> add (I.pred j) (Cons (Box.make (I.add base j, xs)))
+      in
+      add (I.min 63 (I.pred (I.sub t.limit base))) acc
   in
-  loop (I.pred t.limit) []
+  loop (I.pred (length t)) []
 
 let is_ptr_only size t =
   let all i =
@@ -34,39 +85,193 @@ let is_ptr_only size t =
 
 let inline_bits_opt size t =
   match I.ge size (I.max 1 t.limit), I.le size Header.inline_limit with
-  | true, true -> Some (match t.limit with 0 -> 0 | _ -> t.masks.[0])
+  | true, true -> Some (match t.limit with 0 -> 0 | _ -> t.blocks.[0].bits)
   | _ -> None
 
-let make limit =
-  {limit = limit; masks = Array.make (I.div (Checked.add limit 63) 64) 0}
+let range_mask first past =
+  match I.lt first 0, I.lt past first, I.equal first past with
+  | true, _, _ | _, true, _ -> raise (Invalid_argument "Invalid bitmap range")
+  | _, _, true -> empty
+  | _ ->
+    let lo = I.div first 64 in
+    let hi = I.div (I.pred past) 64 in
+    let left = Checked.left (-1) (I.rem first 64) in
+    let right = Checked.right (-1) (I.sub 63 (I.rem (I.pred past) 64)) in
+    let block i =
+      let index = I.add lo i in
+      let bits = match I.equal index lo with true -> left | false -> -1 in
+      {index = index; bits = match I.equal index hi with true -> I.band bits right | false -> bits}
+    in
+    {limit = past; blocks = Array.init (I.succ (I.sub hi lo)) block}
 
-let insert dst offset src =
-  let base = I.div offset 64 in
-  let bits = I.rem offset 64 in
-  let add i mask =
-    match mask with 0 -> () | _ -> dst.masks.[i] <- I.bor dst.masks.[i] mask
-  in
-  let copy i =
-    match I.lt i (Array.length src.masks) with
-    | false -> ()
+(* Return the conflicting word as well as testing disjointness, so the
+   placer can skip all offsets that leave this word inside a scalar tail. *)
+let first_in_range t first past =
+  let stop = I.min t.limit past in
+  let lo = I.div first 64 in
+  let find i =
+    match I.lt i (length t) with
+    | false -> None
     | true ->
-      let j = I.add base i in
-      let mask = src.masks.[i] in
-      add j (Checked.left mask bits);
-      (match bits with 0 -> () | _ -> add (I.succ j) (Checked.right mask (I.sub 64 bits)));
-      copy (I.succ i)
+      let b = t.blocks.[i] in
+      let base = I.mul b.index 64 in
+      let bit j =
+        match I.ge j stop with
+        | true -> None
+        | false ->
+          match I.ge (I.sub j base) 64 with
+          | true -> find (I.succ i)
+          | false ->
+            match I.band (Checked.right b.bits (I.sub j base)) 1 with
+            | 0 -> bit (I.succ j)
+            | _ -> Some j
+      in
+      bit (I.max first base)
   in
-  copy 0
+  match I.lt first 0 with
+  | true -> raise (Invalid_argument "Negative bitmap offset")
+  | false -> match I.ge first stop with true -> None | false -> find (lower_bound t lo)
+
+let disjoint a b =
+  let loop i j =
+    match I.equal i (length a), I.equal j (length b) with
+    | false, false ->
+      let x = a.blocks.[i] in
+      let y = b.blocks.[j] in
+      (match I.compare x.index y.index with
+       | -1 -> loop (I.succ i) j
+       | 0 -> (match I.band x.bits y.bits with 0 -> loop (I.succ i) (I.succ j) | _ -> false)
+       | _ -> loop i (I.succ j))
+    | _ -> true
+  in
+  loop 0 0
+
+let canonical blocks =
+  let width bits n step =
+    match step with
+    | 0 -> I.succ n
+    | _ -> match Checked.right bits step with
+      | 0 -> width bits n (I.div step 2)
+      | high -> width high (I.add n step) (I.div step 2)
+  in
+  match Array.length blocks with
+  | 0 -> empty
+  | n ->
+    let last : block = blocks.[I.pred n] in
+    {limit = I.add (I.mul last.index 64) (width last.bits 0 32); blocks = blocks}
+
+let diff a b =
+  match a.limit, b.limit with
+  | 0, _ | _, 0 -> a
+  | _ ->
+    let out = [||] in
+    let merge i j =
+      match I.equal i (length a) with
+      | true -> canonical out
+      | false ->
+        let x = a.blocks.[i] in
+        match I.equal j (length b) with
+        | true -> Array.push out x; merge (I.succ i) j
+        | false ->
+          let y = b.blocks.[j] in
+          match I.compare x.index y.index with
+          | -1 -> Array.push out x; merge (I.succ i) j
+          | 0 ->
+            let bits = I.band x.bits (I.bnot y.bits) in
+            (match bits with 0 -> () | _ -> Array.push out {index = x.index; bits = bits});
+            merge (I.succ i) (I.succ j)
+          | _ -> merge i (I.succ j)
+    in
+    merge 0 0
+
+(* Complement only the requested span. Keep gaps between pointer blocks
+   as intervals, including any leading and trailing scalar storage. *)
+let scalar_coverage first past ptrs =
+  let gap lo hi rest =
+    match I.lt lo hi with true -> Cons (Box.make ((lo, hi), rest)) | false -> rest in
+  match I.lt first 0, I.lt past first, I.equal first past with
+  | true, _, _ | _, true, _ -> raise (Invalid_argument "Invalid bitmap range")
+  | _, _, true -> (empty, [])
+  | _ ->
+    let out = [||] in
+    let finish cursor tails = (canonical out, L.rev (gap cursor past tails)) in
+    let scan i cursor tails =
+      match I.equal i (length ptrs) with
+      | true -> finish cursor tails
+      | false ->
+        let b = ptrs.blocks.[i] in
+        let start = I.mul b.index 64 in
+        match I.ge start past with
+        | true -> finish cursor tails
+        | false ->
+          let len = I.min 64 (I.sub past start) in
+          let lo = I.max first start in
+          let left = Checked.left (-1) (I.sub lo start) in
+          let right = Checked.right (-1) (I.sub 64 len) in
+          let bits = I.band (I.band left right) (I.bnot b.bits) in
+          (match bits with 0 -> () | _ -> Array.push out {index = b.index; bits = bits});
+          scan (I.succ i) (I.add start len) (gap cursor lo tails)
+    in
+    scan (lower_bound ptrs (I.div first 64)) first []
 
 let or_ a b =
   match a.limit, b.limit with
   | 0, _ -> b
   | _, 0 -> a
   | _ ->
-    let out = make (I.max a.limit b.limit) in
-    insert out 0 a;
-    insert out 0 b;
-    out
+    let out = [||] in
+    let merge i j =
+      match I.equal i (length a), I.equal j (length b) with
+      | true, true -> ()
+      | true, false -> Array.push out b.blocks.[j]; merge i (I.succ j)
+      | false, true -> Array.push out a.blocks.[i]; merge (I.succ i) j
+      | false, false ->
+        let x = a.blocks.[i] in
+        let y = b.blocks.[j] in
+        match I.compare x.index y.index with
+        | -1 -> Array.push out x; merge (I.succ i) j
+        | 0 ->
+          Array.push out {index = x.index; bits = I.bor x.bits y.bits};
+          merge (I.succ i) (I.succ j)
+        | _ -> Array.push out y; merge i (I.succ j)
+    in
+    merge 0 0;
+    {limit = I.max a.limit b.limit; blocks = out}
+
+let shift offset t =
+  let limit = Checked.add offset t.limit in
+  match t.limit, offset with
+  | 0, _ | _, 0 -> t
+  | _ ->
+    let base = I.div offset 64 in
+    let bits = I.rem offset 64 in
+    let out = [||] in
+    let add index mask =
+      match mask with
+      | 0 -> ()
+      | _ ->
+        let last = I.pred (Array.length out) in
+        let append _ = Array.push out {index = index; bits = mask} in
+        match I.lt last 0 with
+        | true -> append ()
+        | false ->
+          let x = out.[last] in
+          match I.equal x.index index with
+          | true -> out.[last] <- {index = index; bits = I.bor mask x.bits}
+          | false -> append ()
+    in
+    let copy i =
+      match I.equal i (length t) with
+      | true -> ()
+      | false ->
+        let x = t.blocks.[i] in
+        let j = I.add base x.index in
+        add j (Checked.left x.bits bits);
+        (match bits with 0 -> () | _ -> add (I.succ j) (Checked.right x.bits (I.sub 64 bits)));
+        copy (I.succ i)
+    in
+    copy 0;
+    {limit = limit; blocks = out}
 
 let repeat stride count t =
   match I.lt stride 0, I.lt count 0 with
@@ -75,17 +280,15 @@ let repeat stride count t =
      | 0, _, _ | _, 0, _ -> empty
      | _, _, 0 -> t
      | _ ->
-       let out = make (Checked.add (Checked.mul stride (I.pred count)) t.limit) in
-       let loop i =
-         match I.lt i count with
-         | false -> out
-         | true -> insert out (I.mul stride i) t; loop (I.succ i)
+       let _ = Checked.add (Checked.mul stride (I.pred count)) t.limit in
+       let build n =
+         match n with
+         | 1 -> t
+         | _ ->
+           let half = I.div n 2 in
+           let left = build half in
+           let both = or_ left (shift (I.mul stride half) left) in
+           match I.rem n 2 with 0 -> both | _ -> or_ both (shift (I.mul stride (I.pred n)) t)
        in
-       loop 0)
+       build count)
   | _ -> raise (Invalid_argument "Negative bitmap stride or length")
-
-let shift offset t =
-  let limit = Checked.add offset t.limit in
-  match t.limit, offset with
-  | 0, _ | _, 0 -> t
-  | _ -> let out = make limit in insert out offset t; out

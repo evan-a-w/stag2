@@ -70,65 +70,115 @@ let product repr reserved fields =
 let present x = x.inhabited
 let indexed xs = L.mapi (fun i x -> (i, x)) xs
 
-(* A pointer word in either payload may overlap only another pointer
-   word. Treat even padding within a copied payload as scalar data. *)
-let compatible p q =
-  let permits a b =
-    let first = I.div a.offset 8 in
-    let ok i =
-      let word = I.add first i in
-      let start = C.mul word 8 in
-      match I.ge start (finish b), I.le (C.add start 8) b.offset with
-      | true, _ | _, true -> true
-      | _ -> B.bit_at b.layout.bitmap (I.sub word (I.div b.offset 8))
-    in
-    match b.layout.size with 0 -> true | _ -> L.for_all ok (B.indices a.layout.bitmap)
-  in
-  match permits p q with true -> permits q p | false -> false
+(* The words touched by any earlier case are either traced or scalar.
+   Even padding and partial words count as scalar storage. Testing the
+   two unions is equivalent to checking every earlier case individually. *)
+type coverage = {ptrs : B.t; nonptrs : B.t; tails : list[int * int]}
+let empty = {ptrs = B.empty; nonptrs = B.empty; tails = []}
 
-let union_layout places disc minimum align niche =
+(* Scalar gaps and suffixes can be arbitrarily large.
+   Keep their union as sorted, disjoint half-open word intervals. *)
+let insert_tail lo hi tails =
+  match tails with
+  | [] -> [(lo, hi)]
+  | Cons *((a, b), rest) ->
+    match I.lt hi a, I.lt b lo with
+    | true, _ -> Cons (Box.make ((lo, hi), tails))
+    | _, true -> Cons (Box.make ((a, b), insert_tail lo hi rest))
+    | _ -> insert_tail (I.min a lo) (I.max b hi) rest
+
+let coverage p =
+  match p.layout.size with
+  | 0 -> empty
+  | _ ->
+    let first = I.div p.offset 8 in
+    let past = I.succ (I.div (I.pred (finish p)) 8) in
+    let ptrs = mask p in
+    match B.scalar_coverage first past ptrs with
+    | nonptrs, tails -> {ptrs = ptrs; nonptrs = nonptrs; tails = tails}
+
+(* If the pointer moves, it must clear the interval's end. If the
+   interval moves, its start must pass the stationary pointer. Every
+   smaller word displacement would retain that same conflict. *)
+let tail_step moving_pointer ptrs tails =
+  match tails with
+  | [] -> 0
+  | Cons *((lo, hi), rest) ->
+    match I.ge lo (B.ptrdata_words ptrs) with
+    | true -> 0
+    | false ->
+      match B.first_in_range ptrs lo hi with
+      | None -> tail_step moving_pointer ptrs rest
+      | Some word ->
+        match moving_pointer with
+        | true -> I.sub hi word
+        | false -> I.succ (I.sub word lo)
+
+let displacement prior bits =
+  match tail_step true bits.ptrs prior.tails with
+  | 0 ->
+    (match tail_step false prior.ptrs bits.tails with
+     | 0 ->
+       (match B.disjoint prior.ptrs bits.nonptrs, B.disjoint prior.nonptrs bits.ptrs with
+        | true, true -> 0
+        | _ -> 1)
+     | step -> step)
+  | step -> step
+
+let include_case a b =
+  let add tails pair = match pair with lo, hi -> insert_tail lo hi tails in
+  {ptrs = B.or_ a.ptrs b.ptrs; nonptrs = B.or_ a.nonptrs b.nonptrs;
+   tails = L.fold_left add a.tails b.tails}
+
+let union_layout places bits disc minimum align niche =
   let alignment = L.fold_left (fun a p -> I.max a p.layout.align) align places in
   let end_ = L.fold_left (fun n p -> I.max n (finish p)) minimum places in
   make (Union (places, disc)) (C.align end_ alignment) alignment
-    (L.exists (fun p -> p.layout.inhabited) places) (combine places) niche
+    (L.exists (fun p -> p.layout.inhabited) places) bits.ptrs niche
+
+type placement = Plain of place | Packed of place
 
 let after_tag bytes x =
   let plain = at (C.align bytes x.align) x in
   match x.kind with
   | Struct (R.Default, fields) ->
     let packed = product R.Default bytes (L.map (fun p -> p.layout) fields) in
-    (match I.lt packed.size (finish plain) with true -> at 0 packed | false -> plain)
-  | _ -> plain
+    (match I.lt packed.size (finish plain) with true -> Packed (at 0 packed) | false -> Plain plain)
+  | _ -> Plain plain
 
 (* Start with the normal ABI position. If two alternatives would
    disagree on a trace bit, move the new case to the next word. *)
 let fit repr prior p =
-  match L.for_all (compatible p) prior with
-  | true -> p
-  | false ->
+  let bits = coverage p in
+  match displacement prior bits with
+  | 0 -> (p, bits)
+  | step ->
     match repr with
     | R.C -> raise (Invalid_argument "C union overlaps pointer and scalar storage")
-    | R.Default -> fit repr prior (at (C.align (C.add p.offset 1) 8) p.layout)
+    | R.Default ->
+      let next = C.mul (C.add (I.div p.offset 8) step) 8 in
+      fit repr prior (at next p.layout)
 
-let arrange repr cases base position =
-  let prior = Ptr.make base in
+let arrange repr cases position =
+  let prior = Ptr.make empty in
   let insert i x =
     match present x with
     | false -> at 0 x
     | true ->
-      let initial = position i x in
       (* Packing around the tag is useful only while the payload stays
          at zero. Once displaced, restore its ordinary field offsets. *)
-      let p =
-        match initial.offset, L.for_all (compatible initial) prior.* with
-        | 0, false -> fit repr prior.* (at 8 x)
-        | _, true -> initial
-        | _ -> fit repr prior.* initial
+      let chosen = match position i x with
+        | Packed initial ->
+          let packed = coverage initial in
+          (match displacement prior.* packed with
+           | 0 -> (initial, packed)
+           | _ -> fit repr prior.* (at 8 x))
+        | Plain initial -> fit repr prior.* initial
       in
-      (match x.size with 0 -> () | _ -> prior.* <- Cons (Box.make (p, prior.*)));
-      p
+      match chosen with p, bits -> prior.* <- include_case prior.* bits; p
   in
-  L.mapi insert cases
+  let ps = L.mapi insert cases in
+  (ps, prior.*)
 
 let tagged repr cases =
   let count = L.length cases in
@@ -141,45 +191,63 @@ let tagged repr cases =
   let leaf = Leaf.Scalar (0, tag) in
   let bytes = K.bytes tag in
   let payload = C.align bytes (L.fold_left (fun a x -> I.max a x.align) 1 cases) in
-  let position _ x = match repr with R.C -> at payload x | R.Default -> after_tag bytes x in
-  let ps = arrange repr cases [] position in
-  union_layout ps (Tag leaf) bytes bytes (Niche.range leaf 0 (I.pred count))
+  let position _ x = match repr with R.C -> Plain (at payload x) | R.Default -> after_tag bytes x in
+  match arrange repr cases position with ps, bits ->
+  union_layout ps bits (Tag leaf) bytes bytes (Niche.range leaf 0 (I.pred count))
 
-let better x y =
-  match I.compare x.size y.size with
-  | 0 -> I.gt (Niche.available x.niche) (Niche.available y.niche)
+let better size niche best =
+  match I.compare size best.size with
+  | 0 -> I.gt (Niche.available niche) (Niche.available best.niche)
   | order -> I.lt order 0
 
-let niche_candidate cases active count best pair =
+let niche_candidate cases active count minimum best pair =
   match pair with
   | index, base ->
     match base.niche, I.le count (Niche.available base.niche) with
     | Some n, true ->
-      let lo = Leaf.offset n.leaf in
-      let hi = C.add lo (Leaf.bytes n.leaf) in
-      let alternatives = L.filter (fun pair -> match pair with i, _ -> Core.Bool.not (I.equal i index)) active in
-      let tag k pair = match pair with i, _ -> (i, Niche.advance n k) in
-      let disc = Niche (n.leaf, index, L.mapi tag alternatives) in
-      let anchor = at 0 base in
-      let prior = Ptr.make [anchor] in
-      let position i x =
-        match I.equal i index, present x with
-        | true, _ -> anchor
-        | _, false -> at 0 x
-        | _ ->
-          let initial = match I.le x.size lo with true -> 0 | false -> C.align hi x.align in
-          let candidate = fit R.Default prior.* (at initial x) in
-          let p =
-            match I.lt candidate.offset hi, I.gt (finish candidate) lo with
-            | true, true -> fit R.Default prior.* (at (C.align hi x.align) x)
-            | _ -> candidate
-          in
-          (match x.size with 0 -> () | _ -> prior.* <- Cons (Box.make (p, prior.*)));
-          p
-      in
-      let ps = L.mapi position cases in
-      let candidate = union_layout ps disc 0 1 (Niche.take n count) in
-      (match better candidate best with true -> candidate | false -> best)
+      let remaining = Niche.take n count in
+      (* Every case keeps its full size. Even an ideal placement at
+         offset zero must strictly beat the incumbent to be useful. *)
+      (match better minimum remaining best with
+       | false -> best
+       | true ->
+        let lo = Leaf.offset n.leaf in
+        let hi = C.add lo (Leaf.bytes n.leaf) in
+        let anchor = at 0 base in
+        let prior = Ptr.make (coverage anchor) in
+        let position i x =
+          match I.equal i index, present x with
+          | true, _ -> anchor
+          | _, false -> at 0 x
+          | _ ->
+            let initial = match I.le x.size lo with true -> 0 | false -> C.align hi x.align in
+            let first = fit R.Default prior.* (at initial x) in
+            match first with candidate, _ ->
+            let chosen =
+              match I.lt candidate.offset hi, I.gt (finish candidate) lo with
+              | true, true -> fit R.Default prior.* (at (C.align hi x.align) x)
+              | _ -> first
+            in
+            match chosen with p, bits -> prior.* <- include_case prior.* bits; p
+        in
+        (* Placement can only increase the final extent. Stop as soon
+           as a single payload rules out an improvement. *)
+        let place_all i rev rest =
+          match rest with
+          | [] ->
+            let ps = L.rev rev in
+            let alternatives = L.filter (fun pair -> match pair with j, _ -> Core.Bool.not (I.equal j index)) active in
+            let tag k pair = match pair with j, _ -> (j, Niche.advance n k) in
+            let disc = Niche (n.leaf, index, L.mapi tag alternatives) in
+            let candidate = union_layout ps prior.* disc 0 1 remaining in
+            (match better candidate.size remaining best with true -> candidate | false -> best)
+          | Cons *(x, xs) ->
+            let p = position i x in
+            match better (finish p) remaining best with
+            | false -> best
+            | true -> place_all (I.succ i) (Cons (Box.make (p, rev))) xs
+        in
+        place_all 0 [] cases)
     | _ -> best
 
 let sum repr original_cases =
@@ -187,12 +255,15 @@ let sum repr original_cases =
   let dead = make (Union ([], Uninhabited)) 0 1 false B.empty None in
   let cases = L.map (fun x -> match present x with true -> x | false -> dead) original_cases in
   let active = L.filter (fun pair -> match pair with _, x -> present x) (indexed cases) in
-  let original = L.map (at 0) cases in
+  let original _ = L.map (at 0) cases in
   match repr, active with
   | R.C, _ -> tagged repr cases
-  | _, [] -> make (Union (original, Uninhabited)) 0 1 false B.empty None
-  | _, [(i, x)] -> {x with kind = Union (original, Single i)}
-  | _ -> L.fold_left (niche_candidate cases active (I.pred (L.length active))) (tagged repr cases) active
+  | _, [] -> make (Union (original (), Uninhabited)) 0 1 false B.empty None
+  | _, [(i, x)] -> {x with kind = Union (original (), Single i)}
+  | _ ->
+    let minimum = L.fold_left (fun n x -> I.max n x.size) 0 cases in
+    let count = I.pred (L.length active) in
+    L.fold_left (niche_candidate cases active count minimum) (tagged repr cases) active
 
 let lower shape =
   match shape with

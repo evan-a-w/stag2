@@ -30,18 +30,26 @@ type world = {
   static_ids : ptr[M.t[G.static_data,int,gc]];
   statics : ptr[list[int * G.static_data]];
   globals : ptr[list[G.global]];
+  tags : ptr[list[Names.Binder.t * int]];
+  generation : ptr[option[int]];
+  resumes : ptr[M.t[K.resume_key,int,gc]];
+  projections : ptr[M.t[Types.Ty.t * bool,int,gc]];
 }
 type t = {
   w : world; target : Regions.target; id : int; result : option[R.t];
   next : ptr[int]; active : ptr[int]; params : ptr[list[int * R.t]];
   code : ptr[list[X.t]]; blocks : ptr[list[Block.t]]; slots : ptr[list[Slot.t]];
+  handlers : ptr[list[Native_ir.Exn_slot.t]];
   regs : ptr[M.t[int,R.t,gc]];
 }
-let world bodies = {types = K.create bodies; serial = Ptr.make 1; functions = Ptr.make [];
-                    static_ids = Ptr.make M.empty; statics = Ptr.make []; globals = Ptr.make []}
+let world bodies = {
+  types = K.create bodies; serial = Ptr.make 1; functions = Ptr.make [];
+  static_ids = Ptr.make M.empty; statics = Ptr.make []; globals = Ptr.make [];
+  tags = Ptr.make []; generation = Ptr.make None; resumes = Ptr.make M.empty; projections = Ptr.make M.empty;
+}
 let create w id result =
   {w = w; target = Regions.Managed; id = id; result = result; next = Ptr.make 1; active = Ptr.make 0; params = Ptr.make [];
-   code = Ptr.make []; blocks = Ptr.make []; slots = Ptr.make []; regs = Ptr.make M.empty}
+   code = Ptr.make []; blocks = Ptr.make []; slots = Ptr.make []; handlers = Ptr.make []; regs = Ptr.make M.empty}
 let reg b t =
   let v = fresh b.next in b.regs.* <- M.add I.compare b.regs.* v t; v
 let ty b v = match M.find I.compare b.regs.* v with Some t -> t | None -> raise (Failure "untyped register")
@@ -63,11 +71,10 @@ let stop b term =
   b.blocks.* <- cons block b.blocks.*; b.code.* <- []; b.active.* <- -1
 let jump b k xs = stop b (J.Jump (J.edge k xs))
 let branch b cond yes no = stop b (J.Branch (cond,J.edge yes [],J.edge no []))
-let finish_with b exceptions =
-  let f : F.t = {id = b.id; ret_ty = b.result; slots = b.slots.*; exceptions = exceptions;
+let finish b =
+  let f : F.t = {id = b.id; ret_ty = b.result; slots = b.slots.*; exceptions = b.handlers.*;
                  blocks = L.rev b.blocks.*; uses_caller_region = false} in
   b.w.functions.* <- cons f b.w.functions.*
-let finish b = finish_with b []
 let static b item =
   let compare a c = match a,c with
     | G.Bytes x,G.Bytes y -> String.compare x y
@@ -114,6 +121,13 @@ let choose b cond t yes no =
 let stack b (l : A.t) =
   let slot : Slot.t = {id = fresh b.next; size = I.max l.size 1; align = l.align; bitmap = l.bitmap} in
   b.slots.* <- cons slot b.slots.*; def b raw (X.Stack_slot_addr slot.id)
+(* A terminating expression may have any type. Continue building the
+   surrounding expression in a detached, correctly typed block. *)
+let unreachable_result b l =
+  mark b (label b);
+  match C.classify l with
+  | C.Unit -> None | C.Indirect layout -> Some (stack b layout)
+  | C.Ptr -> Some (const b gc 0) | C.Scalar t -> Some (const b t 0)
 let desc (l : A.t) : X.descriptor = {bytes = l.size; bitmap = l.bitmap}
 let placed b target = {b with target = target}
 let alloc b header = def b gc (match b.target with Regions.In m -> X.Region_alloc (m,header) | Regions.Managed -> X.Gc_alloc header)
@@ -140,6 +154,36 @@ let write b p n (l : A.t) v =
 let field l i = A.place l [Path.Field i]
 let get b p (f : A.place) = read b p f.offset f.layout
 let put b p (f : A.place) v = write b p f.offset f.layout v
+(* Redirect only the call, after evaluating its operands. Exception
+   unwinding restores the active mark when the call does not return. *)
+let call_result (b : t) live ret op =
+  let swap = match live,b.target with
+    | Cons *(m,_),Regions.In owner ->
+      (match I.equal m owner with true -> None | false -> Some (def b R.I64 (X.Region_set owner)))
+    | _ -> None in
+  let v = result b ret op in
+  (match swap with None -> () | Some saved -> let _ = def b R.I64 (X.Region_set saved) in ());
+  v
+
+let apply (b : t) live fn value layout =
+  let ret = C.classify layout in
+  let out = match ret with C.Indirect _ -> Some (stack b layout) | _ -> None in
+  let args = regs [Some fn;value;out] in
+  let code = load b fn 0 raw in
+  let v = call_result b live (C.ret_ty ret) (X.Indirect_call (code,args,C.ret_ty ret)) in
+  match ret with C.Indirect _ -> out | _ -> v
+
+(* The callable and the sealed syntax exception are both traced. *)
+let code_layout = A.of_shape (S.product (Typed.Template.pack_code S.Ptr S.Ptr))
+let code_value b thunk erased =
+  let p = heap b code_layout in
+  L.iteri (fun i v -> put b p (field code_layout i) v) (Typed.Template.pack_code thunk erased);
+  Some p
+let code_field b p key =
+  match key with
+  | Types.Step.Index i -> get b p (field code_layout i)
+  | _ -> raise (K.Unsupported "code projection")
+
 let product b l xs =
   match C.classify l with
   | C.Unit -> None

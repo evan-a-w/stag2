@@ -184,27 +184,9 @@ uint64_t stag_rt_monotonic_ns(stag_rt_t *rt) {
     return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
 }
 
-/* Replay consumes exact bytes between checkpoints. Built-in exceptions
-   carrying a message report that string, including embedded NULs. */
+static void write_diagnostic(void *context, const void *bytes, size_t n) {
+    io(context, stag_output(1, bytes, n, 0));
+}
 void stag_rt_suite_diagnostic(stag_rt_t *rt, const void *exn) {
-    if (stag_known_block(rt, exn) && stag_header_kind(stag_header_load(exn)) != STAG_KIND_BYTES &&
-        extent(exn) >= 16) {
-        uint64_t id = stag_load_word(exn);
-        const void *s = (const void *)(uintptr_t)stag_load_word((const byte *)exn + 8);
-        if (id >= STAG_INVALID_ARGUMENT && id <= STAG_SYS_ERROR && stag_known_block(rt, s) &&
-            stag_header_kind(stag_header_load(s)) == STAG_KIND_BYTES) {
-            stag_rt_print_string(rt, (uintptr_t)s);
-            return;
-        }
-    }
-    char *text = NULL;
-    size_t n = 0;
-    FILE *stream = open_memstream(&text, &n);
-    if (!stream) abort();
-    stag_rt_print_exn(rt, stream, exn);
-    if (fclose(stream)) abort();
-    if (n && text[n - 1] == '\n') --n;
-    int err = stag_output(1, (const uint8_t *)text, n, 0);
-    free(text);
-    io(rt, err);
+    stag_format_exn(rt, exn, write_diagnostic, rt);
 }

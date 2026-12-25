@@ -1,0 +1,85 @@
+module L = Core.List
+module I = Core.Int
+module N = Names.Binder
+module Q = Typed.Pattern
+module R = Native_ir.Ty
+module X = Native_ir.Instr
+module J = Native_ir.Terminator
+module S = Native_layout.Shape
+module A = Native_layout.Layout
+module K = Mono_key
+module B = Builder
+
+(* Keep the four runtime IDs independent of the frontend binder numbering. *)
+let builtins = [(N.division_by_zero,0); (N.invalid_argument,1); (N.failure,2); (N.sys_error,3)]
+let number (w : B.world) id =
+  match L.assoc N.equal id builtins with
+  | Some n -> n
+  | None ->
+    match L.assoc N.equal id w.tags.* with
+    | Some n -> n
+    | None ->
+      let n = I.add 4 (L.length w.tags.*) in
+      w.tags.* <- B.cons (id,n) w.tags.*; n
+
+let names (w : B.world) =
+  L.map (fun pair -> match pair with id,n ->
+    (n,Core.String.concat "." (L.append (N.path id) [id.name]))) (L.rev w.tags.*)
+
+let word = S.scalar S.Scalar.I64
+
+(* Fresh_tag has type int even when captured in a frame. Never disguise
+   an allocated identity as an untraced integer. *)
+let fresh (b : B.t) =
+  let counter = b.w.generation in
+  let id = match counter.* with
+    | Some id -> id
+    | None -> let id = B.global b.w (A.of_shape word) in counter.* <- Some id; id in
+  let p = B.def b B.raw (X.Global_addr id) in
+  let n = B.bin b X.Add (B.load b p 0 R.I64) (B.word b 1) in
+  B.guard b (B.cmp b X.Ne n (B.word b 0)) "Exception identities exhausted";
+  B.store b p 0 n; n
+
+let site tag = match tag with Q.Static id | Q.Dynamic id -> id
+let prefix tag = match tag with Q.Static _ -> 1 | Q.Dynamic _ -> 2
+let layout (b : B.t) tag types =
+  let header = match tag with Q.Static _ -> [word] | Q.Dynamic _ -> [word;word] in
+  A.of_shape (S.product (L.append header (L.map (K.shape b.w.types) types)))
+
+let construct (b : B.t) resolve tag types values =
+  let l = layout b tag types in
+  let identity = match tag with Q.Static _ -> None | Q.Dynamic id -> Some (resolve id) in
+  (* Even pointer-free exceptions must be distinguishable from byte strings. *)
+  let p = B.def b B.gc (X.Gc_alloc_fixed (B.desc l)) in
+  B.store b p 0 (B.word b (number b.w (site tag)));
+  (match identity with None -> () | Some v -> B.store b p 8 v);
+  L.iteri (fun i v -> B.put b p (B.field l (I.add i (prefix tag))) v) values;
+  p
+
+let check (b : B.t) resolve test p tag types =
+  let equal off v = test (B.cmp b X.Eq (B.load b p off R.I64) v) in
+  equal 0 (B.word b (number b.w (site tag)));
+  (* Only a matching site guarantees a generation word and this payload. *)
+  (match tag with Q.Static _ -> () | Q.Dynamic id -> equal 8 (resolve id));
+  let l = layout b tag types in
+  fun i -> B.get b p (B.field l (I.add i (prefix tag)))
+
+let throw b id =
+  B.stop b (J.Raise (construct b (fun _ -> raise (Failure "static exception")) (Q.Static id) [] []))
+
+type handler = {slot : int; caught : int}
+let reserve (b : B.t) =
+  let id = B.label b in
+  b.handlers.* <- B.cons {Native_ir.Exn_slot.id = id} b.handlers.*;
+  id
+let handler b = {slot = reserve b; caught = B.label b}
+let push b h =
+  B.effect b (X.Exn_push h.slot);
+  let rc = B.def b R.I32 (X.Exn_setjmp h.slot) in
+  let normal = B.label b in
+  B.branch b (B.cmp b X.Eq rc (B.const b R.I32 0)) normal h.caught;
+  B.mark b normal
+let pop b h = B.effect b (X.Exn_pop h.slot)
+let catch b h =
+  B.mark b h.caught;
+  B.def b B.gc X.Take_pending_exn

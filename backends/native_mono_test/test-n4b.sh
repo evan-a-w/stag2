@@ -11,16 +11,15 @@ bootstrap/node _build/stag2_build.mjs compile --target=js -o "$d/gen.mjs" native
 generate() { bootstrap/node "$d/gen.mjs" "$@"; }
 generate "$t/ffi.stag.in" "$d/plain.ll" "$d/optimised.ll"
 for name in suite setup; do generate --suite "$t/$name.stag.in" "$d/$name.ll"; done
-generate --cell "$d/cell.ll"
-generate --redirect "$d/redirect.ll"
-generate --delayed "$d/delayed.ll"
+fixtures=(cell redirect delayed code resume wrappers)
+for fixture in "${fixtures[@]}"; do generate "--$fixture" "$d/$fixture.ll"; done
 generate --bench "$t/bench.stag.in" "$d/bench.ll"
 clang -std=c11 -O2 -fPIC -Ibackends/native/include -emit-llvm -c "$t/ffi.c" -o "$d/ffi.bc"
 printf '42Bthirdsecond\n42424242424242424210653532164607182418800017408' > "$d/expected"
 printf 'setup=init\nhit=abc\ncompleted=\nfailed=partial\ndiagnostic=Uncaught exception Division_by_zero\nhit=ok\ncompleted=\n1\n' > "$d/suite.expected"
 printf 'failed=before\ndiagnostic=Uncaught exception Division_by_zero\n1\n' > "$d/setup.expected"
 for opt in -O0 -O2; do
-    for fixture in cell redirect delayed; do
+    for fixture in "${fixtures[@]}"; do
         STAG_GC_DEBUG=1 _build/stag-jit --exec "$opt" "${runtime[@]}" "$d/$fixture.ll" > "$d/result"
         test "$(cat "$d/result")" = 42
     done

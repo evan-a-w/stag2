@@ -155,6 +155,8 @@ static inline bool stag_known_block(const stag_rt_t *rt, const void *p) {
 }
 const void *stag_data_start(const stag_rt_t *rt, const void *p);
 const void *stag_segment_start(const segment *s, const void *p);
+typedef void (*stag_exn_writer)(void *context, const void *bytes, size_t length);
+void stag_format_exn(const stag_rt_t *rt, const void *exn, stag_exn_writer write, void *context);
 typedef void (*slot_fn)(void *context, void *slot);
 void stag_visit_shadow(const stag_rt_t *rt, slot_fn visit, void *ctx);
 #endif

@@ -1,0 +1,209 @@
+module S = Native_layout.Shape
+module K = Native_layout.Shape.Scalar
+module B = Native_layout.Bitmap
+module L = Native_layout.Layout
+module N = Native_layout.Niche
+module F = Native_layout.Leaf
+module C = Native_layout.Checked
+module I = Core.Int
+module List = Core.List
+
+let check msg ok = match ok with true -> () | false -> raise (Failure msg)
+let eq a b = check "layout mismatch" (I.equal a b)
+let reject f = match f () with
+  | exception Invalid_argument _ -> ()
+  | _ -> raise (Failure "expected invalid argument")
+let byte = S.scalar K.I8
+let word = S.scalar K.I64
+
+let%expect_test "bitmap ranges and differences stay canonical across block boundaries" =
+  reject (fun _ -> B.range_mask (-1) 0);
+  reject (fun _ -> B.range_mask 2 1);
+  let distant = 137438953472 in
+  let separated = B.or_ B.single_ptr (B.shift distant B.single_ptr) in
+  eq (I.succ distant) (B.ptrdata_words separated);
+  check "sparse shift" (List.equal I.equal [0; distant] (B.indices separated));
+  (match B.first_in_range separated 1 distant, B.first_in_range separated 1 I.max_value with
+   | None, Some i -> eq i distant
+   | _ -> raise (Failure "distant pointer"));
+  let sparse = B.repeat 129 4 (B.range_mask 62 66) in
+  let shifted = B.shift 3 sparse in
+  let expected = [65;66;67;68;194;195;196;197;323;324;325;326;452;453;454;455] in
+  check "sparse shift carry" (List.equal I.equal expected (B.indices shifted));
+  (match B.scalar_coverage 5 500 shifted with
+   | dense, gaps ->
+     let add bits pair = match pair with lo, hi -> B.or_ bits (B.range_mask lo hi) in
+     let all = List.fold_left add dense gaps in
+     check "scalar complement" (B.equal all (B.diff (B.range_mask 5 500) shifted)));
+  let cuts = [0; 1; 7; 63; 64; 65; 127; 128; 129; 193] in
+  let range first past =
+    match I.gt first past with
+    | true -> ()
+    | false ->
+      let lo = B.range_mask 0 first in
+      let hi = B.range_mask first past in
+      let all = B.repeat 1 past B.single_ptr in
+      let same x y =
+        check "canonical masks" (B.equal x y);
+        eq (B.ptrdata_words x) (B.ptrdata_words y)
+      in
+      same all (B.or_ lo hi);
+      same lo (B.diff all hi);
+      same hi (B.diff all lo);
+      same B.empty (B.diff hi all);
+      check "disjoint" (B.disjoint lo hi);
+      check "overlap" (Core.Bool.equal (B.disjoint all hi) (I.equal first past))
+  in
+  List.iter (fun i -> List.iter (range i) cuts) cuts;
+  [%expect {||}]
+
+let%expect_test "scalar coverage clips both ends without overflowing the final block" =
+  reject (fun _ -> B.scalar_coverage (-1) 0 B.empty);
+  reject (fun _ -> B.scalar_coverage 3 2 B.single_ptr);
+  let clipped first past ptrs expected =
+    match B.scalar_coverage first past ptrs with
+    | dense, gaps ->
+      let add bits pair = match pair with lo, hi ->
+        check "gap within request" (I.le first lo);
+        check "gap within request" (I.le hi past);
+        B.or_ bits (B.range_mask lo hi) in
+      let actual = List.fold_left add dense gaps in
+      check "clipped complement" (B.equal expected actual)
+  in
+  let surrounding = B.or_ (B.range_mask 0 69) (B.range_mask 193 320) in
+  clipped 65 198 surrounding (B.range_mask 69 193);
+  clipped 72 72 surrounding B.empty;
+  let past = I.max_value in
+  let first = I.sub past 5 in
+  let ptrs = B.shift (I.succ first) B.single_ptr in
+  clipped first past ptrs
+    (B.or_ (B.shift first B.single_ptr) (B.range_mask (I.add first 2) past));
+  [%expect {||}]
+
+(* Reference check in bytes, independent of the cumulative masks. *)
+let permits (a : L.place) (b : L.place) =
+  let ok i =
+    let word = I.add (I.div a.offset 8) i in
+    let start = I.mul word 8 in
+    match I.ge start (I.add b.offset b.layout.size), I.le (I.add start 8) b.offset with
+    | true, _ | _, true -> true
+    | _ -> B.bit_at b.layout.bitmap (I.sub word (I.div b.offset 8))
+  in
+  match b.layout.size with 0 -> true | _ -> List.for_all ok (B.indices a.layout.bitmap)
+
+let compatible a b = match permits a b with true -> permits b a | false -> false
+
+let check_bitmap (actual : L.t) ps =
+  let combine bits (p : L.place) =
+    B.or_ bits (B.shift (I.div p.offset 8) p.layout.bitmap) in
+  let expected = List.fold_left combine B.empty ps in
+  check "combined bitmap" (B.equal expected actual.bitmap);
+  eq (I.mul 8 (B.ptrdata_words expected)) actual.ptrdata
+
+(* Exhaustively try each legal discriminant. The small-case generator uses
+   arrays, scalars and C products, so a tag never reorders payload fields. *)
+let compare_sum shapes =
+  let xs = List.map L.of_shape shapes in
+  let align = List.fold_left (fun a (x : L.t) -> I.max a x.align) 1 xs in
+  let count = I.pred (List.length xs) in
+  let place anchor lo hi =
+    let prior = Ptr.make (match anchor with
+      | -1 -> []
+      | _ -> [{L.offset = 0; layout = List.nth_exn xs anchor}]) in
+    let position i (x : L.t) =
+      let fit offset =
+        let p = {L.offset = offset; layout = x} in
+        match I.lt offset hi, I.gt (I.add offset x.size) lo with
+        | true, true -> fit (C.align hi x.align)
+        | _ ->
+          match List.for_all (compatible p) prior.* with
+          | false -> fit (C.align (I.succ offset) 8)
+          | true -> prior.* <- Cons (Box.make (p, prior.*)); offset
+      in
+      match I.equal i anchor, anchor with
+      | true, _ -> 0
+      | _, -1 -> fit (C.align 1 x.align)
+      | _ -> fit 0
+    in
+    let offsets = List.mapi position xs in
+    let size = List.fold_left
+      (fun n (p : L.place) -> I.max n (I.add p.offset p.layout.size))
+      (match anchor with -1 -> 1 | _ -> 0) prior.* in
+    (C.align size align, offsets)
+  in
+  let candidate best pair =
+    match best, pair with
+    | (size, available, _, _), (index, item) ->
+      let x : L.t = item in
+      match x.niche, I.le count (N.available x.niche) with
+      | Some n, true ->
+        let left = N.available (N.take n count) in
+        (match place index (F.offset n.leaf) (I.add (F.offset n.leaf) (F.bytes n.leaf)) with
+         | extent, positions ->
+           match I.compare extent size, I.gt left available with
+           | -1, _ | 0, true -> (extent, left, index, positions)
+           | _ -> best)
+      | _ -> best
+  in
+  let tagged = match place (-1) 0 1 with
+    | size, offsets -> (size, I.sub 255 count, -1, offsets) in
+  let expected = List.fold_left candidate tagged (List.mapi (fun i x -> (i,x)) xs) in
+  let actual = L.of_shape (S.union shapes) in
+  match actual.kind, expected with
+  | L.Union (ps, disc), (size, available, base, offsets) ->
+    check_bitmap actual ps;
+    eq actual.size size;
+    eq actual.align align;
+    eq (N.available actual.niche) available;
+    (match disc with L.Tag _ -> eq base (-1) | L.Niche (_, i, _) -> eq base i
+     | _ -> raise (Failure "missing discriminant"));
+    check "case offsets" (List.equal I.equal offsets (List.map (fun (p : L.place) -> p.offset) ps))
+  | _ -> raise (Failure "expected union")
+
+let stress_case i =
+  let atom j = match I.rem (I.add (I.mul i 3) j) 5 with
+    | 0 | 3 -> S.Ptr
+    | 1 -> word
+    | 2 -> byte
+    | _ -> S.bool in
+  S.product (Core.List.init (I.rem i 7) atom)
+let stress = S.union (Core.List.init 60 stress_case)
+
+let%expect_test "pairwise compatibility and exhaustive niche placement" =
+  let mixed = S.Struct {repr = S.Repr.C; fields = [S.Ptr; byte; S.Ptr]} in
+  let samples = [S.unit; S.Ptr; byte; S.bool; word; S.array byte 7; S.array byte 8; mixed] in
+  List.iter (fun a -> List.iter (fun b -> List.iter (fun c -> compare_sum [a;b;c]) samples) samples) samples;
+  compare_sum [S.array mixed 24; S.array S.Ptr 65; word; S.unit];
+  compare_sum [S.array byte 513; S.Ptr; S.array mixed 2];
+  compare_sum [S.array byte 1099511627776; S.bool; S.unit];
+  let check_pairs shape =
+    let actual = L.of_shape shape in
+    match actual.kind with
+    | L.Union (ps, _) ->
+      check_bitmap actual ps;
+      List.iter (fun p -> check "pairwise compatibility" (List.for_all (compatible p) ps)) ps
+    | _ -> raise (Failure "expected union")
+  in
+  check_pairs (S.union [S.product [word; byte]; S.product [byte; S.Ptr]; S.array byte 8]);
+  check_pairs stress;
+  [%expect {||}]
+
+let%expect_test "one tebibyte of scalar storage never expands the pointer prefix" =
+  let bytes = 1099511627776 in
+  let huge = S.array byte bytes in
+  let test cases =
+    let actual = L.of_shape (S.union cases) in
+    eq actual.size (I.add bytes 8);
+    eq actual.ptrdata 8;
+    check "only first word traced" (B.equal actual.bitmap B.single_ptr);
+    match actual.kind with
+    | L.Union (ps, L.Niche (_, _, _)) -> check_bitmap actual ps
+    | _ -> raise (Failure "expected pointer niche")
+  in
+  test [S.Ptr; huge];
+  test [huge; S.Ptr];
+  test [S.product [S.Ptr; huge]; S.unit];
+  (* Packing the byte array around the tag puts the pointer at the far end. *)
+  test [S.product [S.Ptr; S.array byte (I.pred bytes)]; S.unit];
+  reject (fun _ -> L.of_shape (S.Union {repr = S.Repr.C; cases = [S.Ptr; huge]}));
+  [%expect {||}]

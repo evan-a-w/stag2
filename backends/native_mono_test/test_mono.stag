@@ -11,6 +11,25 @@ let direct (ir : Native_ir.Program.t) =
       | _ -> ()) block.body in
   L.iter (fun (f : Native_ir.Func.t) -> L.iter check f.blocks) ir.functions
 
+let%expect_test "a local helper acquires an arrow result after use" =
+  let module E = Typed.Expr in
+  let body = Sample.check {|
+let choose x =
+  let descend_input y = choose y in
+  let f = match false with true -> Some (descend_input x) | false -> None in
+  fun _ -> x
+let answer = print_int (choose 42 ())
+  |} in
+  let inspect (e : E.t) = match e.desc.* with
+    | E.Var (id,args) ->
+      (match String.equal id.name "descend_input" with
+       | true -> print_int (L.length args.mode_args)
+       | false -> ())
+    | _ -> () in
+  L.iter (fun (b : E.binding) -> E.iter inspect b.value) (Typed.Body.bindings body);
+  Native_ir.Verify.verify (Native_mono.Mono.program [body]);
+  [%expect {| 6 |}]
+
 let%expect_test "implicit methods stay direct across provider wrappers" =
   direct (Sample.lower {|
 module type Render = sig type t val render : t -> string end
@@ -61,6 +80,36 @@ let _derived = print_endline (show (equal {List_eq} [1;2] [1;2]))
 let again f n = match n with 0 -> f 41 1 | _ -> again Int.add (Int.sub n 1)
 let _again = print_int (again Int.add 3)
   |});
+  [%expect {| |}]
+
+let%expect_test "an Or pattern shares its indirect argument and wildcard continuations" =
+  let program = Sample.lower {|
+type payload = {name : string; count : int}
+type event = Left of int * payload * unit | Right of payload * int * unit
+  | A | B | C | D | E | F | G | H | I | J
+let report e =
+  match e with
+  | Left (0,p,u) | Right (p,0,u) -> u; print_endline p.name
+  | _ -> print_string "fallback"
+let _ = report J
+  |} in
+  let blocks = L.concat_map (fun (f : Native_ir.Func.t) -> f.blocks) program.functions in
+  let calls op = L.length (L.filter (fun (i : X.t) -> match i.op,op with
+    | X.Runtime_call (X.Print_string,_),false | X.Runtime_call (X.Print_endline,_),true -> true
+    | _ -> false) (L.concat_map (fun (b : Native_ir.Block.t) -> b.body) blocks)) in
+  let dispatch (b : Native_ir.Block.t) = match b.term with
+    | J.Switch (_,_,_) ->
+      (* The niche anchor may itself be a specific case. Count targets,
+         since the remaining niche codes then share one explicit label. *)
+      let labels = L.map (fun (edge : J.edge) -> edge.target) (J.edges b.term) in
+      Some (L.length (L.dedup Int.compare labels))
+    | _ -> None in
+  let bounded (f : Native_ir.Func.t) =
+    match Int.lt (L.length f.blocks) 20,Int.lt (L.length (Native_ir.Func.definitions f)) 120 with
+    | true,true -> () | _ -> raise (Failure "duplicated pattern paths") in
+  L.iter bounded program.functions;
+  (match calls false,calls true,L.filter_map dispatch blocks with
+   | 1,1,[3] -> () | _ -> raise (Failure "expected two specific targets and one fallback"));
   [%expect {| |}]
 
 let%expect_test "a cyclic initializer has an explicit failure path" =
@@ -167,6 +216,93 @@ let%expect_test "acyclic aliases preserve direct calls and static evidence" =
   [%expect {| |}]
 
 module T = Types.Ty
+module D = Types.Signature
+
+(* Presence variables are internal to the checker. Supply the leaf's
+   typed body directly, keeping the checked record and variant wrappers. *)
+let%expect_test "recursive declarations propagate row and presence defaults in either order" =
+  let body = Sample.check {|
+    type id['a] = 'a
+    type leaf['r,'p] = Leaf of 'r * 'p
+    type middle['r,'p] = Wrap of leaf['r,'p]
+    type outer['r,'p] = {field : middle['r,'p]}
+  |} in
+  let base = K.create [body] in
+  let ty d = K.make base d in
+  let declarations = (Typed.Body.exports body).declarations in
+  let find name = L.hd_exn (L.filter (fun (d : D.declaration) -> String.equal d.id.name name) declarations) in
+  let alias x = ty (T.Named ((find "id").id,[x])) in
+  let leaf = find "leaf" in
+  let outer = find "outer" in
+  let change _ (d : D.declaration) =
+    match String.equal d.id.name "leaf",d.parameters with
+    | true,[r;p] ->
+      let row = alias (ty (T.Var r)) in
+      let flag = alias (ty (T.Var p)) in
+      (* Visit the back edge before discovering the two requirements. *)
+      let next = ty (T.Box (ty (T.Named (outer.id,[row;flag])))) in
+      let field = ty (T.Maybe_present (ty (T.Presence_join [flag]),ty T.Int)) in
+      let record = ty (T.Poly_record ([("a",field)],Some row)) in
+      let double x _ = ty (T.Tuple [x;x]) in
+      let shared = L.fold_left double record (L.init 32 (fun i -> i)) in
+      {d with definition = D.Alias (ty (T.Tuple [next;shared]))}
+    | _ -> d in
+  let table = {base.table with layout_declarations = Core.Map.map change base.table.layout_declarations} in
+  let run first second =
+    let ctx = K.of_table table in
+    let check id =
+      let t = ty (T.Named (id,[alias (ty (T.Var 101));alias (ty (T.Var 102))])) in
+      match T.view (K.concrete ctx K.empty t) with
+      | T.Named (_,[r;p]) ->
+        (match T.view (K.head ctx r),T.view (K.head ctx p) with
+         | T.Row ([],None),T.Presence false -> ()
+         | T.Row (_,_),_ -> raise (Failure (String.append "missing presence in " id.name))
+         | _,T.Presence _ -> raise (Failure (String.append "missing row in " id.name))
+         | _ -> raise (Failure (String.append "missing both defaults in " id.name)))
+      | _ -> raise (Failure "expected named type") in
+    check first; check second; check first in
+  run leaf.id outer.id;
+  run outer.id leaf.id;
+  [%expect {| |}]
+
+let%expect_test "nominal and applied layouts share entries across type arenas" =
+  let body = Sample.check "type item = {label : string; count : int}" in
+  let ctx = K.create [body] in
+  let id = (L.hd_exn (Typed.Body.exports body).declarations).id in
+  let a = T.arena ["A"] in
+  let b = T.arena ["B"] in
+  let item arena = T.make arena (T.Named (id,[])) in
+  let optional arena = T.make arena (T.Named (Names.Binder.option,[item arena])) in
+  let check build =
+    let x = build a in
+    let y = build b in
+    let left = K.layout ctx x in
+    let right = K.layout ctx y in
+    let _ = K.shape ctx y in
+    match T.same_node x y,Int.equal left.size right.size,Int.equal left.align right.align,
+          Native_layout.Bitmap.equal left.bitmap right.bitmap with
+    | false,true,true,true -> ()
+    | _ -> raise (Failure "different cross-arena layouts") in
+  check item;
+  (match ctx.keys.* with None -> () | Some _ -> raise (Failure "unnecessary canonical key"));
+  check optional;
+  let count = Core.Map.cardinal in
+  (match count ctx.named_layouts.*,count ctx.named_shapes.*,count ctx.tree_layouts.*,count ctx.tree_shapes.* with
+   | 1,1,1,1 -> ()
+   | _ -> raise (Failure "duplicate cross-arena entries"));
+  [%expect {| |}]
+
+let%expect_test "layout caches distinguish revisions with the same path and node index" =
+  let ctx = K.create [] in
+  let node d = T.make (T.arena ["Revision"]) d in
+  let a = node T.Int in
+  let b = node T.Unit in
+  let size t = (K.layout ctx t).size in
+  (match size a,size b,size a,K.same_type ctx a b,T.view (K.head ctx b) with
+   | 8,0,8,false,T.Unit -> ()
+   | _ -> raise (Failure "cross-revision cache hit"));
+  [%expect {| |}]
+
 let%expect_test "recursive row fields preserve the original fix and respect shadowing" =
   let ctx = K.create [] in
   let ty d = K.make ctx d in
@@ -183,15 +319,35 @@ let%expect_test "recursive row fields preserve the original fix and respect shad
    | _ -> raise (Failure "unguarded fix"));
   [%expect {| |}]
 
-let%expect_test "existential package members require a known representation" =
-  unsupported {|
+let%expect_test "existential package pointees still require a layout for by-value access" =
+  (match Sample.check {|
     module type S = sig type t val x : box[t] end
-    module Impl = struct type t = int let x = Box.make 42 end
-    let p = (module Impl : S)
-    let run p = let module V = (val p : S) in let _ = V.x in 42
-    let _ = print_int (run p)
-  |};
-  [%expect {| existential package type |}]
+    let run p = let module V = (val p : S) in let _ = V.x.* in 42
+  |} with
+   | exception Failure msg -> print_endline msg
+   | _ -> raise (Failure "accepted a hidden value"));
+  (* The checker prevents the dereference above. Exercise the backend
+     independently using the member types from the checked signatures. *)
+  let body = Sample.check {|
+    module type S = sig type t val x : box[t] end
+    module type R = sig type k : unsized val mut co : k end
+  |} in
+  let ctx = K.create [body] in
+  let member name =
+    let api = Core.List.assoc_exn String.equal name (Typed.Body.exports body).module_types in
+    (Core.List.hd_exn api.values).scheme.body in
+  let reject ty = match K.layout ctx ty with
+    | exception K.Unsupported msg -> print_endline msg
+    | _ -> raise (Failure "invented a layout for a hidden type") in
+  (match T.view (member "S") with
+   | T.Box ty -> reject ty
+   | _ -> raise (Failure "expected a box"));
+  reject (member "R");
+  [%expect {|
+    This unsized type cannot be used by value
+    Expected a closed concrete native type
+    Expected a closed concrete native type
+  |}]
 
 let%expect_test "a sealed layout survives an importer and its dictionary" =
   let api = Syntax.Parser.parse_interface (Source.Snapshot.create (Source.File_id.create "." "A.stagi") {|

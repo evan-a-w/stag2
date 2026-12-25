@@ -1,0 +1,195 @@
+module L = Core.List
+module J = Native_ir.Terminator
+module X = Native_ir.Instr
+
+let verify source =
+  let ir = Sample.lower source in
+  let _ = Sample.emit false ir in
+  let _ = Sample.emit true ir in
+  ir
+
+let%expect_test "pruned suspension arms still have valid resume targets" =
+  let _ = verify {|
+    type choice = A | B
+    type outcome = Dead of never | Alive
+    let run x y =
+      let mut first = fun (n : int) => match n with _ -> 1 | 0 -> yield 2 in
+      let mut second = fun (n : int) => match x with A -> 1 | B -> 2 | _ -> yield 3 in
+      let mut third = fun (n : int) => match y with Dead _ -> yield 4 | Alive -> 5 in
+      let show s = match s with Yield v -> print_int v | Return v -> print_int v in
+      show (resume (&first) 0);
+      show (resume (&second) 0);
+      show (resume (&third) 0)
+    let _ = run A Alive
+  |} in
+  [%expect {||}]
+
+let%expect_test "static names, dynamic sites and nested protected subjects" =
+  let ir = verify {|
+    exception Stop of int
+    let run n =
+      let module M = struct exception Local of int end in
+      let inner (_ : unit) = match raise (M.Local n) with
+        | () -> ()
+        | exception M.Local x -> raise (Stop x)
+      in
+      match inner () with
+      | () -> 0
+      | exception Stop x -> x
+    let _ = print_int (run 9)
+  |} in
+  let names = L.map (fun pair -> match pair with _,name -> name) ir.exceptions in
+  (match L.mem String.equal "Main.Stop" names, L.length names with
+   | true,2 -> ()
+   | _ -> raise (Failure "expected two distinct registered sites"));
+  [%expect {| |}]
+
+let%expect_test "concrete resume is direct and handlers are valid on both paths" =
+  let ir = verify {|
+    exception Stop of int
+    let _ =
+      let mut c = fun (x : int) =>
+        match (let y = yield x in raise (Stop y)) with
+        | () -> 0
+        | exception Stop n -> n
+      in
+      match resume (&c) 1 with Yield y -> print_int y | Return _ -> ()
+  |} in
+  let jumps = Ptr.make 0 in
+  let check (b : Native_ir.Block.t) =
+    (match b.term with J.Tail_call (J.Indirect (_,_),_) -> raise (Failure "indirect resume") | _ -> ());
+    L.iter (fun (i : X.t) -> match i.op with
+      | X.Indirect_call (_,_,_) -> raise (Failure "indirect resume")
+      | X.Exn_setjmp _ -> jumps.* <- Int.add jumps.* 1
+      | _ -> ()) b.body in
+  L.iter (fun (f : Native_ir.Func.t) -> L.iter check f.blocks) ir.functions;
+  (match Int.ge jumps.* 3 with true -> () | false -> raise (Failure "missing handler restoration"));
+  [%expect {| |}]
+
+module K = Native_mono.Mono_key
+module D = Types.Signature
+module T = Types.Ty
+
+let%expect_test "opaque boxes and unsized mutable package slots cross the boundary as pointers" =
+  let _ = verify {|
+    module type R = sig
+      type k : unsized
+      val mut co : k
+      val resume : ptr[k] @ local -> int
+    end
+    module type S = sig type t val value : box[t] val read : box[t] -> int end
+    let run p = let module M = (val p : R) in M.resume &M.co
+    let read p = let module M = (val p : S) in M.read M.value
+    let x = run (module struct
+      type k = int * int
+      let mut co = (40,2)
+      let resume (p : ptr[k] @ local) = match p.* with a,b -> Int.add a b
+    end : R)
+    let _ = print_int (read (module struct
+      type t = int
+      let value = Box.make x
+      let read (p : box[t]) = p.*
+    end : S))
+  |} in
+  [%expect {| |}]
+
+let%expect_test "ground slot quantifiers shadow enclosing type arguments" =
+  let body = Sample.check "let empty = None" in
+  let ctx = K.create [body] in
+  let scheme = (L.hd_exn (Typed.Body.exports body).values).scheme in
+  let id = (L.hd_exn scheme.quantified).id in
+  let outer = {K.empty with vars = [(id,K.make ctx T.String)]} in
+  (match K.ground ctx outer scheme with
+   | ty,[arg] ->
+     (match T.view ty,T.view arg with
+      | T.Named (_,[item]),T.Unit ->
+        (match T.view item with T.Unit -> () | _ -> raise (Failure "captured type"))
+      | _ -> raise (Failure "unexpected ground type"))
+   | _ -> raise (Failure "expected one type argument"));
+  [%expect {| |}]
+
+let%expect_test "projection matches flattened row tails and shares repeated witnesses" =
+  let body = Sample.check "module type S = sig type t val x : t end" in
+  let ctx = K.create [body] in
+  let api = L.assoc_exn String.equal "S" (Typed.Body.exports body).module_types in
+  let abstract = (L.hd_exn api.values).scheme.body in
+  let int_ty = K.make ctx T.Int in
+  let tail = K.make ctx (T.Row ([("x",abstract);("y",abstract)],None)) in
+  let formal = K.make ctx (T.Poly_record ([],Some tail)) in
+  let actual = K.make ctx (T.Poly_record ([("y",int_ty);("x",int_ty)],None)) in
+  (match K.member ctx [formal] [actual] with
+   | [(_,ty)] -> (match T.view ty with T.Int -> () | _ -> raise (Failure "wrong witness"))
+   | _ -> raise (Failure "expected a single type witness"));
+  [%expect {| |}]
+
+(* Rebuild a checked package descriptor with the two signature views
+   that a syntactic walk of the member type cannot account for. *)
+let%expect_test "a package owns only its declared helper cells, even behind an alias" =
+  let body = Sample.check {|
+    type alias = int
+    module type Outer = sig val other : unit -> ptr[(unit =[int]=> int)[_ : Free]] end
+    module type Factory = sig val spawn : unit -> ptr[(unit =[int]=> int)[_ : Copy]] end
+  |} in
+  let ctx = K.create [body] in
+  let api = Typed.Body.exports body in
+  let spec name = L.assoc_exn String.equal name api.module_types in
+  let member name = (L.hd_exn (spec name).values).scheme.body in
+  let id = match (spec "Factory").identity with
+    | D.Module id -> id | _ -> raise (Failure "package identity") in
+  let alias = (L.hd_exn api.declarations).id in
+  let spawn = member "Factory" in
+  let check ty =
+    let change (v : D.value) = {v with scheme = {v.scheme with body = ty}} in
+    let factory = spec "Factory" in
+    let layout = D.dictionary_layout {factory with values = L.map change factory.values} in
+    let dictionaries = Core.Map.map (fun key old ->
+      match D.same (D.Module key) factory.identity with true -> layout | false -> old)
+      ctx.table.layout_dictionaries in
+    let declarations = Core.Map.map (fun key (d : D.declaration) ->
+      match D.same (D.Module key) (D.Module alias) with
+      | true -> {d with definition = D.Alias spawn}
+      | false -> d) ctx.table.layout_declarations in
+    let table = {ctx.table with layout_dictionaries = dictionaries; layout_declarations = declarations} in
+    let physical = Native_mono.Dictionary.layout (K.of_table table) (K.make ctx (T.Package (id,[]))) in
+    print_endline (Int.to_string physical.size)
+  in
+  check (K.make ctx (T.Tuple [member "Outer"; spawn]));
+  check (K.make ctx (T.Named (alias,[])));
+  [%expect {|
+    24
+    24
+  |}]
+
+let%expect_test "a capturing polymorphic function cannot occupy one frame slot" =
+  (match Sample.lower {|
+     let make n = fun (_ : unit) =>
+       let f y = (n, y) in
+       yield 0;
+       match f 42, f "hello" with (i, j), (_, s) -> print_endline s; Int.add i j
+     let _ = let mut c = make 10 in let _ = resume (&c) () in ()
+   |} with
+   | exception Native_mono.Mono_key.Unsupported message -> print_endline message
+   | _ -> raise (Failure "unexpectedly accepted a polymorphic slot"));
+  [%expect {| polymorphic coroutine slot |}]
+
+let%expect_test "one continuation for a wildcard and restored aggregate operands" =
+  let _ = verify {|
+    type choice = A | B | C
+    type pair = {first : int; second : int}
+    let make seed =
+      fun (input : choice) =>
+        let a = {first = seed; second = 0} in
+        let xs = [|seed|] in
+        match input with
+        | A -> seed
+        | _ ->
+          let r = {a with second = (match yield seed with A -> 1 | _ -> 2)} in
+          xs.[0] <- (match yield r.second with B -> 3 | _ -> 4);
+          Int.add r.first xs.[0]
+    let _ =
+      let mut c = make 3 in
+      let _ = resume (&c) C in
+      let _ = resume (&c) A in
+      match resume (&c) B with Yield x -> print_int x | Return x -> print_int x
+  |} in
+  [%expect {| |}]

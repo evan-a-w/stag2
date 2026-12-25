@@ -51,6 +51,7 @@ void stag_rt_exn_push(stag_rt_t *rt, stag_exn_frame_t *frame);
 void stag_rt_exn_pop(stag_rt_t *rt, stag_exn_frame_t *frame);
 _Noreturn void stag_rt_raise(stag_rt_t *rt, void *exn);
 void *stag_rt_take_exn(stag_rt_t *rt);
+void stag_rt_write_exn(const stag_rt_t *rt, FILE *out, const void *exn, bool newline);
 void stag_rt_print_exn(const stag_rt_t *rt, FILE *out, const void *exn);
 uint64_t stag_rt_monotonic_ns(stag_rt_t *rt);
 void stag_rt_suite_diagnostic(stag_rt_t *rt, const void *exn);
