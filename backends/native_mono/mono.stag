@@ -20,23 +20,26 @@ module K = Mono_key
 module B = Builder
 
 module Ast = Syntax.Ast.Expr
-type template = {defining_fn : int; defining_marks : list[int]; defining_caller : option[int]; ports : list[Regions.place]; scope : int; binding : E.binding; outer : K.subst; visible : list[N.t]}
+type template = {defining_fn : int; defining_marks : list[int]; defining_caller : option[int]; ports : list[Regions.place]; scope : int; binding : E.binding; outer : K.subst; visible : list[N.t * T.t * list[Regions.place]]; snapshotted : bool}
 type recipe = {
   owner : Regions.target; results : list[Regions.place]; key : K.t; domains : list[T.t]; result : T.t;
-  names : list[option[N.t]]; body : E.t; source : E.t; subst : K.subst;
+  names : list[option[N.t * list[Regions.place]]]; body : E.t; source : E.t; subst : K.subst;
   templates : list[N.t * template]; prelude : list[E.binding];
 }
 type value =
   | Data of option[int]
   | Held of Co.slot
+  | Captured of Co.slot * A.place
   | Known of recipe * list[value]
+  | Method of N.t
   | Global of K.t * E.binding * K.subst
   | Dictionary of Regions.target * A.t * list[value]
   | Done
-type locals = list[N.t * (T.t * value)]
+type locals = list[N.t * (T.t * list[Regions.place] * value)]
 type state = {
   events : option[array[Executable.Program.suite_event]];
   w : B.world; globals : M.t[N.t,E.binding,gc];
+  initialisers : ptr[M.t[N.t,B.t,gc]];
   cells : ptr[M.t[K.t,int * int * option[value],gc]]; direct : ptr[M.t[K.t,int,gc]];
   wrappers : ptr[M.t[K.t,int,gc]]; keys : ptr[M.t[K.t,int,gc]];
   resolving : ptr[M.t[K.t,unit,gc]];
@@ -61,11 +64,13 @@ let push e m = {e with marks = B.cons m e.marks; live = B.cons m e.live}
 let enter e = push e (B.def e.b R.I64 X.Region_enter)
 let leave e = L.iter (fun mark -> B.effect e.b (X.Region_exit mark)) e.marks
 let target e p = Regions.target e.marks e.caller_mark (Regions.resolve e.ports p)
+let local_at e id ty ports v =
+  {e with locals = B.cons (id,(ty,ports,v)) e.locals}
 let local e id ty v =
   let value = match Co.lookup e.scope id with
     | None -> v
     | Some s -> Co.set_slot e.b s (force e v); Held s in
-  {e with locals = B.cons (id,(ty,value)) e.locals}
+  local_at e id ty [] value
 let key_id e table key build =
   match M.find (K.compare (context e)) table.* key with
   | Some id -> id
@@ -74,8 +79,8 @@ let key_id e table key build =
     table.* <- M.add (K.compare (context e)) table.* key id;
     build id; id
 let static v = match v with
-  | Data _ | Held _ | Done -> false
-  | Global (_,_,_) -> true
+  | Data _ | Held _ | Captured (_,_) | Done -> false
+  | Method _ | Global (_,_,_) -> true
   | Dictionary (Regions.Managed,_,xs) -> L.for_all static xs
   | Dictionary (Regions.In _,_,_) -> false
   | Known (r,xs) -> match r.key.scope,r.owner with 0,Regions.Managed -> L.for_all static xs | _ -> false
@@ -84,13 +89,104 @@ let fingerprint e v =
   match v with
   | Known (r,xs) -> sequence (key_id e e.state.keys r.key (fun _ -> ())) xs
   | Dictionary (owner,_,xs) -> sequence (match owner with Regions.Managed -> -1 | Regions.In _ -> -2) xs
+  | Method id ->
+    let key = {K.ports = []; primitive = "method"; binder = Some id; scope = 0; args = []; witnesses = []; evidence = []} in
+    sequence (key_id e e.state.keys key (fun _ -> ())) []
   | Global (key,_,_) -> sequence (key_id e e.state.keys key (fun _ -> ())) []
   | _ -> [0]
 let box_value b l v = let p = B.heap b l in B.write b p 0 l v; p
 let regs = B.regs
 let result_slot b ret = match ret with C.Indirect l -> Some (B.stack b l) | _ -> None
 let output ret xs = match ret with C.Indirect _ -> Some (L.last_exn xs) | _ -> None
-let capture env body =
+let transparent (x : E.t) = match x.desc.* with
+  | E.Reference (_,v) | E.Exclave v | E.Region v | E.Residual v -> transparent v
+  | _ -> x
+let function_like (x : E.t) = match (transparent x).desc.* with
+  | E.Fun (_,_) | E.Primitive (_,_) | E.Size_of | E.Describe | E.Foreign _ -> true | _ -> false
+let has_ports (b : E.binding) = Core.Bool.not (L.is_empty (Regions.defaults b.scheme.body))
+let polymorphic (b : E.binding) = match b.kind with
+  | Ast.Mutable -> false
+  | _ -> match b.scheme.quantified,b.scheme.modes with
+    | Cons _,_ -> true
+    | [],Some _ -> has_ports b
+    | [],None -> false
+let is_template (b : E.binding) = match b.kind with
+  | Ast.Mutable -> false
+  | _ -> match function_like b.value with true -> true | false -> polymorphic b
+let needs_snapshot (b : E.binding) = match polymorphic b,pure b.value with true,false -> true | _ -> false
+let specialise e outer (b : E.binding) args =
+  {e with subst = K.binding_subst outer b args}
+(* Definition-site bindings win. A projected method also supplies the
+   abstract type witnesses used by its sibling templates. *)
+let template_subst e (t : template) =
+  {t.outer with names = K.merge_names t.outer.names e.subst.names}
+let same_ports a b = L.equal (fun x y -> I.equal (Regions.compare x y) 0) a b
+let snapshotted_template e id =
+  match L.assoc N.equal id e.templates with Some t -> t.snapshotted | None -> false
+let snapshot_instance caller (t : template) (args : E.instantiation) =
+  let ts = K.witnesses (context caller) caller.subst t.binding.scheme args.type_args in
+  let ty = concrete (specialise caller (template_subst caller t) t.binding ts) t.binding.scheme.body in
+  let actual = L.map (Regions.resolve caller.ports) args.mode_args in
+  let prefix = match actual with [] -> Regions.defaults t.binding.scheme.body | _ -> actual in
+  (ty,prefix)
+
+let mentions uses (x : E.t) =
+  let hit = Ptr.make false in
+  E.iter_references (fun id ->
+    match L.assoc N.equal id uses with Some _ -> hit.* <- true | None -> ()) x;
+  hit.*
+
+let follow_binding base outer_of base_ports name (binding : E.binding) uses visit =
+  let seen = Ptr.make M.empty in
+  let follow caller (args : E.instantiation) =
+    let ts = K.witnesses (context caller) caller.subst binding.scheme args.type_args in
+    let prefix = match args.mode_args with
+      | [] -> Regions.defaults binding.scheme.body
+      | xs -> L.map (Regions.resolve caller.ports) xs in
+    let child = specialise base (outer_of caller) binding ts in
+    let key : K.t = {ports = prefix; primitive = ""; binder = Some name; scope = 0; args = ts; witnesses = child.subst.names; evidence = []} in
+    let compare = K.compare (context base) in
+    match M.mem compare seen.* key with
+    | true -> ()
+    | false ->
+      seen.* <- M.add compare seen.* key ();
+      visit {child with ports = L.append prefix base_ports} (B.cons (name,follow) uses) binding.value in
+  follow
+
+let walk_uses root uses body =
+  let visit env uses (x : E.t) = match x.desc.* with
+    | E.Var (name,args) | E.Readonly_cell (name,args) ->
+      (match L.assoc N.equal name uses with
+       | None -> ()
+       | Some use ->
+         let valid i = match I.lt i 0 with true -> false | false -> I.lt i (L.length env.ports) in
+         let resolved p = match p with
+           | Typed.Placement.Follows (a,b) -> L.for_all valid (L.append a b)
+           | _ -> true in
+         match L.for_all resolved args.mode_args with
+         | true -> use env args
+         | false -> raise (K.Unsupported "open polymorphic snapshot"))
+    | E.Suspension (_,E.Suspend_forward (child,arg,resume)) ->
+      let touch id = match L.assoc N.equal id uses with
+        | None -> ()
+        | Some use -> use env E.mono in
+      touch child;
+      (match resume with None -> () | Some r -> touch r);
+      visit env uses arg
+    | E.Let (inner,rest) ->
+      (match inner.name,is_template inner with
+       | Some name,true ->
+         (match mentions uses inner.value with
+          | false -> visit env uses rest
+          | true ->
+            let outer_of caller = {env.subst with names = K.merge_names env.subst.names caller.subst.names} in
+            let follow = follow_binding env outer_of env.ports name inner uses visit in
+            visit env (B.cons (name,follow) uses) rest)
+       | _ -> visit (binding_env env inner) uses inner.value; visit env uses rest)
+    | _ -> E.iter_children (visit env uses) x in
+  visit root uses body
+
+let capture_ids env body =
   let used = Ptr.make M.empty in
   let visit id =
     match M.mem N.compare used.* id with
@@ -98,15 +194,50 @@ let capture env body =
     | false ->
       used.* <- M.add N.compare used.* id ();
       match L.assoc N.equal id env.templates with
-      | Some t -> E.iter_references visit t.binding.value
+      | Some t -> (match t.snapshotted with true -> () | false -> E.iter_references visit t.binding.value)
       | None -> ()
   in
   E.iter_references visit body;
-  L.filter (fun pair -> match pair with id,_ -> M.mem N.compare used.* id) env.locals
+  used.*
 
-let transparent (x : E.t) = match x.desc.* with
-  | E.Reference (_,v) | E.Exclave v | E.Region v | E.Residual v -> transparent v
-  | _ -> x
+let capture env body =
+  let used = capture_ids env body in
+  L.filter (fun pair -> match pair with id,_ -> M.mem N.compare used id) env.locals
+
+let capture_exact env body =
+  let used = capture_ids env body in
+  let has_snapshot = L.exists (fun pair -> match pair with id,_ ->
+    match M.mem N.compare used id with true -> snapshotted_template env id | false -> false) env.locals in
+  match has_snapshot with
+  | false -> L.filter (fun pair -> match pair with id,_ -> M.mem N.compare used id) env.locals
+  | true ->
+    let needed = Ptr.make [] in
+    let record id t caller (args : E.instantiation) =
+      match snapshot_instance caller t args with ty,prefix ->
+      needed.* <- B.cons (id,ty,prefix) needed.* in
+    let seed uses pair = match pair with id,t ->
+      match t.snapshotted with
+      | true ->
+        (match M.mem N.compare used id with
+         | true -> B.cons (id,record id t) uses
+         | false -> uses)
+      | false ->
+        match mentions uses t.binding.value with
+        | false -> uses
+        | true ->
+          let follow = follow_binding env (fun caller -> template_subst caller t) t.ports id t.binding uses walk_uses in
+          B.cons (id,follow) uses in
+    let uses = L.fold_left seed [] (L.rev env.templates) in
+    walk_uses env uses body;
+    let wanted id ty ps = L.exists (fun item -> match item with name,u,qs ->
+      match N.equal name id,same_ports qs ps with
+      | true,true -> K.same_type (context env) u ty
+      | _ -> false) needed.* in
+    L.filter (fun pair -> match pair with id,(ty,ps,_) ->
+      match M.mem N.compare used id with
+      | false -> false
+      | true -> match snapshotted_template env id with true -> wanted id ty ps | false -> true) env.locals
+
 let recipe e (base : K.t) ty expr =
   let x = transparent expr in
   let results = L.map (Regions.resolve e.ports) x.fun_results in
@@ -121,34 +252,43 @@ let recipe e (base : K.t) ty expr =
     | E.Size_of | E.Describe -> ([None],[],x)
     | _ -> E.function_spine (fun t -> T.view (K.head (context e) t)) x in
   match args with ids,prelude,body ->
-    let captures = capture e x in
+    let captures = capture_exact e x in
     match K.steps (context e) ty (L.length ids) with domains,result ->
     let prefix f xs = L.append (L.map f captures) xs in
-    Known ({results = prefix (fun _ -> Regions.Heap) results; owner = target e x.placement; key = key; domains = prefix (fun pair -> match pair with _,(t,_) -> t) domains;
-      result = result; names = prefix (fun pair -> match pair with id,_ -> Some id) ids;
+    let plain id = match id with None -> None | Some n -> Some (n,[]) in
+    Known ({results = prefix (fun _ -> Regions.Heap) results; owner = target e x.placement; key = key; domains = prefix (fun pair -> match pair with _,(t,_,_) -> t) domains;
+      result = result; names = prefix (fun pair -> match pair with id,(_,ps,_) -> Some (id,ps)) (L.map plain ids);
       body = body; source = x; subst = e.subst; templates = e.templates; prelude = prelude},
-      L.map (fun pair -> match pair with _,(_,v) -> v) captures)
-let function_like (x : E.t) = match (transparent x).desc.* with
-  | E.Fun (_,_) | E.Primitive (_,_) | E.Size_of | E.Describe | E.Foreign _ -> true | _ -> false
-let specialise e outer (b : E.binding) args =
-  {e with subst = K.binding_subst outer b args}
+      L.map (fun pair -> match pair with _,(_,_,v) -> v) captures)
 let stored e (b : E.binding) v =
   let ty = type_of e b.value in
   match b.kind with
   | Ast.Mutable -> (K.make (context e) (T.Box ty),Data (Some (box_value (B.placed e.b (target e b.binding_placement)) (layout e ty) (force e v))))
   | _ -> (ty,v)
 
-(* Definition-site bindings win. A projected method also supplies the
-   abstract type witnesses used by its sibling templates. *)
-let template_subst e (t : template) =
-  {t.outer with names = K.merge_names t.outer.names e.subst.names}
+let instance e id ty ports =
+  L.find_map (fun pair -> match pair with name,(t,ps,v) ->
+    match N.equal name id,same_ports ps ports with
+    | true,true -> (match K.same_type (context e) t ty with true -> Some v | false -> None)
+    | _ -> None) e.locals
 
-let reference e id (args : E.instantiation) =
+let restore e (t : template) =
+  let find pair = match pair with name,u,ps ->
+    match instance e name u ps with
+    | Some v -> Some (name,(u,ps,v))
+    | None -> match snapshotted_template e name with
+      | true -> None
+      | false -> raise (K.Unsupported (String.append "missing capture " name.name)) in
+  {e with subst = template_subst e t; ports = t.ports; locals = L.filter_map find t.visible}
+
+let reference e id args = reference_with e [] id args
+let reference_with e witnesses id (args : E.instantiation) =
   let instantiated scheme = K.witnesses (context e) e.subst scheme args.type_args in
   let actual = L.map (Regions.resolve e.ports) args.mode_args in
+  let prefix_for body = match actual with [] -> Regions.defaults body | _ -> actual in
   let use e scope (outer : K.subst) (binding : E.binding) global =
     let ts = instantiated binding.scheme in
-    let prefix = match actual with [] -> Regions.defaults binding.scheme.body | _ -> actual in
+    let prefix = prefix_for binding.scheme.body in
     let ports = L.append prefix e.ports in
     let key : K.t = {ports = ports; primitive = ""; binder = Some id; scope = scope; args = ts; witnesses = outer.names; evidence = []} in
     let here = specialise {e with ports = ports} outer binding ts in
@@ -157,6 +297,7 @@ let reference e id (args : E.instantiation) =
     | true,Ast.Mutable -> global_value here key binding
     | true,_ -> recipe here key (type_of here x) x
     | _ -> match global,(transparent x).desc.*,binding.kind with
+      | false,E.Field (_,_),_ -> eval here None {(transparent x) with ty = binding.scheme.body}
       | false,_,_ -> eval here None x
       | true,E.Var (_,_),(Ast.Nonrecursive | Ast.Recursive) ->
         let active = e.state.resolving in
@@ -176,13 +317,31 @@ let reference e id (args : E.instantiation) =
          | _ -> global_value here key binding)
       | _ -> global_value here key binding
   in
-  match L.assoc N.equal id e.locals,L.assoc N.equal id e.templates with
-  | Some (_,v),_ -> v
+  let template = L.assoc N.equal id e.templates in
+  let found = match template with
+    | Some t ->
+      (match t.snapshotted with
+       | true ->
+         (match snapshot_instance e t args with ty,prefix ->
+          match instance e id ty prefix with
+          | Some found -> Some found
+          | None -> match L.exists Regions.local prefix with
+            | true -> raise (K.Unsupported "local coroutine closure")
+            | false -> raise (Failure (String.append "missing polymorphic snapshot " id.name)))
+       | false ->
+         match L.assoc N.equal id e.locals,t.binding.scheme.quantified with
+         | Some (_,_,v),[] ->
+           (match (transparent t.binding.value).desc.*,L.exists Regions.local (prefix_for t.binding.scheme.body) with
+            | E.Field (_,_),_ -> Some v
+            | _,true -> raise (K.Unsupported "local coroutine closure")
+            | _,false -> Some v)
+         | _ -> None)
+    | None -> match L.assoc N.equal id e.locals with Some (_,_,v) -> Some v | None -> None in
+  match found,template with
+  | Some v,_ -> v
   | _,Some t ->
     (* Resolve captures in definition order. A recursive call has the
        function's own arguments in scope too, but they are not captures. *)
-    let find name = match L.assoc N.equal name e.locals with
-      | None -> raise (K.Unsupported (String.append "missing capture " name.name)) | Some v -> (name,v) in
     (* A delayed local binding still owns the lexical allocation extent.
        Never reuse a mark register across function boundaries. *)
     let open_mark m = L.mem I.equal m e.live in
@@ -190,9 +349,10 @@ let reference e id (args : E.instantiation) =
     let owner = match I.equal e.b.id t.defining_fn,L.for_all open_mark t.defining_marks,caller_live with
       | true,true,true -> {e with marks = t.defining_marks; caller_mark = t.defining_caller}
       | _ -> {e with marks = []} in
-    use {owner with ports = t.ports; locals = L.map find t.visible} t.scope (template_subst e t) t.binding false
+    let restored = restore owner t in
+    use restored t.scope restored.subst t.binding false
   | _ -> match M.find N.compare e.state.globals id with
-    | Some binding -> use {(bare e.state e.b) with live = e.live; marks = e.marks; caller_mark = e.caller_mark} 0 K.empty binding true
+    | Some binding -> use {(bare e.state e.b) with live = e.live; marks = e.marks; caller_mark = e.caller_mark} 0 {K.empty with names = witnesses} binding true
     | None -> raise (K.Unsupported (String.append "unbound " id.name))
 
 let global_value e key (binding : E.binding) =
@@ -251,7 +411,7 @@ let template_slot e id =
 
 let frame_value e id =
   match L.assoc N.equal id e.locals with
-  | Some pair -> pair
+  | Some (t,_,v) -> (t,v)
   | None ->
     let source = match L.assoc N.equal id e.templates with
       | Some t -> (template_subst e t,t.binding)
@@ -272,18 +432,14 @@ let bind e (binding : E.binding) =
          | true -> raise (K.Unsupported "recursive local value requires a function")
          | false -> ()) binding.value
      | _ -> ());
-    let generic = match binding.scheme.quantified,binding.scheme.modes,pure binding.value with
-      | Cons _,_,_ -> true
-      | [],Some _,true | [],None,true -> Core.Bool.not (L.is_empty (Regions.defaults binding.scheme.body))
-      | _ -> false in
-    match binding.kind,function_like binding.value,generic with
-    | Ast.Mutable,_,_ | _,false,false ->
+    match is_template binding with
+    | false ->
       let here = binding_env e binding in
       (match stored here binding (eval here None binding.value) with t,v -> local e id t v)
-    | _ ->
-      let visible = L.map (fun pair -> match pair with name,_ -> name) (capture e binding.value) in
+    | true ->
+      let visible = L.map (fun pair -> match pair with name,(t,ps,_) -> (name,t,ps)) (capture e binding.value) in
       let t = {defining_fn = e.b.id; defining_marks = e.marks; defining_caller = e.caller_mark;
-               ports = e.ports; scope = fresh e; binding = binding; outer = e.subst; visible = visible} in
+               ports = e.ports; scope = fresh e; binding = binding; outer = e.subst; visible = visible; snapshotted = false} in
       let here = {e with templates = B.cons (id,t) e.templates} in
       match Co.lookup e.scope id with
       | None -> here
@@ -293,6 +449,30 @@ let bind e (binding : E.binding) =
           match keep with
           | true -> Co.set_slot here.b slot (force here v); here
           | false -> local here id ty v
+
+(* A nonexpansive match may observe mutable cells. Evaluate the concrete
+   instances at the let, before later stores can change the chosen arm.
+   Follow nested templates from their uses, where their type arguments
+   and locality ports are known, never from their open definitions. *)
+let bind_body e (binding : E.binding) body =
+  let here = bind e binding in
+  match binding.name,needs_snapshot binding with
+  | Some id,true ->
+    (match Co.lookup e.scope id with
+     | Some _ -> here
+     | None ->
+       let scope = Ptr.make here in
+       let entry = L.assoc_exn N.equal id here.templates in
+       let snapshot env (args : E.instantiation) =
+         match snapshot_instance env entry args with ty,prefix ->
+         match instance scope.* id ty prefix with
+         | Some _ -> ()
+         | None -> scope.* <- local_at scope.* id ty prefix (reference env id args) in
+       walk_uses here [(id,snapshot)] body;
+       let mark pair = match pair with name,t ->
+         match N.equal name id with true -> (name,{t with snapshotted = true}) | false -> pair in
+       {scope.* with templates = L.map mark scope.*.templates})
+  | _ -> here
 
 let finish e (tail : tail) value =
   match value with
@@ -355,7 +535,7 @@ let invoke e dest (r : recipe) values =
            | c -> let p = L.hd_exn cursor.* in cursor.* <- L.tl_exn cursor.*;
              Data (match c with C.Indirect l -> B.read f p 0 l | _ -> Some p))
         | _ -> v in
-      match name with None -> env | Some n -> local env n ty arg
+      match name with None -> env | Some (n,ps) -> local_at env n ty ps arg
     in
     let env = enter {(incoming e.state f) with ports = r.key.ports; templates = r.templates; subst = r.subst} in
     let here = L.fold_left argument env (L.zip_exn (L.zip_exn r.names r.domains) constants) in
@@ -404,7 +584,7 @@ let apply_known e dest (r : recipe) values =
         | false ->
         active.* <- M.add (K.compare (context e)) active.* key ();
         let add env triple = match triple with
-          | (Some id,ty),v -> local env id ty v
+          | (Some (id,ps),ty),v -> local_at env id ty ps v
           | _ -> env in
         (* Reducing a dictionary prefix must not close its invoker's extent. *)
         let caller = match e.b.target with
@@ -420,12 +600,14 @@ let apply_known e dest (r : recipe) values =
 
 (* Escaping curried prefixes carry the code address followed by the exact
    mixed layout of their arguments. Unapplied closed functions are immortal. *)
-let closure e (r : recipe) prefix =
-  let n = L.length prefix in
-  let types = L.take n r.domains in
+let closure_layout e (r : recipe) prefix =
+  let types = L.take (L.length prefix) r.domains in
   let saved_shape t v = match static v with true -> S.unit | false -> K.shape (context e) t in
   let fields = B.cons (S.scalar S.Scalar.Code) (L.map2_exn saved_shape types prefix) in
-  let l = A.of_shape (S.product fields) in
+  A.of_shape (S.product fields)
+let closure e (r : recipe) prefix =
+  let n = L.length prefix in
+  let l = closure_layout e r prefix in
   let place i = B.field l (I.succ i) in
   let key = {r.key with evidence = B.cons n (L.concat_map (fun v -> match static v with true -> fingerprint e v | false -> [0]) prefix)} in
   let build id =
@@ -453,7 +635,9 @@ let closure e (r : recipe) prefix =
     L.iteri (fun i v -> match static v with true -> () | false -> B.put e.b p (place i) (force e v)) prefix; p
 let force e value = match value with
   | Held s -> Co.read_slot e.b s
+  | Captured (s,p) -> B.get e.b (B.need (Co.read_slot e.b s)) p
   | Data v -> v
+  | Method id -> raise (K.Unsupported (String.append "dynamic polymorphic method " id.name))
   | Done -> raise (Failure "terminated expression")
   | Known (r,prefix) -> Some (closure e r prefix)
   | Global (key,binding,subst) ->
@@ -521,6 +705,72 @@ let project_method ctx ty value = match value with
                        result = result; subst = subst},prefix))
   | _ -> value
 
+(* Residual.code restores a tree of quotations from independent solvers.
+   Its outer type and each child's binding scheme are the only types
+   checked in the caller. Reconstruct each thunk's context separately. *)
+let residual e dest expected (x : E.t) =
+  let subst = K.match_types (context e) [x.ty] [expected] in
+  let here = {e with subst = {vars = L.append subst.vars e.subst.vars;
+                              names = K.merge_names subst.names e.subst.names}} in
+  match x.desc.* with
+  | E.Let (binding,body) ->
+    let t = concrete here binding.scheme.body in
+    let v = residual here None t binding.value in
+    let child = match binding.name with None -> here | Some id -> local here id t v in
+    residual child dest expected body
+  | _ -> eval here dest x
+
+let dictionary_fields e ty xs =
+  let ctx = context e in
+  match head e ty with
+  | T.Evidence (id,_) ->
+    let member (d : Types.Signature.dictionary_member) x =
+      match d.polymorphic with
+      | false -> eval e None x
+      | true ->
+        let unsupported _ = raise (K.Unsupported (String.append "polymorphic dictionary member " d.member_name)) in
+        match (transparent x).desc.* with
+        | E.Var (name,_) ->
+          (match M.find N.compare e.state.globals name with
+           | Some b ->
+             (* Sealing can export a polymorphic alias. Keep its scheme,
+                so reference specialises the forwarding chain at use. *)
+             (match b.kind,function_like b.value,(transparent b.value).desc.* with
+              | Ast.Mutable,_,_ -> unsupported ()
+              | _,true,_ | _,_,E.Var (_,_) -> Method name
+              | _ -> unsupported ())
+           | None ->
+             (* Forwarded implicit parameters retain the original method
+                identity when their dictionary is statically available. *)
+             match L.assoc N.equal name e.templates with
+             | Some t -> (match (transparent t.binding.value).desc.* with
+               | E.Field (src,step) ->
+                 (* Freeze prefixes each RHS with its own locality ports. *)
+                 let here = binding_env (restore e t) t.binding in
+                 (match eval here None src with
+                  | Dictionary (_,_,fields) ->
+                    (match L.nth_exn fields (K.field ctx (type_of here src) step) with
+                     | Method id -> Method id | _ -> unsupported ())
+                  | _ -> unsupported ())
+               | _ -> unsupported ())
+             | None -> unsupported ())
+        | _ -> unsupported () in
+    L.map2_exn member (Dictionary.signature ctx id false).members xs
+  | _ -> L.map (eval e None) xs
+
+let project e ty value = match value with
+  | Method id ->
+    let ctx = context e in
+    let binding = match M.find N.compare e.state.globals id with
+      | Some b -> b | None -> raise (Failure "missing method template") in
+    let matched = K.match_types ctx [binding.scheme.body] [ty] in
+    let actual (p : Types.Scheme.parameter) = match L.assoc I.equal p.id matched.vars with
+      | Some t -> t
+      | None -> raise (K.Unsupported "unresolved polymorphic method parameter") in
+    let args = L.map actual binding.scheme.quantified in
+    project_method ctx ty (reference_with e matched.names id {E.mono with type_args = args})
+  | _ -> project_method (context e) ty value
+
 let get e x = force e (eval e None x)
 let eval e dest (x : E.t) =
   let b = B.placed e.b (target e x.placement) in
@@ -534,7 +784,8 @@ let eval e dest (x : E.t) =
   let slot t = match head e t with
     | T.Ptr (v,_) | T.Box v -> v | _ -> raise (K.Unsupported "expected cell") in
   match x.desc.* with
-  | E.Reference (_,v) | E.Residual v -> recur v
+  | E.Reference (_,v) -> recur v
+  | E.Residual v -> residual e dest ty v
   | E.Region v ->
     (* A region expression has its own return boundary. Its enclosing
        region is the caller for an exclave returning to this join. *)
@@ -573,7 +824,7 @@ let eval e dest (x : E.t) =
      | Some events -> Suites.checkpoint b events (Executable.Program.Hit marker); Data None
      | None -> raise (K.Unsupported "expectation outside suite"))
   | E.Literal lit -> Data (Prim.literal b lit)
-  | E.Let (binding,body) -> eval (bind e binding) dest body
+  | E.Let (binding,body) -> eval (bind_body e binding body) dest body
   | E.Seq (first,next) -> let _ = eval e None first in recur next
   | E.Apply (fn,arg) ->
     let argument = match e.scope.active with
@@ -589,7 +840,14 @@ let eval e dest (x : E.t) =
            | _ -> None)
         | None -> None in
       apply {e with b = b} target in
-    (match eval e None fn with
+    (* A provider can return a method through a forwarding lambda.
+       Resolve associated types before applying its prerequisites, since
+       a dynamic dictionary can force materialisation of the wrapper. *)
+    let initial = eval e None fn in
+    let callee = match head e (type_of e arg) with
+      | T.Evidence (_,_) -> project_method ctx (type_of e fn) initial
+      | _ -> initial in
+    (match callee with
      | Known (r,prefix) ->
        let value = argument () in
        invoke false (fun here target -> apply_known here target r (L.append prefix [value]))
@@ -607,7 +865,7 @@ let eval e dest (x : E.t) =
        (match l.kind with
         | A.Struct (_,fields) ->
           (match I.equal (L.length fields) (L.length xs) with
-           | true -> Dictionary (target e x.placement,l,L.map (eval e None) xs)
+           | true -> Dictionary (target e x.placement,l,dictionary_fields e ty xs)
            | false -> raise (K.Unsupported "dictionary arity"))
         | _ -> raise (Failure "dictionary layout"))
      | _ -> Data (B.product b (layout e ty) (operands xs)))
@@ -618,7 +876,9 @@ let eval e dest (x : E.t) =
      | T.Exn,_ -> Data (Some (Exceptions.construct b resolve tag (L.map (type_of e) xs) values))
      | _,Q.Static id -> Data (B.construct b (layout e ty) (K.constructor ctx ty id) values)
      | _,Q.Dynamic _ -> raise (Failure "expected exception type"))
-  | E.Poly_variant (name,v) -> Data (B.poly b (layout e ty) (K.label name (Patterns.row ctx ty)) (sub v))
+  | E.Poly_variant (name,v) ->
+    let i = K.label name (Patterns.row ctx ty) in
+    Data (B.poly b (layout e ty) i (layout e (type_of e v)) (sub v))
   | E.Record (base,shape,fields) -> Data (record e ty base shape fields)
   | E.Field (v,k) ->
     let src = type_of e v in
@@ -628,14 +888,17 @@ let eval e dest (x : E.t) =
        let i = K.field ctx src k in
        match K.frame ctx src,i,eval e None v with
      | Some t,1,value | Some t,2,value -> Data (Co.project b t i (force e value) ty)
-     | _,_,Dictionary (_,_,xs) -> project_method ctx ty (L.nth_exn xs i)
+     | _,_,Dictionary (_,_,xs) -> project e ty (L.nth_exn xs i)
      | _,_,other ->
-       let p = force e other in
        let l = match head e src with
-         | T.Evidence (_,_) | T.Package (_,_) ->
-           Dictionary.layout ctx src
+         | T.Evidence (id,_) ->
+           let member = L.nth_exn (Dictionary.signature ctx id false).members i in
+           (match member.polymorphic with
+            | true -> raise (K.Unsupported (String.append "dynamic polymorphic method " member.member_name))
+            | false -> Dictionary.layout ctx src)
+         | T.Package (_,_) -> Dictionary.layout ctx src
          | _ -> layout e src in
-       Data (Patterns.project b p (B.field l i)))
+       Data (Patterns.project b (force e other) (B.field l i)))
   | E.Array xs -> Data (Some (Arrays.literal b (Prim.array_elt ctx ty) (operands xs)))
   | E.Index (a,i) | E.Array_cell (a,i) ->
     let f = match x.desc.* with E.Index (_,_) -> Arrays.get | _ -> (fun b l p i -> Some (Arrays.cell b l p i)) in
@@ -707,16 +970,68 @@ let coroutine e ty pattern body =
   let co = match head e ty with T.Coroutine c -> c | _ -> raise (Failure "coroutine") in
   let t = match K.frame ctx co.frame with Some t -> t | None -> raise (Failure "frame") in
   let frame = Co.describe ctx t in
+  let evidence = Ptr.make [] in
   let captures = L.map (fun i ->
     let name = frame.held.[i].binder in
-    let keep = template_slot e name in
-    (name,(keep,frame_value e name))) frame.info.captures in
+    (* Static captures have no closure field. Retain their identity in
+       the resume key and restore only materialised fields from the frame. *)
+    let capture _ = match frame_value e name with
+      | ty,Known (r,prefix) ->
+        let saved = L.map (fun v -> match static v with true -> v | false -> Data (force e v)) prefix in
+        let l = closure_layout e r saved in
+        let field j pair = match pair with (name_opt,u),v ->
+          match name_opt with
+          | None -> raise (Failure "anonymous coroutine capture")
+          | Some (id,ps) ->
+            match static v with
+            | true -> evidence.* <- B.cons (id,(u,ps,v)) evidence.*; []
+            | false -> [(id,u,ps,B.field l (I.succ j))] in
+        let captured = L.take (L.length saved) (L.zip_exn r.names r.domains) in
+        let fields = L.concat (L.mapi field (L.zip_exn captured saved)) in
+        (Some fields,(ty,Known (r,saved)))
+      | _ -> raise (K.Unsupported "polymorphic coroutine slot") in
+    let ordinary _ =
+      let keep = template_slot e name in
+      ((match keep with true -> Some [] | false -> None),[],frame_value e name) in
+    let item = match L.assoc N.equal name e.templates with
+      | Some t ->
+        (match t.snapshotted,t.binding.scheme.quantified with
+         | true,Cons _ -> raise (K.Unsupported "polymorphic coroutine slot")
+         | true,[] ->
+           (match snapshot_instance e t E.mono with ty,defaults ->
+            match instance e name ty defaults with
+            | Some v -> (None,defaults,(ty,v))
+            | None -> raise (K.Unsupported "local coroutine closure"))
+         | false,_ ->
+           match t.binding.scheme.quantified,t.visible,function_like t.binding.value with
+           | Cons _,Cons _,true ->
+             (match L.exists (fun item -> match item with id,_,_ -> snapshotted_template e id) t.visible with
+              | true -> raise (K.Unsupported "polymorphic coroutine slot")
+              | false -> match capture () with fs,v -> (fs,[],v))
+           | Cons _,Cons _,false ->
+             (match (transparent t.binding.value).desc.* with
+              | E.Field (_,_) ->
+                let retain item = match item with id,u,ps ->
+                  match instance e id u ps with
+                  | Some v -> (match static v with
+                    | true -> evidence.* <- B.cons (id,(u,ps,v)) evidence.*
+                    | false -> raise (K.Unsupported "dynamic polymorphic coroutine method"))
+                  | None -> raise (K.Unsupported "missing dictionary capture") in
+                L.iter retain t.visible;
+                (Some [],[],frame_value e name)
+              | _ -> ordinary ())
+           | _ -> ordinary ())
+      | None -> ordinary () in
+    (name,item)) frame.info.captures in
   let resumes = e.b.w.resumes in
-  let types = L.map (fun pair -> match pair with _,(_, (ty,_)) -> ty) captures in
+  let types = L.concat_map (fun pair -> match pair with
+    | _,(Some fields,_,(ty,_)) -> B.cons ty (L.map (fun f -> match f with _,t,_,_ -> t) fields)
+    | _,(None,_,(ty,_)) -> [ty]) captures in
   (* The ordinary global frame has no local placement decisions. This
      is the only specialisation recoverable from its concrete type. *)
   let ports = match L.exists Regions.local e.ports with true -> e.ports | false -> [] in
-  let key = (t,types,e.subst,ports) in
+  let methods = L.concat_map (fun pair -> match pair with _,(_,_,v) -> fingerprint e v) evidence.* in
+  let key = (t,types,e.subst,ports,methods) in
   let fn = match M.find (K.compare_resume ctx) resumes.* key with
     | Some id -> id
     | None ->
@@ -727,10 +1042,11 @@ let coroutine e ty pattern body =
         let capture i =
           let s = frame.held.[i] in
           match L.assoc_exn N.equal s.binder captures with
-          | true,_ -> None
-          | false,(ty,_) -> Some (s.binder,(ty,Held a.slots.[i])) in
+          | Some fields,_,_ -> L.map (fun f -> match f with name,t,ps,p ->
+              (name,(t,ps,Captured (a.slots.[i],p)))) fields
+          | None,ps,(ty,_) -> [(s.binder,(ty,ps,Held a.slots.[i]))] in
         let here = {(bare e.state b) with scope = scope; subst = e.subst; ports = e.ports;
-                    templates = e.templates; locals = L.filter_map capture frame.info.captures} in
+                    templates = e.templates; locals = L.append evidence.* (L.concat_map capture frame.info.captures)} in
         let resolve id = B.need (force here (reference here id E.mono)) in
         let arm = {E.pattern = pattern; body = body; arm_span = body.span} in
         let emit bindings x =
@@ -741,13 +1057,17 @@ let coroutine e ty pattern body =
         Co.close b a;
         B.finish b);
       id in
-  Data (Co.initialise (B.placed e.b Regions.Managed) frame fn (fun name -> match L.assoc_exn N.equal name captures with _,(_,v) -> force e v))
+  Data (Co.initialise (B.placed e.b Regions.Managed) frame fn (fun name -> match L.assoc_exn N.equal name captures with _,_,(_,v) -> force e v))
 
 let pure (x : E.t) =
   match x.desc.* with
   | E.Fun (_,_) | E.Primitive (_,_) | E.Foreign _ | E.Size_of | E.Describe | E.Literal _ | E.Var (_,_) | E.Offset _ -> true
+  (* As in Infer_binding, splices are outer lets. Constructing a quote
+     does not execute the body, even with an open context row. *)
+  | E.Code (_,q,_) -> L.for_all pure (Typed.Template.inputs q)
+  | E.Field (src,_) -> (match T.view src.ty with T.Evidence (_,_) -> pure src | _ -> false)
   | E.Construct (Q.Static _,xs) | E.Tuple xs -> L.for_all pure xs
-  | E.Poly_variant (_,v) | E.Reference (_,v) | E.Exclave v | E.Region v -> pure v
+  | E.Poly_variant (_,v) | E.Reference (_,v) | E.Exclave v | E.Region v | E.Residual v -> pure v
   | E.Record (None,_,fields) -> L.for_all (fun pair -> match pair with _,v -> pure v) fields
   | _ -> false
 
@@ -757,23 +1077,49 @@ let prepare bodies selected events =
   let w = B.world bodies in
   Foreign.prepare w.types bodies bindings selected;
   let state = {events = events; w = w; globals = M.of_list N.compare (L.filter_map named bindings);
-    cells = Ptr.make M.empty; direct = Ptr.make M.empty; wrappers = Ptr.make M.empty;
+    initialisers = Ptr.make M.empty; cells = Ptr.make M.empty; direct = Ptr.make M.empty; wrappers = Ptr.make M.empty;
     keys = Ptr.make M.empty; resolving = Ptr.make M.empty; reducing = Ptr.make M.empty} in
   let b = B.create w 0 None in B.mark b 0;
   (state,b)
 
 let initialise bodies e =
   let init (binding : E.binding) =
-    match binding.name,binding.scheme.quantified,pure binding.value,binding.kind with
+    match binding.name,polymorphic binding,pure binding.value,binding.kind with
     | None,_,_,_ -> let _ = eval (binding_env e binding) None binding.value in ()
     | _,_,true,(Ast.Nonrecursive | Ast.Recursive) -> ()
-    | Some id,[],_,_ -> let _ = reference e id E.mono in ()
+    | Some id,false,_,_ ->
+      (* A mutable literal may only be referenced by a different suite.
+         Initialise cells in source order within the linked global set. *)
+      (match M.mem N.compare e.state.globals id with
+       | true -> let _ = reference e id E.mono in ()
+       | false -> ())
+    | Some id,true,false,_ ->
+      (* Uses in later functions discover concrete initialisers after this
+         entry point has already been emitted. Reserve their source-order
+         position now and fill it once all specialisations are known. *)
+      (match M.mem N.compare e.state.globals id with
+       | false -> ()
+       | true ->
+         let f = B.create e.b.w (fresh e) None in
+         B.mark f 0;
+         let pending = e.state.initialisers in
+         pending.* <- M.add N.compare pending.* id f;
+         B.effect e.b (X.Direct_call (f.id,[],None)))
     | _ -> ()
   in
   (* Prelude staging helpers are available on demand, never startup roots. *)
   L.iter init (Typed.Body.environment None [] bodies)
 
-let publish (w : B.world) =
+let publish (s : state) =
+  let w = s.w in
+  let pending = s.initialisers.* in
+  M.iter (fun (k : K.t) entry -> match k.binder,entry with
+    | Some id,(_,init,_) ->
+      (match M.find N.compare pending id with
+       | None -> ()
+       | Some f -> B.effect f (X.Direct_call (init,[],None)))
+    | _ -> ()) s.cells.*;
+  M.iter (fun _ f -> B.stop f (J.Return None); B.finish f) pending;
   let p = {G.functions = Regions.complete (L.rev w.functions.*); entry = 0; globals = L.rev w.globals.*;
            statics = L.rev w.statics.*; exceptions = Exceptions.names w} in
   match Native_ir.Verify.program p with Ok () -> p | Error msg -> raise (K.Unsupported msg)
@@ -783,7 +1129,7 @@ let program bodies =
   let e = enter (bare state b) in
   initialise bodies e;
   leave e; B.stop b (J.Return None); B.finish b;
-  publish b.w
+  publish state
 
 let suites bodies groups =
   let expr (test : Typed.Expect_test.t) = test.body in
@@ -795,7 +1141,7 @@ let suites bodies groups =
     let setup f m = initialise bodies (scope f m) in
     let run test f m = let _ = eval (scope f m) None (expr test) in () in
     Suites.run b events setup (L.map run tests);
-    (publish b.w,events) in
+    (publish state,events) in
   L.map suite (match groups with [] -> [[]] | _ -> groups)
 
 let benchmarks bodies items matches =
@@ -814,4 +1160,4 @@ let benchmarks bodies items matches =
     B.effect b (X.Region_exit mark) in
   L.iter run entries;
   leave e; B.stop b (J.Return None); B.finish b;
-  publish b.w
+  publish state
