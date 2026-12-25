@@ -1,0 +1,309 @@
+module S = Native_layout.Shape
+module K = Native_layout.Shape.Scalar
+module B = Native_layout.Bitmap
+module H = Native_layout.Header
+module L = Native_layout.Layout
+module P = Native_layout.Path
+module I = Core.Int
+
+let check label ok = match ok with true -> () | false -> raise (Failure label)
+let eq a b = check (Core.String.concat " vs " [I.to_string a; I.to_string b]) (I.equal a b)
+let reject f = match f () with exception Invalid_argument _ -> () | _ -> raise (Failure "Expected rejection")
+let only xs bits = check "bitmap indices" (Core.List.equal I.equal xs (B.indices bits))
+
+let%expect_test "generated ABI matches the runtime" =
+  check "regenerate with native_layout_gen"
+    (Fixture.matches (Native_layout.Abi_header.render ()));
+  [%expect {||}]
+
+let%expect_test "header and bitmap boundaries" =
+  let high = B.shift 63 B.single_ptr in
+  let repeated = B.repeat 65 3 high in
+  only [63; 128; 193] repeated;
+  eq 194 (B.ptrdata_words repeated);
+  check "mask order" (Core.List.equal I.equal [I.min_value; 0; 1; 2] (B.words repeated));
+  check "shift" (B.equal (B.shift 1 high) (B.shift 64 B.single_ptr));
+  check "all traced" (B.is_ptr_only 70 (B.repeat 1 70 B.single_ptr));
+  check "zero" (B.is_pointer_free (B.repeat 5 0 repeated));
+  (match B.inline_bits_opt 50 B.single_ptr, B.inline_bits_opt 51 B.single_ptr with
+   | Some 1, None -> () | _ -> raise (Failure "threshold"));
+  let round p =
+    let h = H.encode H.Immortal p in
+    match H.decode h with c, payload -> eq h (H.encode c payload)
+  in
+  Core.List.iter round [H.Byte_length 72057594037927935; H.Pointers 8;
+    H.Inline (50, 562949953421312); H.Fixed 4096; H.Elements 576460752303423480; H.Vacant 0];
+  eq 16648 (H.encode H.Unmarked (H.Inline (1, 1)));
+  reject (fun _ -> H.encode H.Marked (H.Fixed 4097));
+  reject (fun _ -> H.encode H.Marked (H.Elements 576460752303423488));
+  reject (fun _ -> H.encode H.Marked (H.Inline (1, 2)));
+  [%expect {||}]
+
+module F = Native_layout.Leaf
+module R = Native_layout.Shape.Repr
+let byte = S.scalar K.I8
+let word = S.scalar K.I64
+let opt t = S.union [S.unit; t]
+
+let tag layout path index expected =
+  match (L.write_plan layout path index).discriminant with
+  | Some (_, n) -> eq expected n
+  | None -> raise (Failure "missing tag")
+
+let safe (layout : L.t) =
+  let leaf x =
+    let offset = F.offset x in
+    check "bounds" (I.le (I.add offset (F.bytes x)) layout.size);
+    let traced = B.bit_at layout.bitmap (I.div offset 8) in
+    match x with
+    | F.Ptr _ -> eq 0 (I.rem offset 8); check "missing pointer bit" traced
+    | F.Scalar (_, _) -> check "scalar in pointer word" (Core.Bool.not traced)
+  in
+  Core.List.iter leaf (L.leaves layout);
+  eq layout.ptrdata (I.mul 8 (B.ptrdata_words layout.bitmap))
+
+let%expect_test "stable struct offsets, interleaved C fields, nested array paths" =
+  let fields = [byte; S.Ptr; word; S.Ptr; S.scalar K.I16] in
+  let mixed = S.Struct {repr = R.C; fields = fields} in
+  let c = L.of_shape mixed in
+  eq 40 c.size; eq 32 c.ptrdata; only [1; 3] c.bitmap;
+  let d = L.of_shape (S.product fields) in
+  eq 32 d.size; only [0; 2] d.bitmap;
+  eq 26 (L.address_offset d [P.Field 0]);
+  eq 24 (L.address_offset d [P.Field 4]);
+  let a = L.of_shape (S.array mixed 15) in
+  eq 600 a.size; eq 592 a.ptrdata;
+  eq 584 (L.address_offset a [P.Index 14; P.Field 3]);
+  safe a; safe d;
+  reject (fun _ -> L.place a [P.Index 15]);
+  reject (fun _ -> L.place a [P.Index (-1)]);
+  reject (fun _ -> L.place d [P.Case 0]);
+  [%expect {||}]
+
+let%expect_test "nested pointer, bool, array and code niches" =
+  let t = L.of_shape (opt (opt S.Ptr)) in
+  eq 8 t.size; only [0] t.bitmap;
+  tag t [] 0 1; tag t [P.Case 1] 0 0;
+  eq 4094 (Native_layout.Niche.available t.niche);
+  let b = L.of_shape (opt S.bool) in
+  tag b [] 0 2; eq 1 b.size; only [] b.bitmap;
+  let f = L.of_shape (opt (S.array (S.scalar K.Code) 2)) in
+  tag f [] 0 0; eq 16 f.size; only [] f.bitmap;
+  let u = L.of_shape (S.product [word; opt S.Ptr]) in
+  (match L.write_plan u [P.Field 1] 0 with
+   | {zero_offsets = [8]; discriminant = Some (F.Ptr 8, 0)} -> ()
+   | _ -> raise (Failure "nested plan"));
+  let single = L.of_shape (S.union [S.union []; S.Ptr]) in
+  (match single.kind with L.Union (_, L.Single 1) -> () | _ -> raise (Failure "single"));
+  reject (fun _ -> L.write_plan single [] 0);
+  check "empty" (Core.Bool.not (L.of_shape (S.union [])).inhabited);
+  [%expect {||}]
+
+let%expect_test "every union has one bitmap independent of selected case" =
+  let samples = [S.unit; byte; word; S.Ptr; opt S.Ptr; S.bool;
+    S.product [word; S.Ptr]; S.product [S.Ptr; byte; S.Ptr]; S.array S.Ptr 3] in
+  let pair a b =
+    let t = L.of_shape (S.union [a; b; S.product [byte; word]]) in
+    safe t;
+    Core.List.iter (fun i ->
+      let zero = (L.write_plan t [] i).zero_offsets in
+      check "initialise all traced words"
+        (Core.List.equal I.equal zero (Core.List.map (I.mul 8) (B.indices t.bitmap)))) [0;1;2]
+  in
+  Core.List.iter (fun a -> Core.List.iter (pair a) samples) samples;
+  let packed = L.of_shape (S.union [S.product [word; byte]; S.unit]) in
+  eq 16 packed.size; eq 1 (L.address_offset packed [P.Case 0; P.Field 1]);
+  let c = L.of_shape (S.Union {repr = R.C; cases = [S.Ptr; S.Ptr]}) in
+  only [1] c.bitmap; safe c;
+  reject (fun _ -> L.of_shape (S.Union {repr = R.C; cases = [word; S.Ptr]}));
+  [%expect {||}]
+
+let%expect_test "invalid shapes and overflow" =
+  let invalid k lo hi = S.Scalar {scalar = k; valid = Some (lo, hi)} in
+  Core.List.iter (fun s -> reject (fun _ -> L.of_shape s))
+    [invalid K.Code 0 1; invalid K.I8 0 256; invalid K.I16 2 1;
+     S.Union {repr = R.C; cases = []}; S.array byte (-1); S.array word I.max_value];
+  [%expect {||}]
+
+module T = Types.Ty
+module D = Types.Signature
+module Id = Names.Binder
+module M = Core.Map
+
+let%expect_test "concrete declarations, delayed substitution, recursive edges and sealed frames" =
+  let arena = T.arena ["Layout"] in
+  let ty x = T.make arena x in
+  let int_ty = ty T.Int in
+  let string_ty = ty T.String in
+  let a = ty (T.Var 1) in
+  let b = ty (T.Var 2) in
+  let decl id parameters definition : D.declaration =
+    {id = id; parameters = parameters; parameter_names = []; mode_parameters = [];
+     by_value = []; has_pointers = true; definition = definition; written = None}
+  in
+  let case tag args : D.constructor =
+    let arg t : D.argument = {argument_ty = t; argument_mode = D.Fixed []} in
+    {tag = tag; fields = Core.List.map arg args}
+  in
+  let name slot name = {Id.option with slot = slot; name = name} in
+  let result = name 101 "result" in
+  let chain = name 102 "chain" in
+  let frame = name 103 "frame" in
+  let pair = name 104 "pair" in
+  let unboxed = name 105 "unboxed" in
+  let left = name 106 "left" in
+  let right = name 107 "right" in
+  let cycle = name 108 "cycle" in
+  let abstract_id = name 109 "abstract_id" in
+  let row_id = name 110 "row" in
+  let choice = name 111 "choice" in
+  let twice = name 112 "twice" in
+  let tail_id = name 113 "tail" in
+  let flag_id = name 114 "flag" in
+  let fix_id = name 116 "f" in
+  let other_id = name 115 "t" in
+  let named id args = ty (T.Named (id, args)) in
+  let field label t : D.field = {label = label; field_ty = t; modality = D.Fixed []} in
+  let decls = [
+    decl Id.option [1] (D.Variant [case Id.option_none []; case Id.option_some [a]]);
+    decl result [1; 2] (D.Variant [case Id.option_some [a]; case Id.option_none [b]]);
+    decl pair [1; 2] (D.Record [field "z" a; field "a" b]);
+    decl chain [] (D.Variant [case Id.nil []; case Id.cons [int_ty; ty (T.Box (named chain []))]]);
+    decl unboxed [] (D.Variant [case Id.cons [named unboxed []]]);
+    decl left [] (D.Record [field "r" (named right [])]);
+    decl right [] (D.Record [field "l" (named left [])]);
+    decl cycle [] (D.Alias (named cycle []));
+    decl abstract_id [] D.Abstract;
+    decl tail_id [1] (D.Alias (ty (T.Row ([("a",a)],None))));
+    decl flag_id [1] (D.Alias (ty (T.Presence_join [a])));
+    decl fix_id [1] (D.Alias (ty (T.Fix (ty T.Self,a))));
+    decl other_id [1] D.Abstract;
+    decl twice [1] (D.Alias (ty (T.Tuple [a; a])));
+    decl row_id [1;2] (D.Alias (ty (T.Poly_record ([("z", ty (T.Maybe_present (b, int_ty)))], Some a))));
+    decl choice [1;2] (D.Alias (ty (T.Variant ([("A", ty (T.Maybe_present (b, ty T.Unit)))], Some a))))]
+  in
+  let add map (d : D.declaration) = M.add Id.compare map d.id d in
+  let held : T.slot = {binder = pair; storage = T.Value a} in
+  let witness : D.frame_witness =
+    {witness_id = frame; witness_params = [1]; witness_body =
+      ty (T.Frame (frame, {args = []; held = [held]; captures = [0]; live = []}))}
+  in
+  let table : D.layout_table = {layout_declarations = Core.List.fold_left add M.empty decls;
+    layout_dictionaries = M.empty;
+    layout_frames = M.add Id.compare M.empty frame witness} in
+  let lower = Native_layout.From_type.layout table in
+  let option t = named Id.option [t] in
+  let tail = ty (T.Row ([("a", string_ty)], None)) in
+  let yes = ty (T.Presence true) in
+  let no = ty (T.Presence false) in
+  let flag = named flag_id [yes] in
+  let aliased = named tail_id [string_ty] in
+  let module F = Native_layout.From_type in
+  let nested = named fix_id [named fix_id [int_ty]] in
+  (match F.row table [("v",nested)] None with
+   | [("v",v)] -> (match T.view v with
+     | T.Fix (_,inner) -> (match T.view inner with T.Fix (_,_) -> () | _ -> raise (Failure "inner fix"))
+     | _ -> raise (Failure "outer fix"))
+   | _ -> raise (Failure "nested fix alias"));
+  check "presence alias" (F.present table flag);
+  (match F.row table [("z",ty (T.Maybe_present (flag,int_ty)))] (Some aliased) with
+   | [("a",x);("z",y)] -> check "tail alias" (T.same_node x string_ty); check "field alias" (T.same_node y int_ty)
+   | _ -> raise (Failure "row aliases"));
+  reject (fun _ -> F.row table [] (Some (named cycle [])));
+  reject (fun _ -> lower (named other_id [int_ty]));
+  let row = lower (named row_id [tail; yes]) in
+  only [0] row.bitmap; eq 16 row.size;
+  eq 8 (lower (named row_id [tail; no])).size;
+  tag (lower (named choice [tail; yes])) [] 0 0;
+  (match (lower (named choice [tail; no])).kind with
+   | L.Union (_, L.Single 0) -> () | _ -> raise (Failure "absent case"));
+  let deep n = match n with 0 -> int_ty | _ -> named twice [deep (I.pred n)] in
+  (match Native_layout.From_type.shape table (deep 32) with
+   | S.Struct _ -> () | _ -> raise (Failure "delayed substitution"));
+  let bad_frame index = ty (T.Frame (frame, {args = []; held = [held]; captures = [index]; live = []})) in
+  Core.List.iter (fun t -> reject (fun _ -> lower t))
+    [ty T.Self; named unboxed []; named left []; named cycle []; named abstract_id [];
+     named pair [int_ty]; bad_frame 1; bad_frame (-1); named choice [int_ty; yes]];
+  eq 16 (lower (option int_ty)).size;
+  tag (lower (option string_ty)) [] 0 0;
+  tag (lower (option (option string_ty))) [] 0 1;
+  tag (lower (option (ty T.Bool))) [] 0 2;
+  let r = lower (named result [int_ty; string_ty]) in
+  eq 16 r.size; safe r;
+  only [1] (lower (named pair [int_ty; string_ty])).bitmap;
+  only [0] (lower (ty (T.Poly_record ([("z", int_ty); ("a", string_ty)], None)))).bitmap;
+  let unit_ty = ty T.Unit in
+  eq 1 (lower (ty (T.Variant ([("X", unit_ty); ("Y", unit_ty)], None)))).size;
+  let xs = lower (ty (T.List string_ty)) in
+  eq 8 xs.size; only [0] xs.bitmap; tag xs [] 0 0;
+  let recursive = lower (named chain []) in
+  only [1] recursive.bitmap; safe recursive;
+  let frame_ty = ty (T.Sealed_frame {id = frame; ability = T.Opaque;
+    sealed_args = [string_ty]; free = None; copy = None}) in
+  let modes = Mode.Graph.create () in
+  let mode = Mode.Value.fresh modes in
+  let coroutine = lower (ty (T.Coroutine {arg_ty = int_ty; yield_ty = int_ty;
+    ret_ty = string_ty; frame = frame_ty; arg_mode = mode; yield_mode = mode; ret_mode = mode})) in
+  let sealed = lower frame_ty in
+  check "same frame" (B.equal coroutine.bitmap sealed.bitmap);
+  eq sealed.size coroutine.size;
+  let cell : T.cell = {stage = Mode.Graph.fresh modes Mode.Axis.Stage;
+    provenance = Mode.Graph.fresh modes Mode.Axis.Provenance} in
+  let function_ty = T.Arrow (Box.make (int_ty, string_ty), {domain = mode; result = mode; curry = mode}) in
+  Core.List.iter (fun x -> only [0] (lower (ty x)).bitmap)
+    [function_ty; T.String; T.Ptr (int_ty, cell); T.Code string_ty; T.Array int_ty;
+     T.Exn; T.Box string_ty; T.Evidence (pair, []); T.Package (pair, [])];
+  let scalar bytes desc = let x = lower (ty desc) in eq bytes x.size; only [] x.bitmap in
+  scalar 0 T.Unit; scalar 1 T.Char; scalar 8 (T.Offset (string_ty, int_ty, cell));
+  scalar 2 (T.Scalar Source.Scalar.U16); scalar 4 (T.Scalar Source.Scalar.F32);
+  scalar 8 (T.Scalar Source.Scalar.F64); scalar 8 (T.Scalar Source.Scalar.U64);
+  safe sealed; check "frame prefix" (B.bit_at sealed.bitmap 0);
+  reject (fun _ -> lower a);
+  reject (fun _ -> lower (ty (T.Poly_record ([], Some a))));
+  [%expect {||}]
+
+let%expect_test "malformed headers, ranges and zero-length bitmap" =
+  Core.List.iter (fun h -> reject (fun _ -> H.decode h))
+    [32; 64; 128; 24; 28; 8; 13064; 33032; 12; 16; 268];
+  (match B.inline_bits_opt 0 B.empty with None -> () | _ -> raise (Failure "empty inline"));
+  Core.List.iter (fun k -> reject (fun _ ->
+    S.validate (S.Scalar {scalar = k; valid = Some (0, 1)}))) [K.F32; K.F64];
+  let module N = Native_layout.Niche in
+  reject (fun _ -> N.non_pointers (F.Scalar (0, K.I64)));
+  reject (fun _ -> N.range (F.Scalar (0, K.I8)) 0 256);
+  (match (L.of_shape S.bool).niche with
+   | None -> raise (Failure "bool niche")
+   | Some n -> reject (fun _ -> N.advance n (-1)); reject (fun _ -> N.advance n n.available); reject (fun _ -> N.take n (-1)));
+  [%expect {||}]
+
+let%expect_test "dead cases take no space or trace bits and never have a write plan" =
+  let dead = S.product [S.Ptr; S.union []] in
+  let cases = [dead; word] in
+  let t = L.of_shape (S.union cases) in
+  (match t.kind, L.leaves t with
+   | L.Union (_, L.Single 1), [F.Scalar (0, K.I64)] -> ()
+   | _ -> raise (Failure "live case"));
+  eq 8 t.size; only [] t.bitmap;
+  let c = L.of_shape (S.Union {repr = R.C; cases = cases}) in
+  only [] c.bitmap;
+  Core.List.iter (fun x ->
+    reject (fun _ -> L.write_plan x [] 0);
+    reject (fun _ -> L.place x [P.Case 0])) [t; c];
+  (match L.leaves (L.of_shape (S.array S.unit I.max_value)) with
+   | [] -> () | _ -> raise (Failure "empty array"));
+  let c_struct = S.Struct {repr = R.C; fields = [byte; S.Ptr]} in
+  let u = L.of_shape (S.union [c_struct; word]) in
+  safe u;
+  eq 8 (I.sub (L.address_offset u [P.Case 0; P.Field 1]) (L.address_offset u [P.Case 0]));
+  [%expect {||}]
+
+let%expect_test "displaced packed cases recover ordinary field offsets" =
+  (* Exhaust the pointer niche to force explicit tagging. The first
+     payload claims word 1, displacing the packed integer field. *)
+  let cases = Core.List.append [S.Ptr; S.product [word; byte]]
+    (Core.List.init 4096 (fun _ -> S.unit)) in
+  let t = L.of_shape (S.union cases) in
+  only [1] t.bitmap;
+  eq 16 (L.address_offset t [P.Case 1; P.Field 0]);
+  eq 24 (L.address_offset t [P.Case 1; P.Field 1]);
+  [%expect {||}]

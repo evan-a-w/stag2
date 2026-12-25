@@ -1,0 +1,309 @@
+module I = Core.Int
+module L = Core.List
+module M = Core.Map
+module N = Names.Binder
+module T = Types.Ty
+module E = Typed.Expr
+module F = Types.Frame_member
+module A = Native_layout.Layout
+module S = Native_layout.Shape
+module R = Native_ir.Ty
+module X = Native_ir.Instr
+module C = Native_ir.Calling_conv
+module J = Native_ir.Terminator
+module K = Mono_key
+module B = Builder
+module H = Exceptions
+
+(* Frame_member.cases is the source of truth for both state numbering
+   and the order of the payload. Only the code closure survives Running. *)
+let start = 0
+let done_state = 1
+let running = 2
+let suspended i = I.add 3 i
+type frame = {
+  info : T.frame; layout : A.t; state : A.place;
+  cases : list[list[int]]; held : array[T.slot];
+}
+let describe ctx t =
+  match T.view t with
+  | T.Frame (_,f) ->
+    let l = K.layout ctx t in
+    {info = f; layout = l; state = B.field l 1;
+     cases = F.cases f; held = Array.of_list f.held}
+  | _ -> raise (K.Unsupported "missing concrete frame")
+
+let state_addr b frame p = B.offset b p frame.state.offset
+let write b frame p i values =
+  let l = frame.state.layout in
+  B.write b p frame.state.offset l (B.construct b l i values)
+let initialise b frame fn get =
+  let p = B.stack b frame.layout in
+  B.store b p 0 (B.static b (Native_ir.Program.Closure fn));
+  write b frame p start (L.map (fun i -> get frame.held.[i].binder) frame.info.captures);
+  Some p
+
+let dispatch b frame p visit =
+  let addr = state_addr b frame p in
+  let labels = L.mapi (fun i _ -> (i,B.label b)) frame.cases in
+  let bad = B.label b in
+  Patterns.switch b frame.state.layout (Some addr) labels bad;
+  B.mark b bad; B.stop b J.Unreachable;
+  let branch pair = match pair with i,label ->
+    B.mark b label;
+    match i with
+    | 2 -> H.throw b N.coroutine_running
+    | _ ->
+      let read j = Patterns.part b frame.state.layout (Some addr) i j in
+      visit i (L.nth_exn frame.cases i) read
+  in L.iter branch labels
+
+let step ctx y r = K.make ctx (T.Named (N.step,[y;r]))
+let slot_layout ctx (s : T.slot) = match s.storage with
+  | T.Value t -> K.layout ctx t
+  | T.Cell _ | T.Instance | T.Shared_cell -> A.of_shape S.Ptr
+type slot = {address : int; repr : A.t}
+let read_slot b s = B.read b s.address 0 s.repr
+let set_slot b s v = B.write b s.address 0 s.repr v
+
+(* Entry-defined slots dominate every resumption and catch edge. A
+   continuation must reload its binders, never reuse pre-yield SSA values. *)
+type entry = {label : int; emitted : ptr[bool]}
+type activation = {
+  frame : frame; cell : int; input : option[int]; out : option[int]; step_ty : T.t;
+  slots : array[slot]; entries : list[int * entry]; cleanup : H.handler;
+  yield_ty : T.t; arg_ty : T.t;
+}
+type scope = {
+  active : option[activation]; handlers : list[H.handler]; loops : list[N.t * (int * list[C.t])];
+}
+let empty = {active = None; handlers = []; loops = []}
+let protect scope h = {scope with handlers = B.cons h scope.handlers}
+let current scope = match scope.active with
+  | Some a -> a | None -> raise (Failure "suspension outside resume")
+let lookup scope id = match scope.active with
+  | None -> None
+  | Some a ->
+    let find i = match I.lt i (Array.length a.slots) with
+      | false -> None
+      | true -> match N.equal a.frame.held.[i].binder id with
+        | true -> Some a.slots.[i] | false -> find (I.succ i) in
+    find 0
+let transition b a i =
+  let values = L.map (fun j -> read_slot b a.slots.[j]) (L.nth_exn a.frame.cases i) in
+  write b a.frame a.cell i values
+
+let mark_entry b a i =
+  let entry = L.assoc_exn I.equal i a.entries in
+  entry.emitted.* <- true;
+  B.mark b entry.label
+
+(* Dispatch is built from the frozen frame. A pruned arm may never
+   lower its suspension, but the dispatch edge still needs a target. *)
+let close b a =
+  L.iter (fun pair -> match pair with _,entry ->
+    match entry.emitted.* with
+    | true -> ()
+    | false -> B.mark b entry.label; B.stop b J.Unreachable) a.entries
+
+let enter (w : B.world) fn frame (co : T.coroutine) =
+  let ctx = w.types in
+  let st = step ctx co.yield_ty co.ret_ty in
+  let ret = C.classify (K.layout ctx st) in
+  let arg = C.classify (K.layout ctx co.arg_ty) in
+  let b = B.create w fn (C.ret_ty ret) in
+  let params = B.start b 0 (C.direct_param_tys false [C.Ptr;arg] ret) in
+  let cell = L.hd_exn params in
+  let input = match arg with C.Unit -> None | _ -> Some (L.nth_exn params 1) in
+  let out = match ret with C.Indirect _ -> Some (L.last_exn params) | _ -> None in
+  let reserve s =
+    let l = slot_layout ctx s in {address = B.stack b l; repr = l} in
+  let slots = Array.of_list (L.map reserve frame.info.held) in
+  let entries = L.filter_map (fun i ->
+    match I.equal i done_state,I.equal i running with
+    | true,_ | _,true -> None
+    | _ -> Some (i,{label = B.label b; emitted = Ptr.make false}))
+    (L.init (L.length frame.cases) (fun i -> i)) in
+  let cleanup = H.handler b in
+  let a = {frame = frame; cell = cell; input = input; out = out; step_ty = st;
+           slots = slots; entries = entries; cleanup = cleanup; yield_ty = co.yield_ty; arg_ty = co.arg_ty} in
+  dispatch b frame cell (fun i indices read ->
+    match I.equal i done_state with
+    | true -> H.throw b N.coroutine_done
+    | false ->
+      L.iteri (fun j k -> set_slot b slots.[k] (read j)) indices;
+      transition b a running;
+      H.push b cleanup;
+      B.jump b (L.assoc_exn I.equal i entries).label []);
+  let exn = H.catch b cleanup in
+  transition b a done_state;
+  B.stop b (J.Raise exn);
+  mark_entry b a start;
+  (b,{empty with active = Some a})
+
+let complete (b : B.t) a state tag v =
+  H.pop b a.cleanup;
+  transition b a state;
+  let ctx = b.w.types in
+  let l = K.layout ctx a.step_ty in
+  let value = B.construct b l (K.constructor ctx a.step_ty tag) [v] in
+  match a.out with
+  | Some p -> B.write b p 0 l value; B.stop b (J.Return None)
+  | None -> B.stop b (J.Return value)
+
+let pause b scope key v =
+  let a = current scope in
+  let i = suspended (K.index (fun pair -> match pair with id,_ -> N.equal id key) a.frame.info.live) in
+  L.iter (H.pop b) scope.handlers;
+  complete b a i N.step_yield v;
+  mark_entry b a i;
+  L.iter (H.push b) (L.rev scope.handlers);
+  a.input
+
+let resume (b : B.t) live ptr_ty p arg result =
+  let ctx = b.w.types in
+  let l = K.layout ctx result in
+  let ret = C.classify l in
+  let out = match ret with C.Indirect _ -> Some (B.stack b l) | _ -> None in
+  let args = B.regs [Some p;arg;out] in
+  let target = match T.view (K.head ctx ptr_ty) with
+    | T.Ptr (co,_) | T.Box co -> Core.Option.bind (K.frame ctx co)
+      (fun t ->
+        (* Only value captures have types recoverable from the frame.
+           Never guess a lexical type argument from a layout. *)
+        let frame = describe ctx t in
+        let capture i = match frame.held.[i].storage with
+          | T.Value ty -> Some ty
+          | _ -> None in
+        let types = L.filter_map capture frame.info.captures in
+        match I.equal (L.length types) (L.length frame.info.captures) with
+        | false -> None
+        | true -> M.find (K.compare_resume ctx) b.w.resumes.* (t,types,K.empty,[],[]))
+    | _ -> None in
+  let op = match target with
+    | Some id -> X.Direct_call (id,args,C.ret_ty ret)
+    | None ->
+      let code = B.load b (B.load b p 0 B.gc) 0 B.raw in
+      X.Indirect_call (code,args,C.ret_ty ret) in
+  let value = B.call_result b live (C.ret_ty ret) op in
+  match ret with C.Indirect _ -> out | _ -> value
+
+let forward (b : B.t) scope key child initial method_ result fetch =
+  let a = current scope in
+  let ctx = b.w.types in
+  let st = step ctx a.yield_ty result in
+  let l = K.layout ctx st in
+  let loop = B.label b in
+  B.jump b loop (B.regs [initial]);
+  let arg = L.hd (B.start b loop (C.arg_tys (C.classify (K.layout ctx a.arg_ty)))) in
+  match fetch child with ptr_ty,p ->
+  let next = match method_ with
+    | None -> resume b [] ptr_ty (B.need p) arg st
+    | Some id ->
+      let method_value = match fetch id with _,v -> B.need v in
+      let partial = B.apply b [] method_value p (A.of_shape S.Ptr) in
+      B.apply b [] (B.need partial) arg l in
+  let y = K.constructor ctx st N.step_yield in
+  let r = K.constructor ctx st N.step_return in
+  let again = B.label b in let finish = B.label b in
+  Patterns.switch b l next [(y,again);(r,finish)] finish;
+  B.mark b again;
+  let input = pause b scope key (Patterns.part b l next y 0) in
+  B.jump b loop (B.regs [input]);
+  B.mark b finish;
+  Patterns.part b l next r 0
+
+(* Automatic derives a field of function type. In native code that
+   projection closes over a snapshot rather than indexing a tuple. *)
+let project (b : B.t) t index p fn_ty =
+  let ctx = b.w.types in
+  let frame = describe ctx t in
+  let copying = I.equal index 1 in
+  let env = A.of_shape (S.product [S.scalar S.Scalar.Code; K.shape ctx t]) in
+  let build id =
+    let f = B.create b.w id None in
+    match K.arrow ctx fn_ty with domain,result ->
+    let actions = K.layout ctx domain in
+    let params = B.start f 0 (C.apply_param_tys [C.classify actions] (C.classify (K.layout ctx result))) in
+    let src = B.offset f (L.hd_exn params) (B.field env 1).offset in
+    let managed = L.mapi (fun i item -> match item with k,u -> (k,(i,u))) (F.managed frame.info) in
+    dispatch f frame src (fun i indices read ->
+      let visit j k =
+        let value = read j in
+        match L.assoc I.equal k managed with
+        | None -> value
+        | Some (action,ty) ->
+          let fn = B.need (B.get f (L.nth_exn params 1) (B.field actions action)) in
+          let l = K.layout ctx ty in
+          let cell = match frame.held.[k].storage with T.Cell _ -> true | _ -> false in
+          let x = match cell with true -> B.read f (B.need value) 0 l | false -> value in
+          let v = B.apply f [] fn x (match copying with true -> l | false -> A.of_shape S.unit) in
+          match copying,cell with
+          | true,true -> let q = B.heap f l in B.write f q 0 l v; Some q
+          | _ -> v
+      in
+      let values = L.mapi visit indices in
+      (match copying with
+       | true ->
+         let out = L.last_exn params in
+         B.store f out 0 (B.load f src 0 B.gc);
+         write f frame out i values
+       | false -> ());
+      B.stop f (J.Return None));
+    B.finish f in
+  let cache = b.w.projections in
+  let cmp = K.compare_projection ctx in
+  let key = (t,copying) in
+  let id = match M.find cmp cache.* key with
+    | Some id -> id
+    | None ->
+      let id = B.fresh b.w.serial in
+      cache.* <- M.add cmp cache.* key id;
+      build id;
+      id in
+  let closure = B.heap (B.placed b Regions.Managed) env in
+  B.store b closure 0 (B.def b B.raw (X.Fn_addr id));
+  B.put b closure (B.field env 1) p;
+  Some closure
+
+let loop (b : B.t) scope id params args bind env =
+  let label = B.label b in
+  B.jump b label (B.regs args);
+  let classify pair = match pair with _,ty -> C.classify (K.layout b.w.types ty) in
+  let classes = L.map classify params in
+  let regs = Ptr.make (B.start b label (L.concat_map C.arg_tys classes)) in
+  let parameter here pair = match pair with (name,ty),k ->
+    let value = match k with
+      | C.Unit -> None
+      | _ ->
+        let v = L.hd_exn regs.* in regs.* <- L.tl_exn regs.*;
+        match name,k with Some _,C.Indirect l -> B.read b v 0 l | _ -> Some v in
+    match name with None -> here | Some id -> bind here id ty value in
+  ({scope with loops = B.cons (id,(label,classes)) scope.loops},
+   L.fold_left parameter env (L.zip_exn params classes))
+
+let jump b scope target args result =
+  match L.assoc_exn N.equal target scope.loops with label,classes ->
+  (* Parallel assignment must snapshot every aggregate before re-entering
+     the header, whose parameter slots are reused on each iteration. *)
+  let stage k v = match k with C.Indirect l -> B.read b (B.need v) 0 l | _ -> v in
+  B.jump b label (B.regs (L.map2_exn stage classes args));
+  B.unreachable_result b result
+
+(* Frame_normalise already names all effectful operands preceding a
+   suspension. Evaluate the remaining suspending operand before loading
+   those stable references so the loads dominate all their uses. *)
+let operands scope eval items =
+  match scope.active with
+  | None -> L.map eval items
+  | Some _ ->
+    let split before xs = match xs with
+      | [] -> L.map eval items
+      | Cons *(x,rest) ->
+        match E.body_suspends [] x with
+        | false -> split (B.cons x before) rest
+        | true ->
+          let v = eval x in
+          let prior = L.map eval (L.rev before) in
+          L.append prior (B.cons v (L.map eval rest)) in
+    split [] items

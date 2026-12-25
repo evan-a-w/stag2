@@ -21,11 +21,15 @@ type t = {
 
 (* Provider members receive their enclosing dictionaries before any
    arguments written at the call site, including explicit implicits. *)
+let provider_args params =
+  let substitutions = L.concat_map (fun p -> p.substitutions) params in
+  Provider_view.arguments (Provider_view.ordered (L.concat_map parameters params) substitutions)
+
 let members params ids =
   let argument (p : t) =
-    (p.domain, Provider_view.Selected {provider = p.signature; children = []})
+    (p.domain, Provider_view.Selected {selection = Provider_view.select p.signature []; provider = p.signature; children = []})
   in
-  let slot = Provider_view.Bound (L.map argument params) in
+  let slot = Provider_view.Bound (L.map argument params, provider_args params) in
   L.map (fun id -> (id, slot)) ids
 
 let scope t = t.scope
@@ -59,10 +63,7 @@ let fields span (api : S.t) =
   in
   (* Slot order belongs to the requested signature. Instances can implement
      additional signatures or declare their values in a different order. *)
-  let compare (a : S.value) (b : S.value) =
-    String.compare a.binder.name b.binder.name
-  in
-  L.sort compare (L.map check api.values)
+  L.map check (S.ordered_values api)
 
 let reject_sealed span (api : S.t) =
   L.iter (check_sealed span) api.values
@@ -83,13 +84,13 @@ let bind_signature (env : Scope.t) (name : Syntax.Name.t) span (api : S.t) =
   let formal = Instances.contract env span key in
   let s = env.services.solver in
   let arguments = Instances.arguments s span formal api in
-  let fresh (d : S.declaration) =
-    match (d.definition, d.parameters) with
-    | (S.Abstract | S.Unsized), [] -> Some (d.id, Solver.fresh s)
-    | S.Alias _, _ -> None
+  let validate (d : S.declaration) =
+    match d.definition with
+    | S.Abstract | S.Unsized | S.Alias _ -> ()
     | _ -> unsupported span
   in
-  let substitutions = L.filter_map fresh api.declarations in
+  L.iter validate api.declarations;
+  let substitutions = L.map (fun id -> (id, Solver.fresh s)) (Instances.members span api) in
   let local = Scope.child env name in
   let entry = {S.api = api; sharing = S.View; priority = S.Implicit} in
   let nested = Scope.define local name entry in
@@ -121,6 +122,28 @@ let bind_signature (env : Scope.t) (name : Syntax.Name.t) span (api : S.t) =
     substitutions = substitutions;
     fields = values;
   }
+
+(* Signature views forward whole dictionaries. Their lexical parameters
+   belong to the sealed module, independently of the enclosing seal. *)
+let forwarding (env : Scope.t) span (api : S.t) =
+  let s = env.services.solver in
+  let fresh id = (id, Solver.fresh s) in
+  let substitutions = Provider_view.ordered api.provider_witnesses (L.map fresh api.provider_witnesses) in
+  let parameter domain =
+    let references = Ptr.make [] in
+    T.iter (fun ty -> match T.view ty with
+      | T.Named (id, _) -> references.* <- Cons (Box.make (id, references.*))
+      | _ -> ()) domain;
+    let used pair = match pair with id, _ -> L.mem B.equal id references.* in
+    match T.view domain with
+    | T.Evidence (key, _) ->
+      {outer = env; scope = env; span = span; domain = domain;
+       binder = Scope.symbol env "dictionary"; fields = [];
+       signature = Instances.contract env span key;
+       substitutions = L.filter used substitutions}
+    | _ -> unsupported span
+  in
+  L.map parameter api.prerequisites
 
 let bind (env : Scope.t) (p : Syntax.Ast.Declaration.parameter) (api : S.t) =
   bind_signature env p.parameter_name p.parameter_span api
@@ -296,24 +319,28 @@ let abstract_expr t (root : E.t) =
       in
       let desc =
         match e.desc.* with
-        | E.Readonly_cell _
         | E.Foreign _
         | E.Offset _
         | E.Expect _
         | E.Literal _
         | E.Fresh_tag _
-        | E.Var _
         | E.Primitive (_, _)
         | E.Describe
         | E.Size_of
         | E.Hole _ ->
           e.desc.*
+        | E.Readonly_cell (id, args) ->
+          E.Readonly_cell (id, {args with type_args = L.map map_ty args.type_args})
+        | E.Var (id, args) ->
+          E.Var (id, {args with type_args = L.map map_ty args.type_args})
         | E.Deferred cell ->
           (match cell.* with
            | None -> e.desc.*
            | Some inner ->
              cell.* <- Some (visit inner);
              e.desc.*)
+        | E.Region x -> E.Region (visit x)
+        | E.Exclave x -> E.Exclave (visit x)
         | E.Residual x -> E.Residual (visit x)
         | E.Reference (id, x) -> E.Reference (id, visit x)
         | E.Code (id, q, syntax) ->
@@ -378,15 +405,18 @@ let recursive s span params publish header annotation =
     let members = L.concat_map (fun p -> L.map fresh p.substitutions) params in
     let replace id _ = L.assoc B.equal id members in
     let specialise ty = Solver.reveal s replace (Solver.apply s ty) in
+    let binding pair = match pair with id, param -> (param, L.assoc_exn B.equal id members) in
+    let bindings = L.concat_map (fun p -> L.map binding p.substitutions) params in
+    let call ty = Solver.recursive_call s (specialise (header ty)) bindings in
     match result.* with
-    | Some ty -> specialise (header ty)
+    | Some ty -> call ty
     | None ->
       let res =
         match annotation with
         | Some ty -> ty
         | None -> Solver.fresh s
       in
-      let provisional = specialise (header res) in
+      let provisional = call res in
       let check ty = Solver.unify s span provisional (specialise (header ty)) in
       pending.* <- Cons (Box.make (check, pending.*));
       provisional
@@ -399,7 +429,7 @@ let recursive s span params publish header annotation =
 
 let unpack t mode body =
   let s = t.scope.services.solver in
-  let dictionary = Flow.reference s t.span (E.Var t.binder) t.domain mode in
+  let dictionary = Flow.reference s t.span (E.Var (t.binder, E.mono)) t.domain mode in
   let field index (v : S.value) =
     let local = Solver.instantiate s v.scheme in
     let get =
@@ -410,7 +440,7 @@ let unpack t mode body =
       kind = Syntax.Ast.Expr.Nonrecursive;
       value = get;
       scheme = v.scheme;
-      binding_span = t.span;
+      binding_placement = Typed.Placement.Heap; binding_span = t.span;
     }
   in
   let bind (inner : E.t) item =
@@ -449,6 +479,27 @@ let provide_with (outer : Scope.t) span params build_body =
 
 (* The exposed method has the type declared by its signature. At runtime
    each method takes the prerequisite dictionaries before that value. *)
+(* A sealed provider method forwards exactly the dictionaries bound by
+   provide. Resolve the private reference only after signature checking. *)
+let forward params solver span desc ty mode =
+  match params, desc with
+  | [], _ -> Flow.reference solver span desc ty mode
+  | _, E.Var (id, args) ->
+    let ref_ p = Flow.reference solver span (E.Var (p.binder, E.mono)) p.domain mode in
+    let arguments = L.map ref_ params in
+    let apply (fn : E.t) arg =
+      match T.view fn.ty with
+      | T.Arrow (pair, _) ->
+        (match pair.* with _, result -> Flow.application solver span fn arg result None)
+      | _ -> raise (Failure "Missing provider prefix")
+    in
+    (match Provider_view.lift_call solver (L.map domain params) (provider_args params) arguments ty args with
+     | lifted, instance ->
+       let fn = Flow.reference solver span (E.Var (id, instance)) lifted mode in
+       let call = L.fold_left apply fn arguments in
+       L.fold_left (fun expr p -> abstract_expr p expr) call params)
+  | _ -> raise (Failure "Expected a provider method")
+
 let provide params (b : E.binding) =
   match params with
   | [] -> b
@@ -474,5 +525,7 @@ let provide params (b : E.binding) =
         L.append first.outer.lexical.module_locals
           (L.append first.outer.lexical.locals (first.outer.resolution.pending ()))
       in
+      let nonrec value = L.fold_left (fun expr p -> abstract_expr p expr) value params in
       let scheme = Solver.generalise_at solver weak value.mode value.ty in
+      (match b.name with Some id -> Solver.remember_recursive solver id scheme | None -> ());
       {b with value = value; scheme = scheme}

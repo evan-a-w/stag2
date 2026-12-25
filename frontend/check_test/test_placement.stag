@@ -1,0 +1,758 @@
+module E = Typed.Expr
+module P = Typed.Placement
+module C = Typed.Codec
+module Checker = Check.Checker
+
+module L = Core.List
+
+module T = Types.Ty
+
+let%expect_test "publication counts curried results exposed by deferred expressions" =
+  let module S = Check.Solver in
+  let s = S.create ["Main"] (Check.Layout.empty ()) in
+  let span = Source.Span.create (Source.Snapshot.create (Source.File_id.create "." "deferred.stag") "") 0 0 in
+  let expr = Check.Flow.expr s span in
+  let unit_ty = S.make s T.Unit in
+  let lambda (body : E.t) = expr (E.Fun ([None],body)) (S.arrow s unit_ty body.ty) in
+  let inner = lambda (expr (E.Literal Syntax.Literal.Unit) unit_ty) in
+  let deferred = {inner with desc = Box.make (E.Deferred (Ptr.make (Some inner)))} in
+  let published = Check.Freeze.expr s (lambda deferred) in
+  print_int (L.length published.fun_results);
+  [%expect {| 2 |}]
+
+(* Compare types structurally with rigid variables, independently of the
+   mode graph. Only transparent aliases are unfolded by the verifier. *)
+let check_instance tables =
+  let arena = T.arena [] in
+  let subst bindings ty =
+    T.rewrite arena (fun _ -> None) (fun i -> L.assoc Int.equal i bindings) (fun _ _ -> None) ty
+  in
+  let expand seen ty =
+    match T.view ty with
+    | T.Sealed_frame sf ->
+      let witness (table : Types.Signature.layout_table) =
+        Core.Map.find Names.Binder.compare table.layout_frames sf.id
+      in
+      (match L.find_map witness tables with
+       | None -> ty
+       | Some w -> subst (L.zip_exn w.witness_params sf.sealed_args) w.witness_body)
+    | T.Named (id, args) ->
+      let alias (table : Types.Signature.layout_table) =
+        match Core.Map.find Names.Binder.compare table.layout_declarations id with
+        | Some d ->
+          (match d.definition with
+           | Types.Signature.Alias body -> Some (subst (L.zip_exn d.parameters args) body)
+           | _ -> None)
+        | None -> None
+      in
+      (match L.mem Names.Binder.equal id seen with
+       | true -> ty
+       | false ->
+         match L.find_map alias tables with
+         | Some body -> expand (Cons (Box.make (id, seen))) body
+         | None -> ty)
+    | _ -> ty
+  in
+  let children ty =
+    let xs = Ptr.make [] in
+    T.iter_children (fun x -> xs.* <- Cons (Box.make (x, xs.*))) ty;
+    xs.*
+  in
+  let labels xs = L.map (fun pair -> match pair with name, _ -> name) xs in
+  let same x y =
+    let a = expand [] x in
+    let b = expand [] y in
+    let head =
+      match T.view a, T.view b with
+      | T.Int, T.Int | T.String, T.String | T.Unit, T.Unit | T.Bool, T.Bool
+      | T.Char, T.Char | T.Exn, T.Exn | T.Self, T.Self
+      | T.Arrow (_, _), T.Arrow (_, _) | T.Tuple _, T.Tuple _
+      | T.List _, T.List _ | T.Array _, T.Array _ | T.Box _, T.Box _
+      | T.Code _, T.Code _ | T.Ptr (_, _), T.Ptr (_, _)
+      | T.Mode_argument _, T.Mode_argument _ | T.Offset (_, _, _), T.Offset (_, _, _)
+      | T.Coroutine _, T.Coroutine _ | T.Fix (_, _), T.Fix (_, _)
+      | T.Presence_join _, T.Presence_join _ | T.Context_join _, T.Context_join _
+      | T.Maybe_present (_, _), T.Maybe_present (_, _) -> true
+      | T.Presence p, T.Presence q -> Core.Bool.equal p q
+      | T.Scalar p, T.Scalar q -> Source.Scalar.equal p q
+      | T.Var i, T.Var j -> Int.equal i j
+      | T.Named (i, _), T.Named (j, _) | T.Evidence (i, _), T.Evidence (j, _)
+      | T.Frame (i, _), T.Frame (j, _) -> Names.Binder.equal i j
+      | T.Sealed_frame p, T.Sealed_frame q -> Names.Binder.equal p.id q.id
+      | T.Package (i, xs), T.Package (j, ys) ->
+        (match Names.Binder.equal i j with true -> L.equal String.equal (labels xs) (labels ys) | false -> false)
+      | T.Row (xs, _), T.Row (ys, _) | T.Poly_record (xs, _), T.Poly_record (ys, _)
+      | T.Variant (xs, _), T.Variant (ys, _) -> L.equal String.equal (labels xs) (labels ys)
+      | _ -> false
+    in
+    match head with false -> false | true -> L.equal same (children a) (children b)
+  in
+  fun id (scheme : Types.Scheme.t) types actual ->
+    let ids = L.map (fun (p : Types.Scheme.parameter) -> p.id) scheme.quantified in
+    match Int.equal (L.length ids) (L.length types) with
+    | false -> ()
+    | true ->
+      let expected = subst (L.zip_exn ids types) scheme.body in
+      match same expected actual with
+      | true -> ()
+      | false ->
+        print_endline (Core.String.concat " " [id; "instance"; Fixture.ty expected; "use"; Fixture.ty actual])
+
+(* Collect targets before checking uses, including nested bindings,
+   recursive peers, and private coercions that aren't public exports. *)
+let verify bodies =
+  let check = check_instance (Typed.Body.layouts bodies) in
+  let targets = Ptr.make [] in
+  let bindings = L.concat_map Typed.Body.Codec.scoped_bindings bodies in
+  let add (b : E.binding) =
+    match b.name with
+    | None -> ()
+    | Some id -> targets.* <- Cons (Box.make ((id, b), targets.*))
+  in
+  let visit f =
+    L.iter (fun (pair : Typed.Body.origin * E.binding) -> match pair with _, b -> E.iter f b.value) bindings
+  in
+  L.iter (fun pair -> match pair with _, b -> add b) bindings;
+  visit (fun (e : E.t) -> match e.desc.* with E.Let (b, _) -> add b | _ -> ());
+  let count id label expected actual =
+    match Int.equal (L.length expected) (L.length actual) with
+    | true -> ()
+    | false ->
+      print_endline (Core.String.concat " " [id; label; Int.to_string (L.length expected); Int.to_string (L.length actual)])
+  in
+  visit (fun (e : E.t) ->
+    (match e.desc.*, e.placement with
+     | (E.Exclave _ | E.Region _ | E.Var (_, _) | E.Let (_, _)), P.Stack ->
+       print_endline "stack leaked"
+     | _ -> ());
+    match e.desc.* with
+    | E.Var (id, args) | E.Readonly_cell (id, args) ->
+      (match args.pending with None -> () | Some _ -> print_endline "pending ports");
+      (match L.assoc Names.Binder.equal id targets.* with
+       | None -> ()
+       | Some binding ->
+         let scheme = binding.scheme in
+         let actual =
+           match e.desc.*, binding.kind, T.view e.ty with
+           | E.Readonly_cell (_, _), _, T.Ptr (item, _)
+           | E.Var (_, _), Syntax.Ast.Expr.Mutable, T.Ptr (item, _) -> item
+           | _ -> e.ty
+         in
+         check id.name scheme args.type_args actual;
+         count id.name "types" scheme.quantified args.type_args;
+         count id.name "ports" (Check.Solver.locality_ports scheme.body) args.mode_args)
+    | _ -> ())
+
+let roundtrip text inspect =
+  let snapshot = Fixture.snapshot text in
+  match Checker.check ["Main"] [] (Syntax.Parser.parse snapshot) None with
+  | Error issues -> Fixture.show (Error issues)
+  | Ok body ->
+    let digest _ = Core.String.make 64 '0' in
+    let env = {
+      C.digest = digest;
+      prelude = (fun _ -> Some (Checker.prelude ()));
+      core = Checker.ensure_core_component;
+      deps = [];
+      snapshots = Checker.snapshot_resolver (fun _ -> Some snapshot);
+    } in
+    verify [body];
+    let bytes = C.encode_group digest [] [body] in
+    match C.decode_group env [["Main"]] bytes with
+    | Ok [decoded] ->
+      verify [decoded];
+      (match String.equal bytes (C.encode_group digest [] [decoded]) with
+       | false -> raise (Failure "Changed typed metadata")
+       | true -> ());
+      Core.List.iter (fun (b : E.binding) -> E.iter inspect b.value) (Typed.Body.bindings decoded)
+    | Ok _ -> raise (Failure "Expected one typed unit")
+    | Error msg -> raise (Failure msg)
+
+let%expect_test "a local helper acquires an arrow result after use" =
+  roundtrip {|
+let choose x =
+  let descend_input y = choose y in
+  let f = match false with true -> Some (descend_input x) | false -> None in
+  fun _ -> x
+let answer = print_int (choose 42 ())
+  |} (fun _ -> ());
+  [%expect {| |}]
+
+let%expect_test "solved per-use instantiations survive publication and encoding" =
+  print_endline (Int.to_string Source.Binary.format_version);
+  roundtrip
+    "let id x = x let phantom x = 1 let a = id 3 let b = id [[true]] let c = phantom false"
+    (fun (e : E.t) ->
+       match e.desc.* with
+       | E.Var (id, args) ->
+         print_endline (Core.String.concat "" [id.name; " "; Core.String.concat "," (Core.List.map Fixture.ty args.type_args); "."])
+       | _ -> ());
+  [%expect {|
+    18
+    x .
+    id int.
+    id list[list[bool]].
+    phantom bool.
+  |}]
+
+let%expect_test "scopes and allocation destinations survive the codec independently of access" =
+  let place (e : E.t) =
+    match e.placement with
+    | P.Heap -> print_endline "heap"
+    | P.Region -> print_endline "region"
+    | P.Stack -> print_endline "stack"
+    | P.Caller_region -> print_endline "caller"
+    | P.Follows (xs, _) -> print_endline (Core.String.concat "," (Core.List.map Int.to_string xs))
+  in
+  roundtrip
+    "let global_ptr : ptr[int] @ read_only = Ptr.make 1
+     let local_ptr n = region_ (let p : ptr[int] @ local = Ptr.make n in p.*)
+     let scratch n = let p = stack_ (Ptr.make n) in p.*
+     let return_box (n : int) = exclave_ stack_ (Box.make n)"
+    (fun (e : E.t) ->
+       match e.desc.* with
+       | E.Region _ -> print_endline "region_"
+       | E.Exclave _ -> print_endline "exclave_"
+       | E.Apply (_, _) -> place e
+       | _ -> ());
+  [%expect {|
+    heap
+    region_
+    region
+    stack
+    exclave_
+    caller
+  |}]
+
+let%expect_test "polymorphic allocations depend on formal locality, and uses carry solved ports" =
+  roundtrip
+    "let duplicate x = (x, x) let use (p : ptr[int] @ local) = duplicate p
+     let non_tail (p : ptr[int] @ local) = let q = duplicate p in 0"
+    (fun (e : E.t) ->
+       match e.desc.* with
+       | E.Tuple _ ->
+         (match e.placement with P.Follows ([], [0]) -> print_endline "parameter 0" | _ -> ())
+       | E.Apply (_, _) ->
+         (match e.forwarded, e.placement with
+          | true, P.Caller_region -> print_endline "forwarded"
+          | false, P.Region -> print_endline "local"
+          | _ -> print_endline "wrong destination")
+       | E.Var (id, args) ->
+         (match id.name, args.mode_args with
+          | "duplicate", [P.Caller_region; P.Region; _] -> print_endline "non-tail"
+          | "duplicate", [P.Caller_region; P.Caller_region; _] -> print_endline "borrow and return"
+          | _ -> ())
+       | _ -> ());
+  [%expect {|
+    parameter 0
+    forwarded
+    borrow and return
+    local
+    non-tail
+  |}]
+
+let%expect_test "binding witnesses agree across recursion, sealing, higher-order applications and packages" =
+  let check text = roundtrip text (fun _ -> ()) in
+  check "let f x = let loop n y = match n with 0 -> y | _ -> loop 0 y in loop 1 x";
+  check "let left x n = match n with 0 -> x | _ -> right x 0 let right x n = left x n";
+  check "let id x = x let apply f x = f x let h = apply id id let z = h 42";
+  check "module M : sig val id : int -> int end = struct let id x = x end let n = M.id 1";
+  check "module M : sig val pair : 'b -> 'a -> ('a * 'b) end = struct let pair x y = (y,x) end let p = M.pair 1 true";
+  check "module type S = sig val id : int -> int end module M = struct let id x = x end let p = (module M : S)";
+  check "let co = fun x => let y = yield x in (x,y)";
+  [%expect {||}]
+
+let%expect_test "outer, higher-order and coroutine inputs remain in scope" =
+  let inspect (e : E.t) =
+    match e.desc.* with
+    | E.Tuple _ ->
+      (match e.placement with
+       | P.Follows (_, _) -> print_endline "depends"
+       | _ -> print_endline "lost")
+    | _ -> ()
+  in
+  roundtrip "let outer x = let inner u = (x,x) in inner ()" inspect;
+  roundtrip "let make_pair (mk : unit -> ptr[int] @ 'm) = let r = mk () in (r,r)" inspect;
+  roundtrip "let co = fun x => (x,x)" inspect;
+  [%expect {|
+    depends
+    depends
+    depends
+  |}]
+
+let%expect_test "imported sealed coroutine helpers retain their own quantifiers" =
+  let impl = "let hold x y = fun (_ : unit) => let _ = yield 0 in (x, y)" in
+  let api = "val hold : 'a -> 'b -> (unit =[int]=> 'a * 'b)[_ : Copy]" in
+  (match Fixture.check "Lib" [] impl (Some api) with
+   | Error issues -> Fixture.show (Error issues)
+   | Ok lib ->
+     match Fixture.check "Main" [lib] "let c = copy (Lib.hold 1 true) let _ = free c" None with
+     | Error issues -> Fixture.show (Error issues)
+     | Ok main -> verify [lib; main]);
+  [%expect {||}]
+
+let%expect_test "ports count every arrow and coroutine channel in scheme order" =
+  let inspect (e : E.t) =
+    match e.desc.*, e.placement with
+    | E.Tuple _, P.Follows (local, caller) ->
+      let show xs = Core.String.concat "," (L.map Int.to_string xs) in
+      print_endline (Core.String.concat "/" [show local; show caller])
+    | E.Tuple _, _ -> print_endline "missing"
+    | _ -> ()
+  in
+  roundtrip "let f x y = (x,y)" inspect;
+  roundtrip "let make_pair (mk : unit -> ptr[int] @ 'm) = let r = mk () in (r,r)" inspect;
+  roundtrip "let outer x = let inner y = (y,y) in inner x" inspect;
+  roundtrip "let outer x = let inner y = (x,y) in inner x" inspect;
+  roundtrip "let mk u = fun x => (x,x)" inspect;
+  [%expect {|
+    /0,3
+    /4
+    /0
+    /0,3
+    /3
+  |}]
+
+let%expect_test "imported signatures relocate polymorphic aliases before publication" =
+  (match Fixture.check "Lib" [] "module type S = sig val id : 'a -> 'a end" None with
+   | Error ds -> Fixture.show (Error ds)
+   | Ok lib ->
+     let test src =
+       match Fixture.check "Main" [lib] src None with
+       | Error ds -> Fixture.show (Error ds)
+       | Ok main -> verify [lib; main]
+     in
+     test "module M : Lib.S = struct let id x = x end let n = M.id 42";
+     test "module M = struct let id x = x end let p = (module M : Lib.S)
+           let f (_ : unit) = let module N = (val p : Lib.S) in N.id (fun x -> x) 42");
+  [%expect {||}]
+
+let%expect_test "polymorphic addresses, captures, views and lifted provider calls" =
+  let check src = roundtrip src (fun _ -> ()) in
+  check "let f (_ : unit) = let id x = x in let p : ptr[int -> int] @ local = &id in (p.*) 42";
+  check "let f (_ : unit) = let id x = match true with true -> x | false -> id x in let p : ptr[int -> int] @ local = &id in (p.*) 42";
+  check "let f (_ : unit) = let id x = x in .< id 1 >.";
+  check "module M : sig val x : list[int] end = struct let x = [] end let y = M.x";
+  check "module Impl = struct type t = int -> int let f (x : t) = x end
+         module M : sig type t val f : t -> t end = Impl let use x = M.f x";
+  check "module type S = sig val id : 'a -> 'a end module M = struct let id x = x end
+         let p = (module M : S) let f (_ : unit) = let module N = (val p : S) in N.id (fun x -> x) 42";
+  check "module M : sig val make : 'a -> box['a] end = struct let make = Box.make end
+         let f n = let _ = stack_ (M.make n) in 0";
+  check {|
+    module type Render = sig type t val render : t -> string end
+    implicit module Number : Render with type t = int = struct
+      type t = int let render x = Int.to_string x
+    end
+    implicit module Render_list {A : Render} : Render with type t = list[A.t] = struct
+      type t = list[A.t]
+      let render_first (x : A.t) = A.render x
+      let render (xs : t) = match xs with
+        | Nil -> ""
+        | Cons *(x, tail) -> String.append (render_first x) (render tail)
+    end
+    let run {R : Render} (v : R.t) = R.render v
+    let answer = run [1; 2]
+  |};
+  [%expect {||}]
+
+let%expect_test "caller forwarding follows result dependencies through indirect calls" =
+  let inspect (e : E.t) =
+    match e.desc.* with
+    | E.Var (id, args) ->
+      (match id.name, args.mode_args with
+       | "duplicate", [_; P.Caller_region; _] -> print_endline "caller"
+       | "duplicate", [_; P.Follows ([], _); _] -> print_endline "alias"
+       | "duplicate", _ -> print_endline "lost"
+       | _ -> ())
+    | _ -> ()
+  in
+  roundtrip "let duplicate x = (x,x) let other x = (x,x)
+             let f b (p : ptr[int] @ local) = (match b with true -> duplicate | false -> other) p
+             let g (p : ptr[int] @ local) = (let h = duplicate in h) p
+             let apply f x = f x
+             let k (p : ptr[int] @ local) = apply duplicate p" inspect;
+  [%expect {|
+    caller
+    alias
+    caller
+  |}]
+
+let%expect_test "an unused sealed external does not become a link root" =
+  let src = {|
+    module M : sig val unused : int -> int end = struct
+      external unused : int -> int = "unused" [@@js]
+    end
+    let n = 1
+  |} in
+  (match Fixture.check "Main" [] src None with
+   | Error ds -> Fixture.show (Error ds)
+   | Ok body ->
+     verify [body];
+     L.iter (fun (b : E.binding) ->
+       match b.value.desc.* with E.Foreign _ -> print_endline "linked" | _ -> ())
+       (Typed.Body.linked_bindings [body] []));
+  [%expect {||}]
+
+module G = Mode.Graph
+module S = Check.Solver
+module A = Mode.Axis
+
+let%expect_test "a direct dependency does not hide a second meet or enable a fixed layout guard" =
+  let s = S.create ["Main"] (Check.Layout.empty ()) in
+  let span = Source.Span.create (Fixture.snapshot "test") 0 4 in
+  let graph = S.graph s in
+  let id = S.fresh_id s in
+  let ty = S.make s (Types.Ty.Var id) in
+  let arrow t = S.arrow s ty t in
+  let body = arrow (arrow (arrow (arrow (arrow ty)))) in
+  let arg i = L.nth_exn (S.locality_ports body) i in
+  let physical = G.fresh graph A.Layout in
+  let permission = G.fresh graph A.Layout in
+  let mode = Check.Flow.fresh s in
+  let dst = Mode.Value.component mode A.Locality in
+  Check.Flow.require s span "placement test"
+    [G.Le (arg 0, A.Identity, dst); G.Meet (arg 3, arg 6, dst); G.Meet (arg 6, arg 9, dst);
+     G.Upper (physical, A.Pointer_free);
+     G.Guarded (physical, Box.make (G.Le (arg 12, A.Identity, dst)))];
+  let param = {Types.Scheme.id = id; pointer_free = false;
+               guards = Some {Types.Scheme.physical = physical; permission = permission}} in
+  let scheme = {(S.mono s body) with quantified = [param]} in
+  let value = Check.Flow.reference s span (E.Tuple []) ty mode in
+  let b = {E.name = None; value = value; kind = Syntax.Ast.Expr.Nonrecursive;
+           scheme = scheme; binding_placement = Typed.Placement.Heap; binding_span = span} in
+  (match (Check.Freeze.binding s b).value.placement with
+   | P.Follows (ports, []) -> print_endline (Core.String.concat "," (L.map Int.to_string ports))
+   | _ -> print_endline "lost");
+  [%expect {| 0,3,6,9 |}]
+
+let render = {|
+  module type Render = sig type t val render : t -> string end
+  implicit module Number : Render with type t = int = struct
+    type t = int let render x = Int.to_string x
+  end
+  let display {R : Render} (x : R.t) = R.render x
+|}
+
+let%expect_test "provider witnesses precede substitution and dictionary lifting" =
+  let check src = roundtrip (String.append render src) (fun _ -> ()) in
+  check {|
+    implicit module Render_fn : Render with type t = int -> int = struct
+      type t = int -> int let render (f : t) = Int.to_string (f 1)
+    end
+    implicit module Render_list {A : Render} : Render with type t = list[A.t] = struct
+      type t = list[A.t]
+      let render (xs : t) = match xs with Nil -> "" | Cons *(x, _) -> A.render x
+    end
+    let result = display [(fun (x : int) -> x)]
+  |};
+  check {|
+    module type Same = sig type t val same : t -> t -> bool end
+    implicit module Number_same : Same with type t = int = struct
+      type t = int let same = Int.equal
+    end
+    implicit module Multi {A : Render} {B : Same with type t = A.t}
+      : Render with type t = list[A.t] = struct
+      type t = list[A.t]
+      let render (xs : t) = match xs with Nil -> "" | Cons *(x, _) ->
+        match B.same x x with true -> A.render x | false -> ""
+    end
+    let result = display [1]
+  |};
+  check {|
+    implicit module Render_fn : Render with type t = int -> int = struct
+      type t = int -> int let render (f : t) = Int.to_string (f 1)
+    end
+    implicit module Manifest {A : Render with type t = int -> int}
+      : Render with type t = list[int -> int] = struct
+      type t = list[int -> int]
+      let render (xs : t) = match xs with Nil -> "" | Cons *(x, _) -> A.render x
+    end
+    let result = display [(fun (x : int) -> x)]
+  |};
+  check {|
+    module type S = sig type t val f : t -> int -> int end
+    implicit module P {A : Render} : S with type t = list[A.t] = struct
+      type t = list[A.t]
+      let f _ x = x
+    end
+    let apply {M : S} (x : M.t) = M.f x 1
+    let result = apply [1]
+  |};
+  [%expect {||}]
+
+let%expect_test "implicit back edges retain the selected concrete type argument" =
+  let inspect (e : E.t) =
+    match e.desc.* with
+    | E.Var (id, args) ->
+      (match id.name with
+       | "show_it" | "left" -> L.iter (fun t -> print_endline (Fixture.ty t)) args.type_args
+       | _ -> ())
+    | _ -> ()
+  in
+  roundtrip (String.append render {|
+    let show_it {R : Render} (n : int) (x : R.t) =
+      match n with 0 -> R.render x | _ -> show_it 0 42
+  |}) inspect;
+  roundtrip (String.append render {|
+    let left {R : Render} (n : int) (x : R.t) =
+      match n with 0 -> R.render x | _ -> right 0 42
+    let right {R : Render} (n : int) (x : R.t) =
+      match n with 0 -> R.render x | _ -> left 0 42
+  |}) inspect;
+  [%expect {|
+    int
+    int
+  |}]
+
+let%expect_test "compound inputs and all curried alias results use scheme ports" =
+  let inspect (e : E.t) =
+    match e.desc.* with
+    | E.Tuple _ ->
+      (match e.placement with P.Follows ([], [0]) -> print_endline "nested" | _ -> ())
+    | E.Var (id, args) ->
+      (match id.name, args.mode_args with
+       | "make_pair", [_; _; _; _; P.Follows ([], [0; 3]); _] -> print_endline "caller"
+       | "pair", [_; _; _; _; P.Heap; _] -> print_endline "global signature"
+       | ("make_pair" | "pair"), _ -> print_endline "wrong result"
+       | _ -> ())
+    | _ -> ()
+  in
+  roundtrip "let pair_f = ((fun x -> (x,x)), 1)
+             let use (p : ptr[int] @ local) = match pair_f with f, _ -> f p" inspect;
+  roundtrip "let make_pair x y = (x,y) let alias = make_pair" inspect;
+  roundtrip "module M : sig val pair : 'a -> 'b -> 'a * 'b end =
+             struct let pair x y = (x,y) end" inspect;
+  [%expect {|
+    nested
+    caller
+    global signature
+  |}]
+
+let%expect_test "local bounds survive type abbreviations and opaque function views" =
+  let inspect (e : E.t) =
+    match e.desc.* with
+    | E.Var (id, args) ->
+      (match id.name, args.mode_args with
+       | "duplicate", [_; P.Caller_region; _] -> print_endline "retained"
+       | "duplicate", _ -> print_endline "lost"
+       | _ -> ())
+    | _ -> ()
+  in
+  roundtrip "type dup = ptr[int] @ local -> ptr[int] * ptr[int] @ local
+             module M : sig val duplicate : dup end = struct let duplicate x = (x,x) end" inspect;
+  roundtrip "module M : sig type t val duplicate : t end = struct
+               type t = ptr[int] @ local -> ptr[int] * ptr[int] @ local
+               let duplicate x = (x,x)
+             end" inspect;
+  [%expect {|
+    retained
+    retained
+  |}]
+
+let%expect_test "phantom and code aliases and closed template captures" =
+  roundtrip "type phantom['a] = int
+             module M : sig val x : int end = struct let x : phantom['a] = 1 end
+             let n = M.x" (fun _ -> ());
+  roundtrip "type quoted['a] = <'a -> 'a>{}
+             module M : sig val fn : quoted['a] end = struct let fn = .< fun x -> x >. end let use = M.fn"
+    (fun _ -> ());
+  roundtrip "let f (_ : unit) = let id x = x in .< id 1 >."
+    (fun (e : E.t) ->
+      match e.desc.* with
+      | E.Code (_, q, _) ->
+        L.iter (fun (x : E.t) ->
+          match Types.Ty.variables x.ty with [] -> () | _ -> print_endline "free capture") q.captures
+      | _ -> ());
+  [%expect {||}]
+
+let%expect_test "local and regional meets are classified independently" =
+  let check direct shared =
+    let s = S.create ["Main"] (Check.Layout.empty ()) in
+    let span = Source.Span.create (Fixture.snapshot "test") 0 4 in
+    let graph = S.graph s in
+    let ty = S.make s Types.Ty.String in
+    let arrow t = S.arrow s ty t in
+    let body = arrow (arrow (arrow (arrow ty))) in
+    let arg i = L.nth_exn (S.locality_ports body) i in
+    let mode = Check.Flow.fresh s in
+    let dst = Mode.Value.component mode A.Locality in
+    let first = match direct with true -> G.Le (arg 0, A.Identity, dst) | false -> G.Meet (arg 0, arg 3, dst) in
+    let outer = G.fresh graph A.Locality in
+    let other = match shared with true -> arg 3 | false -> arg 9 in
+    Check.Flow.require s span "two destinations"
+      [first; G.Meet (arg 6, other, outer); G.Le (outer, A.Borrow, dst)];
+    let value = Check.Flow.reference s span (E.Tuple []) ty mode in
+    let b = {E.name = None; value = value; kind = Syntax.Ast.Expr.Nonrecursive;
+             scheme = S.mono s body; binding_placement = Typed.Placement.Heap; binding_span = span} in
+    let show xs = Core.String.concat "," (L.map Int.to_string xs) in
+    match (Check.Freeze.binding s b).value.placement with
+    | P.Follows (current, caller) -> print_endline (Core.String.concat "/" [show current; show caller])
+    | _ -> print_endline "lost"
+  in
+  check true false;
+  check false false;
+  check false true;
+  [%expect {|
+    0/6,9
+    0,3/6,9
+    0,3/6
+  |}]
+
+let%expect_test "point reachability composes Borrow and Release and checks meet bounds" =
+  let s = S.create ["Main"] (Check.Layout.empty ()) in
+  let span = Source.Span.create (Fixture.snapshot "test") 0 4 in
+  let g = S.graph s in
+  let port (_ : unit) = G.fresh g A.Locality in
+  let arg = port () in
+  let x = port () in
+  let dst = port () in
+  let fixed = port () in
+  let blocked = port () in
+  let capped = port () in
+  let other = port () in
+  Check.Flow.require s span "reachable points"
+    [G.Le (arg, A.Borrow, x); G.Le (x, A.Release, dst);
+     G.Upper (fixed, A.Global); G.Meet (arg, fixed, blocked);
+     G.Upper (capped, A.Global); G.Meet (arg, other, capped)];
+  (match G.flows_at g A.Local arg dst, G.flows_at g A.Regional arg blocked,
+         G.flows_at g A.Regional arg capped with
+   | true, false, false -> print_endline "ok"
+   | _ -> print_endline "bad path");
+  [%expect {| ok |}]
+
+let%expect_test "uncalled function values forward their result destination" =
+  let inspect port (e : E.t) =
+    match e.desc.* with
+    | E.Var (id, args) ->
+      (match id.name, args.mode_args with
+       | "duplicate", [_; P.Follows ([], [i]); _] ->
+         (match Int.equal i port with true -> print_endline "caller" | false -> print_endline "wrong port")
+       | "duplicate", _ -> print_endline "lost"
+       | _ -> ())
+    | _ -> ()
+  in
+  roundtrip "let duplicate x = (x,x) let payload = duplicate, 1" (inspect 0);
+  roundtrip "let duplicate x = (x,x) let choose b = match b with true -> duplicate | false -> duplicate" (inspect 3);
+  [%expect {|
+    caller
+    caller
+    caller
+  |}]
+
+let%expect_test "provider witnesses follow contract member order and concrete recursive selections" =
+  let inspect (e : E.t) =
+    match e.desc.* with
+    | E.Var (id, args) ->
+      (match id.name, args.type_args with
+       | "render", [x; y] ->
+         (match T.view x, T.view y with
+          | T.Int, T.Bool -> print_endline "int bool"
+          | T.Var _, T.Var _ -> ()
+          | _ -> print_endline "swapped pair")
+       | "render", [x] -> (match T.view x with T.Int -> print_endline "int" | _ -> ())
+       | _ -> ())
+    | _ -> ()
+  in
+  roundtrip {|
+    module type Pair = sig type a type b val show : a -> b -> string end
+    implicit module Int_bool : Pair with type a = int with type b = bool = struct
+      type a = int type b = bool let show x y = match y with true -> Int.to_string x | false -> ""
+    end
+    module type Render = sig type t val render : t -> string end
+    implicit module From_pair {X : Pair} : Render with type t = X.a * X.b = struct
+      type t = X.a * X.b let render (p : t) = match p with a,b -> X.show a b
+    end
+    let display {R : Render} (x : R.t) = R.render x
+    let result = display (42, true)
+  |} inspect;
+  roundtrip {|
+    module type Render = sig type t val render : t -> string end
+    implicit module Number : Render with type t = int = struct
+      type t = int let render x = Int.to_string x
+    end
+    let display {R : Render} (x : R.t) = R.render x
+    implicit module Render_list {A : Render} : Render with type t = list[A.t] = struct
+      type t = list[A.t]
+      let render (xs : t) = match xs with Nil -> again 42 | Cons *(x, _) -> A.render x
+    end
+    let again (n : int) = display [n]
+    let result = again 42
+  |} inspect;
+  [%expect {|
+    int bool
+    int
+  |}]
+
+let%expect_test "nested sealed providers forward plain and quoted methods" =
+  roundtrip {|
+    module type Render = sig type t val render : t -> string end
+    implicit module Number : Render with type t = int = struct
+      type t = int let render (_ : int) = "42"
+    end
+    module Outer : sig
+      implicit module Render_list {A : Render} : Render with type t = list[A.t]
+    end = struct
+      implicit module Render_list {A : Render} : Render with type t = list[A.t] = struct
+        type t = list[A.t]
+        let render (xs : t) = match xs with Nil -> "" | Cons *(x, _) -> A.render x
+      end
+    end
+    let display {R : Render} (x : R.t) = R.render x
+    let result = display {Outer.Render_list} [1]
+  |} (fun _ -> ());
+  roundtrip {|
+    module type Render = sig type t val render : t -> <string>{} end
+    implicit module Number : Render with type t = int = struct
+      type t = int let render (_ : int) = .< "42" >.
+    end
+    module Outer : sig
+      implicit module Render_list {A : Render} : Render with type t = list[A.t]
+    end = struct
+      implicit module Render_list {A : Render} : Render with type t = list[A.t] = struct
+        type t = list[A.t]
+        let render (xs : t) = match xs with Nil -> .< "" >. | Cons *(x, _) -> A.render x
+      end
+    end
+    let display {R : Render} (x : R.t) = R.render x
+    let result = Stag.Code.run (display {Outer.Render_list} [1])
+  |} (fun _ -> ());
+  [%expect {||}]
+
+let%expect_test "nested provider specialisation uses the public dictionary witness" =
+  let inspect (e : E.t) =
+    match e.desc.* with
+    | E.Var (id, args) ->
+      (match id.name, args.type_args with
+       | "show", [a; b] ->
+         (match T.view a, T.view b with
+          | T.Var i, T.Var j ->
+            (match Int.equal i j with
+             | false -> print_endline "independent"
+             | true -> print_endline "merged")
+          | T.Var i, T.List item ->
+            (match T.view item with
+             | T.Var j -> (match Int.equal i j with true -> print_endline "shared" | false -> print_endline "different")
+             | _ -> print_endline "private witness")
+          | _ -> print_endline "wrong arguments")
+       | _ -> ())
+    | _ -> ()
+  in
+  roundtrip {|
+    module type Render = sig type t val render : t -> string end
+    module type S_poly = sig type t val show : 'a -> int end
+    module type S_mono = sig type t val show : t -> int end
+    module Outer : sig
+      implicit module Lift {A : Render} : S_mono with type t = list[A.t]
+    end = struct
+      implicit module Lift {A : Render} : S_poly with type t = list[A.t] = struct
+        type t = list[A.t]
+        let show _ = 42
+      end
+    end
+  |} inspect;
+  roundtrip "let mut value = 42 let get (_ : unit) = value" (fun _ -> ());
+  [%expect {|
+    independent
+    shared
+  |}]

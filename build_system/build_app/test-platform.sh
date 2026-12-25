@@ -12,8 +12,17 @@ tmp=$(mktemp -d)
 tmp=$(cd -P "$tmp" && pwd)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
-export STAG_CACHE=1 STAG_CACHE_DIR="$tmp/cache"
-build() { "$host" "$compiler" "$@"; }
+# Existing symlinked ancestors are valid for the build cache. The real
+# cache path below must still contain the published entries.
+mkdir cache-parent
+ln -s cache-parent cache-link
+export STAG_CACHE=1 STAG_CACHE_DIR="$tmp/cache-link/cache"
+build() {
+  case $compiler in
+    *.mjs) "$host" "$compiler" "$@" ;;
+    *) "$compiler" "$@" ;;
+  esac
+}
 touch stag-project
 mkdir -p app lib/{node,browser,native,portable} adapter unused
 cat > lib/stag <<'EOF'
@@ -39,6 +48,38 @@ echo 'let answer = 1f32' > lib/native/platform.stag
 echo '(executable (name demo) (libraries example))' > app/stag
 echo 'let _ = print_int (U32.to_int (F32.to_bits Example.Platform.answer))' > app/main.stag
 echo '(library (name unrelated) (compiled_only) (select host ((native) (implementation posix/host.stag))))' > unused/stag
+# Build validates every supported selection, including targets without
+# interpreter branches. A benchmark run can ignore those targets.
+echo 'val only : int' > unused/host.stagi
+mkdir -p unused/posix
+echo 'let only = 1' > unused/posix/host.stag
+# Warnings from different implementations of the same logical unit each
+# have to appear once across all the roots that use this library.
+mkdir -p variants/{node,posix}
+cat > variants/stag <<'EOF'
+(library (name variants)
+ (select variant
+  ((js node) (implementation node/variant.stag))
+  ((native posix) (implementation posix/variant.stag))))
+EOF
+echo 'val value : int' >variants/variant.stagi
+for branch in node posix; do
+  cat > "variants/$branch/variant.stag" <<'EOF'
+let advise (tree : Stag.Located.t) =
+  let warning = Stag.Diagnostic.At (Stag.Located.span tree, "variant", []) in
+  Stag.Expansion.Expand (Stag.Located.syntax tree, [warning])
+let value = let%apply.advise total = 42 in total
+EOF
+done
+build build 2>warnings || { cat warnings; exit 1; }
+for branch in node posix; do
+  test "$(grep -c "variants/$branch/variant.stag:.*macro-warning:" warnings)" = 1 || { cat warnings; exit 1; }
+done
+build bench
+echo 'let only = missing_value' > unused/posix/host.stag
+if build build 2>err; then exit 1; fi
+grep -Eq '^unused/posix/host.stag:1:[0-9]+: unbound-value:' err
+echo 'let only = 1' > unused/posix/host.stag
 build test unrelated
 # A skipped test root still has to supply a valid library to consumers.
 mkdir consumer
@@ -50,7 +91,7 @@ grep -Fq 'unused/stag' err
 mkdir cached
 check_cache() {
   local entry
-  local entries=(cache/v1/t3/*/*.s2bc)
+  local entries=(cache-parent/cache/v1/t3/*/*.s2bc)
   test "${#entries[@]}" -eq 3
   for entry in "${entries[@]}"; do
     if [[ $1 == cold ]]; then
@@ -93,7 +134,7 @@ check_cache warm
 build compile --target=browser -o browser.mjs demo
 changed=$(node --input-type=module -e 'globalThis.__stag_host = {stdout: s => process.stdout.write(s)}; await import("./browser.mjs")')
 test "$changed" = 2
-entries=(cache/v1/t3/*/*.s2bc)
+entries=(cache-parent/cache/v1/t3/*/*.s2bc)
 test "${#entries[@]}" -eq 4
 # Reuse the same implementation and plan in two different JS hosts.
 mv app/main.stag saved-main

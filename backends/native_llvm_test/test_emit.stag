@@ -1,0 +1,107 @@
+module I = Core.Int
+module L = Core.List
+module X = Native_ir.Instr
+module T = Native_ir.Ty
+module E = Native_ir.Terminator
+module B = Native_ir.Block
+module F = Native_ir.Func
+module P = Native_ir.Program
+module Bits = Native_layout.Bitmap
+module Slot = Native_ir.Stack_slot
+module Exn = Native_ir.Exn_slot
+
+module R = Native_llvm.Roots
+module S = Samples
+let check msg ok = match ok with true -> () | false -> raise (Failure msg)
+let rooted v xs = match L.assoc I.equal v xs with None -> false | Some _ -> true
+let%expect_test "register, mixed slot and exception liveness" =
+  L.iter (fun op -> check "unexpected safepoint" (Core.Bool.not (R.safepoint op)))
+    [X.Runtime_call (X.Monotonic_ns,[]); X.Region_current; X.Region_set 0; X.Checkpoint 0];
+  check "scalar loop" (I.equal (R.plan S.loop).words 0);
+  let a = R.plan S.memory in
+  check "interior owner" (rooted 4 a.registers);
+  check "mixed" (rooted 3 a.slots);
+  let b = R.plan S.strings in
+  check "FFI output" (rooted 1 b.slots);
+  check "FFI return" (rooted 2 b.registers);
+  let c = R.plan S.unwind in
+  check "catch-only value" (rooted 22 c.registers);
+  check "data stack slots" (L.equal I.equal c.volatile [3]);
+  check "scalar storage" (rooted 2 c.slots);
+  check "untraced scalar" (Core.Bool.not (Bits.bit_at c.bitmap (L.assoc_exn I.equal 2 c.slots)));
+  let first = S.block 0 [] [S.d 0 S.raw (X.Stack_slot_addr 2); S.word 1 1; S.store 0 0 1;
+    S.d 2 T.I32 (X.Exn_setjmp 0)] (E.Return None) in
+  let f = {S.unwind with blocks = [first]} in
+  check "dead before setjmp" (L.equal I.equal (R.plan f).volatile []);
+  [%expect {||}]
+
+let%expect_test "stack slot placement tracks addresses, aliases and safepoints" =
+  let plan body =
+    let f = S.fn 0 None [S.block 0 [] body (E.Return None)] in
+    R.plan {f with slots = [S.pointer_slot]} in
+  let addr = S.d 1 S.raw (X.Stack_slot_addr 1) in
+  let load = S.d 2 S.gc (X.Load (1,0,S.gc)) in
+  let dead = plan [S.collect] in
+  check "dead slot" (I.equal (I.add dead.words (L.length dead.allocas)) 0);
+  let short = plan [S.collect;addr;load;S.collect] in
+  check "unused after last load" (I.equal (L.length short.allocas) 1);
+  check "short lifetime" (I.equal short.words 0);
+  let shadow body = rooted 1 (plan body).slots in
+  (* Three 64-byte slots plus 7 padding bytes each leave exactly 43 bytes. *)
+  let sizes = [65;64;64;64;43;1] in
+  let slots = L.mapi (fun id size -> match I.ge size 64 with
+    | true -> {S.pointer_slot with id = id; size = size}
+    | false -> {S.scalar_slot with id = id; size = size; align = 1}) sizes in
+  let addresses = L.mapi (fun id _ -> S.d id S.raw (X.Stack_slot_addr id)) sizes in
+  let f = S.fn 0 None [S.block 0 [] addresses (E.Return None)] in
+  let bounded = R.plan {f with slots = slots} in
+  check "large slot on shadow stack" (rooted 0 bounded.slots);
+  check "bounded machine stack" (I.equal (L.length bounded.allocas) 4);
+  check "untraced overflow" (Bits.is_pointer_free bounded.bitmap);
+  check "257th byte on shadow stack" (rooted 5 bounded.slots);
+  check "overflow on shadow stack" (I.equal bounded.words 10);
+  let loop = S.fn 0 None [
+    S.block 0 [] [] (S.jump 1 []);
+    S.block 1 [] [addr;load;S.effect (X.Store (1,0,2,S.gc));S.collect] (S.jump 1 [])] in
+  let repeated = R.plan {loop with slots = [S.pointer_slot]} in
+  check "loop-carried slot contents" (rooted 1 repeated.slots);
+  check "loop-carried pointer" (Bits.bit_at repeated.bitmap 0);
+  let cycle = S.fn 0 None [
+    S.block 0 [] [] (S.jump 1 []);
+    S.block 1 [] [addr;load;S.effect (X.Store (1,0,2,S.gc))] (S.jump 2 []);
+    S.block 2 [] [S.collect] (S.jump 1 [])] in
+  let carried = R.plan {cycle with slots = [S.pointer_slot]} in
+  check "multi-block loop" (rooted 1 carried.slots);
+  check "multi-block loop pointer" (Bits.bit_at carried.bitmap 0);
+  check "across GC" (shadow [addr;S.collect;load]);
+  check "borrowed alias" (shadow [addr;S.word 2 0;S.d 3 S.raw (X.Ptr_add (1,2));
+    S.effect (X.Direct_call (1,[3],None))]);
+  check "opaque" (shadow [addr;S.effect (X.Opaque 1)]);
+  check "setjmp" (shadow [addr;S.d 3 T.I32 (X.Exn_setjmp 0);load]);
+  check "rematerialised" (shadow [addr;S.collect;S.d 3 S.raw (X.Stack_slot_addr 1);
+    S.d 4 S.gc (X.Load (3,0,S.gc))]);
+  [%expect {||}]
+
+let%expect_test "dispatch, edge splitting, C ABI and unwind emission" =
+  let p = Native_ir.Opt.run true S.suite in
+  let direct (i : X.t) = match i.op with X.Indirect_call (_,_,_) -> false | _ -> true in
+  check "known closures" (L.for_all (fun (b : B.t) -> L.for_all direct b.body) (P.fn p 7).blocks);
+  let check_borrow indirect =
+    let r = R.plan (S.borrow indirect) in
+    check "borrowed owner" (rooted 1 r.registers);
+    check "raw view" (Core.Bool.not (rooted 3 r.registers))
+  in
+  check_borrow true; check_borrow false;
+  let catch_plan = R.plan S.catch_write in
+  let alias_saved p = check "helper escaped slot" (rooted 2 (R.plan (P.fn p 25)).slots) in
+  alias_saved S.suite; alias_saved p;
+  check "saved scalar" (rooted 2 catch_plan.slots);
+  check "untraced frame" (Bits.is_pointer_free catch_plan.bitmap);
+  check "loop phi" (rooted 5 (R.plan S.pointer_loop).registers);
+  let mixed = R.plan (S.reuse false) in
+  check "short-lived aggregate" (I.equal mixed.words 0);
+  check "initialised local storage" (I.equal (L.length mixed.allocas) 1);
+  check "rounding" (I.equal (Native_layout.Abi_header.words_for_bytes I.max_value)
+    (I.succ (I.div I.max_value 8)));
+  let _ = S.generate false in let _ = S.generate true in
+  [%expect {||}]

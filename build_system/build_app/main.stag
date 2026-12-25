@@ -10,54 +10,79 @@ module S = Core.String
 
 module L = Core.List
 
-type target = Js of Js.Host.t | Llvm | Native
+module O = Driver.Opt_level
 
-type action = Exec of list[string] | Jit_exec of list[string] | Compile of target * option[string]
+type target = Js of Js.Host.t | Llvm | Native of O.t
+
+type action = Exec of list[string] | Jit_exec of O.t * list[string] | Compile of target * option[string]
 
 type command =
   | Build
   | Test of Tests.t
   | Promote
-  | Bench of list[string]
+  | Bench of bool * list[string]
   | Executable of string * action
 
 let usage (_ : unit) =
   prerr_endline
-    "usage: stag2_build build | bench [FILTER ...] | test [--js|-js|--jit|-fuel N] [-j|--jobs N] [NAME ...] | promote | exec NAME [-- ARG...] | exec --jit NAME [-- ARG...] | compile --target=js|--target=browser|--target=llvm|--target=native [-o OUT] NAME";
+    "usage: stag2_build build | bench [--interpreter] [FILTER ...] | test [--js|-js|--jit|-fuel N] [-j|--jobs N] [NAME ...] | promote | exec NAME [-- ARG...] | exec --jit NAME [-- ARG...] | compile --target=js|--target=browser|--target=llvm|--target=native [-o OUT] NAME (native and --jit accept -O0..-O3)";
   exit 2
 
 let compile_args args =
-  let loop rest name backend output =
+  let loop opt rest name backend output =
     match (rest, name, backend, output) with
     | Nil, Some target, Some kind, path ->
-      Executable (target, Compile (kind, path))
+      (match opt, kind with
+       | Some _, (Js _ | Llvm) -> usage ()
+       | _, Native _ -> Executable (target, Compile (Native (O.default O.O2 opt), path))
+       | _ -> Executable (target, Compile (kind, path)))
     | Cons *("--target=js", tail), _, None, _
     | Cons *("--target", Cons *("js", tail)), _, None, _ ->
-      loop tail name (Some (Js Js.Host.Node)) output
+      loop opt tail name (Some (Js Js.Host.Node)) output
     | Cons *("--target=browser", tail), _, None, _
     | Cons *("--target", Cons *("browser", tail)), _, None, _ ->
-      loop tail name (Some (Js Js.Host.Browser)) output
+      loop opt tail name (Some (Js Js.Host.Browser)) output
     | Cons *("--target=llvm", tail), _, None, _
     | Cons *("--target", Cons *("llvm", tail)), _, None, _ ->
-      loop tail name (Some Llvm) output
+      loop opt tail name (Some Llvm) output
     | Cons *("--target=native", tail), _, None, _
     | Cons *("--target", Cons *("native", tail)), _, None, _ ->
-      loop tail name (Some Native) output
+      loop opt tail name (Some (Native O.O2)) output
     | Cons *("-o", Cons *(path, tail)), _, _, None ->
-      loop tail name backend (Some path)
-    | Cons *(target, tail), None, _, _ ->
-      (match S.starts_with "-" target with
-       | true -> usage ()
-       | false -> loop tail (Some target) backend output)
+      loop opt tail name backend (Some path)
+    | Cons *(word, tail), _, _, _ ->
+      (match O.parse word, opt, name, S.starts_with "-" word with
+       | Some level, None, _, _ -> loop (Some level) tail name backend output
+       | _, _, None, false -> loop opt tail (Some word) backend output
+       | _ -> usage ())
     | _ -> usage ()
   in
-  loop args None None None
+  loop None args None None None
+
+let exec_args rest =
+  let loop jit opt name words =
+    match words with
+    | [] | Cons *("--", _) ->
+      (match name, jit, opt, Driver.Cli.split_arguments words with
+       | Some target, true, _, (_, args) -> Executable (target, Jit_exec (O.default O.O0 opt, args))
+       | Some target, false, None, (_, args) -> Executable (target, Exec args)
+       | _ -> usage ())
+    | Cons *("--jit", tail) ->
+      (match jit with false -> loop true opt name tail | true -> usage ())
+    | Cons *(word, tail) ->
+      match O.parse word, opt, name, S.starts_with "-" word with
+      | Some level, None, _, _ -> loop jit (Some level) name tail
+      | _, _, None, false -> loop jit opt (Some word) tail
+      | _ -> usage ()
+  in
+  loop false None None rest
 
 let command args =
   match args with
   | ["build"] -> Build
   | ["promote"] -> Promote
-  | Cons *("bench", filters) -> Bench filters
+  | Cons *("bench", Cons *("--interpreter",filters)) -> Bench (true,filters)
+  | Cons *("bench", filters) -> Bench (false,filters)
   | Cons *("test", args) ->
     (match Tests.parse args with
      | Ok t -> Test t
@@ -65,12 +90,7 @@ let command args =
        prerr_endline msg;
        usage ()
      | Error None -> usage ())
-  | Cons *("exec", rest) ->
-    (match Driver.Cli.split_arguments rest with
-     | ["--jit"; name], args -> Executable (name, Jit_exec args)
-     | ["--jit"], _ -> usage ()
-     | [name], args -> Executable (name, Exec args)
-     | _ -> usage ())
+  | Cons *("exec", rest) -> exec_args rest
   | Cons *("compile", rest) -> compile_args rest
   | _ -> usage ()
 
@@ -112,14 +132,48 @@ let run cmd =
       match cmd with
       | Executable (_, Compile (Js Js.Host.Node, _)) -> Project.Platform.Node
       | Executable (_, Compile (Js Js.Host.Browser, _)) -> Project.Platform.Browser
-      | Executable (_, Jit_exec _)
-      | Executable (_, Compile (Native, _))
+      | Bench (false,_)
+      | Executable (_, Jit_exec (_, _))
+      | Executable (_, Compile (Native _, _))
       | Executable (_, Compile (Llvm, _)) -> Project.Platform.Native_posix
       | Test options -> Tests.platform options
-      | Executable (_, Exec _) | Build | Promote | Bench _ -> Project.Platform.Interpreter
+      | Executable (_, Exec _) | Build | Promote | Bench (true,_) -> Project.Platform.Interpreter
     in
-    let make_plan = P.for_platform platform manifest in
+    let planner = P.classify platform manifest in
+    let make_plan name = P.result (planner name) in
     let plan t = checked (make_plan (T.declared t).name) in
+    let supported t candidate =
+      match candidate (T.declared t).name with
+      | P.Supported p -> Some p
+      | P.Unsupported _ -> None
+      | P.Failed ds -> Cli.reject ds
+    in
+    let concrete =
+      let other candidate =
+        match candidate with
+        | Project.Platform.Interpreter -> None
+        | _ -> Some (P.classify candidate manifest)
+      in
+      match cmd with Build -> L.filter_map other Project.Platform.all | _ -> []
+    in
+    let build_plans t =
+      (* Configuration consumes selections. Inspect the declarations of
+         reachable libraries before sharing the interpreter plan. *)
+      let selected target =
+        match M.find manifest (T.name target) with
+        | None -> false
+        | Some declaration ->
+          match (T.declared declaration).selections with [] -> false | _ -> true
+      in
+      let alternatives (_ : unit) = L.filter_map (supported t) concrete in
+      match supported t planner with
+      | None ->
+        (match alternatives () with [] -> [plan t] | plans -> plans)
+      | Some p ->
+        match L.exists selected (P.targets p) with
+        | false -> [p]
+        | true -> Cons (Box.make (p, alternatives ()))
+    in
     let cache = Cache.create project.root in
     let files =
       F.create_with_store
@@ -142,17 +196,16 @@ let run cmd =
       (match Tests.run project cache files make_plan options with
        | true -> ()
        | false -> exit 1)
-    | Bench filters ->
+    | Bench (interpret,filters) ->
       (let targets = M.targets manifest in
-       let plans = L.map plan targets in
-       let roots = L.map P.root plans in
+       let plans = L.filter_map (fun t -> supported t planner) targets in
        let loaded = Ptr.make false in
        let ensure_loaded (_ : unit) =
          match loaded.* with
          | true -> ()
          | false ->
            loaded.* <- true;
-           load (L.concat_map T.files roots)
+           load (L.concat_map P.files plans)
        in
        let report_failure = Cli.failure_reporter (fun problem ->
          match problem with
@@ -165,11 +218,13 @@ let run cmd =
            let selected_files =
              L.map (fun (u : T.Unit.t) -> u.implementation) (T.units t)
            in
-           let pkey_opt = Cache.plan_key cache p in
+           let pkey_opt = match interpret with
+             | true -> Cache.plan_key cache p
+             | false -> None in
            let cached =
              match pkey_opt with
              | Some pkey -> Cache.read_series cache pkey selected_files filters
-             | None -> None
+             | _ -> None
            in
            match cached with
            | Some item ->
@@ -183,7 +238,12 @@ let run cmd =
              | Ok program ->
                let warnings = Session.Compiler.warning_groups program in
                report_warnings warnings;
-               (match Session.Compiler.benchmarks_matching program selected_files (Benchmarks.matches filters t) with
+               (match interpret with
+                | false ->
+                  let inputs = Discovery.native_inputs O.O2 project.root (Cache.native_dir cache) p in
+                  Benchmarks.native inputs t program selected_files filters
+                | true ->
+               match Session.Compiler.benchmarks_matching program selected_files (Benchmarks.matches filters t) with
                 | Error error ->
                   prerr_endline
                     (S.concat "" [T.name t; "/lowering: "; error]);
@@ -205,8 +265,8 @@ let run cmd =
        | false -> exit 1)
     | Build ->
       let targets = M.targets manifest in
-      let plans = L.map plan targets in
-      load (L.concat_map (fun p -> T.files (P.root p)) plans);
+      let plans = L.concat_map build_plans targets in
+      load (L.concat_map P.files plans);
       L.iter
         (fun p ->
            let _ = observe p in
@@ -219,16 +279,16 @@ let run cmd =
         | Some file, _ -> file
         | None, Js _ -> S.append name ".mjs"
         | None, Llvm -> S.append name ".ll"
-        | None, Native ->
+        | None, Native _ ->
           let dir = Discovery.join project.root "_build" in
-          Discovery.unwrap dir (Host.mkdir dir);
+          Discovery.unwrap dir (Host.Platform.mkdir dir);
           Discovery.join dir name
       in
       let imports output =
         match
           Discovery.resolve_js_externals
             project.root
-            (fun base spec -> Host.js_import base output spec)
+            (fun base spec -> Host.Js_import.js_import base output spec)
             selected
         with
         | Ok urls -> urls
@@ -255,8 +315,11 @@ let run cmd =
              | None -> ());
             item
       in
-      let get_ir (_ : unit) =
-        let pkey_opt = Cache.plan_key cache selected in
+      let inputs opt = Discovery.native_inputs opt project.root (Cache.native_dir cache) selected in
+      let get_ir opt =
+        let key pkey = Cache.derived_key cache "native-program"
+          [pkey; Driver.Native.backend_key opt] in
+        let pkey_opt = Core.Option.map key (Cache.plan_key cache selected) in
         let hit =
           match pkey_opt with
           | Some pkey -> Cache.read_llvm cache pkey
@@ -265,12 +328,12 @@ let run cmd =
         match hit with
         | Some item -> report_warnings item.warnings; item.value
         | None ->
-          let prog = get_program pkey_opt in
-          match Native_emit.Emit.program (Cli.standalone prog.value) with
-          | Error message -> fail message
-          | Ok bytes ->
+          load (P.files selected);
+          match observe selected with
+          | warnings, program ->
+            let bytes = Cli.ir opt program in
             (match pkey_opt with
-             | Some pkey -> Cache.write_llvm cache pkey {Executable.Codec.value = bytes; warnings = prog.warnings}
+             | Some pkey -> Cache.write_llvm cache pkey {Executable.Codec.value = bytes; warnings = warnings}
              | None -> ());
             bytes
       in
@@ -278,13 +341,13 @@ let run cmd =
       | Exec args ->
         let pkey_opt = Cache.plan_key cache selected in
         let prog = get_program pkey_opt in
-        (match Interpreter.Run.run_cli args print_string (Cli.standalone prog.value) with
+        (match Interpreter.Run.run_cli args print_string (Cli.for_target Executable.Program.Interpreter prog.value) with
          | Ok 0 -> ()
          | Ok code -> exit code
          | Error msg -> fail msg)
-      | Jit_exec args -> Cli.jit_ir 120000 args (get_ir ())
-      | Compile (Llvm, path) -> write_output (output_path Llvm path) (get_ir ())
-      | Compile (Native, path) -> Cli.link (output_path Native path) (get_ir ())
+      | Jit_exec (opt, args) -> Cli.jit_ir (inputs opt) 120000 args (get_ir opt)
+      | Compile (Llvm, path) -> write_output (output_path Llvm path) (get_ir O.O0)
+      | Compile (Native opt, path) -> Cli.link (inputs opt) (output_path (Native opt) path) (get_ir opt)
       | Compile (Js host, output) ->
         let path = output_path (Js host) output in
         (* Always resolve js_externals against the live output path first! *)
@@ -300,7 +363,7 @@ let run cmd =
           | Some item -> report_warnings item.warnings; item.value
           | None ->
             let prog = get_program pkey_opt in
-            let bytes = Js.Emit.linked_with host urls prog.value in
+            let bytes = Js.Emit.linked_with host urls (Cli.for_target Executable.Program.Javascript prog.value) in
             (match pkey_opt with
              | Some pkey -> Cache.write_js cache host pkey urls {Executable.Codec.value = bytes; warnings = prog.warnings}
              | None -> ());

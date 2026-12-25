@@ -18,7 +18,10 @@ from pathlib import Path
 from cases import cases
 
 # Runs JS-hosted Stag 2 tools with a deep stack.
-HOST = str(Path(__file__).resolve().parents[2] / "bootstrap/node")
+ROOT = Path(__file__).resolve().parents[2]
+HOST = str(ROOT / "bootstrap/node")
+RUNTIME_A = Path(os.environ.get("STAG2_RUNTIME_A") or ROOT / "_build/libstag_rt.a").resolve()
+RUNTIME_BC = Path(os.environ.get("STAG2_RUNTIME_BC") or ROOT / "_build/stag_rt.bc").resolve()
 
 BACKENDS = ("treewalk", "runtime", "js1", "llvm0", "llvm", "interp2", "js2")
 SCALE = dict(
@@ -169,7 +172,7 @@ def measure_batch(args, backend, case, path, multiplier):
             )
         if backend == "llvm2":
             with child(
-                ["clang", "-O2", output, "-o", "main.exe"],
+                ["clang", "-O2", output, RUNTIME_A, "-pthread", "-lm", "-o", "main.exe"],
                 path,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -181,7 +184,9 @@ def measure_batch(args, backend, case, path, multiplier):
                     "clang: " + (stderr + stdout)[:500].decode(errors="replace")
                 )
             command = [path / "main.exe"]
-        elif backend in ("jit", "jit2"):
+        elif backend == "jit2":
+            command = [args.jit, "--runtime-bitcode", RUNTIME_BC, output]
+        elif backend == "jit":
             command = [
                 args.jit,
                 args.root / "_build/default/c_runtime/libstag_rt.a",
@@ -298,5 +303,11 @@ def main():
     raise SystemExit(int(failed))
 
 
+def terminate(signum, frame):
+    # Unwind child() so a harness deadline also stops detached process groups.
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
     main()

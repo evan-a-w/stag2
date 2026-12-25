@@ -8,8 +8,8 @@ if ! command -v node >/dev/null; then
   echo 'Install Node.js 24 and put node on PATH.' >&2
   exit 1
 fi
-if ! node --input-type=module -e 'import "./build_system/build_app/host.mjs"; import "./cli/driver/native.mjs"'; then
-  echo 'Cannot load the bootstrap host modules. Check the checkout and use Node.js 24.' >&2
+if ! node --input-type=module -e 'import "./cli/host/node/platform.mjs"'; then
+  echo 'Cannot load the bootstrap host module. Check the checkout and use Node.js 24.' >&2
   exit 1
 fi
 

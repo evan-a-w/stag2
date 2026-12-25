@@ -1,14 +1,56 @@
 # Let the Stag project driver track source and dependency changes.
-.PHONY: all stag2 stag2_build prepare clean
+.PHONY: all stag2 stag2_build js prepare clean
 
 all: stag2 stag2_build
+stag2: _build/stag2
+stag2_build: _build/stag2_build
+js: _build/stag2.mjs _build/stag2_build.mjs
 
-stag2 stag2_build: prepare
-	bootstrap/node bootstrap/seed/stag2_build.mjs compile --target=js -o _build/$@.mjs $@
+seed := bootstrap/node bootstrap/seed/stag2_build.mjs
+archive := _build/libstag_rt.a
+bitcode := _build/stag_rt.bc
+worker := _build/stag-jit
+export STAG2_RUNTIME_A ?= $(CURDIR)/$(archive)
+export STAG2_RUNTIME_BC ?= $(CURDIR)/$(bitcode)
+export STAG2_JIT ?= $(CURDIR)/$(worker)
+
+# The bootstrap process holds the entire compiler and its LLVM IR.
+export NODE_OPTIONS := --max-old-space-size=12288 $(NODE_OPTIONS)
+# Only local outputs have Make rules. External paths may contain spaces,
+# and a worker supplied by name is resolved through PATH.
+.PHONY: native-assets
+native-assets:
+	@real=$$(pwd -P); set --; \
+	case "$$STAG2_RUNTIME_A" in $(archive)|./$(archive)|"$$PWD/$(archive)"|"$$real/$(archive)") set -- "$$@" $(archive);; esac; \
+	case "$$STAG2_RUNTIME_BC" in $(bitcode)|./$(bitcode)|"$$PWD/$(bitcode)"|"$$real/$(bitcode)") set -- "$$@" $(bitcode);; esac; \
+	case "$$STAG2_JIT" in $(worker)|./$(worker)|"$$PWD/$(worker)"|"$$real/$(worker)") set -- "$$@" $(worker);; esac; \
+	if [ "$$#" -gt 0 ]; then $(MAKE) "$$@"; fi
+	@test -r "$$STAG2_RUNTIME_A" && test -r "$$STAG2_RUNTIME_BC"
+	@command -v "$$STAG2_JIT" >/dev/null
+_build/stag2_build: prepare native-assets
+	$(seed) compile --target=native -O2 -o $@ stag2_build
+
+_build/stag2: _build/stag2_build
+	$< compile --target=native -O2 -o $@ stag2
+
+_build/stag2.mjs _build/stag2_build.mjs: _build/%.mjs: prepare
+	$(seed) compile --target=js -o $@ $*
 
 prepare:
 	@bash bootstrap/prepare.sh
 	mkdir -p _build
 
+native := backends/native
+runtime := $(native)/runtime
+jit := $(native)/jit
+
+$(worker): $(jit)/build.sh $(jit)/worker.cpp $(jit)/host.c $(jit)/host.h
+	mkdir -p $(@D)
+	bash $(jit)/build.sh $@
+
+$(archive) $(bitcode) &: $(runtime)/build.sh $(wildcard $(runtime)/stag_*.c $(runtime)/*.h) \
+                                      $(native)/include/stag_ffi.h $(jit)/host.c $(jit)/host.h
+	bash $(runtime)/build.sh $(@D)
+
 clean:
-	rm -f _build/stag2.mjs _build/stag2_build.mjs
+	rm -f _build/stag2 _build/stag2_build _build/stag2.mjs _build/stag2_build.mjs $(worker) $(archive) $(bitcode)

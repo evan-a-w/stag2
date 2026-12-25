@@ -1,0 +1,128 @@
+module I = Core.Int
+module M = Core.Map
+module L = Core.List
+module X = Native_ir.Instr
+module T = Native_ir.Ty
+module E = Native_ir.Terminator
+module B = Native_ir.Block
+module F = Native_ir.Func
+module P = Native_ir.Program
+module Bits = Native_layout.Bitmap
+module Slot = Native_ir.Stack_slot
+module Exn = Native_ir.Exn_slot
+
+module A = Native_layout.Abi_header
+module K = Native_layout.Checked
+module D = Text
+type handle = {base : string; prev : string; grow : string; frame_addr : string}
+let bytes_of words = K.mul words A.word_bytes
+let offset words = K.add A.shadow_frame_header_bytes (bytes_of words)
+let base_name = "%base"
+let n = D.n
+let cat = D.cat
+type t = {
+  m : D.t;
+  out : Core.Buffer.t;
+  roots : Roots.t;
+  types : M.t[int,T.t,gc];
+  registers : M.t[int,int,gc];
+  slots : M.t[int,int,gc];
+  volatile : M.t[int,unit,gc];
+  serial : ptr[int];
+}
+let create m f =
+  let roots = Roots.plan f in
+  {m = m; out = Core.Buffer.create (); roots = roots; serial = Ptr.make 0;
+   types = M.of_list I.compare (F.definitions f);
+   registers = M.of_list I.compare roots.registers;
+   slots = M.of_list I.compare roots.slots;
+   volatile = M.of_list I.compare (L.map (fun v -> (v,())) roots.volatile)}
+let line c s = Core.Buffer.add_string c.out s; Core.Buffer.add_char c.out '\n'
+let emit c xs = line c (cat ["  "; cat xs])
+let fresh c =
+  c.serial.* <- I.succ c.serial.*;
+  cat ["tmp"; n c.serial.*]
+let temp c xs =
+  let name = cat ["%"; fresh c] in
+  emit c [name; " = "; cat xs]; name
+let ty c x = match M.find I.compare c.types x with
+  | Some t -> D.ty t | None -> raise (Invalid_argument "undefined register")
+let arg c x = cat [ty c x; " "; D.v x]
+let ptr c word = temp c [D.gep base_name (n (offset word))]
+let save c x =
+  match M.find I.compare c.registers x with
+  | None -> ()
+  | Some index ->
+    let address = ptr c index in
+    emit c ["store ptr "; D.v x; ", ptr "; address; ", align "; n A.word_bytes]
+
+(* All pointers are non-moving. Give each live SSA definition a stable
+   home across calls and returns_twice, with no reload on normal return. *)
+let enter c (f : F.t) =
+  let slots (s : Slot.t) =
+    emit c [D.slot s.id; " = alloca i8, i64 "; n s.size; ", align "; n s.align];
+    emit c ["call void @llvm.memset.p0.i64(ptr "; D.slot s.id; ", i8 0, i64 "; n s.size; ", i1 false)"]
+  in
+  L.iter slots c.roots.allocas;
+  L.iter (fun (e : Exn.t) -> emit c [D.handler e.id; " = alloca ["; n A.exn_frame_bytes; " x i8], align "; n A.exn_frame_align]) f.exceptions;
+  match c.roots.words with
+  | 0 -> None
+  | count ->
+    let h = {base = base_name; prev = "%prev"; grow = "%grow"; frame_addr = "%frame.addr"} in
+    let bytes = n (offset count) in
+    let desc = D.descriptor c.m false (bytes_of count) c.roots.bitmap in
+    emit c ["%limit.addr = getelementptr i8, ptr %rt, i64 "; n A.shadow_limit_offset];
+    emit c [h.frame_addr; " = getelementptr i8, ptr %rt, i64 "; n A.shadow_frame_offset];
+    emit c ["%top = load ptr, ptr %rt"];
+    emit c ["%limit = load ptr, ptr %limit.addr"];
+    emit c ["%a = ptrtoint ptr %limit to i64"];
+    emit c ["%b = ptrtoint ptr %top to i64"];
+    emit c ["%room = sub i64 %a, %b"];
+    emit c [h.grow; " = icmp ult i64 %room, "; bytes];
+    emit c ["br i1 "; h.grow; ", label %slow, label %link"];
+    line c "slow:";
+    emit c ["call void @stag_rt_shadow_enter_chunk(ptr %rt, i64 "; bytes; ")"];
+    emit c ["%new = load ptr, ptr %rt"];
+    emit c ["br label %link"];
+    line c "link:";
+    emit c [h.base; " = phi ptr [ %top, %entry ], [ %new, %slow ]"];
+    emit c [h.prev; " = load ptr, ptr "; h.frame_addr];
+    emit c ["store ptr "; h.prev; ", ptr "; h.base];
+    emit c ["%desc = "; D.gep h.base (n A.word_bytes)];
+    emit c ["store ptr "; desc; ", ptr %desc"];
+    emit c ["%end = "; D.gep h.base bytes];
+    emit c ["store ptr %end, ptr %rt"];
+    (* All slots are zero-initialised, including untraced scalar fields.
+       The remaining words are dense, one per rooted GC register. *)
+    let start = ptr c 0 in
+    emit c ["call void @llvm.memset.p0.i64(ptr "; start; ", i8 0, i64 "; n (bytes_of count); ", i1 false)"];
+    emit c ["store ptr "; h.base; ", ptr "; h.frame_addr];
+    L.iter (fun (s : Slot.t) ->
+      let id = s.id in
+      match M.find I.compare c.slots id with
+      | None -> ()
+      | Some index ->
+      let addr = D.gep h.base (n (offset index)) in
+      match I.gt s.align A.word_bytes with
+      | false -> emit c [D.slot id; " = "; addr]
+      | true ->
+        let p = temp c [addr] in
+        let u = temp c ["ptrtoint ptr "; p; " to i64"] in
+        let hi = temp c ["add i64 "; u; ", "; n (I.pred s.align)] in
+        let aligned = temp c ["and i64 "; hi; ", "; n (I.neg s.align)] in
+        emit c [D.slot id; " = inttoptr i64 "; aligned; " to ptr"]) f.slots;
+    Some h
+
+let leave c frame =
+  match frame with
+  | None -> ()
+  | Some h ->
+    let slow = fresh c in
+    let done_ = fresh c in
+    emit c ["store ptr "; h.prev; ", ptr "; h.frame_addr];
+    emit c ["store ptr "; h.base; ", ptr %rt"];
+    emit c ["br i1 "; h.grow; ", label %"; slow; ", label %"; done_];
+    line c (cat [slow; ":"]);
+    emit c ["call void @stag_rt_shadow_leave_chunk(ptr %rt)"];
+    emit c ["br label %"; done_];
+    line c (cat [done_; ":"])

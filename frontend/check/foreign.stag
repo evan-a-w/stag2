@@ -68,6 +68,82 @@ let shape (env : Scope.t) span ty =
   in
   visit [] [] ty
 
+module G = Mode.Graph
+module A = Mode.Axis
+
+let c_shape (env : Scope.t) span ty =
+  let unsupported _ =
+    Solver.fail span "unsupported-c-abi"
+      "Expected a first-order C function over scalars, strings, opaque handles or mutable pointers to these values"
+  in
+  let s = env.services.solver in
+  (* Solver expands parameterised aliases with substitution and cycle checks. *)
+  let head t = Solver.expand_head s t in
+  let value t =
+    match head t with
+    | T.Unit -> F.Void
+    | T.Int -> F.Number Source.Scalar.I64
+    | T.Bool -> F.Bool
+    | T.Char -> F.Number Source.Scalar.U8
+    | T.Scalar k -> F.Number k
+    | T.String -> F.Bytes
+    | T.Named (id, _) ->
+      (match Scope.declaration env id with
+       | Some d ->
+         (match d.definition with
+          | S.Abstract -> F.Handle
+          | _ -> unsupported ())
+       | None -> unsupported ())
+    | _ -> unsupported ()
+  in
+  let parameter domain t =
+    match head t with
+    | T.Ptr (elem, held) ->
+      Flow.require s span "C pointer parameters require writable runtime access"
+        [G.Upper (Mode.Value.component domain A.Access, A.Writable);
+         G.Lower (Mode.Value.component domain A.Stage, A.Nonportable)];
+      let v = value elem in
+      (match v with
+       | F.Void -> unsupported ()
+       | F.Bytes | F.Handle ->
+         Flow.require s span "C pointer outputs must accept runtime GC values"
+           [G.Lower (held.provenance, A.Gc); G.Lower (held.stage, A.Nonportable)]
+       | F.Bool | F.Number _ ->
+         Flow.require s span "C pointer outputs cannot be constant"
+           [G.Lower (held.stage, A.Portable)]);
+      F.Inout v
+    | _ -> F.Input (value t)
+  in
+  let finish mode t =
+    let v = value t in
+    let rules =
+      match v with
+      | F.Bytes | F.Handle -> [G.Lower (Mode.Value.component mode A.Provenance, A.Gc)]
+      | _ -> []
+    in
+    Flow.require s span "C results must permit runtime values"
+      (Cons (Box.make (G.Lower (Mode.Value.component mode A.Stage, A.Nonportable), rules)));
+    v
+  in
+  let loop args t =
+    match head t with
+    | T.Arrow (pair, modes) ->
+      (match pair.* with
+       | a, b ->
+         let more = Cons (Box.make (parameter modes.domain a, args)) in
+         match head b with
+         | T.Arrow (_, _) -> loop more b
+         | _ ->
+           match more with
+           | [F.Input F.Void] -> F.C ([], finish modes.result b)
+           | _ ->
+             match L.exists (fun p -> match p with F.Input F.Void -> true | _ -> false) more with
+             | true -> unsupported ()
+             | false -> F.C (L.rev more, finish modes.result b))
+    | _ -> unsupported ()
+  in
+  loop [] ty
+
 let declare (env : Scope.t) span (x : Syntax.Ast.Declaration.foreign) =
   let name = x.external_name in
   let symbol = x.symbol.text in
@@ -78,13 +154,15 @@ let declare (env : Scope.t) span (x : Syntax.Ast.Declaration.foreign) =
        "external-symbol"
        "Expected a non-empty external symbol without NUL"
    | _ -> ());
-  (match x.attributes with
-   | [] ->
-     Solver.fail
-       name.span
-       "unsupported-external"
-       "C externals are not supported yet"
-   | Cons _ -> ());
+  let boundary =
+    match x.attributes with
+    | Cons _ -> shape
+    | [] ->
+      let valid c = match c with '_' -> true | _ -> Core.Char.is_alphanum c in
+      match (Core.Char.is_digit (Core.String.get symbol 0), Core.String.for_all valid symbol) with
+      | false, true -> c_shape
+      | _ -> Solver.fail x.symbol.span "external-symbol" "Expected a C identifier"
+  in
   match Annotation.signature env x.external_type with
   | ty, mode, frames, _ ->
     Core.List.iter
@@ -98,7 +176,7 @@ let declare (env : Scope.t) span (x : Syntax.Ast.Declaration.foreign) =
              "A frame ability annotation is only allowed on sealed signature frames")
       frames;
     let foreign =
-      {F.symbol = symbol; shape = shape env x.external_type.span ty}
+      {F.symbol = symbol; shape = boundary env x.external_type.span ty}
     in
     let s = env.services.solver in
     let binder = Scope.binder env name in
@@ -111,5 +189,5 @@ let declare (env : Scope.t) span (x : Syntax.Ast.Declaration.foreign) =
        kind = Syntax.Ast.Expr.Nonrecursive;
        value = value;
        scheme = scheme;
-       binding_span = span;
+       binding_placement = Typed.Placement.Heap; binding_span = span;
      })

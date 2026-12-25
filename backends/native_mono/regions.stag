@@ -1,0 +1,127 @@
+module P = Typed.Placement
+module T = Types.Ty
+module X = Native_ir.Instr
+module J = Native_ir.Terminator
+module B = Native_ir.Block
+module F = Native_ir.Func
+module M = Core.Map
+module I = Core.Int
+module L = Core.List
+
+type place = Heap | Current | Caller
+let rank p = match p with Heap -> 0 | Current -> 1 | Caller -> 2
+let compare a b = I.compare (rank a) (rank b)
+let local p = match p with Heap -> false | _ -> true
+let resolve ports p =
+  let active i = local (L.nth_exn ports i) in
+  match p with
+  | P.Heap -> Heap
+  | P.Stack | P.Region -> Current
+  | P.Caller_region -> Caller
+  | P.Follows (current,caller) ->
+    match L.exists active current with
+    | true -> Current
+    | false -> match L.exists active caller with true -> Caller | false -> Heap
+
+(* Freeze assigns three locality ports to every arrow and coroutine.
+   Concrete non-generic lets do not have a use-site instantiation. *)
+let defaults ty =
+  let ports = Ptr.make [] in
+  T.iter (fun t -> match T.view t with
+    | T.Arrow (_,_) | T.Coroutine _ -> ports.* <- L.append [Heap;Heap;Heap] ports.*
+    | _ -> ()) ty;
+  ports.*
+
+type target = Managed | In of int
+let target marks caller place =
+  let outer _ = match caller with
+    | Some m -> In m
+    | None -> match marks with Cons *(m,_) -> In m | [] -> Managed in
+  match place with
+  | Heap -> Managed
+  | Current -> (match marks with Cons *(m,_) -> In m | [] -> outer ())
+  | Caller -> outer ()
+
+(* Lower each lexical extent with a tentative mark. Attribute each allocation
+   to the innermost live mark, or to the caller if the extent was forwarded.
+   A call to a function needing a caller region demands the same destination.
+   Propagate those dependencies through recursive components before erasing
+   unused marks, including pairs spanning blocks and exits on separate arms. *)
+type owner = {fn : int; mark : option[int]}
+let complete functions =
+  let required = Ptr.make M.empty in
+  let callers = Ptr.make M.empty in
+  let marks = Ptr.make M.empty in
+  let reads = Ptr.make M.empty in
+  let add table id x =
+    let old = match M.find I.compare table.* id with Some xs -> xs | None -> [] in
+    table.* <- M.add I.compare table.* id (Cons (Box.make (x,old))) in
+  let demand owner = match owner.mark with
+    | Some v -> add marks owner.fn v
+    | None ->
+      match M.mem I.compare required.* owner.fn with
+      | true -> ()
+      | false ->
+        required.* <- M.add I.compare required.* owner.fn ();
+        match M.find I.compare callers.* owner.fn with None -> () | Some xs -> L.iter demand xs in
+  let call owner k = match M.mem I.compare required.* k with
+    | true -> demand owner
+    | false -> add callers k owner in
+  let inspect (f : F.t) =
+    let current = Ptr.make [] in
+    let used = Ptr.make M.empty in
+    let use x = used.* <- M.add I.compare used.* x () in
+    let states = Ptr.make (M.add I.compare M.empty (L.hd_exn f.blocks).id []) in
+    let owner stack = {fn = f.id; mark = L.hd stack} in
+    let marked stack v =
+      match L.mem I.equal v current.*,L.mem I.equal v stack with
+      | true,_ -> {fn = f.id; mark = None}
+      | false,true -> {fn = f.id; mark = Some v}
+      | false,false -> raise (Failure "allocation target is not a live region") in
+    let redirected = Ptr.make None in
+    let active stack = match redirected.* with None -> owner stack | Some (_,m) -> marked stack m in
+    let step stack (i : X.t) =
+      L.iter use (X.uses i.op);
+      match i.op,i.dst with
+      | X.Region_current,Some (v,_) -> current.* <- Cons (Box.make (v,current.*)); stack
+      | X.Region_set m,Some (v,_) ->
+        (match redirected.* with
+         | None -> redirected.* <- Some (v,m); demand (marked stack m)
+         | Some (prev,_) ->
+           match I.equal prev m with true -> redirected.* <- None | false -> raise (Failure "region restore"));
+        stack
+      | X.Region_enter,Some (v,_) -> Cons (Box.make (v,stack))
+      | X.Region_exit v,_ ->
+        (match stack with
+         | Cons *(u,rest) -> (match I.equal v u with true -> rest | false -> raise (Failure "region order"))
+         | [] -> raise (Failure "region underflow"))
+      | (X.Region_alloc (m,_) | X.Region_alloc_fixed (m,_) | X.Region_alloc_array (m,_,_)),_ ->
+        demand (marked stack m); stack
+      | X.Indirect_call (_,_,_),_ -> demand (active stack); stack
+      | X.Direct_call (k,_,_),_ -> call (active stack) k; stack
+      | _ -> stack in
+    let visit (b : B.t) =
+      let stack = match M.find I.compare states.* b.id with Some xs -> xs | None -> raise (Failure "missing region state") in
+      let out = L.fold_left step stack b.body in
+      (match redirected.* with None -> () | _ -> raise (Failure "unrestored region"));
+      (match b.term,out with
+       | (J.Tail_call (_,_) | J.Return _),Cons _ -> raise (Failure "unclosed region")
+       | J.Tail_call (J.Direct k,_),_ -> call (owner out) k
+       | J.Tail_call (J.Indirect (_,_),_),_ -> demand (owner out)
+       | _ -> ());
+      let send (edge : J.edge) = match M.find I.compare states.* edge.target with
+        | None -> states.* <- M.add I.compare states.* edge.target out
+        | Some xs -> match L.equal I.equal xs out with true -> () | false -> raise (Failure "region join") in
+      L.iter send (J.edges b.term) in
+    L.iter visit (Native_ir.Cfg.rpo f);
+    reads.* <- M.add I.compare reads.* f.id used.* in
+  L.iter inspect functions;
+  let finish (f : F.t) =
+    let needed = match M.find I.compare marks.* f.id with Some xs -> xs | None -> [] in
+    let keep (i : X.t) = match i.op,i.dst with
+      | X.Region_current,Some (v,_) -> (match M.find I.compare reads.* f.id with Some refs -> M.mem I.compare refs v | None -> false)
+      | X.Region_enter,Some (v,_) | X.Region_exit v,_ -> L.mem I.equal v needed
+      | _ -> true in
+    let block (b : B.t) = {b with body = L.filter keep b.body} in
+    {f with uses_caller_region = M.mem I.compare required.* f.id; blocks = L.map block (Native_ir.Cfg.rpo f)} in
+  L.map finish functions

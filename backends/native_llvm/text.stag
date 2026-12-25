@@ -1,0 +1,164 @@
+module I = Core.Int
+module L = Core.List
+module X = Native_ir.Instr
+module T = Native_ir.Ty
+module E = Native_ir.Terminator
+module B = Native_ir.Block
+module F = Native_ir.Func
+module P = Native_ir.Program
+module Bits = Native_layout.Bitmap
+module Slot = Native_ir.Stack_slot
+module Exn = Native_ir.Exn_slot
+module A = Native_layout.Abi_header
+module H = Native_layout.Header
+module S = Core.String
+module M = Core.Map
+let cat = S.concat ""
+let comma = S.concat ", "
+let n = I.to_string
+let ty t = match t with
+  | T.I8 -> "i8" | T.I16 -> "i16" | T.I32 -> "i32" | T.I64 -> "i64"
+  | T.F32 -> "float" | T.F64 -> "double" | T.Ptr _ -> "ptr"
+let ret t = match t with None -> "void" | Some x -> ty x
+let v i = cat ["%v"; n i]
+let fn i = cat ["@stag.fn."; n i]
+let block i = cat ["b"; n i]
+let slot i = cat ["%slot"; n i]
+let handler i = cat ["%handler"; n i]
+let global i = cat ["@stag.global."; n i]
+let data i = cat ["@stag.static."; n i]
+let gep base offset = cat ["getelementptr i8, ptr "; base; ", i64 "; offset]
+let address base bytes = cat ["getelementptr (i8, ptr "; base; ", i64 "; n bytes; ")"]
+let c_ty abi = match X.abi_ty abi with T.Ptr T.Gc -> "i64" | t -> ty t
+let c_ret (a : X.c_sig) = match a.result with None -> "void" | Some k -> c_ty k
+let attribute a = match a with X.Signed _ -> " signext" | X.Unsigned _ | X.Bool -> " zeroext" | _ -> ""
+let param a = cat [c_ty a; attribute a]
+let bytes s =
+  let hex i = S.of_char (S.get "0123456789ABCDEF" i) in
+  let escape c = let k = Core.Char.code c in cat ["\\"; hex (I.div k 16); hex (I.rem k 16)] in
+  cat ["["; n (S.length s); " x i8] c\""; cat (L.map escape (S.to_list s)); "\""]
+
+let declarations = {|
+declare ptr @stag_rt_init()
+declare void @stag_rt_set_args(ptr, i32 signext, ptr)
+declare void @stag_rt_destroy(ptr)
+declare void @stag_rt_register_roots(ptr, ptr, i64)
+declare void @stag_rt_register_static_blocks(ptr, ptr, i64)
+declare void @stag_rt_register_exn(ptr, i32, ptr)
+declare void @stag_rt_shadow_enter_chunk(ptr, i64) cold
+declare void @stag_rt_shadow_leave_chunk(ptr) cold
+declare ptr @stag_rt_gc_alloc(ptr, i64)
+declare ptr @stag_rt_gc_alloc_array(ptr, ptr, i64)
+declare i64 @stag_rt_region_enter(ptr)
+declare void @stag_rt_region_exit(ptr, i64)
+declare ptr @stag_rt_region_alloc_in(ptr, i64, i64, i64)
+declare i64 @stag_rt_region_current(ptr)
+declare i64 @stag_rt_region_set(ptr, i64)
+declare i64 @stag_rt_ffi_enter(ptr)
+declare void @stag_rt_ffi_leave(ptr, i64)
+declare void @stag_rt_exn_push(ptr, ptr)
+declare void @stag_rt_exn_pop(ptr, ptr)
+declare i32 @_setjmp(ptr) returns_twice
+declare ptr @stag_rt_take_exn(ptr)
+declare void @stag_rt_raise(ptr, ptr) noreturn
+declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1 immarg)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)
+|}
+
+type t = {
+  output : Core.Buffer.t;
+  next_descriptor : ptr[int];
+  descriptors : ptr[M.t[bool * list[int],string,gc]];
+  symbols : ptr[M.t[string,unit,gc]];
+}
+let runtime_ret op =
+  match X.signature op with params,result -> c_ret {X.params = params; result = result}
+let runtime_params op xs =
+  match X.runtime_needs_context op with
+  | true -> Cons (Box.make ("ptr",xs))
+  | false -> xs
+let create (_ : unit) =
+  let buf = Core.Buffer.create () in
+  Core.Buffer.add_string buf declarations;
+  L.iter (fun op ->
+    match X.signature op with params, _ ->
+      let ts = runtime_params op (L.map param params) in
+      Core.Buffer.add_string buf (cat ["declare "; runtime_ret op; " @"; X.runtime_symbol op;
+        "("; comma ts; ")"; (match op with X.Exit | X.Invalid -> " noreturn" | _ -> ""); "\n"])) X.runtime_symbols;
+  {output = buf; next_descriptor = Ptr.make 0; descriptors = Ptr.make M.empty; symbols = Ptr.make M.empty}
+let line m text = Core.Buffer.add_string m.output text; Core.Buffer.add_char m.output '\n'
+let declare_once m name (a : X.c_sig) =
+  match M.mem S.compare m.symbols.* name with
+  | true -> ()
+  | false ->
+    m.symbols.* <- M.add S.compare m.symbols.* name ();
+    line m (cat ["declare "; c_ret a; " @"; name; "("; comma (L.map param a.params); ")"])
+
+let declare m name abi =
+  match X.valid_c_signature name abi with
+  | false -> raise (Invalid_argument "invalid external symbol or signature")
+  | true -> declare_once m name abi
+let checkpoint m =
+  let name = "stag2_checkpoint" in
+  declare_once m name {X.params = [X.Plain T.I64]; result = None};
+  name
+
+(* Fixed payloads and shadow frames have the identical descriptor ABI.
+   Intern by their binary contents, including the element size for arrays. *)
+let descriptor m array size bits =
+  let words = A.words_for_bytes size in
+  let fields = L.append [words; Bits.ptrdata_words bits] (Bits.words bits) in
+  let payload = match array with true -> Cons (Box.make (size,fields)) | false -> fields in
+  let key = (array, payload) in
+  let compare a b = match a,b with
+    | (x,xs),(y,ys) -> match Core.Bool.compare x y with 0 -> L.compare I.compare xs ys | k -> k
+  in
+  match M.find compare m.descriptors.* key with
+  | Some name -> name
+  | None ->
+    let name = cat ["@stag.desc."; n m.next_descriptor.*] in
+    m.next_descriptor.* <- I.succ m.next_descriptor.*;
+    m.descriptors.* <- M.add compare m.descriptors.* key name;
+    let word k = cat ["i64 "; n k] in
+    line m (cat [name; " = private constant ["; n (L.length payload); " x i64] [";
+      comma (L.map word payload); "], align "; n A.word_bytes]);
+    name
+
+let startup m (p : P.t) =
+  let static pair =
+    match pair with
+    | id, value ->
+      let emit fields h body =
+        line m (cat [data id; " = private constant { i64, "; fields; " } { i64 ";
+          n (H.encode H.Immortal h); ", "; body; " }, align "; n A.word_bytes])
+      in
+      (match value with
+       | P.Bytes s ->
+         let len = S.length s in
+         let storage = match len with 0 -> "\000" | _ -> s in
+         emit (cat ["["; n (S.length storage); " x i8]"]) (H.Byte_length len) (bytes storage)
+       | P.Closure k -> emit "ptr" (H.Inline (1,0)) (cat ["ptr "; fn k]));
+      cat ["ptr "; address (data id) A.header_bytes]
+  in
+  let statics = L.map static p.statics in
+  let count = L.length statics in
+  line m (cat ["@stag.blocks = private constant ["; n count; " x ptr] ["; comma statics; "]"]);
+  L.iter (fun (g : P.global) -> line m (cat [global g.id; " = private global ["; n g.size; " x i8] zeroinitializer, align "; n A.word_bytes])) p.globals;
+  let exn_name id = cat ["@stag.exn."; n id] in
+  L.iter (fun pair -> match pair with id, name ->
+    line m (cat [exn_name id; " = private constant "; bytes (cat [name; "\000"])])) p.exceptions;
+  line m "define i32 @main(i32 %argc, ptr %argv) {";
+  line m "  %rt = call ptr @stag_rt_init()";
+  line m "  call void @stag_rt_set_args(ptr %rt, i32 signext %argc, ptr %argv)";
+  line m (cat ["  call void @stag_rt_register_static_blocks(ptr %rt, ptr @stag.blocks, i64 "; n count; ")"]);
+  L.iter (fun (g : P.global) ->
+    L.iter (fun i -> line m (cat ["  call void @stag_rt_register_roots(ptr %rt, ptr ";
+      address (global g.id) (I.mul A.word_bytes i); ", i64 1)"])) (Bits.indices g.bitmap)) p.globals;
+  L.iter (fun pair -> match pair with id, _ ->
+    line m (cat ["  call void @stag_rt_register_exn(ptr %rt, i32 "; n id; ", ptr "; exn_name id; ")"])) p.exceptions;
+  let result = (P.fn p p.entry).ret_ty in
+  let status = match result with None -> "0" | Some _ -> "%status" in
+  let assign = match result with None -> "" | Some _ -> "%status = " in
+  line m (cat ["  "; assign; "call tailcc "; ret result; " "; fn p.entry; "(ptr %rt)"]);
+  line m "  call void @stag_rt_destroy(ptr %rt)";
+  line m (cat ["  ret i32 "; status; "\n}"])

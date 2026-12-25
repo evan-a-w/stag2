@@ -1,0 +1,199 @@
+module I = Core.Int
+module L = Core.List
+module X = Native_ir.Instr
+module T = Native_ir.Ty
+module E = Native_ir.Terminator
+module B = Native_ir.Block
+module F = Native_ir.Func
+module P = Native_ir.Program
+module Bits = Native_layout.Bitmap
+module Slot = Native_ir.Stack_slot
+module Exn = Native_ir.Exn_slot
+
+module D = Text
+module R = Frame
+module H = Native_layout.Header
+let v = D.v
+let n = D.n
+let cat = D.cat
+let binop k = match k with
+  | X.Add -> "add"
+  | X.Sub -> "sub"
+  | X.Mul -> "mul"
+  | X.Sdiv -> "sdiv"
+  | X.Srem -> "srem"
+  | X.Udiv -> "udiv"
+  | X.Urem -> "urem"
+  | X.And -> "and"
+  | X.Or -> "or"
+  | X.Xor -> "xor"
+  | X.Shl -> "shl"
+  | X.Lshr -> "lshr"
+  | X.Ashr -> "ashr"
+let fbinop k = match k with
+  | X.Fadd -> "fadd"
+  | X.Fsub -> "fsub"
+  | X.Fmul -> "fmul"
+  | X.Fdiv -> "fdiv"
+let icmp k = match k with
+  | X.Eq -> "eq"
+  | X.Ne -> "ne"
+  | X.Slt -> "slt"
+  | X.Sle -> "sle"
+  | X.Sgt -> "sgt"
+  | X.Sge -> "sge"
+  | X.Ult -> "ult"
+  | X.Ule -> "ule"
+  | X.Ugt -> "ugt"
+  | X.Uge -> "uge"
+let fcmp k = match k with
+  | X.Oeq -> "oeq"
+  | X.One -> "one"
+  | X.Olt -> "olt"
+  | X.Ole -> "ole"
+  | X.Ogt -> "ogt"
+  | X.Oge -> "oge"
+  | X.Uno -> "uno"
+  | X.Ord -> "ord"
+let cast k = match k with
+  | X.Trunc -> "trunc"
+  | X.Zext -> "zext"
+  | X.Sext -> "sext"
+  | X.Fptosi -> "fptosi"
+  | X.Fptoui -> "fptoui"
+  | X.Sitofp -> "sitofp"
+  | X.Uitofp -> "uitofp"
+  | X.Fpext -> "fpext"
+  | X.Fptrunc -> "fptrunc"
+  | X.Bitcast -> "bitcast"
+  | X.Ptr_to_int -> "ptrtoint"
+  | X.Int_to_ptr -> "inttoptr"
+  | X.Addr_space_cast -> "addrspacecast"
+
+let call c name args ret =
+  let typed = L.map (R.arg c) args in
+  cat ["call tailcc "; D.ret ret; " "; name; "("; D.comma (Cons (Box.make ("ptr %rt", typed))); ")"]
+
+let emit (c : R.t) (i : X.t) =
+  let line = R.emit c in
+  let tmp = R.temp c in
+  let arg = R.arg c in
+  let assign parts =
+    match i.dst with
+    | None -> line parts
+    | Some (x, _) -> line [v x; " = "; cat parts]
+  in
+  let save (_ : unit) = match i.dst with None -> () | Some (x, _) -> R.save c x in
+  let constant t k = assign ["add "; t; " 0, "; n k] in
+  let copy p = assign [D.gep p "0"] in
+  let binary op a b = assign [op; " "; arg a; ", "; v b] in
+  let cmp op a b =
+    let flag = tmp [op; " "; arg a; ", "; v b] in
+    assign ["zext i1 "; flag; " to i8"]
+  in
+  let address x off = match off with 0 -> v x | _ -> tmp [D.gep (v x) (n off)] in
+  let vol x = Core.Map.mem I.compare c.volatile x in
+  let flag x = match vol x with true -> "volatile " | false -> "" in
+  let volatile xs = match L.exists vol xs with true -> "true" | false -> "false" in
+  let alloc region header cap =
+    match region with
+    | None -> assign ["call ptr @stag_rt_gc_alloc(ptr %rt, i64 "; header; ")"]
+    | Some m -> assign ["call ptr @stag_rt_region_alloc_in(ptr %rt, "; arg m; ", i64 "; header; ", i64 "; cap; ")"]
+  in
+  let desc (d : X.descriptor) array = D.descriptor c.m array d.bytes d.bitmap in
+  let packed kind name =
+    let addr = tmp ["ptrtoint ptr "; name; " to i64"] in
+    let shift = tmp ["shl i64 "; addr; ", "; n (I.sub H.payload_shift H.address_shift)] in
+    let tag = I.mul (H.kind_id kind) (Native_layout.Checked.left 1 H.kind_shift) in
+    tmp ["or i64 "; shift; ", "; n tag]
+  in
+  let ffi name (abi : X.c_sig) xs =
+    D.declare c.m name abi;
+    let mark = tmp ["call i64 @stag_rt_ffi_enter(ptr %rt)"] in
+    let param a x =
+      let value = match a with
+        | X.Bool ->
+          let bit = tmp ["icmp ne i8 "; v x; ", 0"] in
+          tmp ["zext i1 "; bit; " to i8"]
+        | X.Plain (T.Ptr T.Gc) -> tmp ["ptrtoint ptr "; v x; " to i64"]
+        | _ -> v x
+      in
+      cat [D.param a; " "; value]
+    in
+    let args = L.map2_exn param abi.params xs in
+    let invoke = ["call "; D.c_ret abi; " @"; name; "("; D.comma args; ")"] in
+    (match abi.result with
+     | Some X.Bool ->
+       let raw = tmp invoke in
+       let bit = tmp ["icmp ne i8 "; raw; ", 0"] in
+       assign ["zext i1 "; bit; " to i8"]
+     | Some (X.Plain (T.Ptr T.Gc)) ->
+       let raw = tmp invoke in
+       assign ["inttoptr i64 "; raw; " to ptr"]
+     | _ -> assign invoke);
+    save ();
+    line ["call void @stag_rt_ffi_leave(ptr %rt, i64 "; mark; ")"]
+  in
+  (match i.op with
+   | X.Const_i8 k -> constant "i8" k | X.Const_i16 k -> constant "i16" k
+   | X.Const_i32 k -> constant "i32" k | X.Const_i64 k -> constant "i64" k
+   | X.Const_f32 k -> assign ["bitcast i32 "; n k; " to float"]
+   | X.Const_f64 k -> assign ["bitcast i64 "; n k; " to double"]
+   | X.Null_ptr _ -> copy "null"
+   | X.Global_addr id -> copy (D.global id)
+   | X.Static_addr id -> assign [D.gep (D.data id) (n Native_layout.Abi_header.header_bytes)]
+   | X.Fn_addr id -> copy (D.fn id)
+   | X.Stack_slot_addr id -> copy (D.slot id)
+   | X.Exn_slot_addr id -> copy (D.handler id)
+   | X.Binop (k,a,b) -> binary (binop k) a b
+   | X.Fbinop (k,a,b) -> binary (fbinop k) a b
+   | X.Icmp (k,a,b) -> cmp (cat ["icmp "; icmp k]) a b
+   | X.Fcmp (k,a,b) -> cmp (cat ["fcmp "; fcmp k]) a b
+   | X.Neg x -> assign ["sub "; R.ty c x; " 0, "; v x]
+   | X.Not x -> assign ["xor "; arg x; ", -1"]
+   | X.Fneg x -> assign ["fneg "; arg x]
+   | X.Cast (X.Addr_space_cast,x,_) -> copy (v x)
+   | X.Cast (k,x,t) -> assign [cast k; " "; arg x; " to "; D.ty t]
+   | X.Ptr_add (p,x) -> assign [D.gep (v p) (v x)]
+   | X.Load (p,off,t) ->
+     let addr = address p off in
+     assign ["load "; flag p; D.ty t; ", ptr "; addr; ", align 1"]
+   | X.Store (p,off,x,_) ->
+     let addr = address p off in
+     line ["store "; flag p; arg x; ", ptr "; addr; ", align 1"]
+   | X.Memcpy (dst,src,len) ->
+     line ["call void @llvm.memmove.p0.p0.i64("; arg dst; ", "; arg src; ", "; arg len;
+       ", i1 "; volatile [dst;src]; ")"]
+   | X.Memzero (dst,len) ->
+     line ["call void @llvm.memset.p0.i64("; arg dst; ", i8 0, "; arg len; ", i1 "; volatile [dst]; ")"]
+   | X.Gc_alloc x -> alloc None (v x) "0"
+   | X.Region_alloc (m,x) -> alloc (Some m) (v x) "0"
+   | X.Gc_alloc_fixed d -> alloc None (packed H.Desc_fixed (desc d false)) "0"
+   | X.Region_alloc_fixed (m,d) -> alloc (Some m) (packed H.Desc_fixed (desc d false)) "0"
+   | X.Gc_alloc_array (d,x) -> assign ["call ptr @stag_rt_gc_alloc_array(ptr %rt, ptr "; desc d true; ", "; arg x; ")"]
+   | X.Region_alloc_array (m,d,x) -> alloc (Some m) (packed H.Desc_array (desc d true)) (v x)
+   | X.Region_current -> assign ["call i64 @stag_rt_region_current(ptr %rt)"]
+   | X.Region_set x -> assign ["call i64 @stag_rt_region_set(ptr %rt, "; arg x; ")"]
+   | X.Checkpoint x -> line ["call void @"; D.checkpoint c.m; "("; arg x; ")"]
+   | X.Region_enter -> assign ["call i64 @stag_rt_region_enter(ptr %rt)"]
+   | X.Region_exit x -> line ["call void @stag_rt_region_exit(ptr %rt, "; arg x; ")"]
+   | X.Direct_call (k,xs,t) -> assign [call c (D.fn k) xs t]
+   | X.Indirect_call (x,xs,t) -> assign [call c (v x) xs t]
+   | X.Runtime_call (op,xs) ->
+     let operand a x = match X.abi_ty a with
+       | T.Ptr T.Gc -> cat ["i64 "; tmp ["ptrtoint "; arg x; " to i64"]]
+       | _ -> cat [D.param a; " "; v x] in
+     let args = match X.signature op with params,_ -> L.map2_exn operand params xs in
+     let actual = match X.runtime_needs_context op with
+       | true -> Cons (Box.make ("ptr %rt",args)) | false -> args in
+     let invoke = ["call "; D.runtime_ret op; " @"; X.runtime_symbol op; "("; D.comma actual; ")"] in
+     (match i.dst with
+      | Some (_,T.Ptr T.Gc) -> let word = tmp invoke in assign ["inttoptr i64 "; word; " to ptr"]
+      | _ -> assign invoke)
+   | X.Extern_c_call (name,abi,xs) -> ffi name abi xs
+   | X.Exn_push id -> line ["call void @stag_rt_exn_push(ptr %rt, ptr "; D.handler id; ")"]
+   | X.Exn_pop id -> line ["call void @stag_rt_exn_pop(ptr %rt, ptr "; D.handler id; ")"]
+   | X.Exn_setjmp id -> assign ["call i32 @_setjmp(ptr "; D.handler id; ") returns_twice"]
+   | X.Take_pending_exn -> assign ["call ptr @stag_rt_take_exn(ptr %rt)"]
+   | X.Opaque x -> line ["call void asm sideeffect \"\", \"X,~{memory}\"("; arg x; ")"]);
+  match i.op with X.Extern_c_call (_,_,_) -> () | _ -> save ()

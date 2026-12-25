@@ -1,0 +1,178 @@
+module S = Core.String
+module L = Core.List
+module P = Host.Platform
+module Path = Host.Path
+module Io = Host.Io
+module B = Core.Buffer
+
+let concat lists = L.concat_map (fun x -> x) lists
+let quiet = "-Wno-unused-command-line-argument"
+let empty_unit = "typedef int stag_empty;\n"
+let runtime_args (_ : unit) = [Host.Assets.runtime_a (); "-pthread"; "-lm"]
+let library name = S.append "-l" name
+let rpath path = ["-Xlinker"; "-rpath"; "-Xlinker"; path]
+
+let dirs (_ : unit) =
+  let absolute path =
+    match path with "" -> None | _ -> Some (Path.canonical path)
+  in
+  let paths = L.filter_map absolute (S.split_on_char ':' (Io.getenv "LIBRARY_PATH" "")) in
+  let seen = Ptr.make [] in
+  let first path =
+    match L.exists (S.equal path) seen.* with
+    | true -> false
+    | false -> seen.* <- Cons (Box.make (path, seen.*)); true
+  in
+  L.filter first paths
+
+let flags (_ : unit) =
+  let search path = L.append ["-L"; path] (rpath path) in
+  L.append (L.concat_map search (dirs ()))
+    (match P.is_darwin () with true -> [] | false -> ["-Wl,--disable-new-dtags"])
+
+let compile dir args input =
+  let path = Path.join dir in
+  let source = path "stdin" in
+  let output = path "stdout" in
+  let errors = path "stderr" in
+  write_file source input;
+  let clang = Host.Assets.clang () in
+  let argv = Array.of_list (Cons (Box.make (clang, args))) in
+  let file name = P.Stdio.File name in
+  match Io.require (P.spawn argv 0 (file source) (file output) (file errors)) with
+  | P.Exited 0 -> read_file output
+  | P.Signaled n ->
+    raise (Sys_error (S.concat "" [clang; " terminated by signal "; Int.to_string n; ": "; read_file errors]))
+  | _ -> raise (Sys_error (S.concat ": " [clang; read_file errors]))
+
+let darwin_inputs data =
+  let size = S.length data in
+  let terminator i =
+    match Int.lt i size with
+    | false -> raise (Sys_error "Truncated linker dependency record")
+    | true ->
+      match S.get data i with '\000' -> i | _ -> terminator (Int.add i 1)
+  in
+  let loop i acc =
+    match Int.lt i size with
+    | false -> L.rev acc
+    | true ->
+      let start = Int.add i 1 in
+      let stop = terminator start in
+      let next = Int.add stop 1 in
+      match Char.code (S.get data i) with
+      | 16 -> loop next (Cons (Box.make (S.sub data start (Int.sub stop start), acc)))
+      | _ -> loop next acc
+  in
+  loop 0 []
+
+(* GNU ld emits one literal path per continuation. LLD escapes Make words. *)
+let words text =
+  let result = [||] in
+  let b = B.create () in
+  let finish (_ : unit) =
+    match B.length b with
+    | 0 -> ()
+    | _ -> Array.push result (B.contents b); B.clear b
+  in
+  let loop i =
+    match Int.lt i (S.length text) with
+    | false -> finish ()
+    | true ->
+      let next = Int.add i 1 in
+      let c = S.get text i in
+      let escape (_ : unit) = B.add_char b (S.get text next); loop (Int.add next 1) in
+      match c, Int.lt next (S.length text) with
+      | '\\', true -> escape ()
+      | '$', true ->
+        (match S.get text next with
+         | '$' -> escape ()
+         | _ -> B.add_char b c; loop next)
+      | ' ', _ | '\t', _ -> finish (); loop next
+      | _ -> B.add_char b c; loop next
+  in
+  loop 0;
+  Array.to_list result
+
+let make_inputs data =
+  let rule =
+    match S.index data ':' with
+    | None -> raise (Sys_error "Missing linker dependency rule")
+    | Some i -> S.drop_prefix data (Int.add i 1)
+  in
+  let loop lines =
+    match lines with
+    | [] -> []
+    | Cons *(raw, rest) ->
+      let line = match S.ends_with "\r" raw with true -> S.drop_suffix raw 1 | false -> raw in
+      let continued = S.ends_with "\\" line in
+      let part = S.strip (match continued with true -> S.drop_suffix line 1 | false -> line) in
+      let files = match Io.is_file part with true -> [part] | false -> words part in
+      match continued with true -> L.append files (loop rest) | false -> files
+  in
+  loop (S.split_on_char '\n' rule)
+
+let shared_args (_ : unit) =
+  concat [[quiet; "-shared"; "-x"; "c"; "-"]; flags ();
+          (match P.is_darwin () with true -> [] | false -> ["-Wl,--no-as-needed"])]
+
+let resolve dir names =
+  match names with
+  | [] -> ([], [])
+  | _ ->
+    let dep = Path.join dir "link.d" in
+    let darwin = P.is_darwin () in
+    let option = match darwin with true -> "-dependency_info" | false -> "--dependency-file" in
+    let args = concat [shared_args (); ["-Xlinker"; option; "-Xlinker"; dep];
+                       L.map library names; ["-o"; "/dev/null"]] in
+    let _ = compile dir args empty_unit in
+    let data = read_file dep in
+    let files = match darwin with true -> darwin_inputs data | false -> make_inputs data in
+    let suffixes = match darwin with true -> [".a"; ".dylib"; ".tbd"] | false -> [".a"; ".so"] in
+    let locate name =
+      let stem = S.append "lib" name in
+      let candidates = L.map (S.append stem) suffixes in
+      let find paths =
+        match paths with
+        | [] ->
+          (match darwin with
+           | true -> None
+           | false -> raise (Sys_error (S.append "Missing linker dependency for -l" name)))
+        | Cons *(path, rest) ->
+          match L.exists (S.equal (Path.basename path)) candidates with
+          | true -> Some (Path.canonical path)
+          | false -> find rest
+      in
+      (name, find files)
+    in
+    let resolved = L.map locate names in
+    let seen = Ptr.make (dirs ()) in
+    let runtime pair =
+      match pair with
+      | _, None -> []
+      | _, Some file ->
+        let path = Path.dirname file in
+        match L.exists (S.equal path) seen.* with
+        | true -> []
+        | false -> seen.* <- Cons (Box.make (path, seen.*)); rpath path
+    in
+    (resolved, L.concat_map runtime resolved)
+
+let%expect_test "dependency records include opcode zero and escaped make paths" =
+  let show parse data =
+    match parse data with
+    | exception Sys_error reason -> print_endline reason
+    | paths -> L.iter print_endline paths
+  in
+  show darwin_inputs "\000ld\000\016one\000\017unused\000\016two\000";
+  show darwin_inputs "\016partial";
+  show make_inputs "missing rule";
+  show make_inputs "out: \\\r\n lib\\ dir/lib.a \\\r\n lib.so\r\n";
+  [%expect {|
+    one
+    two
+    Truncated linker dependency record
+    Missing linker dependency rule
+    lib dir/lib.a
+    lib.so
+    |}]

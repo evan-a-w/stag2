@@ -1,0 +1,121 @@
+module P = Executable.Program
+module X = Native_ir.Instr
+module R = Native_ir.Ty
+module J = Native_ir.Terminator
+module B = Builder
+module L = Core.List
+module I = Core.Int
+module E = Typed.Expr
+
+let checkpoint b events event =
+  let id = Array.length events in
+  Array.push events event;
+  B.effect b (X.Checkpoint (B.word b id))
+
+(* Keep the setjmp frame in the driver, separate from the code whose
+   regions and roots will be unwound. The same handler slot is reused
+   after each protected call. *)
+let protected b emit setup cases =
+  let slot = Exceptions.reserve b in
+  let protect success action failed =
+    let id = B.fresh b.w.serial in
+    let f = B.create b.w id None in
+    B.mark f 0;
+    let mark = B.def f R.I64 X.Region_enter in
+    action f mark;
+    B.effect f (X.Region_exit mark);
+    B.stop f (J.Return None);
+    B.finish f;
+    let h : Exceptions.handler = {slot = slot; caught = B.label b} in
+    let next = B.label b in
+    Exceptions.push b h;
+    B.effect b (X.Direct_call (id,[],None));
+    Exceptions.pop b h;
+    emit success;
+    B.jump b next [];
+    let exn = Exceptions.catch b h in
+    emit P.Failed;
+    let _ = B.runtime b X.Suite_diagnostic [exn] in
+    emit P.Diagnostic;
+    failed next;
+    B.mark b next in
+  protect P.Initialised setup (fun _ -> B.stop b (J.Return None));
+  L.iter (fun test -> protect P.Completed test (fun next -> B.jump b next [])) cases;
+  B.stop b (J.Return None);
+  B.finish b
+
+let run b events setup cases = protected b (checkpoint b events) setup cases
+
+let selected items matches =
+  match P.select_benchmarks matches (L.map Executable.Lower.label_benchmark items) with
+  | Error msg -> raise (Mono_key.Unsupported msg)
+  | Ok xs -> xs
+let entries (s : P.selection) =
+  match s.entries with
+  | P.Single label -> [(label,None,s.iteration)]
+  | P.Arguments (id,args) ->
+    L.map (fun pair -> match pair with label,arg -> (label,Some (id,arg),s.iteration)) args
+let roots entry = match entry with
+  | _,None,body -> [body]
+  | _,Some (_,arg),body -> [arg;body]
+
+(* One loop body serves calibration and all five samples. The timestamp
+   and the parameter dominate the iteration loop. Opaque consumes even
+   pure results so LLVM cannot discard a benchmark as dead code. *)
+let measure b label before_report iterate =
+  let clock _ = B.runtime_value b X.Monotonic_ns [] in
+  let batch = B.label b in let loop = B.label b in let done_ = B.label b in
+  let warm = B.label b in let sample = B.label b in let report = B.label b in
+  let one = B.word b 1 in let zero = B.word b 0 in
+  let slots = B.stack b (Native_layout.Layout.of_shape
+    (Native_layout.Shape.product (L.init 5 (fun _ -> Native_layout.Shape.scalar Native_layout.Shape.Scalar.I64)))) in
+  B.jump b batch [one;zero];
+  let params = B.start b batch [R.I64;R.I64] in
+  let n = L.hd_exn params in let index = L.last_exn params in
+  let start = clock () in
+  B.jump b loop [n];
+  let left = L.hd_exn (B.start b loop [R.I64]) in
+  let mark = B.def b R.I64 X.Region_enter in
+  let value = iterate mark in
+  B.effect b (X.Opaque (match value with None -> left | Some v -> v));
+  B.effect b (X.Region_exit mark);
+  let more = B.label b in
+  B.branch b (B.cmp b X.Eq left one) done_ more;
+  B.mark b more; B.jump b loop [B.bin b X.Sub left one];
+  B.mark b done_;
+  let elapsed = B.bin b X.Sub (clock ()) start in
+  B.branch b (B.cmp b X.Eq index zero) warm sample;
+  B.mark b warm;
+  let again = B.label b in let ready = B.label b in
+  let short = B.cmp b X.Ult elapsed (B.word b 10000000) in
+  let safe = B.cmp b X.Ult n (B.word b 1152921504606846976) in
+  B.branch b (B.bin b X.And short safe) again ready;
+  B.mark b again; B.jump b batch [B.bin b X.Add n n;zero];
+  B.mark b ready; B.jump b batch [n;one];
+  B.mark b sample;
+  let address = B.add b slots (B.bin b X.Mul (B.bin b X.Sub index one) (B.word b 8)) in
+  B.store b address 0 elapsed;
+  let next = B.label b in
+  B.branch b (B.cmp b X.Eq index (B.word b 5)) report next;
+  B.mark b next; B.jump b batch [n;B.bin b X.Add index one];
+  B.mark b report;
+  let minmax x y =
+    let join = B.label b in
+    let edge a c = J.edge join [a;c] in
+    B.stop b (J.Branch (B.cmp b X.Ult x y,edge x y,edge y x));
+    let values = B.start b join [R.I64;R.I64] in
+    (L.hd_exn values,L.last_exn values) in
+  let insert xs x = match xs with
+    | [] -> [x]
+    | Cons *(y,ys) ->
+      match minmax x y with lo,hi ->
+      B.cons lo (insert ys hi) in
+  let times = L.init 5 (fun i -> B.load b slots (I.mul i 8) R.I64) in
+  let median = L.nth_exn (L.fold_left insert [] times) 2 in
+  let print op v = let _ = B.runtime b op [v] in () in
+  before_report ();
+  print X.Print_string (B.text b (String.append label " "));
+  print X.Print_int (B.bin b X.Udiv median n);
+  print X.Print_string (B.text b " ns/op (5 x ");
+  print X.Print_int n;
+  print X.Print_endline (B.text b ")")

@@ -1,0 +1,167 @@
+module I = Core.Int
+module L = Core.List
+module T = Types.Ty
+module P = Types.Primitive
+module R = Native_ir.Ty
+module X = Native_ir.Instr
+module C = Native_ir.Calling_conv
+module K = Mono_key
+module B = Builder
+
+module Float = Types.Floating
+module U = Types.Unsafe_int
+module Scalar = Source.Scalar
+module Lit = Syntax.Literal
+let scalar k = match k with
+  | Scalar.F32 -> R.F32 | Scalar.F64 -> R.F64
+  | _ -> match Scalar.width k with 8 -> R.I8 | 16 -> R.I16 | 32 -> R.I32 | _ -> R.I64
+let scalar_literal b x = match x with
+  | Lit.Unit -> raise (Failure "unit literal") | Lit.String s -> B.text b s | Lit.Char c -> B.byte b (Core.Char.code c)
+  | Lit.Bool v -> B.byte b (match v with true -> 1 | false -> 0)
+  | Lit.Int i -> B.word b i | Lit.Scalar (k,n) -> B.const b (scalar k) n
+let literal b x = match x with Lit.Unit -> None | _ -> Some (scalar_literal b x)
+let predicate p = match p with
+  | P.Lt -> X.Slt | P.Le -> X.Sle | P.Gt -> X.Sgt | P.Ge -> X.Sge | P.Equal -> X.Eq
+  | P.Ult -> X.Ult | P.Ule -> X.Ule | P.Ugt -> X.Ugt | P.Uge -> X.Uge
+let unsafe b op x y =
+  let check c =
+    let valid = match c with
+      | U.Shift -> B.cmp b X.Ult y (B.word b 64)
+      | U.Nonzero -> B.cmp b X.Ne y (B.word b 0)
+      | U.Representable ->
+        B.bin b X.Or (B.cmp b X.Ne x (B.word b I.min_value)) (B.cmp b X.Ne y (B.word b (-1))) in
+    B.guard b valid (U.message op c) in
+  L.iter check (U.conditions op);
+  B.bin b (match op with
+    | U.Lsl -> X.Shl | U.Lsr -> X.Lshr | U.Asr -> X.Ashr
+    | U.Sdiv -> X.Sdiv | U.Srem -> X.Srem | U.Udiv -> X.Udiv | U.Urem -> X.Urem) x y
+let floating b format op args =
+  let x = L.hd_exn args in let t = B.ty b x in
+  match op with
+  | Float.Neg -> B.def b t (X.Fneg x)
+  | Float.Abs ->
+    let bits = match format with Float.Single -> R.I32 | Float.Double -> R.I64 in
+    let mask = B.const b bits (I.bnot (Float.sign format)) in
+    B.cast b X.Bitcast (B.bin b X.And (B.cast b X.Bitcast x bits) mask) t
+  | Float.Compare p ->
+    let code = match p with Float.Equal -> X.Oeq | Float.Lt -> X.Olt
+      | Float.Le -> X.Ole | Float.Gt -> X.Ogt | Float.Ge -> X.Oge in
+    B.def b R.I8 (X.Fcmp (code,x,L.last_exn args))
+  | Float.Arithmetic a ->
+    let code = match a with Float.Add -> X.Fadd | Float.Sub -> X.Fsub
+      | Float.Mul -> X.Fmul | Float.Div -> X.Fdiv in
+    let v = B.def b t (X.Fbinop (code,x,L.last_exn args)) in
+    let nan = B.def b R.I8 (X.Fcmp (X.Uno,v,v)) in
+    B.choose b nan t (fun _ -> B.const b t (Float.canonical_nan format)) (fun _ -> v)
+let array_elt ctx ty = match T.view (K.head ctx ty) with
+  | T.Array x -> K.layout ctx x | _ -> raise (K.Unsupported "array type")
+module A = Native_layout.Layout
+module S = Native_layout.Shape
+let pointer_sum (l : A.t) =
+  match l.size,l.kind with
+  | 8,A.Union (_,A.Niche (Native_layout.Leaf.Ptr 0,1,[(0,0)])) -> ()
+  | _ -> raise (Failure "runtime nullable pointer ABI")
+let strings ctx ty =
+  pointer_sum (K.layout ctx ty);
+  match T.view (K.head ctx ty) with
+  | T.List item ->
+    let pair = K.layout ctx (K.make ctx (T.Tuple [item;ty])) in
+    (match pair.size,(B.field pair 0).offset,(B.field pair 1).offset,Native_layout.Bitmap.is_ptr_only 2 pair.bitmap with
+     | 16,0,8,true -> () | _ -> raise (Failure "string list ABI"))
+  | _ -> raise (Failure "expected string list")
+let scalar_op b op args =
+  let runtime r = B.runtime_value b r args in
+  let x = L.hd_exn args in
+  let y = L.last_exn args in
+  match op with
+  | P.Int_binary bin ->
+    (match bin with
+     | P.Add -> B.bin b X.Add x y | P.Sub -> B.bin b X.Sub x y | P.Mul -> B.bin b X.Mul x y
+     | P.Div -> runtime X.Int_div | P.Rem -> runtime X.Int_rem
+     | P.Band -> B.bin b X.And x y | P.Bor -> B.bin b X.Or x y | P.Bxor -> B.bin b X.Xor x y
+     | P.Unsafe k -> unsafe b k x y
+     | P.Compare ->
+       let bit k = B.cast b X.Zext (B.cmp b k x y) R.I64 in B.bin b X.Sub (bit X.Sgt) (bit X.Slt))
+  | P.Int_unary P.Neg -> B.def b R.I64 (X.Neg x)
+  | P.Int_unary P.Bnot -> B.def b R.I64 (X.Not x)
+  | P.Int_predicate p -> B.cmp b (predicate p) x y
+  | P.Pack k -> B.cast b (match Scalar.conversion k with Scalar.Float_bits _ -> X.Bitcast | _ -> X.Trunc) x (scalar k)
+  | P.Unpack k ->
+    (match Scalar.conversion k with
+     | Scalar.Float_bits u -> B.cast b X.Bitcast x (scalar u)
+     | Scalar.Integer s -> B.cast b (match s with Scalar.Signed -> X.Sext | _ -> X.Zext) x R.I64)
+  | P.Float (format,k) -> floating b format k args
+  | P.Bool_not -> B.bin b X.Xor x (B.byte b 1)
+  | P.Char_code -> B.cast b X.Zext x R.I64
+  | P.Scalar_equal P.String -> runtime X.String_equal
+  | P.Scalar_equal _ -> B.cmp b X.Eq x y
+  | P.Char_of_code -> runtime X.Char_of_code | P.Char_to_string -> runtime X.Char_to_string
+  | P.String_length -> runtime X.String_len
+  | P.String_get ->
+    let n = B.runtime_value b X.String_len [x] in
+    let ok = B.label b in let bad = B.label b in
+    B.branch b (B.cmp b X.Ult y n) ok bad; B.mark b bad;
+    let append a v = B.runtime_value b X.String_append [a;v] in
+    let number i = B.runtime_value b X.Int_to_string [i] in
+    let a = append (B.text b "String.get: index ") (number y) in
+    let msg = append (append a (B.text b " out of bounds of a string of length ")) (number n) in
+    let _ = B.runtime b X.Invalid [msg] in
+    B.stop b Native_ir.Terminator.Unreachable; B.mark b ok;
+    B.load b (B.add b x y) 0 R.I8
+  | P.String_compare -> runtime X.String_compare | P.String_append -> runtime X.String_append
+  | P.String_sub -> runtime X.String_sub
+  | P.Int_to_string -> runtime X.Int_to_string
+  | P.Read_file -> runtime X.Read_file
+  | P.Offset P.Compose -> B.bin b X.Add x y
+  | P.Array_capacity -> Arrays.capacity b x | P.Array_length -> Arrays.length b x
+  | _ -> raise (K.Unsupported "non-scalar primitive")
+
+let lower (b : B.t) live op domains args result =
+  let ctx = b.w.types in
+  let arg_ty = L.hd_exn domains in
+  let elt _ = array_elt ctx arg_ty in
+  let runtime r = B.runtime b r (B.regs args) in
+  let x _ = B.need (L.hd_exn args) in
+  let y = L.last_exn args in
+  match op with
+  | P.String_concat ->
+    strings ctx (L.last_exn domains);
+    B.runtime b X.String_concat [x (); B.load b (B.need y) 0 B.gc]
+  | P.Write_file -> runtime X.Write_file
+  | P.Argv | P.Read_line ->
+    let p = runtime (match op with P.Argv -> X.Argv | _ -> X.Read_line) in
+    (match op with P.Argv -> strings ctx result | _ -> pointer_sum (K.layout ctx result));
+    let slot = B.stack b (K.layout ctx result) in B.store b slot 0 (B.need p); Some slot
+  | P.Exit ->
+    let _ = runtime X.Exit in
+    (* Exit is polymorphic in its unreachable continuation. Keep a
+       correctly typed result for the enclosing expression. *)
+    let l = K.layout ctx result in
+    (match C.classify l with
+     | C.Unit -> None | C.Indirect _ -> Some (B.stack b l)
+     | C.Ptr -> Some (B.const b B.gc 0) | C.Scalar t -> Some (B.const b t 0))
+  | P.Print_int -> runtime X.Print_int | P.Print_char -> runtime X.Print_char
+  | P.Print_string -> runtime X.Print_string | P.Print_endline -> runtime X.Print_endline
+  | P.Prerr_endline -> runtime X.Prerr_endline | P.Flush -> runtime X.Flush
+  | P.Offset (P.Ptr_at | P.Box_at) ->
+    (match T.view (K.head ctx result) with
+     | T.Ptr (t,_) | T.Box t -> (match (K.layout ctx t).size with
+       | 0 -> Some (x ()) | _ -> Some (B.add b (x ()) (B.need y)))
+     | _ -> raise (K.Unsupported "offset result"))
+  | P.Box_make | P.Ptr_make ->
+    let l = K.layout ctx arg_ty in let p = B.heap b l in B.write b p 0 l y; Some p
+  | P.Array_get -> Arrays.get b (elt ()) (x ()) (B.need y)
+  | P.Array_set -> Arrays.set b (elt ()) (x ()) (B.need (L.nth_exn args 1)) y
+  | P.Array_drop -> Arrays.shrink b (elt ()) (x ()) false
+  | P.Array_clear -> Arrays.shrink b (elt ()) (x ()) true
+  | P.Array_push -> Arrays.push b (elt ()) (x ()) y
+  | P.Array_make -> Some (Arrays.make b (array_elt ctx result) (x ()) y)
+  | P.Raise ->
+    B.stop b (Native_ir.Terminator.Raise (x ()));
+    B.unreachable_result b (K.layout ctx result)
+  | P.Coroutine_resume -> Coroutines.resume b live arg_ty (x ()) y result
+  | P.Code_run ->
+    let thunk = B.code_field b (x ()) (Typed.Template.field Typed.Template.Callable) in
+    (* The closed quotation's empty context occupies no argument register. *)
+    B.apply b live (B.need thunk) None (K.layout ctx result)
+  | _ -> Some (scalar_op b op (B.regs args))

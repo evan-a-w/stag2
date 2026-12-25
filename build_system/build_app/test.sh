@@ -2,13 +2,14 @@
 set -euo pipefail
 compiler=$1
 host=$(cd "$(dirname "$0")/../.." && pwd)/bootstrap/node
-# Exercise the Node adapter directly so a broken limit cannot hang a Stag test.
-node "$(dirname "$0")/test_timeout.mjs"
 mkdir "$2"
 cd "$2"
 
 run_build() {
-  "$host" "$compiler" "$@"
+  case $compiler in
+    *.mjs) "$host" "$compiler" "$@" ;;
+    *) "$compiler" "$@" ;;
+  esac
 }
 
 reject() {
@@ -54,8 +55,17 @@ cmp expected actual
 run_build compile demo --target=js
 node demo.mjs > actual
 cmp expected actual
-# Only the tail following -- belongs to the program, even on a cache hit.
 cp main.stag original-main
+# A flat array lowers to a long chain of lets. Emitting it must not consume
+# one native stack frame per element.
+(
+  node -e 'console.log("let _ = print_endline (Int.to_string (Array.length [|" + Array(3500).fill("1").join(";") + "|]))")' > main.stag
+  run_build compile --target=js -o flat.mjs demo
+  printf '3500\n' > flat.expected
+  node flat.mjs > flat.actual
+  cmp flat.expected flat.actual
+)
+# Only the tail following -- belongs to the program, even on a cache hit.
 printf 'let _ = Core.List.iter print_endline (argv ())\n' > main.stag
 run_build exec demo > actual
 test ! -s actual
@@ -122,6 +132,22 @@ run_build promote
   printf '(test_timeout slow interpreter 1ms)\n' > stag-project
   printf 'let loop n = match Int.equal n 0 with true -> () | false -> loop (Int.sub n 1)\nlet%%expect_test "bounded" = loop 100000\n' > slow/example.stag
   reject test-timeout test slow
+  run_build test --js slow
+
+  # A finite worker delay also bounds the test if the coordinator loses the deadline.
+  echo '(test (name slow) (js_externals delay.mjs))' > slow/stag
+  cat > slow/delay.mjs <<'JS'
+export function delay() {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000)
+}
+JS
+  cat > slow/example.stag <<'STAG'
+external delay : unit -> unit = "delay" [@@js]
+let%expect_test "bounded" = delay ()
+STAG
+  echo '(test_timeout slow js 2s)' > stag-project
+  reject 'JS test worker timed out (suite 0)' test --js slow
+  echo '(test_timeout slow js 60s)' > stag-project
   run_build test --js slow
 )
 
@@ -329,7 +355,7 @@ STAG
     run_build bench absent >out
     test ! -s out
     reject 'main.stag:2:17: unsupported-external:' bench 'cases/js_only 3'
-    check_entries 5
+    check_entries 1
   done
   echo 'let final = print_int (js_only 42)' >>main.stag
   run_build compile --target=js -o demo.mjs demo
@@ -345,6 +371,75 @@ STAG
   reject 'main.stag:2:39: unsupported-external:' test checks
   reject 'main.stag:2:39: unsupported-external:' test --jit checks
   run_build test --js checks
+)
+
+# Reporting a source error must not need a runtime, even on a cache miss.
+(
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  cd "$scratch"
+  export STAG2_RUNTIME_A="$PWD/missing.a" STAG2_RUNTIME_BC="$PWD/missing.bc"
+  touch stag-project
+  echo '(executable (name invalid))' > stag
+  echo 'let _ = unknown_value' > main.stag
+  for mode in 0 1; do
+    export STAG_CACHE=$mode
+    reject 'unbound-value' compile --target=native invalid
+    reject 'unbound-value' exec --jit invalid
+  done
+  echo '(test (name invalid))' > stag
+  reject 'unbound-value' test --jit invalid
+)
+
+# All three O0 entrypoints consume the same LLVM artefact.
+(
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  cd "$scratch"
+  export STAG_CACHE=1 STAG_CACHE_DIR="$PWD/cache"
+  touch stag-project
+  echo '(executable (name shared))' > stag
+  echo 'let _ = print_int 42' > main.stag
+  run_build compile --target=llvm -o shared.ll shared
+  ln "$STAG_CACHE_DIR"/v1/t3/*/*.s2bc original
+  run_build compile --target=native -O0 -o shared-bin shared
+  test "$(./shared-bin)" = 42
+  test "$(run_build exec --jit -O0 shared)" = 42
+  entries=("$STAG_CACHE_DIR"/v1/t3/*/*.s2bc)
+  test "${#entries[@]}" -eq 1
+  test "${entries[0]}" -ef original
+)
+
+# A native cache hit replays both files with one visible setup, even
+# without an executable program or interpreter suite in the cache.
+(
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  cd "$scratch"
+  export STAG_CACHE=1 STAG_CACHE_DIR="$PWD/cache"
+  touch stag-project
+  echo '(test (name replay))' > stag
+  cat > first.stag <<'STAG'
+let _ = print_endline "setup"
+let%expect_test "first" = print_int 42; [%expect {| 42 |}]
+STAG
+  echo 'let%expect_test "second" = print_int 7; [%expect {| 7 |}]' > second.stag
+  for mode in cold warm; do
+    run_build test --jit -j 2 replay >actual
+    test "$(cat actual)" = setup
+    test ! -d "$STAG_CACHE_DIR/v1/t2"
+    entries=("$STAG_CACHE_DIR"/v1/t3/*/*.s2bc)
+    test "${#entries[@]}" -eq 1
+    if [[ $mode == cold ]]; then
+      ln "${entries[0]}" original
+    else
+      test "${entries[0]}" -ef original
+    fi
+  done
+  run_build test --jit -O1 replay >actual
+  test "$(cat actual)" = setup
+  entries=("$STAG_CACHE_DIR"/v1/t3/*/*.s2bc)
+  test "${#entries[@]}" -eq 2
 )
 
 source_file=../test/check.stag
@@ -367,6 +462,8 @@ let%bench "after" = 3
 STAG
 run_build test checks >out
 test ! -s out
+run_build bench --interpreter 'addition/arg 2' >out
+grep -Eq '^checks/addition/arg 2 [0-9]+ ns/op' out
 run_build bench 'addition/arg 2' >out
 grep -Eq '^checks/addition/arg 2 [0-9]+ ns/op' out
 test "$(wc -l <out)" -eq 1
@@ -583,10 +680,16 @@ STAG
   test "$(wc -l < cold.err)" -eq 2
   for action in test bench; do
     export STAG_CACHE_DIR="$PWD/cache-$action"
-    run_build "$action" >out 2>first.err
+    args=("$action")
+    if [[ $action == bench ]]; then args+=(--interpreter); fi
+    run_build "${args[@]}" >out 2>first.err
     cmp cold.err first.err
-    check_warm t2 "$action"
+    check_warm t2 "${args[@]}"
   done
+  export STAG_CACHE_DIR="$PWD/cache-jit"
+  run_build test --jit checks >out 2>first.err
+  cmp cold.err first.err
+  check_warm t3 test --jit checks
 
   # Both test targets own a Check module. Their shared dependency reports once.
   mkdir other
@@ -845,7 +948,7 @@ STAG
   cd "$js_proj"
   printf 'A\000B\377' > expected_setup
   # Invalid flag combinations exit 2
-  for bad in "--js --jit" "--js -fuel 10" "--js -j 0" "--js -j -1" "--js --js" "--js -js" "-j 2" "--jit -j 2" "--jobs=2"; do
+  for bad in "--js --jit" "--js -fuel 10" "--js -j 0" "--js -j -1" "--js --js" "--js -js" "-j 2" "--jobs=2"; do
     st=0
     # shellcheck disable=SC2086
     run_build test $bad suite >/dev/null 2>bad.err || st=$?

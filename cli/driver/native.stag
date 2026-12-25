@@ -1,0 +1,151 @@
+module L = Core.List
+module S = Core.String
+module P = Host.Platform
+module A = Host.Assets
+module Path = Host.Path
+module Io = Host.Io
+module D = P.Stdio
+module W = Source.Binary.Writer
+
+let concat = Linker.concat
+
+let key parts =
+  let w = W.create () in
+  L.iter (W.string w) parts;
+  P.digest (W.finish w)
+
+let version = "native-mono-v1"
+let backend_key opt =
+  key [version; Opt_level.flag opt; (match Opt_level.optimise opt with true -> "opt" | false -> "plain")]
+
+let runtime_digest path =
+  let cached = Ptr.make None in
+  fun (_ : unit) ->
+    match cached.* with
+    | Some hash -> hash
+    | None ->
+      let hash = P.digest (read_file (path ())) in
+      cached.* <- Some hash;
+      hash
+
+let jit_identity = runtime_digest A.runtime_bc
+
+let tool dir =
+  let pair item = match item with name, value -> [name; value] in
+  key (L.append [version; A.clang (); Linker.compile dir ["--version"] ""]
+         (L.concat_map pair (Io.compiler_env ())))
+
+(* Compile privately, then publish atomically. A read-only cache is optional. *)
+let artefact publish dir cache name build =
+  let local = Path.join dir name in
+  match cache with
+  | None | Some "" -> build local; local
+  | Some base ->
+    let target = Path.join (Path.absolute base) name in
+    match Io.is_file target with
+    | true -> target
+    | false ->
+      build local;
+      match Io.publish_cache publish target (read_file local) with true -> target | false -> local
+
+let library_inputs dir cache compiler names =
+  let shared_args = Linker.shared_args () in
+  let darwin = P.is_darwin () in
+  let suffix = match darwin with true -> ".dylib" | false -> ".so" in
+  let result = Linker.resolve dir names in
+  match result with
+  | resolved, runtime ->
+    let flush pending =
+      match pending with
+      | [] -> []
+      | _ ->
+        let group = L.rev pending in
+        let option item =
+          let prefix = match darwin with true -> "-Wl,-reexport-l" | false -> "-l" in
+          match item with name, _ -> S.append prefix name
+        in
+        let inputs item =
+          match item with
+          | name, None -> [name]
+          | _, Some file -> [file; P.digest (read_file file)]
+        in
+        let args = concat [shared_args; runtime; L.map option group] in
+        let hash = key (concat [[compiler]; args; L.concat_map inputs group]) in
+        let build output =
+          let _ = Linker.compile dir (L.append args ["-o"; output]) Linker.empty_unit in ()
+        in
+        ["--library"; artefact P.publish_executable dir cache (S.append hash suffix) build]
+    in
+    (* A shared handle cannot span an archive without changing symbol order. *)
+    let loop pending rest =
+      match rest with
+      | [] -> flush pending
+      | Cons *(item, tail) ->
+        let shared (_ : unit) = loop (Cons (Box.make (item, pending))) tail in
+        match item with
+        | _, Some path ->
+          (match S.ends_with ".a" path with
+           | true -> concat [flush pending; ["--archive"; path]; loop [] tail]
+           | false -> shared ())
+        | _, None -> shared ()
+    in
+    loop [] resolved
+
+let source path = Path.join "." path
+
+(* Nix wrappers may enable fortification, which requires optimisation.
+   -Wp only affects inputs that actually run the C preprocessor. *)
+let preprocessing opt =
+  match opt with Opt_level.O0 -> ["-Wp,-U_FORTIFY_SOURCE"] | _ -> []
+
+let c_inputs dir (inputs : Native_inputs.t) =
+  match Array.length inputs.c_sources, Array.length inputs.c_libraries with
+  | 0, 0 -> []
+  | _ ->
+    (* The shared-library shim is independent of guest optimisation.
+       C bitcode includes the exact level through options below. *)
+    let compiler = match inputs.cache_dir with
+      | None | Some "" -> ""
+      | Some _ -> key [tool dir; jit_identity ()] in
+    let common = [Opt_level.flag inputs.opt; Linker.quiet; "-pthread"; "-fPIC"] in
+    let options = L.append common ["-x"; "cpp-output"; "-c"; "-emit-llvm"; "-"] in
+    let bitcode file =
+      let args = concat [common; preprocessing inputs.opt; ["-I"; A.include_dir (); "-E"; source file]] in
+      let bytes = Linker.compile dir args "" in
+      let hash = key (concat [[compiler]; options; [bytes]]) in
+      let build output =
+        let _ = Linker.compile dir (L.append options ["-o"; output]) bytes in ()
+      in
+      ["--bitcode"; artefact P.replace dir inputs.cache_dir (S.append hash ".bc") build]
+    in
+    L.append (L.concat_map bitcode (Array.to_list inputs.c_sources))
+      (library_inputs dir inputs.cache_dir compiler (Array.to_list inputs.c_libraries))
+
+let jit_inputs dir (inputs : Native_inputs.t) =
+  L.append [Opt_level.flag inputs.opt; "--runtime-bitcode"; A.runtime_bc ()] (c_inputs dir inputs)
+
+let invoke args timeout =
+  match Io.require (P.spawn (Array.of_list args) timeout D.Inherit D.Inherit D.Inherit) with
+  | P.Exited n -> n
+  | P.Signaled n -> raise (Sys_error (S.append "Terminated by signal " (Int.to_string n)))
+  | P.Timed_out -> raise (Sys_error "Process timed out")
+
+let run_jit bytes args timeout inputs =
+  Io.attempt (fun _ -> Io.with_dir "stag-jit-" (fun dir ->
+    let file = Path.join dir "program.ll" in
+    write_file file bytes;
+    invoke (concat [[A.jit (); "--exec"]; jit_inputs dir inputs; [file]; args]) timeout))
+
+let link_native output bytes (inputs : Native_inputs.t) =
+  Io.attempt (fun _ -> Io.with_dir "stag-link-" (fun dir ->
+    let file = Path.join dir "program.ll" in
+    write_file file bytes;
+    let names = Array.to_list inputs.c_libraries in
+    let runtime = match Linker.resolve dir names with _, paths -> paths in
+    invoke (concat [
+      [A.clang (); Opt_level.flag inputs.opt]; preprocessing inputs.opt;
+      [Linker.quiet; "-Wno-override-module"; file;
+       "-pthread"; "-I"; A.include_dir ()];
+      L.map source (Array.to_list inputs.c_sources);
+      Linker.flags (); runtime; L.map Linker.library names; Linker.runtime_args (); ["-o"; source output]
+    ]) 0))

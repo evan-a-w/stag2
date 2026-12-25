@@ -5,7 +5,7 @@ bin=$(cd "$1" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
-unset STAG2_JIT STAG2_CLANG STAG2_RUNTIME
+unset STAG2_JIT STAG2_CLANG STAG2_LIBDIR STAG2_NODE STAG2_RUNTIME_A STAG2_RUNTIME_BC
 touch stag-project
 printf '(executable (name stag))\n' > stag
 cp stag original

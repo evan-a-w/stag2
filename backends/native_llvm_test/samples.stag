@@ -1,0 +1,242 @@
+module I = Core.Int
+module L = Core.List
+module X = Native_ir.Instr
+module T = Native_ir.Ty
+module E = Native_ir.Terminator
+module B = Native_ir.Block
+module F = Native_ir.Func
+module P = Native_ir.Program
+module Bits = Native_layout.Bitmap
+module Slot = Native_ir.Stack_slot
+module Exn = Native_ir.Exn_slot
+
+let gc = T.Ptr T.Gc
+let raw = T.Ptr T.Raw
+let d = X.def
+let effect = X.effect
+let edge = E.edge
+let block id params body term : B.t = {id = id; params = params; body = body; term = term}
+let fn id ret blocks : F.t =
+  {id = id; blocks = blocks; ret_ty = ret; slots = []; exceptions = []; uses_caller_region = false}
+let program functions : P.t =
+  {functions = functions; entry = 0; statics = []; globals = []; exceptions = []}
+
+module H = Native_layout.Header
+let word x n = d x T.I64 (X.Const_i64 n)
+let header x h = word x (H.encode H.Unmarked h)
+let collect = effect (X.Runtime_call (X.Collect, []))
+let ret x = E.Return (Some x)
+let jump target args = E.Jump (edge target args)
+let call id args = X.Direct_call (id, args, Some T.I64)
+let load p off = X.Load (p, off, T.I64)
+let store p off x = effect (X.Store (p, off, x, T.I64))
+let invoke name params result args =
+  X.Extern_c_call (name, {params = params; result = result}, args)
+let long = X.Plain T.I64
+let expect x y = effect (invoke "check_word" [long;long] None [x;y])
+let pointer_slot : Slot.t = {id = 1; size = 8; align = 8; bitmap = Bits.single_ptr}
+let scalar_slot : Slot.t = {id = 2; size = 8; align = 8; bitmap = Bits.empty}
+
+let loop = fn 1 (Some T.I64) [
+  block 0 [(0,T.I64)] [word 1 0; word 2 1] (jump 1 [0;1]);
+  block 1 [(3,T.I64);(4,T.I64)] [
+    d 5 T.I64 (X.Binop (X.Sub,3,2)); d 6 T.I64 (X.Binop (X.Add,4,2));
+    d 7 T.I8 (X.Icmp (X.Eq,5,1))] (E.Branch (7,edge 2 [],edge 1 [5;6]));
+  block 2 [] [] (ret 6)]
+
+let mutual id next =
+  let f = fn id (Some T.I64) [
+    block 0 [(0,T.I64)] [word 1 0; word 2 1; d 3 T.I8 (X.Icmp (X.Eq,0,1))]
+      (E.Branch (3,edge 1 [],edge 2 []));
+    block 1 [] [word 4 id] (ret 4);
+    block 2 [] [d 5 T.I64 (X.Binop (X.Sub,0,2))] (E.Tail_call (E.Direct next,[5]))] in
+  {f with slots = [pointer_slot]}
+
+let add_capture = fn 4 (Some T.I64) [
+  block 0 [(0,gc);(1,T.I64)] [d 2 T.I64 (load 0 8); d 3 T.I64 (X.Binop (X.Add,1,2))] (ret 3)]
+let identity = fn 5 (Some T.I64) [block 0 [(0,gc);(1,T.I64)] [] (ret 1)]
+let apply = fn 6 (Some T.I64) [
+  block 0 [(0,gc);(1,T.I64)] [d 2 raw (X.Load (0,0,raw))] (E.Tail_call (E.Indirect (2,Some T.I64),[0;1]))]
+
+let closures = fn 7 (Some T.I64) [
+  block 0 [] [
+    header 0 (H.Byte_length 16); d 1 gc (X.Gc_alloc 0); d 2 raw (X.Fn_addr 4);
+    word 3 40; store 1 8 3; effect (X.Store (1,0,2,raw));
+    d 4 raw (X.Load (1,0,raw)); word 5 2;
+    d 6 T.I64 (X.Indirect_call (4,[1;5],Some T.I64));
+    collect; d 7 T.I64 (call 6 [1;5]); expect 6 7;
+    d 8 gc (X.Static_addr 1); d 9 raw (X.Load (8,0,raw));
+    d 10 T.I64 (X.Indirect_call (9,[8;7],Some T.I64))] (ret 10)]
+
+let duplicate_edges = fn 8 (Some T.I64) [
+  block 0 [(0,T.I8)] [word 1 40; word 2 2] (E.Branch (0,edge 1 [1],edge 1 [2]));
+  block 1 [(3,T.I64)] [] (E.Switch (0,[(1,edge 2 [2]);(2,edge 2 [1])],edge 2 [2]));
+  block 2 [(4,T.I64)] [d 5 T.I64 (X.Binop (X.Add,3,4))] (ret 5)]
+
+let memory =
+  let module S = Native_layout.Shape in
+  let module A = Native_layout.Layout in
+  let module Path = Native_layout.Path in
+  let mixed = A.of_shape (S.product [S.scalar S.Scalar.I64; S.union [S.unit;S.Ptr]; S.union [S.unit;S.bool]]) in
+  let ptr_off = A.address_offset mixed [Path.Field 1] in
+  let flag_off = A.address_offset mixed [Path.Field 2] in
+  let niche = match (A.write_plan mixed [Path.Field 2] 0).discriminant with
+    | Some (_,k) -> k | _ -> raise (Failure "missing niche") in
+  let desc : X.descriptor = {bytes = mixed.size; bitmap = mixed.bitmap} in
+  let local : Slot.t = {id = 3; size = mixed.size; align = mixed.align; bitmap = mixed.bitmap} in
+  let f = fn 9 (Some T.I64) [
+    block 0 [] [
+      header 0 (H.Byte_length 16); d 1 gc (X.Gc_alloc 0); word 2 8; word 3 42;
+      store 1 8 3; d 4 gc (X.Ptr_add (1,2)); collect;
+      d 5 gc (X.Gc_alloc_fixed desc); effect (X.Store (5,ptr_off,4,gc));
+      d 6 T.I8 (X.Const_i8 niche); effect (X.Store (5,flag_off,6,T.I8)); store 5 0 3;
+      d 7 raw (X.Stack_slot_addr 3); word 8 mixed.size; effect (X.Memcpy (7,5,8));
+      effect (X.Memzero (5,8)); collect;
+      word 9 2; d 10 gc (X.Gc_alloc_array (desc,9)); word 11 (I.add mixed.size 8);
+      d 12 gc (X.Ptr_add (10,11)); effect (X.Memcpy (12,7,8)); effect (X.Memzero (7,8));
+      d 13 raw (X.Global_addr 0); effect (X.Store (13,8,10,gc)); collect;
+      d 14 gc (X.Load (13,8,gc)); d 15 gc (X.Ptr_add (14,11));
+      d 16 T.I8 (X.Load (15,flag_off,T.I8)); d 17 T.I64 (X.Cast (X.Zext,16,T.I64)); expect 17 9;
+      d 18 gc (X.Load (15,ptr_off,gc)); d 19 T.I64 (load 18 0);
+      d 20 gc (X.Null_ptr T.Gc); effect (X.Store (15,ptr_off,20,gc)); collect;
+      d 21 T.I64 (load 15 0); expect 19 21] (ret 19)] in
+  {f with slots = [local]}
+
+let unwind =
+  let handler : Exn.t = {id = 0} in
+  let f = fn 10 (Some T.I64) [
+    block 0 [] [
+      d 0 T.I64 X.Region_enter; header 1 (H.Byte_length 8);
+      d 22 gc (X.Gc_alloc 1); word 23 42; store 22 0 23;
+      d 2 gc (X.Region_alloc (0,1)); d 3 raw (X.Stack_slot_addr 2); word 4 0;
+      store 3 0 4; effect (X.Exn_push 0);
+      d 5 T.I32 (X.Exn_setjmp 0); d 6 T.I32 (X.Const_i32 0);
+      d 7 T.I8 (X.Icmp (X.Eq,5,6))] (E.Branch (7,edge 1 [],edge 2 []));
+    block 1 [] [
+      word 8 40; store 2 0 8; word 9 2; store 3 0 9;
+      d 10 T.I64 X.Region_enter; header 11 (H.Byte_length 70000);
+      d 12 gc (X.Region_alloc (10,11)); store 12 0 8; header 13 (H.Inline (1,0));
+      d 14 gc (X.Gc_alloc 13); word 15 7; store 14 0 15] (E.Raise 14);
+    block 2 [] [d 24 T.I64 (load 22 0); expect 24 23; collect; d 16 gc X.Take_pending_exn; d 17 T.I64 (load 16 0);
+      word 18 7; expect 17 18; d 19 T.I64 (load 2 0); d 20 T.I64 (load 3 0);
+      d 21 T.I64 (X.Binop (X.Add,19,20)); effect (X.Region_exit 0)] (ret 21)] in
+  {f with exceptions = [handler]; slots = [scalar_slot]}
+
+let strings =
+  let str = X.Plain gc in
+  let f = fn 11 (Some T.I64) [
+    block 0 [] [
+      d 0 raw (X.Stack_slot_addr 1); d 1 gc (X.Static_addr 0);
+      d 2 gc (invoke "two_strings" [str;X.Plain raw] (Some str) [1;0]);
+      collect; d 3 gc (X.Load (0,0,gc));
+      d 4 T.I64 (X.Runtime_call (X.String_len,[2]));
+      d 5 T.I64 (X.Runtime_call (X.String_len,[3]));
+      d 6 T.I8 (X.Const_i8 255); d 7 T.I16 (X.Const_i16 (-2));
+      d 8 T.I8 (invoke "truth" [X.Unsigned T.I8; X.Signed T.I16] (Some X.Bool) [6;7]);
+      d 9 T.I64 (X.Cast (X.Zext,8,T.I64)); word 10 1; expect 9 10;
+      d 11 T.I64 (X.Binop (X.Add,4,5))] (ret 11)] in
+  {f with slots = [pointer_slot]}
+
+let numeric =
+  let desc : X.descriptor = {bytes = 8; bitmap = Bits.empty} in
+  fn 12 (Some T.I64) [block 0 [] [
+    d 0 T.F32 (X.Const_f32 1073741824); d 1 T.F64 (X.Cast (X.Fpext,0,T.F64));
+    word 2 21; d 3 T.F64 (X.Cast (X.Sitofp,2,T.F64)); d 4 T.F64 (X.Fbinop (X.Fmul,1,3));
+    d 5 T.I64 (X.Cast (X.Fptosi,4,T.I64)); effect (X.Opaque 5);
+    d 6 T.I64 X.Region_enter; d 7 gc (X.Region_alloc_fixed (6,desc));
+    d 8 gc (X.Region_alloc_array (6,desc,2)); store 7 0 5; word 9 8;
+    d 10 gc (X.Ptr_add (8,9)); effect (X.Memcpy (10,7,9)); collect;
+    d 11 T.I64 (load 10 0); effect (X.Region_exit 6)] (ret 11)]
+
+(* The borrowed address is the only remaining reference in the caller. *)
+let read_borrow = fn 13 (Some T.I64) [block 0 [(0,raw)] [
+  collect; d 1 T.I8 (X.Load (0,0,T.I8)); d 2 T.I64 (X.Cast (X.Zext,1,T.I64))] (ret 2)]
+let borrow indirect =
+  let k = match indirect with true -> 15 | false -> 14 in
+  let invoke = match indirect with
+    | false -> call 13 [3]
+    | true -> X.Indirect_call (4,[3],Some T.I64) in
+  fn k (Some T.I64) [block 0 [] [
+    header 0 (H.Byte_length 1); d 1 gc (X.Gc_alloc 0); d 2 T.I8 (X.Const_i8 42);
+    effect (X.Store (1,0,2,T.I8)); d 3 raw (X.Runtime_call (X.String_data,[1]));
+    d 4 raw (X.Fn_addr 13); d 5 T.I64 invoke] (ret 5)]
+
+let write_field = fn 16 None [block 0 [(0,raw)] [word 1 42; store 0 0 1] (E.Return None)]
+let may_raise = fn 17 None [block 0 [] [
+  header 0 (H.Inline (1,0)); d 1 gc (X.Gc_alloc 0); word 2 7; store 1 0 2] (E.Raise 1)]
+let return_address = fn 24 (Some raw) [block 0 [(0,raw)] [] (ret 0)]
+let catch_through id setup address =
+  let f = fn id (Some T.I64) [
+    block 0 [] (L.concat [[d 0 raw (X.Stack_slot_addr 2)]; setup; [effect (X.Exn_push 0);
+      d 1 T.I32 (X.Exn_setjmp 0); d 2 T.I32 (X.Const_i32 0); d 3 T.I8 (X.Icmp (X.Eq,1,2))]])
+      (E.Branch (3,edge 1 [],edge 2 []));
+    block 1 [] [effect (X.Direct_call (16,[address],None)); effect (X.Direct_call (17,[],None));
+      effect (X.Exn_pop 0); word 4 0] (ret 4);
+    block 2 [] [d 5 gc X.Take_pending_exn; d 6 T.I64 (load address 0)] (ret 6)] in
+  {f with slots = [scalar_slot]; exceptions = [{id = 0}]}
+
+let catch_write = catch_through 18 [] 0
+(* Only the helper result is live across setjmp. *)
+let catch_alias = catch_through 25 [d 7 raw (X.Direct_call (24,[0],Some raw))] 7
+
+let reuse dirty =
+  let mixed : Slot.t = {id = 1; size = 16; align = 8; bitmap = Bits.shift 1 Bits.single_ptr} in
+  let ops = match dirty with
+    | true -> [word 1 42; store 0 0 1]
+    | false -> [d 1 T.I64 (load 0 0)] in
+  let id = match dirty with true -> 19 | false -> 20 in
+  let f = fn id (Some T.I64) [block 0 [] (L.append [d 0 raw (X.Stack_slot_addr 1)] ops) (ret 1)] in
+  {f with slots = [mixed]}
+
+let pointer_loop = fn 21 (Some T.I64) [
+  block 0 [] [header 0 (H.Byte_length 8); d 1 gc (X.Gc_alloc 0); word 2 0; store 1 0 2;
+    word 3 1; word 4 42] (jump 1 [1]);
+  block 1 [(5,gc)] [collect; d 6 T.I64 (load 5 0); d 7 T.I8 (X.Icmp (X.Eq,6,4))]
+    (E.Branch (7,edge 3 [],edge 2 []));
+  block 2 [] [d 8 gc (X.Gc_alloc 0); d 9 T.I64 (X.Binop (X.Add,6,3)); store 8 0 9] (jump 1 [8]);
+  block 3 [] [] (ret 6)]
+
+let retired =
+  let f = fn 22 (Some T.I64) [block 0 [] [
+    d 0 raw (X.Stack_slot_addr 1); effect (X.Opaque 0); d 1 T.I64 X.Region_enter;
+    header 2 (H.Byte_length 8); d 3 gc (X.Region_alloc (1,2)); effect (X.Store (0,0,3,gc));
+    effect (X.Region_exit 1); collect; d 4 gc (X.Load (0,0,gc));
+    d 6 raw (X.Cast (X.Addr_space_cast,4,raw)); d 5 T.I64 (X.Cast (X.Ptr_to_int,6,T.I64))] (ret 5)] in
+  {f with slots = [pointer_slot]}
+
+let edge_bits =
+  let f32 v k = [d v T.F32 (X.Const_f32 k); d (I.add v 1) T.I32 (X.Cast (X.Bitcast,v,T.I32));
+    d (I.add v 2) T.I64 (X.Cast (X.Zext,I.add v 1,T.I64)); word (I.add v 3) k; expect (I.add v 2) (I.add v 3)] in
+  let f64 v k = [d v T.F64 (X.Const_f64 k); d (I.add v 1) T.I64 (X.Cast (X.Bitcast,v,T.I64));
+    word (I.add v 2) k; expect (I.add v 1) (I.add v 2)] in
+  fn 23 (Some T.I64) [block 0 [] (L.concat [
+    f32 30 1; f32 34 2147483648; f32 38 2143289345;
+    f64 10 1; f64 13 I.min_value; f64 16 9221120237041090561;
+    [d 20 T.I8 (X.Const_i8 254); d 21 T.I64 (invoke "bool_word" [X.Bool] (Some long) [20]);
+     word 22 1; expect 21 22; d 23 gc (X.Static_addr 2); d 24 T.I64 (X.Runtime_call (X.String_len,[23]))]]) (ret 24)]
+
+let entry = fn 0 (Some T.I32) [block 0 [] [
+  word 0 1000000; d 1 T.I64 (call 1 [0]); expect 1 0;
+  word 2 200001; d 3 T.I64 (call 2 [2]); word 4 3; expect 3 4;
+  word 5 42; d 6 T.I64 (call 7 []); expect 6 5;
+  d 7 T.I8 (X.Const_i8 1); d 8 T.I64 (call 8 [7]); expect 8 5;
+  d 9 T.I64 (call 9 []); expect 9 5;
+  d 10 T.I64 (call 10 []); expect 10 5;
+  d 11 T.I64 (call 11 []); expect 11 5;
+  d 13 T.I64 (call 12 []); expect 13 5;
+  d 14 T.I64 (call 14 []); expect 14 5; d 15 T.I64 (call 15 []); expect 15 5;
+  d 16 T.I64 (call 18 []); expect 16 5; word 17 0;
+  d 18 T.I64 (call 19 []); d 19 T.I64 (call 20 []); expect 18 5; expect 19 17;
+  d 20 T.I64 (call 21 []); expect 20 5; d 21 T.I64 (call 22 []); expect 21 17;
+  d 22 T.I64 (call 23 []); expect 22 17;
+  d 23 T.I64 (call 25 []); expect 23 5;
+  d 12 T.I32 (X.Const_i32 0)] (ret 12)]
+
+let suite : P.t =
+  {entry = 0; functions = [entry; loop; mutual 2 3; mutual 3 2; add_capture; identity; apply; closures;
+    duplicate_edges; memory; unwind; strings; numeric; read_borrow; borrow false; borrow true; write_field;
+    may_raise; catch_write; return_address; catch_alias; reuse true; reuse false; pointer_loop; retired; edge_bits];
+   globals = [{id = 0; size = 16; bitmap = Bits.shift 1 Bits.single_ptr}];
+   statics = [(0,P.Bytes "a\000b"); (1,P.Closure 5); (2,P.Bytes "")]; exceptions = [(7,"Example")]}
+
+let generate enabled = Native_llvm.Emit.program (Native_ir.Opt.run enabled suite)

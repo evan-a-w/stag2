@@ -7,6 +7,7 @@ import signal
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import run
 from cases import Case, Plan
 from run import CoalescedMarkers, batches, child, measure, measure_batch
 
@@ -18,6 +19,13 @@ class BatchTests(unittest.TestCase):
                 [sys.executable, "-c", "import signal; signal.pause()"], "."
             ) as proc:
                 raise TimeoutError()
+        self.assertEqual(proc.returncode, -signal.SIGKILL)
+
+    def test_deadline_terminates_its_process_group(self):
+        with self.assertRaises(SystemExit) as exit_status:
+            with child([sys.executable, "-c", "import signal; signal.pause()"], ".") as proc:
+                run.terminate(signal.SIGTERM, None)
+        self.assertEqual(exit_status.exception.code, 128 + signal.SIGTERM)
         self.assertEqual(proc.returncode, -signal.SIGKILL)
 
     def test_verification_and_warmup_are_excluded(self):
@@ -93,16 +101,20 @@ class BatchTests(unittest.TestCase):
             path = Path(directory)
             jit = measure_batch(args, "jit2", case, path, 1)
             self.assertEqual(jit["jit_run_us"], 21)
-            self.assertEqual(timed_mock.call_args.args[0][-1], "program.ll")
+            self.assertEqual(timed_mock.call_args.args[0], [
+                "worker", "--runtime-bitcode", run.RUNTIME_BC, "program.ll",
+            ])
             aot = measure_batch(args, "llvm2", case, path, 1)
             self.assertEqual(timed_mock.call_args.args[0], [path / "main.exe"])
             self.assertEqual(jit["result"], aot["result"])
             commands = [c.args[0] for c in child_mock.call_args_list]
             self.assertEqual(commands[0], [
-                "node", "stag2.mjs", "compile", "--target=llvm", "-o", "program.ll", "main.stag",
+                run.HOST, "stag2.mjs", "compile", "--target=llvm", "-o", "program.ll", "main.stag",
             ])
             self.assertEqual(commands[0], commands[1])
-            self.assertEqual(commands[2], ["clang", "-O2", "program.ll", "-o", "main.exe"])
+            self.assertEqual(commands[2], [
+                "clang", "-O2", "program.ll", run.RUNTIME_A, "-pthread", "-lm", "-o", "main.exe",
+            ])
             timed_mock.return_value = events, ""
             with self.assertRaisesRegex(ValueError, "missing JIT timings"):
                 measure_batch(args, "jit2", case, path, 1)

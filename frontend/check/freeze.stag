@@ -52,15 +52,224 @@ let freeze_ty s in_residual ty =
     | true -> Solver.apply s ty
     | false -> ty
 
-let visit pass in_residual (e : E.t) =
-  let recur = visit pass in_residual in
+module G = Mode.Graph
+module A = Mode.Axis
+module Place = Typed.Placement
+
+type scope = {invoked : list[G.node]; caller : bool; parameters : list[int * G.node]; layouts : list[G.fact]}
+let root = {invoked = []; caller = false; parameters = []; layouts = []}
+
+let locality mode = Mode.Value.component mode A.Locality
+
+let binding_scope graph scope (scheme : Types.Scheme.t) =
+  let layout (p : Types.Scheme.parameter) =
+    match p.pointer_free, p.guards with
+    | false, Some guards ->
+      (match G.owns graph guards.physical with
+       | true ->
+         (match G.upper graph guards.physical with
+          | A.Has_pointers -> Some {Mode.Clause.node = guards.physical; point = A.Has_pointers}
+          | _ -> None)
+       | false -> None)
+    | _ -> None
+  in
+  (* Number the complete scheme before selecting inputs. Each nested
+     binding owns a fresh prefix, then captures its parent's port vector. *)
+  let ports = Solver.locality_ports scheme.body in
+  let width = List.length ports in
+  let sources = Ptr.make [] in
+  let add mode domain =
+    sources.* <- Cons (Box.make (locality mode,
+      List.append (Solver.locality_ports domain) sources.*))
+  in
+  let collect ty =
+    match Types.Ty.view ty with
+    | Types.Ty.Arrow (pair, modes) ->
+      (match pair.* with domain, _ -> add modes.domain domain)
+    | Types.Ty.Coroutine c -> add c.arg_mode c.arg_ty
+    | _ -> ()
+  in
+  Types.Ty.iter collect scheme.body;
+  let index i port =
+    match G.owns graph port, List.mem G.same port sources.* with
+    | true, true -> Some (i, port)
+    | _ -> None
+  in
+  let own = List.filter_map (fun x -> x) (List.mapi index ports) in
+  let shift pair = match pair with i, node -> (Int.add i width, node) in
+  {scope with
+   layouts = List.append (List.filter_map layout scheme.quantified) scope.layouts;
+   parameters = List.append own (List.map shift scope.parameters)}
+
+let enter scope = {scope with caller = false; invoked = []}
+
+let result_port s (fn : E.t) =
+  match Solver.expand_head s fn.ty with
+  | Types.Ty.Arrow (_, arrow) -> Some (locality arrow.result)
+  | _ -> None
+
+let destination graph scope node =
+  let caller = scope.caller in
+  let immediate point =
+    match point, caller with
+    | A.Local, false -> Place.Region
+    | A.Local, true | A.Regional, _ -> Place.Caller_region
+    | _ -> Place.Heap
+  in
+  match G.owns graph node with
+  | false -> Place.Heap
+  | true ->
+    let lower = G.lower graph node in
+    match lower, G.fixed_point graph node, scope.parameters with
+    | A.Global, None, Cons _ ->
+      let bound pair =
+        match pair with
+        | i, port ->
+          match G.upper graph port with
+          | A.Global -> None
+          | point -> Some (i, {Mode.Clause.node = port; point = point})
+      in
+      let inputs = List.filter_map bound scope.parameters in
+      let fact pair = match pair with _, f -> f in
+      let all = List.append (List.map fact inputs) scope.layouts in
+      (* Individual probes cannot detect a meet requiring two inputs. *)
+      (match immediate (G.lower_assuming graph all node) with
+       | Place.Heap -> Place.Heap
+       | _ ->
+         let classify pair =
+           match pair with
+           | i, f ->
+             let facts = Cons (Box.make (f, scope.layouts)) in
+             (i, immediate (G.lower_assuming graph facts node))
+         in
+         let results = List.map classify inputs in
+         let local pair = match pair with i, Place.Region -> Some i | _ -> None in
+         let outer pair = match pair with i, Place.Caller_region -> Some i | _ -> None in
+         let current = List.filter_map local results in
+         let enclosing = List.filter_map outer results in
+         let complete known exclude enclosing_probe =
+           let remaining pair =
+             match pair with
+             | i, f ->
+               let nonrec f : G.fact = f in
+               match List.mem Int.equal i known with
+               | true -> None
+               | _ ->
+                 (* A local result dominates a regional result in the
+                    lattice. Probe the two destinations independently. *)
+                 match enclosing_probe, caller, f.point with
+                 | true, false, A.Local -> Some (i, {f with point = A.Regional})
+                 | _ -> Some pair
+           in
+           let others = List.filter_map remaining inputs in
+           let rest = List.append (List.map fact others) scope.layouts in
+           match immediate (G.lower_assuming graph rest node), enclosing_probe with
+           | Place.Region, false | Place.Caller_region, true ->
+             let threshold = match enclosing_probe with true -> A.Regional | false -> A.Local in
+             let reachable pair =
+               match pair with
+               | i, f ->
+                 let nonrec f : G.fact = f in
+                 match List.mem Int.equal i exclude, A.le threshold f.point, G.flows_at graph threshold f.node node with
+                 | false, true, true -> Some i
+                 | _ -> None
+             in
+             List.append known (List.filter_map reachable others)
+           | _ -> known
+         in
+         let local_ports = complete current [] false in
+         Place.Follows (local_ports, complete enclosing local_ports true))
+    | _ -> immediate lower
+
+let placement s scope (e : E.t) =
+  let graph = Solver.graph s in
+  match e.desc.* with
+  | E.Region _ | E.Exclave _ | E.Let (_, _) -> Place.Heap
+  | E.Apply (fn, _) ->
+    (match e.forwarded, e.placement with
+     | true, _ ->
+       (match result_port s fn with
+        | Some port -> destination graph {scope with caller = true} port
+        | None -> Place.Heap)
+     | _, Place.Stack ->
+       (match scope.caller with true -> Place.Caller_region | false -> Place.Stack)
+     | _ -> destination graph scope (locality e.mode))
+  | E.Array _ | E.Fun (_, _) | E.Coroutine (_, _, _) | E.Tuple _
+  | E.Record (_, _, _) | E.Construct (_, _) | E.Poly_variant (_, _) ->
+    (match e.placement, scope.caller with
+     | Place.Stack, true -> Place.Caller_region
+     | Place.Stack, false -> Place.Stack
+     | _ -> destination graph scope (locality e.mode))
+  | _ -> destination graph scope (locality e.mode)
+
+let owned s (e : E.t) =
+  match G.owns (Solver.graph s) (locality e.mode) with
+  | false -> false
+  | true -> Types.Ty.same_identity (Types.Ty.Codec.node_identity e.ty) (Solver.identity s)
+
+let witness s scope (e : E.t) id (args : E.instantiation) =
+  let instance =
+    match args.pending with
+    | Some (E.Pending_recursive (params, count, prefix)) ->
+      let scheme = Solver.recursive_scheme s id in
+      let subst = List.zip_exn params (List.drop count args.type_args) in
+      let param (p : Types.Scheme.parameter) =
+        let formal = Solver.make s (Types.Ty.Var p.id) in
+        match List.assoc (Solver.same_unknown s) formal subst with
+        | Some actual -> actual
+        | None -> formal
+      in
+      let types = List.append (List.take count args.type_args) (List.map param (List.drop count scheme.quantified)) in
+      let ports = Solver.ports (Solver.apply s scheme.body) in
+      (types, List.append prefix (List.drop (List.length prefix) ports))
+    | Some (E.Pending_template (body, bound, prefix)) ->
+      (args.type_args, List.append prefix (Solver.template_ports s body bound))
+    | Some (E.Pending_ports ports) -> (args.type_args, ports)
+    | None -> (args.type_args, Solver.ports (Solver.apply s e.ty))
+  in
+  match instance with
+  | types, ports ->
+    List.iter (Solver.settle s) types;
+    let graph = Solver.graph s in
+    (* An escaping function receives its caller's return destination.
+       Only a concrete non-forwarding application consumes it locally. *)
+    let place (port : E.port) =
+      let invoked target =
+        match G.owns graph port.node, G.owns graph target with
+        | true, true -> G.flows_to graph port.node target
+        | _ -> false
+      in
+      let caller =
+        match scope.caller, port.returns with
+        | false, true -> Core.Bool.not (List.exists invoked scope.invoked)
+        | _ -> scope.caller
+      in
+      destination graph {scope with caller = caller} port.node
+    in
+    let mode_args = List.map place ports in
+    {E.type_args = List.map (Solver.apply s) types;
+     mode_args = mode_args;
+     pending = None}
+
+let visit pass in_residual scope (e : E.t) =
+  let regular = {scope with invoked = []} in
+  let recur = visit pass in_residual regular in
+  let tail = visit pass in_residual scope in
+  let publishing =
+    match pass with
+    | Fill _ -> None
+    | Publish s ->
+      match in_residual with
+      | false -> Some s
+      | true -> (match owned s e with true -> Some s | false -> None)
+  in
   let arm (a : E.arm) =
     let pat =
       match pass with
       | Publish s -> pattern_with s in_residual a.pattern
       | Fill _ -> a.pattern
     in
-    {a with pattern = pat; body = recur a.body}
+    {a with pattern = pat; body = tail a.body}
   in
   match e.desc.* with
   | E.Deferred cell ->
@@ -68,28 +277,36 @@ let visit pass in_residual (e : E.t) =
      | Publish _ ->
        (match cell.* with
         | None -> raise (Failure "Unresolved implicit at publication")
-        | Some inner -> recur inner)
+        | Some inner -> tail inner)
      | Fill _ ->
        (match cell.* with
         | None -> e
-        | Some inner -> {e with desc = Box.make (E.Deferred (Ptr.make (Some (recur inner))))}))
+        | Some inner -> {e with desc = Box.make (E.Deferred (Ptr.make (Some (tail inner))))}))
   | _ ->
   let desc =
     match e.desc.* with
-    | E.Readonly_cell _
     | E.Foreign _
     | E.Offset _
     | E.Expect _
     | E.Literal _
     | E.Fresh_tag _
-    | E.Var _
     | E.Primitive (_, _)
     | E.Deferred _ ->
       e.desc.*
-    | E.Reference (id, x) -> E.Reference (id, recur x)
+    | E.Var (id, args) ->
+      (match publishing with
+       | None -> e.desc.*
+       | Some s -> E.Var (id, witness s scope e id args))
+    | E.Readonly_cell (id, args) ->
+      (match publishing with
+       | None -> e.desc.*
+       | Some s -> E.Readonly_cell (id, witness s scope e id args))
+    | E.Region x -> E.Region (visit pass in_residual {scope with caller = false} x)
+    | E.Exclave x -> E.Exclave (visit pass in_residual {scope with caller = true} x)
+    | E.Reference (id, x) -> E.Reference (id, visit pass in_residual scope x)
     | E.Describe -> E.Describe
     | E.Size_of -> E.Size_of
-    | E.Residual inner -> E.Residual (visit pass true inner)
+    | E.Residual inner -> E.Residual (visit pass true root inner)
     | E.Code (id, q, syntax) -> E.Code (id, Typed.Template.map recur q, recur syntax)
     | E.Coroutine (id, pat, body) ->
       let p =
@@ -97,7 +314,8 @@ let visit pass in_residual (e : E.t) =
         | Publish s -> pattern_with s in_residual pat
         | Fill _ -> pat
       in
-      E.Coroutine (id, p, recur body)
+      let nested = enter scope in
+      E.Coroutine (id, p, visit pass in_residual nested body)
     | E.Suspension (id, E.Suspend_yield e) ->
       E.Suspension (id, E.Suspend_yield (recur e))
     | E.Suspension (id, E.Suspend_forward (child, arg, resume)) ->
@@ -138,37 +356,79 @@ let visit pass in_residual (e : E.t) =
     | E.Tuple xs -> E.Tuple (List.map recur xs)
     | E.Poly_variant (label, value) -> E.Poly_variant (label, recur value)
     | E.Construct (id, xs) -> E.Construct (id, List.map recur xs)
-    | E.Apply (f, x) -> E.Apply (recur f, recur x)
-    | E.Fun (ids, body) -> E.Fun (ids, recur body)
+    | E.Apply (f, x) ->
+      let invoked =
+        match publishing, e.forwarded with
+        | Some s, false ->
+          (match result_port s f with Some p -> Cons (Box.make (p, scope.invoked)) | None -> scope.invoked)
+        | _ -> scope.invoked
+      in
+      let call = visit pass in_residual {scope with invoked = invoked} in
+      E.Apply (call f, recur x)
+    | E.Fun (ids, body) ->
+      let nested = enter scope in
+      E.Fun (ids, visit pass in_residual nested body)
     | E.Let (b, body) ->
       let item =
         match pass with
-        | Publish s -> binding_with s in_residual b
+        | Publish s -> binding_with s in_residual scope b
         | Fill _ -> {b with value = recur b.value}
       in
-      E.Let (item, recur body)
+      E.Let (item, tail body)
     | E.Handle (x, arms, handlers) ->
-      E.Handle (recur x, List.map arm arms, List.map arm handlers)
+      E.Handle (tail x, List.map arm arms, List.map arm handlers)
     | E.Match (x, arms) -> E.Match (recur x, List.map arm arms)
-    | E.Seq (x, y) -> E.Seq (recur x, recur y)
+    | E.Seq (x, y) -> E.Seq (recur x, tail y)
   in
   let ty =
     match pass with
     | Publish s -> freeze_ty s in_residual e.ty
     | Fill _ -> e.ty
   in
-  {e with ty = ty; desc = Box.make desc}
+  let place =
+    match publishing with
+    | Some s -> placement s scope e
+    | _ -> e.placement
+  in
+  let frozen = {e with ty = ty; desc = Box.make desc; placement = place} in
+  let fun_results = match publishing,desc with
+    | Some s,(E.Fun (_,_) | E.Foreign _ | E.Primitive (_,_) | E.Size_of | E.Describe) ->
+      let arity = match desc with
+        | E.Foreign f -> (match f.shape with
+          | Types.Foreign.C (args,_) -> Types.Foreign.c_arity args
+          | Types.Foreign.Function (args,_) -> List.length args
+          | _ -> 0)
+        | E.Primitive (p,_) -> Types.Primitive.arity p
+        | E.Size_of | E.Describe -> 1
+        | _ -> (match E.function_spine (Solver.expand_head s) frozen with ids,_,_ -> List.length ids) in
+      let results n ty = match n with 0 -> [] | _ ->
+        match Solver.expand_head s ty with
+        | Types.Ty.Arrow (pair,arrow) ->
+          let place = destination (Solver.graph s) {scope with caller = true} (locality arrow.result) in
+          (match pair.* with _,rest -> Cons (Box.make (place,results (Int.sub n 1) rest)))
+        | _ -> [] in
+      results arity e.ty
+    | _ -> e.fun_results in
+  {frozen with fun_results = fun_results}
 
 let fill values body =
   match Array.length values with
   | 0 -> body
-  | _ -> visit (Fill values) false body
+  | _ -> visit (Fill values) false root body
 
-let expr s body = visit (Publish s) false body
+let expr s body = visit (Publish s) false root body
 
-let binding_with s in_residual (b : E.binding) =
+let binding_with s in_residual scope (b : E.binding) =
   let scheme = Solver.refresh s b.scheme in
   let modes = Core.Option.map Mode.Graph.drop_capture scheme.modes in
-  {b with value = visit (Publish s) in_residual b.value; scheme = {scheme with modes = modes}}
+  let nested = binding_scope (Solver.graph s) scope scheme in
+  let cell = match b.kind with
+    | Syntax.Ast.Expr.Mutable ->
+      let graph = Solver.graph s in
+      (match in_residual,G.owns graph (locality scheme.value) with
+       | true,false -> b.binding_placement
+       | _ -> destination graph nested (locality scheme.value))
+    | _ -> Place.Heap in
+  {b with binding_placement = cell; value = visit (Publish s) in_residual {nested with invoked = []} b.value; scheme = {scheme with modes = modes}}
 
-let binding s b = binding_with s false b
+let binding s b = binding_with s false root b

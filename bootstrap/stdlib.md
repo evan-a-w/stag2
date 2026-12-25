@@ -22,5 +22,6 @@ The syntax traversal collects references to other pinned modules. The checker lo
 After building the CLI, use a fresh output directory to check decimal limits, invalid inputs, exceptions, module dependencies, higher-order calls, S-expression parsing, printing and syntax errors in the interpreter and generated JS.
 
 ```sh
+make js
 bash bootstrap/test-stdlib.sh _build/stag2.mjs _build/stdlib-test
 ```
