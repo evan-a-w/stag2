@@ -121,6 +121,42 @@ let specialise e outer (b : E.binding) args =
 let template_subst e (t : template) =
   {t.outer with names = K.merge_names t.outer.names e.subst.names}
 let same_ports a b = L.equal (fun x y -> I.equal (Regions.compare x y) 0) a b
+let port_dependent base defaults prefix (x : E.t) =
+  match same_ports defaults prefix with
+  | true -> false
+  | false ->
+    match I.equal (L.length defaults) (L.length prefix) with
+    | false -> true
+    | true ->
+      let hit = Ptr.make false in
+      let differs a b p = match p with
+        | Typed.Placement.Follows (cur,cal) ->
+          let ok i = match I.lt i 0 with true -> false | false -> I.lt i (L.length a) in
+          (match L.for_all ok (L.append cur cal) with
+           | false -> true
+           | true -> Core.Bool.not (I.equal (Regions.compare (Regions.resolve a p) (Regions.resolve b p)) 0))
+        | _ -> false in
+      let visit a b (e : E.t) =
+        match hit.* with
+        | true -> ()
+        | false ->
+          match differs a b e.placement,L.exists (differs a b) e.fun_results with
+          | true,_ | _,true -> hit.* <- true
+          | false,false ->
+            match e.desc.* with
+            | E.Residual _ -> ()
+            | E.Var (_,inst) | E.Readonly_cell (_,inst) ->
+              (match L.exists (differs a b) inst.mode_args with true -> hit.* <- true | false -> ())
+            | E.Let (bind,rest) ->
+              let extra = Regions.defaults bind.scheme.body in
+              let a' = L.append extra a in
+              let b' = L.append extra b in
+              (match differs a' b' bind.binding_placement with true -> hit.* <- true | false -> ());
+              visit a' b' bind.value;
+              visit a b rest
+            | _ -> E.iter_children (visit a b) e in
+      visit (L.append defaults base) (L.append prefix base) x;
+      hit.*
 let snapshotted_template e id =
   match L.assoc N.equal id e.templates with Some t -> t.snapshotted | None -> false
 let snapshot_instance caller (t : template) (args : E.instantiation) =
@@ -320,21 +356,25 @@ let reference_with e witnesses id (args : E.instantiation) =
   let template = L.assoc N.equal id e.templates in
   let found = match template with
     | Some t ->
+      let defaults = Regions.defaults t.binding.scheme.body in
       (match t.snapshotted with
        | true ->
          (match snapshot_instance e t args with ty,prefix ->
           match instance e id ty prefix with
           | Some found -> Some found
-          | None -> match L.exists Regions.local prefix with
+          | None ->
+            match port_dependent t.ports defaults prefix t.binding.value with
             | true -> raise (K.Unsupported "local coroutine closure")
-            | false -> raise (Failure (String.append "missing polymorphic snapshot " id.name)))
+            | false ->
+              match instance e id ty defaults with
+              | Some found -> Some found
+              | None -> raise (Failure (String.append "missing polymorphic snapshot " id.name)))
        | false ->
          match L.assoc N.equal id e.locals,t.binding.scheme.quantified with
          | Some (_,_,v),[] ->
-           (match (transparent t.binding.value).desc.*,L.exists Regions.local (prefix_for t.binding.scheme.body) with
-            | E.Field (_,_),_ -> Some v
-            | _,true -> raise (K.Unsupported "local coroutine closure")
-            | _,false -> Some v)
+           (match port_dependent t.ports defaults (prefix_for t.binding.scheme.body) t.binding.value with
+            | true -> raise (K.Unsupported "local coroutine closure")
+            | false -> Some v)
          | _ -> None)
     | None -> match L.assoc N.equal id e.locals with Some (_,_,v) -> Some v | None -> None in
   match found,template with
@@ -532,8 +572,10 @@ let invoke e dest (r : recipe) values =
         | Data _ ->
           (match classify e ty with
            | C.Unit -> Data None
-           | c -> let p = L.hd_exn cursor.* in cursor.* <- L.tl_exn cursor.*;
-             Data (match c with C.Indirect l -> B.read f p 0 l | _ -> Some p))
+           (* Indirect inputs are immutable borrows. The caller retains
+              their backing slots for the duration of the call. *)
+           | _ -> let p = L.hd_exn cursor.* in cursor.* <- L.tl_exn cursor.*;
+             Data (Some p))
         | _ -> v in
       match name with None -> env | Some (n,ps) -> local_at env n ty ps arg
     in
@@ -543,14 +585,18 @@ let invoke e dest (r : recipe) values =
     finish body tail (eval body (Some tail) r.body); B.finish f
   in
   let id = key_id e e.state.direct key build in
-  (* Stage the new by-value arguments before the loop header writes any
-     locals. A permutation such as loop y x cannot clobber old x. *)
-  let actual pair = match pair with ty,v ->
-    let p = force e v in
-    match I.equal b.id id,dest,classify e ty with
-    | true,Some _,C.Indirect l -> B.read b (B.need p) 0 l
-    | _ -> p in
-  call e dest (J.Direct id) (L.map actual dynamic) ret
+  let args = L.map (fun pair -> match pair with _,v -> force e v) dynamic in
+  let actual = match I.equal b.id id,dest with
+    | true,Some _ ->
+      (* A backedge reuses the caller's storage. Stage every new argument
+         before overwriting any loop input, including for loop y x. The
+         second bank remains stable while the next iteration fills the first. *)
+      let snapshot pair p = match pair with ty,_ ->
+        match classify e ty with C.Indirect l -> B.read b (B.need p) 0 l | _ -> p in
+      let staged = L.map2_exn snapshot dynamic args in
+      L.map2_exn snapshot dynamic staged
+    | _ -> args in
+  call e dest (J.Direct id) actual ret
 
 let apply_known e dest (r : recipe) values =
   match I.lt (L.length values) (L.length r.domains) with

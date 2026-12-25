@@ -2,6 +2,7 @@ type t = {
   words : int;
   bitmap : Native_layout.Bitmap.t;
   slots : list[int * int];
+  allocas : list[Native_ir.Stack_slot.t];
   registers : list[int * int];
   volatile : list[int];
 }
@@ -94,6 +95,26 @@ let plan (f : F.t) =
   (match L.exists (fun (i : X.t) -> safepoint i.op) instructions with
    | true -> across.* <- union jump_live.* across.*
    | false -> ());
+  (* A single address definition in a loop can recreate the address
+     after a collection, reading a value stored by an earlier iteration. *)
+  let repeated = match f.slots with
+    | [] -> M.empty
+    | _ ->
+      let graph : Core.Graph.t[int] = Core.Graph.create () in
+      L.iter (fun (b : B.t) ->
+        L.iter (fun (e : E.edge) -> Core.Graph.add_edge graph b.id e.target) (E.edges b.term)) f.blocks;
+      let collect acc ids =
+        let cyclic = match ids with
+          | [id] -> mem id (Core.Graph.successors graph id)
+          | _ -> true in
+        match cyclic with
+        | false -> acc
+        | true -> L.fold_left (fun m id ->
+          L.fold_left (fun m (i : X.t) -> match i.op with
+            | X.Stack_slot_addr k -> M.add I.compare m k ()
+            | _ -> m) m (block_at id).body) acc ids in
+      L.fold_left collect M.empty (Core.Graph.strongly_connected_components graph)
+  in
   let addresses_by_slot = L.fold_left (fun m (i : X.t) ->
     match i.op,i.dst with
     | X.Stack_slot_addr k,Some (v,_) ->
@@ -103,9 +124,8 @@ let plan (f : F.t) =
   let addresses id = match M.find I.compare addresses_by_slot id with None -> [] | Some xs -> xs in
   (* An address can also be rematerialised on the catch path. Follow
      pointer derivations, including edge arguments, back to the slot. *)
-  let volatile_slot (slot : Slot.t) =
-    let direct = addresses slot.id in
-    let aliases = C.derived f direct in
+  let derived = C.derived f in
+  let volatile_slot (slot : Slot.t) direct aliases =
     let touches (i : X.t) = L.exists (fun v -> mem v aliases) (X.uses i.op) in
     (* Re-materialised addresses need the old contents only if a read
        can precede a full overwrite on a continuation of setjmp. *)
@@ -151,7 +171,13 @@ let plan (f : F.t) =
     | false, false, false -> []
     | _ -> aliases
   in
-  let volatile = match jump_blocks.* with [] -> [] | _ -> L.concat_map volatile_slot f.slots in
+  let volatile = Ptr.make [] in
+  let allocas = Ptr.make [] in
+  let needed = union borrowed.* across.* in
+  let escapes = L.filter_map (fun (i : X.t) -> match i.op with
+    | X.Store (_,_,v,_) | X.Opaque v -> Some v
+    | _ -> None) instructions in
+  let traced = M.of_list I.compare (L.map (fun v -> (v,())) (union escapes needed)) in
   let words = Ptr.make 0 in
   let mask = Ptr.make Bits.empty in
   let allocate key count bitmap =
@@ -160,22 +186,47 @@ let plan (f : F.t) =
     mask.* <- Bits.or_ mask.* (Bits.shift start bitmap);
     Some (key, start)
   in
+  (* Large matches can have thousands of short-lived temporaries. Bound
+     the machine stack cost per activation, even before LLVM optimisation.
+     Excess temporaries use untraced space on the growable shadow stack. *)
+  let remaining = Ptr.make 1024 in
+  let shadow (s : Slot.t) bitmap =
+    let padding = I.max 0 (I.pred (I.div s.align A.word_bytes)) in
+    allocate s.id (Native_layout.Checked.add padding (A.words_for_bytes s.size)) bitmap
+  in
   let place (s : Slot.t) =
-    let saved = L.exists (fun x -> mem x volatile) (addresses s.id) in
-    match Bits.is_pointer_free s.bitmap, saved with
-    | true, false -> None
-    | _ ->
-      let padding = I.max 0 (I.pred (I.div s.align A.word_bytes)) in
-      allocate s.id (Native_layout.Checked.add padding (A.words_for_bytes s.size)) s.bitmap
+    match addresses s.id with
+    | [] -> None
+    | direct ->
+      let aliases = derived direct in
+      let saved = match jump_blocks.* with [] -> [] | _ -> volatile_slot s direct aliases in
+      (* A second address can read the slot after a call even when no
+         individual address is live across it. Keep such slots traced. *)
+      let crosses = match direct with
+        | [_] -> (match M.mem I.compare repeated s.id with
+          | true -> true
+          | false -> L.exists (M.mem I.compare traced) aliases)
+        | _ -> true in
+      match saved, Bits.is_pointer_free s.bitmap, crosses with
+      | [],true,_ | [],_,false ->
+        let available = I.sub remaining.* (I.pred s.align) in
+        (match I.le s.size available with
+         | true ->
+           remaining.* <- I.sub available s.size;
+           allocas.* <- cons s allocas.*;
+           None
+         | false -> shadow s Bits.empty)
+      | _ ->
+        volatile.* <- L.rev_append saved volatile.*;
+        shadow s s.bitmap
   in
   let slots = L.filter_map place f.slots in
   (* A raw view does not become a traceable word. Retain its GC owner. *)
-  let needed = union borrowed.* across.* in
   let owners = L.filter_map (fun (i : X.t) ->
     match i.op, i.dst with
     | X.Cast (X.Addr_space_cast, x, T.Ptr T.Raw), Some (v, _)
     | X.Runtime_call (X.String_data, [x]), Some (v, _) ->
-      (match L.exists (fun y -> mem y needed) (C.derived f [v]) with true -> Some x | false -> None)
+      (match L.exists (fun y -> mem y needed) (derived [v]) with true -> Some x | false -> None)
     | _ -> None) instructions in
   let roots = union owners across.* in
   let register pair =
@@ -184,4 +235,5 @@ let plan (f : F.t) =
     | _ -> None
   in
   let registers = L.filter_map register (F.definitions f) in
-  {words = words.*; slots = slots; bitmap = mask.*; registers = registers; volatile = volatile}
+  {words = words.*; slots = slots; bitmap = mask.*; registers = registers;
+   allocas = L.rev allocas.*; volatile = L.rev volatile.*}

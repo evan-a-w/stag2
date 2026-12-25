@@ -32,6 +32,7 @@ typedef struct {
     segment *data;
     stag_region_mark_t mark;
     size_t prev_active;
+    stag_shadow_frame_t *enter_frame;
 } region_entry;
 typedef struct { unsigned id; char *name; } exn_name;
 struct stag_rt {
@@ -46,6 +47,7 @@ struct stag_rt {
     slab *slabs, *available[CLASSES];
     entry *index;
     unsigned bits;
+    uintptr_t heap_lo, heap_hi;
     size_t pages, live, threshold, min_words, space_overhead;
     bool debug;
     roots *globals;
@@ -71,24 +73,6 @@ static inline void *resize(void *p, size_t n, size_t unit) {
     if (!q) abort();
     return q;
 }
-/* Descriptors are static compiler objects. Validate the encoding before
-   following one and reject reserved bits, including on raw compiler headers. */
-static inline bool valid_header(uint64_t h) {
-    const uint64_t reserved = ((UINT64_C(1) << STAG_PAYLOAD_SHIFT) - 1) &
-        ~(STAG_COLOR_MASK | (STAG_KIND_MASK << STAG_KIND_SHIFT));
-    if ((h & reserved) || stag_header_color(h) == STAG_COLOR_INVALID) return false;
-    switch (stag_header_kind(h)) {
-    case STAG_KIND_BYTES:
-    case STAG_KIND_PTR_ONLY: return true;
-    case STAG_KIND_INLINE_BITMAP: {
-        size_t n = stag_header_payload(h) & STAG_INLINE_SIZE_MASK;
-        return n && n <= STAG_INLINE_LIMIT && !((h >> STAG_BITMAP_SHIFT) >> n);
-    }
-    case STAG_KIND_DESC_FIXED:
-    case STAG_KIND_DESC_ARRAY: return (uintptr_t)stag_header_descriptor(h) >= STAG_NON_POINTER_LIMIT;
-    default: return false;
-    }
-}
 static inline bool valid_bitmap(size_t words, size_t limit, const uint64_t *map) {
     if (limit > words) return false;
     return !(limit % 64) || !(map[limit / 64] >> (limit % 64));
@@ -96,20 +80,40 @@ static inline bool valid_bitmap(size_t words, size_t limit, const uint64_t *map)
 /* Check multiplication and available storage before inspecting bitmap
    tails. The public ABI size operation aborts on overflow. */
 static inline bool checked_size(uint64_t h, size_t cap, size_t room, size_t *bytes) {
-    if (!valid_header(h) || (cap && stag_header_kind(h) != STAG_KIND_DESC_ARRAY)) return false;
-    if (stag_header_kind(h) == STAG_KIND_DESC_ARRAY) {
+    const uint64_t reserved = ((UINT64_C(1) << STAG_PAYLOAD_SHIFT) - 1) &
+        ~(STAG_COLOR_MASK | (STAG_KIND_MASK << STAG_KIND_SHIFT));
+    if ((h & reserved) || stag_header_color(h) == STAG_COLOR_INVALID ||
+        (cap && stag_header_kind(h) != STAG_KIND_DESC_ARRAY)) return false;
+    size_t words;
+    switch (stag_header_kind(h)) {
+    case STAG_KIND_BYTES:
+    case STAG_KIND_PTR_ONLY:
+        words = stag_header_size_words(h, 0);
+        break;
+    case STAG_KIND_INLINE_BITMAP:
+        words = stag_header_payload(h) & STAG_INLINE_SIZE_MASK;
+        if (!words || words > STAG_INLINE_LIMIT || ((h >> STAG_BITMAP_SHIFT) >> words)) return false;
+        break;
+    case STAG_KIND_DESC_FIXED: {
+        const stag_type_desc_t *d = stag_header_descriptor(h);
+        if ((uintptr_t)d < STAG_NON_POINTER_LIMIT || d->size_words > room / 8 ||
+            !valid_bitmap(d->size_words, d->ptrdata_words, d->bitmap)) return false;
+        words = d->size_words;
+        break;
+    }
+    case STAG_KIND_DESC_ARRAY: {
         const stag_array_desc_t *d = stag_header_descriptor(h);
-        if (room < 8 || (cap && d->elem_size > (room - 8) / cap) ||
+        if ((uintptr_t)d < STAG_NON_POINTER_LIMIT || room < 8 ||
+            (cap && d->elem_size > (room - 8) / cap) ||
             d->elem_size > PTRDIFF_MAX || d->elem_words != stag_words_for_bytes(d->elem_size) ||
             (d->ptrdata_words && d->elem_size % 8) ||
             !valid_bitmap(d->elem_words, d->ptrdata_words, d->bitmap)) return false;
+        words = stag_header_size_words(h, cap);
+        break;
     }
-    size_t words = stag_header_size_words(h, cap);
+    default: return false;
+    }
     if (words > room / 8) return false;
-    if (stag_header_kind(h) == STAG_KIND_DESC_FIXED) {
-        const stag_type_desc_t *d = stag_header_descriptor(h);
-        if (!valid_bitmap(words, d->ptrdata_words, d->bitmap)) return false;
-    }
     *bytes = words * 8;
     return true;
 }
@@ -143,7 +147,26 @@ static inline size_t extent(const void *block) {
 static inline bool inside(const void *base, size_t n, const void *p) {
     return (uintptr_t)p - (uintptr_t)base < n;
 }
-size_t stag_rt_page_home(uintptr_t page, unsigned bits);
+static inline size_t stag_rt_page_home(uintptr_t page, unsigned bits) {
+    return (page * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - bits);
+}
+static inline size_t locate(const stag_rt_t *rt, uintptr_t page) {
+    size_t i = stag_rt_page_home(page, rt->bits), mask = ((size_t)1 << rt->bits) - 1;
+    while (rt->index[i].owner && rt->index[i].page != page) i = (i + 1) & mask;
+    return i;
+}
+/* Bounds only grow. A hit still requires a live page and a valid slot. */
+static inline byte *heap_slot(const stag_rt_t *rt, uintptr_t addr, size_t *room) {
+    if (addr < STAG_NON_POINTER_LIMIT || addr < rt->heap_lo || addr >= rt->heap_hi) return NULL;
+    slab *s = rt->index[locate(rt, addr >> PAGE_BITS)].owner;
+    if (!s) return NULL;
+    /* ceil(2^32 / stride) is exact for offsets and strides below 2^16.
+       Large spans use magic zero to select their only slot. */
+    size_t i = ((addr - (uintptr_t)s->base) * s->magic) >> 32;
+    if (i >= s->count) return NULL;
+    *room = s->stride - 8;
+    return s->base + i * s->stride + 8;
+}
 void stag_rt_page_remove(stag_rt_t *rt, uintptr_t page);
 bool stag_rt_heap_index_valid(const stag_rt_t *rt);
 void stag_rt_sweep(stag_rt_t *rt, bool destroy);
@@ -158,5 +181,6 @@ const void *stag_rt_segment_start(const segment *s, const void *p);
 typedef void (*stag_exn_writer)(void *context, const void *bytes, size_t length);
 void stag_rt_format_exn(const stag_rt_t *rt, const void *exn, stag_exn_writer write, void *context);
 typedef void (*slot_fn)(void *context, void *slot);
-void stag_rt_visit_shadow(const stag_rt_t *rt, slot_fn visit, void *ctx);
+void stag_rt_visit_shadow(const stag_rt_t *rt, const stag_shadow_frame_t *last,
+                          slot_fn visit, void *ctx);
 #endif

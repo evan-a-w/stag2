@@ -21,8 +21,8 @@ static bool bitmap(void *base, size_t words, size_t limit, const uint64_t *map,
     for (size_t i = 0; i < limit; i += 64) {
         uint64_t bits = map[i / 64];
         if (limit - i < 64 && (bits >> (limit - i))) return false;
-        for (size_t j = 0; bits; bits >>= 1, ++j)
-            if (bits & 1) visit(ctx, (byte *)base + 8 * (i + j));
+        for (; bits; bits &= bits - 1)
+            visit(ctx, (byte *)base + 8 * (i + __builtin_ctzll(bits)));
     }
     return true;
 }
@@ -57,15 +57,18 @@ static bool scan(void *p, slot_fn visit, void *ctx) {
     default: return false;
     }
 }
-static bool shadow_frames(const stag_rt_t *rt, slot_fn visit, void *ctx) {
+static bool shadow_frames(const stag_rt_t *rt, const stag_shadow_frame_t *last,
+                          slot_fn visit, void *ctx) {
     for (stag_shadow_frame_t *f = rt->shadow.frame; f; f = f->prev) {
         const stag_type_desc_t *d = f->desc;
         if (!bitmap(f->slots, d->size_words, d->ptrdata_words, d->bitmap, visit, ctx)) return false;
+        if (f == last) break;
     }
     return true;
 }
-void stag_rt_visit_shadow(const stag_rt_t *rt, slot_fn visit, void *ctx) {
-    if (!shadow_frames(rt, visit, ctx)) abort();
+void stag_rt_visit_shadow(const stag_rt_t *rt, const stag_shadow_frame_t *last,
+                          slot_fn visit, void *ctx) {
+    if (!shadow_frames(rt, last, visit, ctx)) abort();
 }
 static bool segments(segment *s, unsigned color, slot_fn visit, void *ctx) {
     for (; s; s = s->prev) {
@@ -152,18 +155,36 @@ bool stag_rt_gc_check_invariants(const stag_rt_t *rt) {
     }
     v.kind = LOCAL;
     return words == rt->live && pages == rt->pages &&
-           shadow_frames(rt, check_ptr, &v) &&
+           shadow_frames(rt, NULL, check_ptr, &v) &&
            regions(rt, check_ptr, &v) && v.ok;
 }
 
 static void mark(void *ctx, void *slot) {
     stag_rt_t *rt = ctx;
-    void *p = stag_rt_heap_block_start(rt, (void *)(uintptr_t)stag_load_word(slot));
+    uintptr_t addr = stag_load_word(slot);
+    size_t room, bytes;
+    byte *p = heap_slot(rt, addr, &room);
     if (!p) return;
     uint64_t h = stag_header_load(p);
-    if (stag_header_color(h) == STAG_COLOR_MARKED) return;
+    if (stag_header_color(h) != STAG_COLOR_UNMARKED || stag_header_kind(h) == STAG_KIND_FREE) return;
+    /* Array capacity lives in the payload, unlike fixed layout metadata.
+       Bound it by the slab slot before computing an extent or scanning. */
+    if ((rt->debug || stag_header_kind(h) == STAG_KIND_DESC_ARRAY) &&
+        !checked_block(p, room, &bytes)) abort();
+    if (addr != (uintptr_t)p && !inside(p, extent(p), (void *)addr)) return;
     stag_header_store(p, stag_header_recolor(h, STAG_COLOR_MARKED));
-    if (stag_header_kind(h) == STAG_KIND_BYTES) return;
+    switch (stag_header_kind(h)) {
+    case STAG_KIND_BYTES: return;
+    case STAG_KIND_INLINE_BITMAP:
+        if (!(h >> STAG_BITMAP_SHIFT)) return;
+        break;
+    case STAG_KIND_DESC_FIXED:
+        if (!((const stag_type_desc_t *)stag_header_descriptor(h))->ptrdata_words) return;
+        break;
+    case STAG_KIND_DESC_ARRAY:
+        if (!((const stag_array_desc_t *)stag_header_descriptor(h))->ptrdata_words) return;
+        break;
+    }
     if (rt->room == rt->todo) {
         rt->room = rt->room ? 2 * rt->room : 64;
         rt->work = resize(rt->work, rt->room, sizeof(void *));
@@ -173,7 +194,7 @@ static void mark(void *ctx, void *slot) {
 void stag_rt_collect(stag_rt_t *rt) {
     if (rt->debug && !stag_rt_gc_check_invariants(rt)) abort();
     globals(rt, mark, rt);
-    stag_rt_visit_shadow(rt, mark, rt);
+    stag_rt_visit_shadow(rt, NULL, mark, rt);
     if (!regions(rt, mark, rt)) abort();
     while (rt->todo)
         if (!scan(rt->work[--rt->todo], mark, rt)) abort();

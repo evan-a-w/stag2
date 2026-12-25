@@ -91,6 +91,33 @@ static void graph(stag_rt_t *rt) {
     free(d);
 }
 
+static void region_frames(stag_rt_t *rt) {
+    stag_type_desc_t *d = descriptor(64, 64, UINT64_C(1) << 63);
+    uint64_t *ancestor = stag_rt_shadow_push(rt, d);
+    uintptr_t live = (uintptr_t)stag_rt_gc_alloc(rt, stag_header_bytes(8));
+    ancestor[63] = live;
+    uint64_t *entry_slots = stag_rt_shadow_push(rt, d);
+    for (unsigned multi = 0; multi < 2; ++multi) {
+        stag_region_mark_t mark = stag_rt_region_enter(rt);
+        byte *local = stag_rt_region_alloc(rt, stag_header_bytes(16), 0);
+        entry_slots[63] = (uintptr_t)(local + 1);
+        uint64_t *child = stag_rt_shadow_push(rt, d);
+        child[63] = multi
+            ? (uintptr_t)stag_rt_region_alloc(rt, stag_header_bytes(PAGE), 0)
+            : (uintptr_t)local;
+        stag_rt_collect(rt);
+        stag_rt_region_exit(rt, mark);
+        assert(!entry_slots[63] && !child[63] && ancestor[63] == live);
+        stag_rt_collect(rt);
+        assert(stag_rt_heap_block_start(rt, (void *)live) == (void *)live);
+        stag_rt_shadow_pop(rt);
+    }
+    stag_rt_shadow_pop(rt);
+    stag_rt_shadow_pop(rt);
+    free(d);
+    stag_rt_collect(rt);
+}
+
 static void stacks(stag_rt_t *rt) {
     stag_type_desc_t *d = descriptor(3, 3, 5);
     uint64_t *slots = stag_rt_shadow_push(rt, d);
@@ -438,33 +465,89 @@ static void wraparound(void) {
     assert(table[15].page == keys[2] && !table[0].owner);
 }
 
+enum invalid_op {
+    DESTROY_NULL,
+    NULL_STATIC,
+    LOW_STATIC,
+    INVALID_COLOUR,
+    BAD_BITMAP,
+    BAD_KIND,
+    EMPTY_CHUNK,
+    LIVE_CHUNK,
+    MORTAL_STATIC,
+    STALE_MARK,
+    NULL_FIXED,
+    RESERVED_BIT,
+    EMPTY_INLINE,
+    INLINE_TAIL,
+    BAD_CAPACITY,
+    DEAD_BAD_CAPACITY,
+    ANCESTOR_SLOT,
+    POPPED_FRAME,
+    INVALID_OP_COUNT
+};
 static void invalid_operation(stag_rt_t *rt, unsigned op) {
     stag_type_desc_t *desc = descriptor(1, 1, 2);
     const void *low[] = {(void *)1};
     switch (op) {
-    case 0: stag_rt_destroy(NULL); break;
-    case 1: stag_rt_register_static_blocks(rt, NULL, 1); break;
-    case 2: stag_rt_register_static_blocks(rt, low, 1); break;
-    case 3: stag_rt_static_alloc(rt, stag_header_bytes(1) | STAG_COLOR_INVALID, 0); break;
-    case 4: stag_rt_gc_alloc(rt, stag_header_fixed(desc)); break;
-    case 5: (void)stag_header_desc(STAG_KIND_BYTES, desc); break;
-    case 6:
-    case 7:
+    case DESTROY_NULL: stag_rt_destroy(NULL); break;
+    case NULL_STATIC: stag_rt_register_static_blocks(rt, NULL, 1); break;
+    case LOW_STATIC: stag_rt_register_static_blocks(rt, low, 1); break;
+    case INVALID_COLOUR: stag_rt_static_alloc(rt, stag_header_bytes(1) | STAG_COLOR_INVALID, 0); break;
+    case BAD_BITMAP: stag_rt_gc_alloc(rt, stag_header_fixed(desc)); break;
+    case BAD_KIND: (void)stag_header_desc(STAG_KIND_BYTES, desc); break;
+    case EMPTY_CHUNK:
+    case LIVE_CHUNK:
         desc->bitmap[0] = 1;
         stag_rt_shadow_push(rt, desc);
-        if (op == 6) {
+        if (op == EMPTY_CHUNK) {
             stag_rt_shadow_enter_chunk(rt, PAGE);
             stag_rt_shadow_pop(rt);
         } else stag_rt_shadow_leave_chunk(rt);
         break;
-    case 9: {
+    case NULL_FIXED: stag_rt_gc_alloc(rt, stag_header_make(STAG_KIND_DESC_FIXED, 0)); break;
+    case RESERVED_BIT: stag_rt_gc_alloc(rt, stag_header_bytes(1) | 0x80); break;
+    case EMPTY_INLINE: stag_rt_gc_alloc(rt, stag_header_make(STAG_KIND_INLINE_BITMAP, 0)); break;
+    case INLINE_TAIL: stag_rt_gc_alloc(rt, stag_header_inline(1, 1) | (UINT64_C(2) << STAG_BITMAP_SHIFT)); break;
+    case BAD_CAPACITY:
+    case DEAD_BAD_CAPACITY: {
+        rt->debug = false;
+        stag_array_desc_t *a = malloc(sizeof *a + 8);
+        assert(a);
+        *a = (stag_array_desc_t){8, 1, 1};
+        a->bitmap[0] = 1;
+        /* Keep live words above the bogus size. Only the slot bound
+           should reject this capacity, even when the array is dead. */
+        void *live = stag_rt_gc_alloc(rt, stag_header_bytes(32));
+        stag_rt_register_roots(rt, &live, 1);
+        uint64_t *p = stag_rt_gc_alloc_array(rt, a, 1);
+        if (op == BAD_CAPACITY) stag_rt_register_roots(rt, &p, 1);
+        p[0] = 2;
+        stag_rt_collect(rt);
+        break;
+    }
+    case ANCESTOR_SLOT:
+    case POPPED_FRAME: {
+        rt->debug = true;
+        desc->bitmap[0] = 1;
+        uint64_t *older = stag_rt_shadow_push(rt, desc);
+        stag_rt_shadow_push(rt, desc);
+        stag_region_mark_t mark = stag_rt_region_enter(rt);
+        if (op == POPPED_FRAME) {
+            stag_rt_shadow_pop(rt);
+            stag_rt_shadow_push(rt, desc);
+        } else older[0] = (uintptr_t)stag_rt_region_alloc(rt, stag_header_bytes(8), 0);
+        stag_rt_region_exit(rt, mark);
+        break;
+    }
+    case STALE_MARK: {
         stag_region_mark_t stale = stag_rt_region_enter(rt);
         stag_rt_region_exit(rt, stale);
         stag_rt_region_enter(rt);
         stag_rt_region_alloc_in(rt, stale, stag_header_bytes(1), 0);
         break;
     }
-    case 8: {
+    case MORTAL_STATIC: {
         const void *mortal[] = {stag_rt_gc_alloc(rt, stag_header_bytes(1))};
         stag_rt_register_static_blocks(rt, mortal, 1);
         break;
@@ -474,7 +557,7 @@ static void invalid_operation(stag_rt_t *rt, unsigned op) {
 }
 
 static void guards(stag_rt_t *rt) {
-    for (unsigned op = 0; op <= 9; ++op) {
+    for (unsigned op = 0; op < INVALID_OP_COUNT; ++op) {
         pid_t pid = fork();
         assert(pid >= 0);
         if (!pid) {
@@ -589,6 +672,7 @@ int main(void) {
     arrays(rt, desc);
     boundaries(rt);
     graph(rt);
+    region_frames(rt);
     stacks(rt);
     targeting(rt);
     bad_diagnostics(rt);

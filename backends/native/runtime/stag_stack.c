@@ -34,7 +34,7 @@ const void *stag_rt_segment_start(const segment *s, const void *p) {
     return NULL;
 }
 void *stag_rt_static_alloc(stag_rt_t *rt, uint64_t h, size_t cap) {
-    if (!valid_header(h) || stag_header_color(h) == STAG_COLOR_MARKED) abort();
+    if (stag_header_color(h) == STAG_COLOR_INVALID || stag_header_color(h) == STAG_COLOR_MARKED) abort();
     return bump(&rt->statics, NULL, stag_header_recolor(h, STAG_COLOR_IMMORTAL), cap);
 }
 void stag_rt_register_static_blocks(stag_rt_t *rt, const void *const *blocks, size_t count) {
@@ -90,17 +90,23 @@ stag_region_mark_t stag_rt_region_enter(stag_rt_t *rt) {
         rt->regions = resize(rt->regions, rt->reserved, sizeof(region_entry));
     }
     stag_region_mark_t mark = (rt->generation << 24) | rt->depth;
-    rt->regions[rt->depth++] = (region_entry){NULL, mark, rt->active};
+    rt->regions[rt->depth++] = (region_entry){NULL, mark, rt->active, rt->shadow.frame};
     rt->active = rt->depth;
     return mark;
 }
 void *stag_rt_region_alloc_in(stag_rt_t *rt, stag_region_mark_t mark, uint64_t h, size_t cap) {
-    if ((!mark && !rt->active) || !valid_header(h) || stag_header_color(h) != STAG_COLOR_UNMARKED) abort();
+    if ((!mark && !rt->active) || stag_header_color(h) != STAG_COLOR_UNMARKED) abort();
     size_t i = mark ? region_index(rt, mark) : rt->active - 1;
     return bump(&rt->regions[i].data, &rt->spare_seg, h, cap);
 }
 void *stag_rt_region_alloc(stag_rt_t *rt, uint64_t h, size_t cap) {
     return stag_rt_region_alloc_in(rt, 0, h, cap);
+}
+typedef struct { const byte *base; size_t used; } interval;
+static void clear_single(void *ctx, void *slot) {
+    const interval *range = ctx;
+    if (inside(range->base, range->used, (void *)(uintptr_t)stag_load_word(slot)))
+        stag_store_word(slot, 0);
 }
 static void clear_dead(void *ctx, void *slot) {
     const void *p = (const void *)(uintptr_t)stag_load_word(slot);
@@ -111,13 +117,30 @@ static void clear_dead(void *ctx, void *slot) {
         }
     }
 }
-void stag_rt_region_exit(stag_rt_t *rt, stag_region_mark_t mark) {
-    if (!rt->depth || rt->regions[rt->depth-1].mark != mark) abort();
+static void reject_dead(void *ctx, void *slot) {
+    const void *p = (const void *)(uintptr_t)stag_load_word(slot);
+    for (segment *s = ctx; s; s = s->prev)
+        if (inside(s->data, s->used, p)) abort();
+}
+
+static void pop_region(stag_rt_t *rt, const stag_shadow_frame_t *last) {
     region_entry r = rt->regions[--rt->depth];
     rt->active = r.prev_active;
     if (rt->active > rt->depth) abort();
+    if (rt->debug && last) {
+        const stag_shadow_frame_t *f = rt->shadow.frame;
+        while (f && f != last) f = f->prev;
+        if (!f) abort();
+    }
     if (!r.data) return;
-    stag_rt_visit_shadow(rt, clear_dead, r.data);
+    /* Older frames cannot hold references into this lexical region. */
+    if (!r.data->prev) {
+        interval range = {r.data->data, r.data->used};
+        stag_rt_visit_shadow(rt, last, clear_single, &range);
+    } else {
+        stag_rt_visit_shadow(rt, last, clear_dead, r.data);
+    }
+    if (rt->debug && last) stag_rt_visit_shadow(rt, NULL, reject_dead, r.data);
     while (r.data) {
         segment *s = r.data;
         r.data = s->prev;
@@ -125,6 +148,11 @@ void stag_rt_region_exit(stag_rt_t *rt, stag_region_mark_t mark) {
         if (!rt->spare_seg && s->size == PAGE) rt->spare_seg = s;
         else free(s);
     }
+}
+
+void stag_rt_region_exit(stag_rt_t *rt, stag_region_mark_t mark) {
+    if (!rt->depth || rt->regions[rt->depth-1].mark != mark) abort();
+    pop_region(rt, rt->regions[rt->depth-1].enter_frame);
 }
 
 typedef struct chunk {
@@ -173,6 +201,8 @@ void stag_rt_shadow_pop(stag_rt_t *rt) {
     stag_shadow_stack_abi_t *a = &rt->shadow;
     if (!a->frame || !a->chunk_start || a->top == a->chunk_start ||
         !inside(a->chunk_start, (size_t)(a->top - a->chunk_start), a->frame)) abort();
+    /* Check before reuse can give a replacement frame the same address. */
+    if (rt->debug && rt->depth && rt->regions[rt->depth-1].enter_frame == a->frame) abort();
     a->top = (byte *)a->frame;
     a->frame = a->frame->prev;
     if (a->top == a->chunk_start) stag_rt_shadow_leave_chunk(rt);
@@ -182,12 +212,12 @@ void stag_rt_restore_stacks(stag_rt_t *rt, const stag_exn_frame_t *frame) {
         discard_chunk(rt);
     rt->shadow = frame->state.shadow;
     if (frame->state.depth > rt->depth) abort();
-    while (rt->depth > frame->state.depth)
-        stag_rt_region_exit(rt, rt->regions[rt->depth-1].mark);
+    /* The original entry frame may have been in a discarded chunk. */
+    while (rt->depth > frame->state.depth) pop_region(rt, NULL);
     stag_rt_region_set(rt, frame->state.mark);
 }
 void stag_rt_free_stacks(stag_rt_t *rt) {
-    while (rt->depth) stag_rt_region_exit(rt, rt->regions[rt->depth-1].mark);
+    while (rt->depth) pop_region(rt, NULL);
     while (rt->statics) {
         segment *s = rt->statics;
         rt->statics = s->prev;

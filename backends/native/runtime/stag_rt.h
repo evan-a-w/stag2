@@ -29,6 +29,10 @@ void stag_rt_unregister_roots(stag_rt_t *rt, void *slots);
 void *stag_rt_static_alloc(stag_rt_t *rt, uint64_t header, size_t capacity);
 void stag_rt_register_static_blocks(stag_rt_t *rt, const void *const *blocks, size_t count);
 
+/* Regions close in LIFO order. Keep the shadow frame current at entry
+   linked until normal exit. Only that frame and its descendants may hold
+   pointers into this region. Exception unwinding restores the saved chain
+   and clears all surviving frames for each discarded region. */
 stag_region_mark_t stag_rt_region_enter(stag_rt_t *rt);
 void stag_rt_region_exit(stag_rt_t *rt, stag_region_mark_t mark);
 stag_region_mark_t stag_rt_region_current(const stag_rt_t *rt);
