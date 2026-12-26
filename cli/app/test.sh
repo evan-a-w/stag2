@@ -7,6 +7,9 @@ if [[ $compiler == *.mjs ]]; then driver=("$host" "$compiler"); fi
 mkdir "$2"
 cd "$2"
 
+"${driver[@]}" lsp --help >lsp-help
+grep -Fq -- '--stdio' lsp-help
+
 printf 'let show = print_endline\n' > helper.stag
 printf 'let _ = Core.List.iter Helper.show (argv ())\n' > main.stag
 sources=(main.stag helper.stag)

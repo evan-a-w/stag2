@@ -1,0 +1,380 @@
+module X = Index
+module O = Outline
+module I = Core.Int
+module S = Core.String
+module L = Core.List
+module Span = Source.Span
+module K = Syntax.Token.Kind
+module Token = Syntax.Token
+module J = Serialization.Json
+module P = Protocol
+module M = Core.Map
+module Sig = Types.Signature
+
+let legend = ["keyword"; "type"; "function"; "variable"; "parameter"; "enumMember";
+              "property"; "namespace"; "string"; "number"; "comment"]
+
+let token_index name =
+  let find i items = match items with
+    | [] -> raise (Failure "Unknown token class")
+    | Cons *(n, rest) -> match S.equal n name with true -> i | false -> find (I.succ i) rest
+  in
+  find 0 legend
+let keyword_token = token_index "keyword"
+let type_token = token_index "type"
+let function_token = token_index "function"
+let variable_token = token_index "variable"
+let parameter_token = token_index "parameter"
+let enumMember_token = token_index "enumMember"
+let property_token = token_index "property"
+let namespace_token = token_index "namespace"
+let string_token = token_index "string"
+let number_token = token_index "number"
+let comment_token = token_index "comment"
+
+let semantic kind =
+  match kind with
+  | O.Type -> type_token | O.Function | O.Test -> function_token | O.Value -> variable_token | O.Parameter -> parameter_token
+  | O.Constructor -> enumMember_token | O.Field -> property_token | O.Module -> namespace_token
+
+let classify (index : X.t) (token : Token.t) =
+  match token.kind with
+  | K.Space | K.Eof | K.Invalid -> None
+  | K.Comment -> Some comment_token
+  | K.Int _ | K.Scalar (_, _) -> Some number_token
+  | K.String _ | K.Char _ -> Some string_token
+  | K.Tyvar _ | K.Weak_tyvar _ -> Some type_token
+  | K.Label _ -> Some property_token
+  | K.Lident _ | K.Uident _ ->
+    let facts = index.page.facts in
+    let get map = Facts.get map token.span in
+    (match get facts.values, get facts.primitives, get facts.fields, get facts.types, get facts.modules with
+     | Some f, _, _, _, _ ->
+       (match get index.positions with
+        | Some e -> Some (semantic e.target.symbol.kind)
+        | None -> Some (semantic f.kind))
+     | _, Some ty, _, _, _ -> Some (semantic (Facts.value_kind ty))
+     | _, _, Some _, _, _ -> Some property_token
+     | _, _, _, Some _, _ -> Some type_token
+     | _, _, _, _, Some _ -> Some namespace_token
+     | _ ->
+       match get index.positions, get index.page.types, token.kind with
+       | Some e, _, _ -> Some (semantic e.target.symbol.kind)
+       | _, Some _, _ -> Some type_token
+       | _, _, K.Uident _ -> Some namespace_token
+       | _ -> Some variable_token)
+  | K.True | K.False | K.Let | K.Rec | K.Nonrec | K.Mut | K.Stack_ | K.Exclave_
+  | K.Region_ | K.Global_ | K.Forget | K.Let_expect_test | K.Let_bench | K.In
+  | K.Match | K.With | K.Fun | K.Yield | K.Yield_from | K.Exception | K.External
+  | K.Type | K.Of | K.Module | K.Implicit | K.Struct | K.Sig | K.Functor | K.Val
+  | K.Include | K.End | K.Module_inline | K.Include_inline | K.End_inline -> Some keyword_token
+  | _ -> None
+
+let tokens (index : X.t) =
+  let data = [||] in
+  let line = Ptr.make 0 in
+  let column = Ptr.make 0 in
+  let last = Ptr.make 0 in
+  let end_col = Ptr.make 0 in
+  let emit snap first stop kind =
+    let length = Text.units (Source.Snapshot.contents snap) first stop in
+    match length with
+    | 0 -> ()
+    | _ ->
+      let p = Source.Snapshot.universal_position snap first in
+      let row = I.pred p.line in
+      let delta = I.sub row line.* in
+      let advance base offset = I.add base (Text.units (Source.Snapshot.contents snap) offset first) in
+      let col = match delta with
+        | 0 -> advance end_col.* last.*
+        | _ -> advance 0 (I.sub first p.column)
+      in
+      last.* <- stop;
+      end_col.* <- I.add col length;
+      let start = match delta with 0 -> I.sub col column.* | _ -> col in
+      L.iter (fun n -> Array.push data (P.number n)) [delta; start; length; kind; 0];
+      line.* <- row;
+      column.* <- col
+  in
+  let token (tok : Token.t) =
+    match classify index tok with
+    | None -> ()
+    | Some kind ->
+      let snap = Span.snapshot tok.span in
+      let s = Source.Snapshot.contents snap in
+      let loop first i =
+        match I.equal i (Span.stop tok.span) with
+        | true -> emit snap first i kind
+        | false ->
+          match S.get s i with
+          | '\r' | '\n' -> emit snap first i kind; loop (I.succ i) (I.succ i)
+          | _ -> loop first (I.succ i)
+      in
+      loop (Span.start tok.span) (Span.start tok.span)
+  in
+  L.iter token index.page.tokens;
+  J.Object [("data", J.Array (Array.to_list data))]
+
+let keywords = K.keywords
+
+let qualifier_tokens tokens pos =
+  let before (t : Token.t) =
+    match t.kind, K.is_trivia t.kind, I.le (Span.stop t.span) pos with
+    | K.Eof, _, _ -> false
+    | _, false, true -> true
+    | _ -> false
+  in
+  let chain path (rev : list[Token.t]) =
+    match rev with
+    | Cons *(dot, Cons *(previous, tail)) ->
+      (match dot.kind, Facts.name previous with
+       | K.Dot, Some _ ->
+         (match I.equal (Span.stop previous.span) (Span.start dot.span) with
+          | true -> chain (Cons (Box.make (previous, path))) tail
+          | false -> Cons (Box.make (dot, path)))
+       | K.Dot, None -> Cons (Box.make (dot, path))
+       | K.Root, _ -> Cons (Box.make (dot, path))
+       | _ -> path)
+    | [one] -> (match one.kind with K.Root | K.Dot -> Cons (Box.make (one, path)) | _ -> path)
+    | _ -> path
+  in
+  match L.rev (L.filter before tokens) with
+  | Cons *(last, tail) ->
+    (match Facts.name last, I.equal (Span.stop last.span) pos with
+     | Some _, true -> chain [] tail
+     | _ -> chain [] (Cons (Box.make (last, tail))))
+  | [] -> []
+
+let contains span pos =
+  match I.le (Span.start span) pos with true -> I.le pos (Span.stop span) | false -> false
+
+let completion index pos = complete index index pos pos
+
+(* The qualifier comes from the current tokens even when the checker
+   analysed a repaired expression. The caller supplies its mapped offset. *)
+let complete (current : X.t) (index : X.t) cursor pos =
+  let tokens = qualifier_tokens current.page.tokens cursor in
+  let prefix = L.filter_map Facts.name tokens in
+  let scope = X.scope index.page (I.max 0 (I.pred pos)) in
+  let rooted = match tokens with
+    | Cons *(first, _) -> (match first.kind with K.Root | K.Dot -> true | _ -> false)
+    | [] -> false
+  in
+  let path = match rooted with true -> [] | false -> scope in
+  let receiver =
+    let lookup name =
+      let in_scope owner =
+        let latest _ (f : Facts.t) prev =
+          match f.definition, S.equal f.id.name name, f.scope, owner with
+          | true, true, Some span, None ->
+            (match contains span pos with true -> Some f.ty | false -> prev)
+          | true, true, None, Some path ->
+            (match X.equal path (Names.Binder.path f.id) with true -> Some f.ty | false -> prev)
+          | _ -> prev
+        in
+        M.fold latest index.page.facts.values None
+      in
+      let enclosing owner = match in_scope (Some owner), owner with
+        | Some ty, _ -> Some ty
+        | None, [] -> None
+        | _ -> enclosing (L.take (I.pred (L.length owner)) owner)
+      in
+      match in_scope None with Some ty -> Some ty | None -> enclosing path
+    in
+    let follow span seen ty rest =
+      match Types.Ty.view ty with
+      | Types.Ty.Named (id, args) ->
+        (match L.mem Names.Binder.equal id seen, X.declaration index span id with
+         | true, _ | _, None -> None
+         | false, Some d ->
+           let specialise = X.specialise id d.parameters args in
+           match d.definition, rest with
+           | Sig.Alias rhs, _ -> follow span (Cons (Box.make (id, seen))) (specialise rhs) rest
+           | Sig.Record fields, [] ->
+             Some (L.map (fun (f : Sig.field) -> {f with field_ty = specialise f.field_ty}) fields)
+           | Sig.Record fields, Cons *(name, tail) ->
+             (match L.find (fun (f : Sig.field) -> S.equal f.label name) fields with
+              | Some f -> follow span [] (specialise f.field_ty) tail
+              | None -> None)
+           | _ -> None)
+      | _ -> None
+    in
+    let value parts = match parts with
+      | [] -> None
+      | Cons *(part, tail) ->
+        let token : Token.t = part in
+        match token.kind with
+        | K.Lident name ->
+          let ty = match Facts.get index.page.facts.values token.span with
+            | Some f -> Some f.ty
+            | None -> match tokens with
+              | Cons *(first, _) ->
+                (match Facts.same first.span token.span with true -> lookup name | false -> None)
+              | [] -> None
+          in
+          (match ty with
+           | None -> None
+           | Some t -> follow token.span [] t (L.filter_map Facts.name tail))
+        | _ -> value tail
+    in
+    value tokens
+  in
+  let observed = match L.last tokens with
+    | None -> None
+    | Some token -> Facts.get current.page.facts.modules token.span
+  in
+  let local = match rooted, prefix with
+    | false, Cons *(name, rest) ->
+      let nearest (best : option[Facts.local_module]) (m : Facts.local_module) =
+        match S.equal m.binding.text name, contains m.region pos with
+        | true, true ->
+          (match best with
+           | None -> Some m
+           | Some outer ->
+             match I.gt (Span.start m.region) (Span.start outer.region) with
+             | true -> Some m | false -> best)
+        | _ -> best
+      in
+      Core.Option.map (fun (m : Facts.local_module) -> X.descend m.api rest)
+        (L.fold_left nearest None index.page.facts.local_modules)
+    | _ -> None
+  in
+  let signature = match observed, local, receiver with
+    | _, _, Some _ -> None
+    | Some api, _, _ -> Some api
+    | _, Some resolved, _ -> resolved
+    | _ -> X.signature_at index path prefix
+  in
+  let visible (d : X.definition) =
+    match X.local d, prefix, rooted with
+    | Some span, [], false ->
+      (match Source.File_id.equal (Checker.file span) (X.file index.page) with
+       | true -> contains span pos | false -> false)
+    | Some _, _, _ -> false
+    | None, _, _ ->
+      let walk owner =
+        match X.equal (L.append owner prefix) d.owner with
+        | true -> true
+        | false ->
+          match owner with
+          | [] ->
+            (match d.symbol.kind, rooted, prefix with
+             | O.Field, false, [] -> X.equal (L.take (I.pred (L.length d.owner)) d.owner) path
+             | _ -> false)
+          | _ -> walk (L.take (I.pred (L.length owner)) owner)
+      in
+      match d.public, prefix, signature, local, receiver with
+      | false, Cons _, _, _, _ | _, Cons _, Some _, _, _ | _, _, _, Some _, _ | _, _, _, _, Some _ -> false
+      | _ -> walk path
+  in
+  let kind k = match k with
+    | O.Module -> 9 | O.Function -> 3 | O.Constructor -> 4 | O.Type -> 7
+    | O.Field -> 5 | _ -> 6
+  in
+  let compare_key a b = match a, b with
+    | (i, x), (j, y) -> match I.compare i j with 0 -> S.compare x y | n -> n
+  in
+  let seen = Ptr.make M.empty in
+  let item (d : X.definition) =
+    let name = d.symbol.name in
+    let key = (X.namespace d.symbol.kind, name) in
+    match visible d, M.mem compare_key seen.* key, d.symbol.kind with
+    | false, _, _ | _, true, _ | _, _, O.Test -> None
+    | _ ->
+      seen.* <- M.add compare_key seen.* key ();
+      Some (J.Object [("label", J.Text name); ("kind", P.number (kind d.symbol.kind));
+                      ("detail", J.Text (d.detail ()))])
+  in
+  let word n = J.Object [("label", J.Text n); ("kind", P.number 14)] in
+  let words = match prefix, rooted with [], false -> L.map word keywords | _ -> [] in
+  let declared = L.filter_map item index.definitions in
+  let offer name k detail =
+    let key = (X.namespace k, name) in
+    match M.mem compare_key seen.* key with
+    | true -> None
+    | false ->
+      seen.* <- M.add compare_key seen.* key ();
+      Some (J.Object [("label", J.Text name); ("kind", P.number (kind k)); ("detail", J.Text detail)])
+  in
+  let members (api : Sig.t) =
+    let value (v : Sig.value) = offer v.binder.name (Facts.value_kind v.scheme.body)
+      (Display.value v.binder.name v.scheme.body) in
+    let decl (d : Sig.declaration) = offer d.id.name O.Type (S.append "type " d.id.name) in
+    let child pair = match pair with n, _ -> offer n O.Module (S.append "module " n) in
+    let constructor (c : Sig.constructor) = offer c.tag.name O.Constructor c.tag.name in
+    let constructors (d : Sig.declaration) =
+      match d.definition with Sig.Variant cs -> L.filter_map constructor cs | _ -> []
+    in
+    L.concat [L.filter_map value api.values; L.filter_map decl api.declarations;
+              L.filter_map child api.modules; L.concat_map constructors api.declarations;
+              L.filter_map constructor api.exceptions]
+  in
+  let resolved = match signature with None -> [] | Some api -> members api in
+  let fields = match receiver with
+    | None -> []
+    | Some fs -> L.filter_map (fun (f : Sig.field) ->
+        offer f.label O.Field (Display.value f.label f.field_ty)) fs
+  in
+  J.Array (L.concat [declared; resolved; fields; words])
+
+let hover index pos = hover_format true index pos
+
+let hover_format rich (index : X.t) pos =
+  let markdown span detail =
+    let kind = match rich with true -> "markdown" | false -> "plaintext" in
+    let body = match rich with true -> S.concat "" ["```stag\n"; detail; "\n```"] | false -> detail in
+    J.Object [("contents", J.Object [("kind", J.Text kind); ("value", J.Text body)]);
+              ("range", Text.range span)]
+  in
+  match X.find index pos with
+  | Some e -> markdown e.span (e.detail ())
+  | None ->
+    match X.token_at index.page pos with
+    | None -> J.Null
+    | Some tok ->
+      let get map = Facts.get map tok.span in
+      let facts = index.page.facts in
+      match get facts.values, get facts.primitives, get facts.modules, get facts.fields with
+      | Some f, _, _, _ -> markdown f.selection (f.detail ())
+      | _, Some ty, _, _ -> markdown tok.span (Display.value (Span.text tok.span) ty)
+      | _, _, Some sg, _ -> markdown tok.span (Display.signature (Span.text tok.span) sg)
+      | _, _, _, Some field -> markdown tok.span (Display.value field.label.text field.ty)
+      | _ -> J.Null
+
+let definition docs index pos =
+  match X.find index pos with
+  | None -> J.Null
+  | Some e ->
+    let single = Checker.location docs e.target.symbol.selection in
+    match e.target.fact, X.local e.target with
+    | Some f, Some _ ->
+      (match M.find Names.Binder.compare index.page.facts.sites f.id with
+       | Some (Cons *(a, Cons *(b, rest))) -> J.Array (L.map (Checker.location docs) (L.append [a; b] rest))
+       | _ -> single)
+    | _ -> single
+
+let references docs index pos include_declaration indexes =
+  match X.find index pos with
+  | None -> J.Array []
+  | Some query ->
+    let seen = Ptr.make M.empty in
+    let compare a b = match Source.File_id.compare (Checker.file a) (Checker.file b) with
+      | 0 -> (match I.compare (Span.start a) (Span.start b) with
+              | 0 -> I.compare (Span.stop a) (Span.stop b)
+              | order -> order)
+      | order -> order
+    in
+    let collect (e : X.entry) =
+      match include_declaration, e.declaration, X.same e.target query.target with
+      | false, true, _ | _, _, false -> None
+      | _ ->
+        match M.mem compare seen.* e.span with
+        | true -> None
+        | false ->
+          seen.* <- M.add compare seen.* e.span ();
+          Some (Checker.location docs e.span)
+    in
+    J.Array (L.concat_map (fun (x : X.t) ->
+      match S.equal (Source.File_id.root (X.file x.page)) (Source.File_id.root (X.file index.page)) with
+      | true -> L.filter_map collect x.entries
+      | false -> []) indexes)

@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { tmpdir, constants } from 'node:os'
-import { chmodSync, closeSync, openSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
+import { readSync, writeSync, chmodSync, closeSync, openSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
   readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { resolve, join } from 'node:path'
 import { createRequire, isBuiltin } from 'node:module'
@@ -61,6 +61,38 @@ export function removeFile(path) {
 
 export const atomicWrite = (path, contents) => publish(path, contents, false)
 export const publishExecutable = (path, contents) => publish(path, contents, true)
+// Node may configure inherited pipes and sockets as non-blocking when
+// constructing its stdio streams. The synchronous host API owns both
+// descriptors while reading requests and writing replies.
+// fs has no synchronous poll API. Back off if an inherited descriptor
+// remains nonblocking (for example when the stream has no libuv handle).
+const retrySignal = new Int32Array(new SharedArrayBuffer(4))
+function transfer(operation) {
+  for (;;) {
+    try { return operation() }
+    catch (error) {
+      if (error.code === 'EINTR') continue
+      if (error.code !== 'EAGAIN' && error.code !== 'EWOULDBLOCK') throw error
+      Atomics.wait(retrySignal, 0, 0, 5)
+    }
+  }
+}
+export const readStdin = () => attempt(() => {
+  process.stdin._handle?.setBlocking(true)
+  const data = Buffer.allocUnsafe(16384)
+  return text(data.subarray(0, transfer(() => readSync(0, data, 0, data.length))))
+})
+
+export const writeStdout = value => attempt(() => {
+  process.stdout._handle?.setBlocking(true)
+  const data = bytes(value)
+  for (let i = 0; i < data.length;) {
+    const n = transfer(() => writeSync(1, data, i, data.length - i))
+    if (!n) throw Error('stdout write made no progress')
+    i += n
+  }
+})
+
 export const writeStderr = data => attempt(() => { process.stderr.write(bytes(data)) })
 
 function publish(path, contents, executable) {
@@ -138,6 +170,10 @@ export const default_node = () => encode(process.execPath)
 export const node_flags = () => list(collectStackFlags())
 export const executable_path = () => attempt(() => encode(realpathSync.native(process.argv[1])))
 export const file_size = path => attempt(() => statSync(bytes(path), {bigint: true}).size)
+export const fileRevision = path => optional(() => {
+  const s = statSync(bytes(path), { bigint: true })
+  return encode([s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':'))
+}, ['ENOENT', 'ENOTDIR'])
 export const stat_is_dir = path => optional(() => statSync(bytes(path)).isDirectory(), ['ENOENT'])
 export const stat_is_file = path => optional(() => statSync(bytes(path)).isFile(), ['ENOENT'])
 export const realpath_opt = path => optional(() =>

@@ -1,0 +1,464 @@
+module O = Outline
+module L = Core.List
+module S = Core.String
+module I = Core.Int
+module B = Names.Binder
+module F = Facts
+module File = Source.File_id
+module Span = Source.Span
+module K = Syntax.Token.Kind
+module Token = Syntax.Token
+module Sig = Types.Signature
+module M = Core.Map
+
+type definition = {binder : option[B.t]; owner : list[string]; symbol : O.t; fact : option[F.t];
+                   public : bool; detail : unit -> string}
+type entry = {span : Span.t; target : definition; detail : unit -> string; declaration : bool}
+type region = {path : list[string]; children : M.t[Span.t, region, gc]}
+type page = {identity : option[Types.Ty.identity]; source : Checker.source; tokens : list[Token.t]; identifiers : M.t[Span.t, Token.t, gc]; regions : region; outline : list[O.t];
+             facts : F.table; types : M.t[int, unit, gc]; api : option[Sig.t]; definitions : list[definition]}
+type t = {pages : M.t[File.t, page, gc]; page : page; entries : list[entry]; positions : M.t[int, entry, gc]; files : list[File.t]; units : list[Typed.Body.t]; definitions : list[definition]}
+
+let equal a b = L.equal S.equal a b
+let extend path n = L.append path [n]
+let file (page : page) = Checker.file page.source.tree.first_span
+
+(* Siblings and identifier tokens occupy disjoint half-open ranges. *)
+let order a b = I.compare (Span.start a) (Span.start b)
+let locate pos span =
+  match I.lt pos (Span.start span) with
+  | true -> -1
+  | false -> match I.lt pos (Span.stop span) with true -> 0 | false -> 1
+
+let header (n : O.t) =
+  match n.kind with
+  | O.Module -> S.append "module " n.name
+  | O.Function | O.Value -> S.append "let " n.name
+  | _ ->
+    let first = Span.text n.span in
+    let line i =
+      match I.ge i (S.length first), I.ge i 180 with
+      | true, _ | _, true -> Display.shorten 180 first
+      | _ ->
+        match S.get first i with '\r' | '\n' -> S.prefix first i | _ -> line (I.succ i)
+    in
+    line 0
+
+let original (observations : Cache.occurrences) id =
+  let follow seen key =
+    match M.find B.compare observations.coercions key with
+    | None -> key
+    | Some next ->
+      match L.mem B.equal next seen with
+      | true -> id
+      | false -> follow (Cons (Box.make (next, seen))) next
+  in
+  follow [id] id
+
+let page units (observations : Cache.occurrences) (source : Checker.source) =
+  let tree = source.tree in
+  let tokens = Syntax.Parser.tokens tree in
+  let outline = O.items tree.declarations in
+  let identifiers = L.fold_left (fun map (tok : Token.t) ->
+    match F.name tok with None -> map | Some _ -> M.add order map tok.span tok) M.empty tokens in
+  let regions path nodes =
+    let insert map (n : O.t) =
+      match n.kind with
+      | O.Module -> M.add order map n.span (regions (extend path n.name) n.children)
+      | _ -> map
+    in
+    {path = path; children = L.fold_left insert M.empty nodes}
+  in
+  let types = Ptr.make M.empty in
+  let inspect (ty : Syntax.Ast.Type_expr.t) =
+    match ty.desc.* with
+    | Syntax.Ast.Type_expr.Named (path, _) -> types.* <- F.put types.* path.name.span ()
+    | _ -> ()
+  in
+  L.iter (Syntax.Traversal.iter_all_types inspect (fun _ -> ())) tree.declarations;
+  let body = M.find paths units source.path in
+  let events = match M.find File.compare observations.files (Checker.file tree.first_span) with
+    | Some xs -> xs | None -> []
+  in
+  let facts = F.collect events (match source.interface_file with true -> None | false -> body) in
+  let api = match body with None -> None | Some u -> Some (Typed.Body.exports u) in
+  let nodes owner (signature : option[Sig.t]) items =
+    let exports = match signature with
+      | None -> M.empty
+      | Some sg ->
+        L.fold_left (fun map (v : Sig.value) -> M.add S.compare map v.binder.name v) M.empty sg.values
+    in
+    let types = match signature with
+      | None -> M.empty
+      | Some sg -> L.fold_left (fun map (d : Sig.declaration) -> M.add S.compare map d.id.name d)
+          M.empty sg.declarations
+    in
+    let constructors cs =
+      L.fold_left (fun map (c : Sig.constructor) -> M.add S.compare map c.tag.name c.tag) M.empty cs
+    in
+    let exceptions = match signature with None -> M.empty | Some sg -> constructors sg.exceptions in
+    let node (n : O.t) =
+      let fact = F.get facts.values n.selection in
+      let exported = M.find S.compare exports n.name in
+      let child = match signature with
+        | None -> None
+        | Some sg ->
+          match L.assoc S.equal n.name sg.modules with
+          | Some c -> Some c.api
+          | None -> L.assoc S.equal n.name sg.module_types
+      in
+      let public = match signature, n.kind, fact, exported with
+        | None, _, _, _ -> false
+        | Some _, O.Constructor, _, _ -> M.mem S.compare exceptions n.name
+        | _, O.Module, _, _ -> Core.Option.is_some child
+        | _, O.Type, _, _ -> M.mem S.compare types n.name
+        | _, (O.Value | O.Function), Some f, Some v ->
+          B.equal f.id (original observations v.binder)
+        | _, (O.Value | O.Function), _, _ -> Core.Option.is_some exported
+        | _ -> true
+      in
+      let detail (_ : unit) = match fact, n.kind, signature, child with
+        | Some f, _, _, _ -> f.detail ()
+        | _, O.Module, _, Some sg -> Display.signature n.name sg
+        | _, (O.Value | O.Function), Some sg, _ ->
+          (match exported with
+           | Some v -> Display.value n.name v.scheme.body
+           | None -> header n)
+        | _ -> header n
+      in
+      let binder = match n.kind, signature with
+        | O.Type, _ -> Core.Option.map (fun (d : Sig.declaration) -> d.id) (M.find S.compare types n.name)
+        | O.Constructor, Some _ -> M.find S.compare exceptions n.name
+        | (O.Value | O.Function), _ ->
+          (match fact, exported with
+           | Some f, _ -> Some f.id
+           | None, Some v -> Some v.binder
+           | _ -> None)
+        | _ -> None
+      in
+      let d = {binder = binder; owner = owner; symbol = n; fact = fact; public = public; detail = detail} in
+      let children = match n.kind with
+        | O.Module -> nodes (extend owner n.name) child n.children
+        | O.Type ->
+          let members = match M.find S.compare types n.name with
+            | None -> (M.empty, M.empty)
+            | Some item ->
+              match item.definition with
+              | Sig.Variant cs -> (constructors cs, M.empty)
+              | Sig.Record fs ->
+                (M.empty, L.fold_left (fun m (f : Sig.field) -> M.add S.compare m f.label ()) M.empty fs)
+              | _ -> (M.empty, M.empty)
+          in
+          (match members with
+          | tags, fields ->
+          let member (c : O.t) =
+            let path = match c.kind with O.Field -> extend owner n.name | _ -> owner in
+            let id = M.find S.compare tags c.name in
+            let visible = match c.kind with
+              | O.Field -> M.mem S.compare fields c.name
+              | _ -> Core.Option.is_some id
+            in
+            {binder = id; owner = path; symbol = c; fact = None; public = visible; detail = (fun _ -> header c)}
+          in
+          L.map member n.children)
+        | _ -> []
+      in
+      let visible = match public with
+        | true -> children
+        | false -> L.map (fun (c : definition) -> {c with public = false}) children
+      in
+      Cons (Box.make (d, visible))
+    in
+    L.concat_map node items
+  in
+  let local (f : F.t) =
+    match f.definition, f.scope with
+    | true, Some scope ->
+      let symbol = {O.name = f.id.name; kind = f.kind; span = scope;
+                    selection = f.selection; children = []} in
+      Some {binder = Some f.id; owner = B.path f.id; symbol = symbol; fact = Some f; public = false; detail = f.detail}
+    | _ -> None
+  in
+  let modules = L.mapi (fun i name ->
+    let span = Span.create (Span.snapshot tree.first_span) 0 0 in
+    let detail (_ : unit) = match api, I.equal (I.succ i) (L.length source.path) with
+      | Some sg, true -> Display.signature name sg
+      | _ -> S.append "module " name
+    in
+    {binder = None; owner = L.take i source.path; symbol = {O.name = name; kind = O.Module; span = span;
+       selection = span; children = []}; fact = None; public = true; detail = detail})
+    source.path
+  in
+  let locals = M.fold (fun _ f acc ->
+    match local f with None -> acc | Some d -> Cons (Box.make (d, acc))) facts.values [] in
+  {identifiers = identifiers; regions = regions source.path outline;
+   identity = Core.Option.map Typed.Body.identity body; source = source; tokens = tokens; outline = outline; facts = facts; api = api;
+   types = types.*; definitions = L.concat [locals; nodes source.path api outline; modules]}
+
+let scope (page : page) pos =
+  let walk (r : region) =
+    match M.find locate r.children pos with None -> r.path | Some child -> walk child
+  in
+  walk page.regions
+
+let local (d : definition) =
+  match d.fact with Some f -> f.scope | None -> None
+
+let namespace kind =
+  match kind with O.Module -> 1 | O.Type -> 2 | O.Field -> 3 | O.Constructor -> 4 | _ -> 0
+
+let same (a : definition) (b : definition) =
+  match a.public, b.public, a.fact, b.fact with
+  | true, true, _, _ -> symbolic_same a b
+  | _, _, Some x, Some y ->
+    (match Types.Ty.same_identity x.inspection y.inspection with
+     | true -> B.equal x.id y.id
+     | false -> F.same a.symbol.selection b.symbol.selection)
+  | _ -> F.same a.symbol.selection b.symbol.selection
+
+let symbolic_same (a : definition) (b : definition) =
+  match local a, local b with
+  | None, None ->
+    (match equal a.owner b.owner, S.equal a.symbol.name b.symbol.name with
+     | true, true -> I.equal (namespace a.symbol.kind) (namespace b.symbol.kind)
+     | _ -> false)
+  | _ -> F.same a.symbol.selection b.symbol.selection
+
+type catalogue = {names : M.t[list[string], list[definition], gc]; ids : M.t[B.t, definition, gc]}
+let paths a b = L.compare S.compare a b
+let add (table : catalogue) (d : definition) =
+  let ids = match d.binder with
+    | Some id -> M.add B.compare table.ids id d
+    | None -> table.ids
+  in
+  match local d with
+  | Some _ -> {table with ids = ids}
+  | None ->
+    let key = extend d.owner d.symbol.name in
+    let prev = match M.find paths table.names key with Some xs -> xs | None -> [] in
+    {ids = ids; names = M.add paths table.names key (Cons (Box.make (d, prev)))}
+
+let lookup_path table owner name predicate = lookup_qualified table (extend owner name) predicate
+let lookup_qualified table path predicate =
+  match M.find paths table.names path with
+  | None -> None
+  | Some xs -> L.find (fun (d : definition) -> predicate d.symbol.kind) xs
+
+let resolve table path prefix name predicate =
+  let walk owner =
+    match lookup_path table (L.append owner prefix) name predicate with
+    | Some d -> Some d
+    | None ->
+      match owner with [] -> None | _ -> walk (L.take (I.pred (L.length owner)) owner)
+  in
+  walk path
+
+let entries observations table (page : page) =
+  let selections = L.fold_left (fun map (d : definition) ->
+    let s = d.symbol.selection in
+    match I.equal (Span.start s) (Span.stop s) with
+    | true -> map
+    | false -> F.put map s d) M.empty page.definitions in
+  let bound id =
+    match M.find B.compare table.ids id with
+    | Some d -> Some d
+    | None ->
+      match M.find B.compare page.facts.sites id with
+      | Some sites -> L.find_map (F.get selections) sites
+      | None -> None
+  in
+  let lookup (tok : Token.t) prefix root name =
+    let span = tok.span in
+    let fact = F.get page.facts.values span in
+    let exact = F.get selections span in
+    let field = F.get page.facts.fields span in
+    let typ = F.get page.facts.types span in
+    let target = match exact, fact, field, typ with
+      | Some d, _, _, _ -> Some d
+      | None, _, Some f, _ ->
+        (match bound f.receiver with
+         | None -> None
+         | Some record ->
+           lookup_path table (extend record.owner record.symbol.name) name
+             (fun k -> match k with O.Field -> true | _ -> false))
+      | None, _, _, Some id -> bound id
+      | None, Some f, None, None ->
+        (match bound (original observations f.id) with
+         | Some d -> Some d
+         | None -> bound f.id)
+      | None, None, None, None ->
+        let is_type = M.mem I.compare page.types (Span.start span) in
+        let predicate k = match is_type, k with
+          | true, O.Type -> true | true, _ | false, O.Type -> false | _ -> true
+        in
+        let path = match root with true -> [] | false -> scope page (Span.start span) in
+        match F.get page.facts.modules span with
+        | Some sg ->
+          let is_module k = match k with O.Module -> true | _ -> false in
+          let owner identity = match identity with
+            | Sig.File items -> items
+            | Sig.Module id -> extend (B.path id) id.name
+          in
+          let lexical = match F.get page.facts.parents span with
+            | Some parent -> lookup_path table (owner parent) name is_module
+            | None -> resolve table path prefix name is_module
+          in
+          (match F.get page.facts.bindings span with
+           | Some site ->
+             (match F.get selections site with
+              | Some d -> Some d
+              | None -> Some {binder = None; owner = path; public = false; fact = None;
+                   detail = (fun _ -> Display.signature name sg);
+                   symbol = {O.kind = O.Module; name = name; selection = site; span = site; children = []}})
+           | None ->
+             match lexical with Some d -> Some d | None -> lookup_qualified table (owner sg.identity) is_module)
+        | None ->
+          match is_type, prefix, tok.kind with
+          | false, [], K.Lident _ -> None
+          | _ -> resolve table path prefix name predicate
+    in
+    match target with
+    | None -> None
+    | Some d ->
+      let detail (_ : unit) = match field, fact, d.symbol.kind with
+        | Some f, _, _ -> Display.value name f.ty
+        | _, Some f, (O.Value | O.Function | O.Parameter) -> f.detail ()
+        | _ -> d.detail ()
+      in
+      Some {span = span; target = d; detail = detail; declaration = F.same span d.symbol.selection}
+  in
+  let found = [||] in
+  let scan prefix pending root tokens =
+    match tokens with
+    | [] -> Array.to_list found
+    | Cons *(head, rest) ->
+      let tok : Token.t = head in
+      match tok.kind with
+      | K.Space | K.Comment -> scan prefix pending root rest
+      | K.Dot -> scan pending [] root rest
+      | K.Root -> scan [] [] true rest
+      | K.Lident n | K.Uident n ->
+        (match lookup tok prefix root n with Some entry -> Array.push found entry | None -> ());
+        scan [] (extend prefix n) root rest
+      | _ -> scan [] [] false rest
+  in
+  scan [] [] false page.tokens
+
+let create checked id = reuse None checked id
+
+let reuse (previous : option[t]) (checked : Checker.t) id =
+  let units = L.fold_left (fun map u -> M.add paths map (Typed.Body.path u) u) M.empty checked.units in
+  let refresh (source : Checker.source) =
+    let key = Checker.file source.tree.first_span in
+    let prior = match previous with None -> None | Some x -> M.find File.compare x.pages key in
+    let build (_ : unit) = page units checked.observations source in
+    match prior, M.find paths units source.path with
+    | Some p, Some body ->
+      (match p.identity, Core.Bool.equal p.source.dependency source.dependency with
+       | Some old, true ->
+         (match Types.Ty.same_identity old (Typed.Body.identity body) with true -> p | false -> build ())
+       | _ -> build ())
+    | _ -> build ()
+  in
+  let pages = L.map refresh checked.sources in
+  let by_file = L.fold_left (fun map p -> M.add File.compare map (file p) p) M.empty pages in
+  let current = match L.find (fun p -> File.equal id (file p)) pages with
+    | Some p -> p
+    | None -> raise (Failure "Document missing from selected project target")
+  in
+  (* The public interface controls visibility outside its implementation.
+     Keep matching implementation locations as navigation targets. *)
+  let interfaces = L.fold_left (fun map (p : page) ->
+    match p.source.interface_file with
+    | false -> map
+    | true -> M.add paths map p.source.path
+        (L.fold_left add {names = M.empty; ids = M.empty} p.definitions)) M.empty pages in
+  let exported (p : page) =
+    let public = M.find paths interfaces p.source.path in
+    let visible (d : definition) =
+      match d.public, p.source.interface_file, public with
+      | false, _, _ -> false
+      | true, false, Some api ->
+        Core.Option.is_some (lookup_path api d.owner d.symbol.name
+          (fun k -> I.equal (namespace k) (namespace d.symbol.kind)))
+      | _ -> true
+    in
+    L.filter visible p.definitions
+  in
+  let visible = L.concat_map exported pages in
+  let available (p : page) =
+    match p.source.interface_file with
+    | true -> visible
+    | false -> L.append p.definitions visible
+  in
+  let table = L.fold_left add {names = M.empty; ids = M.empty} (L.rev visible) in
+  let index_page (p : page) =
+    (* Each target owns its references. A consumer may have only a
+       signature for this dependency, with no typed implementation. *)
+    match p.source.dependency with
+    | true -> []
+    | false -> entries checked.observations (L.fold_left add table p.definitions) p
+  in
+  let all = L.concat_map index_page pages in
+  let positions = L.fold_left (fun map (e : entry) ->
+    match File.equal (Checker.file e.span) id with true -> F.put map e.span e | false -> map) M.empty all in
+  {pages = by_file; page = current; definitions = available current; files = L.map file pages; units = checked.units;
+   entries = all; positions = positions}
+
+let token_at (page : page) pos =
+  match M.find locate page.identifiers pos with
+  | Some tok -> Some tok
+  | None -> M.find locate page.identifiers (I.pred pos)
+
+let find (index : t) pos =
+  match token_at index.page pos with
+  | None -> None
+  | Some t -> F.get index.positions t.span
+
+let descend (api : Sig.t) path =
+  match path with
+  | [] -> Some api
+  | Cons *(n, rest) ->
+    match L.assoc S.equal n api.modules with
+    | Some child -> descend child.api rest
+    | None ->
+      match L.assoc S.equal n api.module_types with
+      | Some child -> descend child rest
+      | None -> None
+
+let signature_at (index : t) owner prefix =
+  let search base =
+    let path = L.append base prefix in
+    let unit_view body =
+      let root = Typed.Body.path body in
+      match equal root (L.take (L.length root) path) with
+      | false -> None
+      | true -> descend (Typed.Body.exports body) (L.drop (L.length root) path)
+    in
+    match L.find_map unit_view index.units with
+    | Some api -> Some api
+    | None ->
+      match base with
+      | [] ->
+        L.find_map (fun unit_ ->
+          match Typed.Body.Codec.prelude unit_ with
+          | None -> None
+          | Some prelude -> descend (Typed.Body.exports prelude) prefix) index.units
+      | _ -> search (L.take (I.pred (L.length base)) base)
+  in
+  search owner
+
+let specialise id parameters args ty =
+  let subst = L.zip_exn parameters args in
+  Types.Ty.rewrite (Types.Ty.arena (B.path id)) (fun _ -> None)
+    (fun key -> L.assoc I.equal key subst) (fun _ _ -> None) ty
+
+(* Use the persistent declaration environment at the receiver, never the
+   executable layout table, which also contains sealed representations. *)
+let declaration (index : t) span id =
+  match F.get index.page.facts.visible span with
+  | Some env -> M.find B.compare env id
+  | None ->
+    match signature_at index [] (B.path id) with
+    | None -> None
+    | Some api -> L.find (fun (d : Sig.declaration) -> B.equal id d.id) api.declarations
