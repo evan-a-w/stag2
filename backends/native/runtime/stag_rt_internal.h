@@ -38,6 +38,10 @@ typedef struct {
     stag_shadow_frame_t *enter_frame;
 } region_entry;
 typedef struct { uint32_t id; char *name; } exn_name;
+typedef struct {
+    size_t pin_count;
+    bool prev_alloc_allowed;
+} ffi_mark_entry;
 struct stag_rt {
     stag_shadow_stack_abi_t shadow;
     uint64_t call_args[STAG_INLINE_CALL_ARGS];
@@ -48,8 +52,9 @@ struct stag_rt {
     struct chunk *spare;
     arena *arenas, *hint;
     void **ffi_pins;
-    size_t *ffi_marks;
+    ffi_mark_entry *ffi_marks;
     size_t pin_count, pin_room, ffi_depth, ffi_room;
+    bool ffi_alloc_allowed;
     slab *slabs, *available[CLASSES];
     entry *index;
     unsigned bits;

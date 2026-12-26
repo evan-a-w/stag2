@@ -161,7 +161,7 @@ static void targeting(stag_rt_t *rt) {
     stag_region_mark_t outer = stag_rt_region_enter(rt);
     stag_region_mark_t inner = stag_rt_region_enter(rt);
     uint64_t *cell = stag_rt_region_alloc_in(rt, outer, stag_header_ptr_only(1), 0);
-    *cell = stag_str_new((const uint8_t *)"root", 4);
+    *cell = stag_rt_str_new(rt, (const uint8_t *)"root", 4);
     assert(stag_rt_region_set(rt, outer) == inner);
     stag_exn_frame_t f;
     stag_rt_exn_push(rt, &f);
@@ -201,7 +201,7 @@ static void bad_diagnostics(stag_rt_t *rt) {
     for (size_t i = 0; i < sizeof message; ++i) message[i] = (uint8_t)i;
     stag_type_desc_t *desc = descriptor(1, 1, 1);
     uint64_t *root = stag_rt_shadow_push(rt, desc);
-    root[0] = stag_str_new(message, sizeof message);
+    root[0] = stag_rt_str_new(rt, message, sizeof message);
     uint64_t *failure = stag_rt_gc_alloc(rt, stag_header_inline(2, 2));
     failure[0] = STAG_FAILURE;
     failure[1] = root[0];
@@ -230,7 +230,7 @@ static void exceptions(stag_rt_t *rt) {
         *slot = (uintptr_t)stag_rt_region_alloc(rt, stag_header_bytes(PAGE), 0);
         stag_rt_shadow_enter_chunk(rt, PAGE);
         uint64_t *temp = stag_rt_shadow_push(rt, d);
-        *temp = stag_str_new((const uint8_t *)"oops", 4);
+        *temp = stag_rt_str_new(rt, (const uint8_t *)"oops", 4);
         uint64_t *exn = stag_rt_gc_alloc(rt, stag_header_inline(2, 2));
         exn[0] = STAG_FAILURE;
         exn[1] = *temp;
@@ -266,9 +266,9 @@ static void exceptions(stag_rt_t *rt) {
 }
 
 static void strings(stag_rt_t *rt) {
-    assert(stag_str_len(stag_str_new(NULL, 0)) == 0);
-    stag_str_t s = stag_str_new((const uint8_t *)"xa\0b", 4);
-    stag_str_t copy = stag_str_new(stag_str_data(s) + 1, 3);
+    assert(stag_str_len(stag_rt_str_new(rt, NULL, 0)) == 0);
+    stag_str_t s = stag_rt_str_new(rt, (const uint8_t *)"xa\0b", 4);
+    stag_str_t copy = stag_rt_str_new(rt, stag_str_data(s) + 1, 3);
     stag_rt_register_roots(rt, &copy, 1);
     stag_rt_collect(rt);
     assert(stag_str_len(copy) == 3 && !memcmp(stag_str_data(copy), "a\0b", 3));
@@ -373,6 +373,46 @@ static void ffi_scope(stag_rt_t *rt) {
     stag_rt_collect(rt);
     assert(stag_rt_live_words(rt) == 1);
     stag_rt_unregister_roots(rt, outputs);
+    stag_rt_collect(rt);
+    assert(!stag_rt_live_words(rt));
+
+    /* Suspend/resume across C -> Stag re-entry preserves outer pins and
+       restores ffi_alloc_allowed on both normal resume and exception unwind. */
+    size_t outer = stag_rt_ffi_enter(rt);
+    stag_str_t outer_pin = stag_str_new((const byte *)"outer", 5);
+    assert(rt->ffi_alloc_allowed);
+    bool saved = stag_rt_ffi_suspend(rt);
+    assert(saved && !rt->ffi_alloc_allowed && rt->ffi_depth == outer);
+    /* Inner allocating FFI still works and restores suspended state on leave. */
+    size_t inner2 = stag_rt_ffi_enter(rt);
+    assert(rt->ffi_alloc_allowed);
+    stag_str_t inner_str = stag_str_new((const byte *)"inner", 5);
+    assert(stag_str_len(inner_str) == 5);
+    stag_rt_ffi_leave(rt, inner2);
+    assert(!rt->ffi_alloc_allowed && rt->ffi_depth == outer);
+    /* Outer pin survives GC while suspended. */
+    stag_rt_collect(rt);
+    assert(stag_rt_live_words(rt) == 1 && !memcmp(stag_str_data(outer_pin), "outer", 5));
+    /* Exception unwind restores the handler's ffi_alloc_allowed state. */
+    stag_rt_ffi_resume(rt, saved);
+    assert(rt->ffi_alloc_allowed);
+    stag_exn_frame_t ef;
+    stag_rt_exn_push(rt, &ef);
+    if (_setjmp(ef.state.env) == 0) {
+        (void)stag_rt_ffi_suspend(rt);
+        assert(!rt->ffi_alloc_allowed);
+        uint64_t *exn = stag_rt_gc_alloc(rt, stag_header_inline(1, 0));
+        exn[0] = STAG_DIVISION_BY_ZERO;
+        stag_rt_raise(rt, exn);
+    }
+    assert(stag_rt_take_exn(rt) != NULL);
+    assert(rt->ffi_alloc_allowed && rt->ffi_depth == outer);
+    stag_str_t after_unwind = stag_str_new((const byte *)"after", 5);
+    assert(stag_str_len(after_unwind) == 5);
+    stag_rt_collect(rt);
+    assert(stag_rt_live_words(rt) == 2 && !memcmp(stag_str_data(outer_pin), "outer", 5));
+    stag_rt_ffi_leave(rt, outer);
+    assert(!rt->ffi_alloc_allowed && rt->ffi_depth == 0);
     stag_rt_collect(rt);
     assert(!stag_rt_live_words(rt));
 }
@@ -492,6 +532,10 @@ enum invalid_op {
     FRESH_TAG_NULL_RT,
     CALL_ARGS_NULL,
     CALL_ARGS_OVERFLOW,
+    STR_NEW_OUTSIDE_FFI,
+    STR_NEW_EMPTY_OUTSIDE_FFI,
+    STR_NEW_SUSPENDED,
+    STR_NEW_EMPTY_SUSPENDED,
     INVALID_OP_COUNT
 };
 static void invalid_operation(stag_rt_t *rt, unsigned op) {
@@ -578,6 +622,23 @@ static void invalid_operation(stag_rt_t *rt, unsigned op) {
         break;
     case FRESH_TAG_NULL_RT:
         (void)stag_rt_fresh_tag(NULL);
+        break;
+    case STR_NEW_OUTSIDE_FFI:
+        (void)stag_str_new((const uint8_t *)"boom", 4);
+        break;
+    case STR_NEW_EMPTY_OUTSIDE_FFI:
+        (void)stag_str_new(NULL, 0);
+        break;
+    case STR_NEW_SUSPENDED:
+        (void)stag_rt_ffi_enter(rt);
+        (void)stag_str_new((const uint8_t *)"pin", 3);
+        (void)stag_rt_ffi_suspend(rt);
+        (void)stag_str_new((const uint8_t *)"boom", 4);
+        break;
+    case STR_NEW_EMPTY_SUSPENDED:
+        (void)stag_rt_ffi_enter(rt);
+        (void)stag_rt_ffi_suspend(rt);
+        (void)stag_str_new(NULL, 0);
         break;
     }
     free(desc);
@@ -669,7 +730,7 @@ static void primitives(stag_rt_t *rt) {
     stag_rt_exn_push(rt, &frame);
     if (!_setjmp(frame.state.env)) { stag_rt_string_sub(rt, r[0], 1, INT64_MAX); abort(); }
     assert(stag_load_word(stag_rt_take_exn(rt)) == STAG_INVALID_ARGUMENT);
-    r[1] = stag_str_new((const uint8_t *)"x\0y", 3);
+    r[1] = stag_rt_str_new(rt, (const uint8_t *)"x\0y", 3);
     stag_rt_exn_push(rt, &frame);
     if (!_setjmp(frame.state.env)) { stag_rt_read_file(rt, r[1]); abort(); }
     assert(stag_load_word(stag_rt_take_exn(rt)) == STAG_SYS_ERROR);
@@ -678,7 +739,7 @@ static void primitives(stag_rt_t *rt) {
     assert(stag_load_word(stag_rt_take_exn(rt)) == STAG_SYS_ERROR);
     static const char bad_path[] = "/dev/null/child";
     const size_t path_len = sizeof bad_path - 1;
-    r[1] = stag_str_new((const uint8_t *)bad_path, path_len);
+    r[1] = stag_rt_str_new(rt, (const uint8_t *)bad_path, path_len);
     for (int writing = 0; writing <= 1; ++writing) {
         stag_rt_exn_push(rt, &frame);
         if (!_setjmp(frame.state.env)) {
@@ -785,7 +846,7 @@ static void multimodule(void) {
     const stag_rt_symbol_t *syms = stag_rt_exported_symbols(&sym_count);
     assert(syms != NULL && sym_count > 0);
     bool saw_current = false, saw_alloc_exn = false, saw_fresh = false, saw_str_new = false;
-    bool saw_init_v2 = false, saw_call_args = false;
+    bool saw_rt_str_new = false, saw_init_v2 = false, saw_call_args = false;
     for (size_t i = 0; i < sym_count; ++i) {
         assert(syms[i].name != NULL && syms[i].name[0] != '\0' && syms[i].addr != NULL);
         for (size_t j = i + 1; j < sym_count; ++j)
@@ -794,10 +855,11 @@ static void multimodule(void) {
         if (!strcmp(syms[i].name, "stag_rt_alloc_exn_tag")) saw_alloc_exn = true;
         if (!strcmp(syms[i].name, "stag_rt_fresh_tag")) saw_fresh = true;
         if (!strcmp(syms[i].name, "stag_str_new")) saw_str_new = true;
+        if (!strcmp(syms[i].name, "stag_rt_str_new")) saw_rt_str_new = true;
         if (!strcmp(syms[i].name, "stag_rt_init_v2")) saw_init_v2 = true;
         if (!strcmp(syms[i].name, "stag_rt_call_args")) saw_call_args = true;
     }
-    assert(saw_current && saw_alloc_exn && saw_fresh && saw_str_new && saw_init_v2 && saw_call_args);
+    assert(saw_current && saw_alloc_exn && saw_fresh && saw_str_new && saw_rt_str_new && saw_init_v2 && saw_call_args);
 
     assert(stag_rt_gc_check_invariants(rt));
     stag_rt_destroy(rt);

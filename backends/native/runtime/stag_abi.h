@@ -76,6 +76,7 @@ typedef union stag_exn_frame {
         stag_shadow_stack_abi_t shadow;
         size_t depth, ffi_depth;
         stag_region_mark_t mark;
+        uint8_t ffi_alloc_allowed;
     } state;
     _Alignas(STAG_EXN_FRAME_ALIGN) unsigned char storage[STAG_EXN_FRAME_BYTES];
 } stag_exn_frame_t;

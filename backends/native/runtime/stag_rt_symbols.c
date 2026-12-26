@@ -9,6 +9,8 @@ static const stag_rt_symbol_t exported_symbols[] = {
     STAG_SYM(stag_rt_current),
     STAG_SYM(stag_rt_ffi_enter),
     STAG_SYM(stag_rt_ffi_leave),
+    STAG_SYM(stag_rt_ffi_suspend),
+    STAG_SYM(stag_rt_ffi_resume),
     STAG_SYM(stag_rt_destroy),
     STAG_SYM(stag_rt_call_args),
     STAG_SYM(stag_rt_empty_block),
@@ -78,6 +80,7 @@ static const stag_rt_symbol_t exported_symbols[] = {
     STAG_SYM(stag_str_data),
     STAG_SYM(stag_str_len),
     STAG_SYM(stag_str_new),
+    STAG_SYM(stag_rt_str_new),
 };
 
 const stag_rt_symbol_t *stag_rt_exported_symbols(size_t *count) {

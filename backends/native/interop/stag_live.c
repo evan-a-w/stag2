@@ -18,7 +18,7 @@
 
 static stag_str_t make_str(const char *s) {
     if (!s || !*s) return (stag_str_t)(uintptr_t)stag_rt_empty_bytes();
-    return stag_str_new((const uint8_t *)s, strlen(s));
+    return stag_rt_str_new(stag_rt_current(), (const uint8_t *)s, strlen(s));
 }
 
 static char *dup_stag_str(stag_str_t s) {
@@ -53,10 +53,10 @@ static void str_buf_write(void *ctx, const void *bytes, size_t n) {
     b->data[b->len] = '\0';
 }
 
-static stag_str_t format_exn_to_stag_str(const stag_rt_t *rt, const void *exn) {
+static stag_str_t format_exn_to_stag_str(stag_rt_t *rt, const void *exn) {
     str_buf_t buf = {0};
     stag_rt_format_exn(rt, exn, str_buf_write, &buf);
-    stag_str_t out = buf.data ? stag_str_new((const uint8_t *)buf.data, buf.len)
+    stag_str_t out = buf.data ? stag_rt_str_new(rt, (const uint8_t *)buf.data, buf.len)
                               : make_str("Uncaught exception");
     free(buf.data);
     return out;
@@ -917,7 +917,7 @@ static void live_output_sink_fn(void *ctx_raw, const unsigned char *data, size_t
 
     stag_rt_t *rt = ctx->rt;
 
-    stag_str_t s = stag_str_new(data, size);
+    stag_str_t s = stag_rt_str_new(rt, data, size);
     void *str_root = (void *)(uintptr_t)s;
     stag_rt_register_roots(rt, &str_root, 1u);
 

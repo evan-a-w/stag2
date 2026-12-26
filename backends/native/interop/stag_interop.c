@@ -517,7 +517,7 @@ static void stag_interop_vm_enter(stag_rt_t *rt,
     if (st != STAG_VM_OK) {
         atomic_store_explicit(&session->last_vm_status, (int)st, memory_order_relaxed);
         const char *msg = vm_status_message(st);
-        stag_rt_invalid(rt, stag_str_new((const uint8_t *)msg, strlen(msg)));
+        stag_rt_invalid(rt, stag_rt_str_new(rt, (const uint8_t *)msg, strlen(msg)));
     }
 }
 
@@ -544,7 +544,8 @@ static stag_vm_status_t interop_native_call_hook(void *ctx,
     }
     /* Zero mutexes held and zero heap allocations live across bridge(...):
        if callee_code_ptr raises a Stag exception, stag_rt_raise _longjmp()s
-       cleanly over this frame back to the VM's stag_exn_frame_t. */
+       cleanly over this frame back to the VM's stag_exn_frame_t. The bridge
+       itself suspends and restores ffi_alloc_allowed around the tailcc call. */
     uint64_t tmp_ret = 0;
     uint64_t *dst = (ret_ty != TY_VOID) ? (ret_out ? ret_out : &tmp_ret) : NULL;
     bridge(callee_code_ptr, rt, args, dst);
@@ -801,9 +802,12 @@ static bool emit_call_bridge_ir(ir_buf_t *b,
     uint32_t nreg = 0, novf = 0;
     partition_params(argc, arg_tys, reg_idx, &nreg, ovf_idx, &novf);
 
+    ir_puts(b, "declare zeroext i1 @stag_rt_ffi_suspend(ptr)\n");
+    ir_puts(b, "declare void @stag_rt_ffi_resume(ptr, i1 zeroext)\n");
     if (novf > STAG_INLINE_CALL_ARGS) {
-        ir_puts(b, "declare ptr @stag_rt_call_args(ptr, i64)\n\n");
+        ir_puts(b, "declare ptr @stag_rt_call_args(ptr, i64)\n");
     }
+    ir_puts(b, "\n");
     ir_printf(b, "define void @stag_interop_bridge_%" PRIu64 "(ptr %%fn, ptr %%rt, ptr %%args, ptr %%ret_out) {\nentry:\n", uid);
     for (uint32_t i = 0; i < argc; ++i) {
         ir_printf(b, "  %%ap%" PRIu32 " = getelementptr i64, ptr %%args, i64 %" PRIu32 "\n", i, i);
@@ -831,13 +835,14 @@ static bool emit_call_bridge_ir(ir_buf_t *b,
         }
     }
 
+    ir_puts(b, "  %saved_ffi = call zeroext i1 @stag_rt_ffi_suspend(ptr %rt)\n");
     if (ret_ty == TY_VOID) {
         ir_puts(b, "  call tailcc void %fn(ptr %rt");
         for (uint32_t j = 0; j < nreg; ++j) {
             uint32_t orig = reg_idx[j];
             ir_printf(b, ", %s %%a%" PRIu32, llvm_ty_name(arg_tys[orig]), orig);
         }
-        ir_puts(b, ")\n  ret void\n}\n");
+        ir_puts(b, ")\n  call void @stag_rt_ffi_resume(ptr %rt, i1 zeroext %saved_ffi)\n  ret void\n}\n");
     } else {
         ir_printf(b, "  %%rv = call tailcc %s %%fn(ptr %%rt", llvm_ty_name(ret_ty));
         for (uint32_t j = 0; j < nreg; ++j) {
@@ -846,7 +851,8 @@ static bool emit_call_bridge_ir(ir_buf_t *b,
         }
         ir_puts(b, ")\n");
         emit_to_i64(b, ret_ty, "%rv", "%rw");
-        ir_puts(b, "  store i64 %rw, ptr %ret_out, align 8\n  ret void\n}\n");
+        ir_puts(b, "  store i64 %rw, ptr %ret_out, align 8\n");
+        ir_puts(b, "  call void @stag_rt_ffi_resume(ptr %rt, i1 zeroext %saved_ffi)\n  ret void\n}\n");
     }
 
     if (heap_ovf) free(ovf_idx);

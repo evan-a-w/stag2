@@ -49,6 +49,7 @@ void stag_rt_exn_push(stag_rt_t *rt, stag_exn_frame_t *f) {
     f->state.depth = rt->depth;
     f->state.ffi_depth = rt->ffi_depth;
     f->state.mark = stag_rt_region_current(rt);
+    f->state.ffi_alloc_allowed = rt->ffi_alloc_allowed ? 1u : 0u;
     rt->handler = f;
 }
 void stag_rt_exn_pop(stag_rt_t *rt, stag_exn_frame_t *f) {
@@ -103,6 +104,7 @@ _Noreturn void stag_rt_raise(stag_rt_t *rt, void *exn) {
     stag_rt_exn_pop(rt, f);
     if (f->state.ffi_depth > rt->ffi_depth) abort();
     while (rt->ffi_depth > f->state.ffi_depth) stag_rt_ffi_leave(rt, rt->ffi_depth);
+    rt->ffi_alloc_allowed = f->state.ffi_alloc_allowed != 0u;
     stag_rt_restore_stacks(rt, f);
     _longjmp(f->state.env, 1);
 }

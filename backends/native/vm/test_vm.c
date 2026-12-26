@@ -6,10 +6,14 @@
 #include <assert.h>
 #include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 /* ============================================================================
  * Minimal bytecode emitter helpers for self-contained C unit tests
@@ -611,12 +615,12 @@ static void test_multimodule_ffi_and_hooks(bool tail_first) {
     /* 3 externs: host_make_greeting(Bool, Signed I8, F64) -> Ptr Gc; malloc; free */
     put_u32(&ba, 3);
     put_u32(&ba, 18); put_bytes(&ba, "host_make_greeting", 18);
-    put_u8(&ba, 3); put_u8(&ba, 12 /*Ptr Gc*/);
+    put_u8(&ba, 3); put_u8(&ba, 12 /*Ptr Gc*/); put_u8(&ba, 0 /*flags*/);
     put_u8(&ba, 13 /*Bool*/); put_u8(&ba, 2 /*Signed I8*/); put_u8(&ba, 10 /*F64*/);
     put_u32(&ba, 6); put_bytes(&ba, "malloc", 6);
-    put_u8(&ba, 1); put_u8(&ba, 11); put_u8(&ba, 8);
+    put_u8(&ba, 1); put_u8(&ba, 11); put_u8(&ba, 0 /*flags*/); put_u8(&ba, 8);
     put_u32(&ba, 4); put_bytes(&ba, "free", 4);
-    put_u8(&ba, 1); put_u8(&ba, 0); put_u8(&ba, 11);
+    put_u8(&ba, 1); put_u8(&ba, 0); put_u8(&ba, 0 /*flags*/); put_u8(&ba, 11);
 
     put_u32(&ba, 3); /* 3 functions */
 
@@ -930,8 +934,9 @@ static void test_arith_and_nan_edge_cases(void) {
  * 9. C1/H2/M2/L2 Hardened Validation Regression Tests
  * ============================================================================ */
 
-static buf_t make_single_extern_mod(const char *name, uint8_t ret_abi,
-                                    uint8_t nparams, const uint8_t *params) {
+static buf_t make_single_extern_mod_flags(const char *name, uint8_t ret_abi,
+                                          uint8_t flags, uint8_t nparams,
+                                          const uint8_t *params) {
     buf_t b = {0};
     put_header(&b, 0, 0, 0);
     put_u32(&b, 0); /* array descs */
@@ -944,6 +949,7 @@ static buf_t make_single_extern_mod(const char *name, uint8_t ret_abi,
     put_bytes(&b, name, nlen);
     put_u8(&b, nparams);
     put_u8(&b, ret_abi);
+    put_u8(&b, flags);
     if (nparams > 0) put_bytes(&b, params, nparams);
     put_u32(&b, 1); /* 1 fn: void entry() { ret } */
     put_u32(&b, 0); put_u16(&b, 0); put_u8(&b, TY_VOID); put_u8(&b, 0);
@@ -952,6 +958,11 @@ static buf_t make_single_extern_mod(const char *name, uint8_t ret_abi,
     put_u32(&b, 1);
     put_instr(&b, OP_RET, 0, 0, 0, 0, 0);
     return b;
+}
+
+static buf_t make_single_extern_mod(const char *name, uint8_t ret_abi,
+                                    uint8_t nparams, const uint8_t *params) {
+    return make_single_extern_mod_flags(name, ret_abi, 0u, nparams, params);
 }
 
 static void test_hardened_validation_regressions(void) {
@@ -1269,16 +1280,16 @@ static void test_ffi_mixed_abi_dispatch(void) {
     put_u32(&b, 3); /* 3 externs */
     /* extern 0: host_mix_fdd(f32, f64, f64) -> f64 */
     put_u32(&b, 12); put_bytes(&b, "host_mix_fdd", 12);
-    put_u8(&b, 3); put_u8(&b, ABI_PLAIN_F64);
+    put_u8(&b, 3); put_u8(&b, ABI_PLAIN_F64); put_u8(&b, 0);
     put_u8(&b, ABI_PLAIN_F32); put_u8(&b, ABI_PLAIN_F64); put_u8(&b, ABI_PLAIN_F64);
     /* extern 1: host_mix_ifdfd(i64, f32, f64, f32, f64) -> f64 */
     put_u32(&b, 14); put_bytes(&b, "host_mix_ifdfd", 14);
-    put_u8(&b, 5); put_u8(&b, ABI_PLAIN_F64);
+    put_u8(&b, 5); put_u8(&b, ABI_PLAIN_F64); put_u8(&b, 0);
     put_u8(&b, ABI_PLAIN_I64); put_u8(&b, ABI_PLAIN_F32); put_u8(&b, ABI_PLAIN_F64);
     put_u8(&b, ABI_PLAIN_F32); put_u8(&b, ABI_PLAIN_F64);
     /* extern 2: host_sum8(i64 x 8) -> i64 */
     put_u32(&b, 9); put_bytes(&b, "host_sum8", 9);
-    put_u8(&b, 8); put_u8(&b, ABI_PLAIN_I64);
+    put_u8(&b, 8); put_u8(&b, ABI_PLAIN_I64); put_u8(&b, 0);
     for (int k = 0; k < 8; ++k) put_u8(&b, ABI_PLAIN_I64);
 
     put_u32(&b, 1); /* 1 fn */
@@ -1696,12 +1707,12 @@ static void test_ffi_trampoline_full_abi(void) {
 
     /* extern 0: host_fp_first(f64, i64) -> f64 */
     put_u32(&b, 13); put_bytes(&b, "host_fp_first", 13);
-    put_u8(&b, 2); put_u8(&b, ABI_PLAIN_F64);
+    put_u8(&b, 2); put_u8(&b, ABI_PLAIN_F64); put_u8(&b, 0);
     put_u8(&b, ABI_PLAIN_F64); put_u8(&b, ABI_PLAIN_I64);
 
     /* extern 1: host_alternating(f32, s8, f64, s16, i32, f32, ptr, f64) -> f64 */
     put_u32(&b, 16); put_bytes(&b, "host_alternating", 16);
-    put_u8(&b, 8); put_u8(&b, ABI_PLAIN_F64);
+    put_u8(&b, 8); put_u8(&b, ABI_PLAIN_F64); put_u8(&b, 0);
     put_u8(&b, ABI_PLAIN_F32);
     put_u8(&b, ABI_SIGNED_I8);
     put_u8(&b, ABI_PLAIN_F64);
@@ -1713,7 +1724,7 @@ static void test_ffi_trampoline_full_abi(void) {
 
     /* extern 2: host_8gpr_8fpr(8 gprs + 8 fprs interleaved) -> f64 */
     put_u32(&b, 14); put_bytes(&b, "host_8gpr_8fpr", 14);
-    put_u8(&b, 16); put_u8(&b, ABI_PLAIN_F64);
+    put_u8(&b, 16); put_u8(&b, ABI_PLAIN_F64); put_u8(&b, 0);
     for (int k = 0; k < 4; ++k) {
         put_u8(&b, ABI_PLAIN_I64);
         put_u8(&b, ABI_PLAIN_F64);
@@ -2347,6 +2358,162 @@ static void test_fn_sig_and_atomic_tier_slot(void) {
     puts("  [ok] stag_vm_fn_sig & lock-free atomic stag_vm_bind_tier_slot");
 }
 
+static int64_t host_observe_ffi_depth(int64_t addend) {
+    stag_rt_t *rt = stag_rt_current();
+    assert(rt != NULL);
+    return (int64_t)(rt->ffi_alloc_allowed ? 1 : 0) * 100 + addend;
+}
+
+static int64_t host_call_str_new_for_test(int64_t len) {
+    if (len == 0) {
+        (void)stag_str_new(NULL, 0);
+        return 0;
+    }
+    stag_str_t s = stag_str_new((const uint8_t *)"ok", 2);
+    return (int64_t)stag_str_len(s);
+}
+
+static void test_noalloc_extern_and_flags(void) {
+    /* Invalid extern flags and reserved stag_host_ prefix must be rejected at load time. */
+    {
+        uint8_t p[1] = {ABI_PLAIN_I64};
+        buf_t bad = make_single_extern_mod_flags("bad_flags_fn", ABI_PLAIN_I64, 2u, 1, p);
+        expect_load_fail(bad.data, bad.len, STAG_VM_ERR_FORMAT);
+        free(bad.data);
+        buf_t host_res = make_single_extern_mod_flags("stag_host_push_output_sink", ABI_PLAIN_I64, 0u, 1, p);
+        expect_load_fail(host_res.data, host_res.len, STAG_VM_ERR_FORMAT);
+        free(host_res.data);
+    }
+    /* Duplicate extern symbol names must be rejected at load time. */
+    {
+        buf_t dup = {0};
+        put_header(&dup, 0, 0, 0);
+        put_u32(&dup, 0); put_u32(&dup, 0); put_u32(&dup, 0); put_u32(&dup, 0);
+        put_u32(&dup, 2);
+        put_u32(&dup, 6); put_bytes(&dup, "dup_fn", 6);
+        put_u8(&dup, 0); put_u8(&dup, ABI_NONE); put_u8(&dup, 0u);
+        put_u32(&dup, 6); put_bytes(&dup, "dup_fn", 6);
+        put_u8(&dup, 0); put_u8(&dup, ABI_NONE); put_u8(&dup, VM_EXTERN_NOALLOC);
+        put_u32(&dup, 1);
+        put_u32(&dup, 0); put_u16(&dup, 0); put_u8(&dup, TY_VOID); put_u8(&dup, 0);
+        put_u32(&dup, NO_SHADOW); put_u32(&dup, 0); put_u32(&dup, 0); put_u32(&dup, 0);
+        put_u32(&dup, 0); put_u32(&dup, 0); put_u32(&dup, 0);
+        put_u32(&dup, 1);
+        put_instr(&dup, OP_RET, 0, 0, 0, 0, 0);
+        expect_load_fail(dup.data, dup.len, STAG_VM_ERR_FORMAT);
+        free(dup.data);
+    }
+    /* Extern 0: allocating (flags=0) -> ffi_alloc_allowed == 1 => 107
+       Extern 1: noalloc (flags=VM_EXTERN_NOALLOC) -> ffi_alloc_allowed == 0 => 5 */
+    buf_t b = {0};
+    put_header(&b, 0, 1, 0);
+    put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
+    put_u32(&b, 2);
+    put_u32(&b, 10); put_bytes(&b, "obs_normal", 10);
+    put_u8(&b, 1); put_u8(&b, ABI_PLAIN_I64); put_u8(&b, 0u); put_u8(&b, ABI_PLAIN_I64);
+    put_u32(&b, 11); put_bytes(&b, "obs_noalloc", 11);
+    put_u8(&b, 1); put_u8(&b, ABI_PLAIN_I64); put_u8(&b, VM_EXTERN_NOALLOC); put_u8(&b, ABI_PLAIN_I64);
+
+    put_u32(&b, 1);
+    put_u32(&b, 6); put_u16(&b, 0); put_u8(&b, TY_I32); put_u8(&b, 0);
+    put_u32(&b, NO_SHADOW); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
+    put_u32(&b, 2); put_u64(&b, 7); put_u64(&b, 5);
+    put_u32(&b, 2); put_u32(&b, 0); put_u32(&b, 1);
+    put_u8(&b, TY_I64); put_u8(&b, TY_I64);
+    put_u32(&b, 0);
+    put_u32(&b, 7);
+    put_instr(&b, OP_CONST64, 0, 0, 0, 0, 0);
+    put_instr(&b, OP_CONST64, 0, 0, 1, 1, 0);
+    put_instr(&b, OP_EXTERN_C_CALL, 1, 1, 2, 0, 0); /* 107 */
+    put_instr(&b, OP_EXTERN_C_CALL, 1, 1, 3, 1, 1); /* 5 */
+    put_instr(&b, OP_BINOP, BIN_ADD, 8, 4, 2, 3);   /* 112 */
+    put_instr(&b, OP_CAST, CAST_TRUNC, (8 << 8) | 4, 5, 4, 0);
+    put_instr(&b, OP_RET, 1, 0, 0, 5, 0);
+
+    stag_vm_module_t *mod = NULL;
+    char *err = NULL;
+    assert(stag_vm_load(b.data, b.len, &mod, &err) == STAG_VM_OK);
+    free(b.data);
+    void *fn_ptr = NULL;
+    int64_t (*fp)(int64_t) = host_observe_ffi_depth;
+    memcpy(&fn_ptr, &fp, sizeof fn_ptr);
+    assert(stag_vm_register_extern(mod, "obs_normal", fn_ptr) == STAG_VM_OK);
+    assert(stag_vm_register_extern(mod, "obs_noalloc", fn_ptr) == STAG_VM_OK);
+
+    stag_rt_t *rt = stag_rt_init();
+    assert(stag_vm_init(mod, rt) == STAG_VM_OK);
+    int32_t exit_code = 0;
+    assert(stag_vm_run_entry(mod, NULL, &exit_code) == STAG_VM_OK);
+    assert(exit_code == 112);
+    assert(rt->ffi_depth == 0 && !rt->ffi_alloc_allowed);
+
+    /* Outer allocating FFI re-entering VM: outer pin must survive, inner
+       allocating extern succeeds, inner noalloc extern sees ffi_alloc_allowed=0
+       (112 again), and outer ffi_alloc_allowed is restored on return. */
+    size_t outer_mark = stag_rt_ffi_enter(rt);
+    stag_str_t outer_pin = stag_str_new((const uint8_t *)"pinned", 6);
+    assert(rt->ffi_alloc_allowed);
+    exit_code = 0;
+    assert(stag_vm_run_entry(mod, NULL, &exit_code) == STAG_VM_OK);
+    assert(exit_code == 112);
+    assert(rt->ffi_alloc_allowed && rt->ffi_depth == outer_mark);
+    stag_rt_collect(rt);
+    assert(stag_str_len(outer_pin) == 6 && !memcmp(stag_str_data(outer_pin), "pinned", 6));
+
+    /* Inside outer FFI -> VM re-entry, a misannotated noalloc extern calling
+       stag_str_new (even with len == 0) must abort with SIGABRT. */
+    {
+        buf_t bad_call = {0};
+        put_header(&bad_call, 0, 1, 0);
+        put_u32(&bad_call, 0); put_u32(&bad_call, 0); put_u32(&bad_call, 0); put_u32(&bad_call, 0);
+        put_u32(&bad_call, 1);
+        put_u32(&bad_call, 11); put_bytes(&bad_call, "bad_noalloc", 11);
+        put_u8(&bad_call, 1); put_u8(&bad_call, ABI_PLAIN_I64); put_u8(&bad_call, VM_EXTERN_NOALLOC);
+        put_u8(&bad_call, ABI_PLAIN_I64);
+        put_u32(&bad_call, 1);
+        put_u32(&bad_call, 3); put_u16(&bad_call, 0); put_u8(&bad_call, TY_I32); put_u8(&bad_call, 0);
+        put_u32(&bad_call, NO_SHADOW); put_u32(&bad_call, 0); put_u32(&bad_call, 0); put_u32(&bad_call, 0);
+        put_u32(&bad_call, 1); put_u64(&bad_call, 0);
+        put_u32(&bad_call, 1); put_u32(&bad_call, 0);
+        put_u8(&bad_call, TY_I64);
+        put_u32(&bad_call, 0);
+        put_u32(&bad_call, 4);
+        put_instr(&bad_call, OP_CONST64, 0, 0, 0, 0, 0);
+        put_instr(&bad_call, OP_EXTERN_C_CALL, 1, 1, 1, 0, 0);
+        put_instr(&bad_call, OP_CAST, CAST_TRUNC, (8 << 8) | 4, 2, 1, 0);
+        put_instr(&bad_call, OP_RET, 1, 0, 0, 2, 0);
+
+        stag_vm_module_t *bmod = NULL;
+        assert(stag_vm_load(bad_call.data, bad_call.len, &bmod, &err) == STAG_VM_OK);
+        free(bad_call.data);
+        void *bad_ptr = NULL;
+        int64_t (*bfp)(int64_t) = host_call_str_new_for_test;
+        memcpy(&bad_ptr, &bfp, sizeof bad_ptr);
+        assert(stag_vm_register_extern(bmod, "bad_noalloc", bad_ptr) == STAG_VM_OK);
+        assert(stag_vm_init(bmod, rt) == STAG_VM_OK);
+
+        fflush(stdout);
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            struct rlimit core = {0, 0};
+            if (setrlimit(RLIMIT_CORE, &core)) _exit(2);
+            int32_t rc = 0;
+            (void)stag_vm_run_entry(bmod, NULL, &rc);
+            _exit(0);
+        }
+        int status = 0;
+        assert(waitpid(pid, &status, 0) == pid);
+        assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+        stag_vm_destroy(bmod);
+    }
+
+    stag_rt_ffi_leave(rt, outer_mark);
+    stag_rt_destroy(rt);
+    stag_vm_destroy(mod);
+    puts("  [ok] VM_EXTERN_NOALLOC, duplicate extern rejection, and suspended re-entry guard");
+}
+
 int main(void) {
     puts("Running C11 Tier-0 VM unit & stress tests...");
     test_malformed_bytecode();
@@ -2369,6 +2536,7 @@ int main(void) {
     test_same_frame_region_exit_and_depth_limit();
     test_nested_reentry_exn_rethrow();
     test_fn_sig_and_atomic_tier_slot();
+    test_noalloc_extern_and_flags();
     puts("All C11 Tier-0 VM unit & stress tests passed!");
     return 0;
 }

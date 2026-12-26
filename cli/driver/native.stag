@@ -18,18 +18,6 @@ let version = "native-mono-v1"
 let backend_key opt =
   key [version; Opt_level.flag opt; (match Opt_level.optimise opt with true -> "opt" | false -> "plain")]
 
-let runtime_digest path =
-  let cached = Ptr.make None in
-  fun (_ : unit) ->
-    match cached.* with
-    | Some hash -> hash
-    | None ->
-      let hash = P.digest (read_file (path ())) in
-      cached.* <- Some hash;
-      hash
-
-let jit_identity = runtime_digest A.runtime_bc
-
 let tool dir =
   let pair item = match item with name, value -> [name; value] in
   key (L.append [version; A.clang (); Linker.compile dir ["--version"] ""]
@@ -98,27 +86,34 @@ let source path = Path.join "." path
 let preprocessing opt =
   match opt with Opt_level.O0 -> ["-Wp,-U_FORTIFY_SOURCE"] | _ -> []
 
+let compiler_key dir (inputs : Native_inputs.t) =
+  match inputs.cache_dir with
+  | None | Some "" -> ""
+  | Some _ -> tool dir
+
+let compile_bitcode dir compiler (inputs : Native_inputs.t) =
+  let common = [Opt_level.flag inputs.opt; Linker.quiet; "-pthread"; "-fPIC"] in
+  let options = L.append common ["-x"; "cpp-output"; "-c"; "-emit-llvm"; "-"] in
+  let bitcode file =
+    let args = concat [common; preprocessing inputs.opt; ["-I"; A.include_dir (); "-E"; source file]] in
+    let bytes = Linker.compile dir args "" in
+    let hash = key (concat [[compiler]; options; [bytes]]) in
+    let build output =
+      let _ = Linker.compile dir (L.append options ["-o"; output]) bytes in ()
+    in
+    artefact P.replace dir inputs.cache_dir (S.append hash ".bc") build
+  in
+  L.map bitcode (Array.to_list inputs.c_sources)
+
 let c_inputs dir (inputs : Native_inputs.t) =
   match Array.length inputs.c_sources, Array.length inputs.c_libraries with
   | 0, 0 -> []
   | _ ->
     (* The shared-library shim is independent of guest optimisation.
        C bitcode includes the exact level through options below. *)
-    let compiler = match inputs.cache_dir with
-      | None | Some "" -> ""
-      | Some _ -> key [tool dir; jit_identity ()] in
-    let common = [Opt_level.flag inputs.opt; Linker.quiet; "-pthread"; "-fPIC"] in
-    let options = L.append common ["-x"; "cpp-output"; "-c"; "-emit-llvm"; "-"] in
-    let bitcode file =
-      let args = concat [common; preprocessing inputs.opt; ["-I"; A.include_dir (); "-E"; source file]] in
-      let bytes = Linker.compile dir args "" in
-      let hash = key (concat [[compiler]; options; [bytes]]) in
-      let build output =
-        let _ = Linker.compile dir (L.append options ["-o"; output]) bytes in ()
-      in
-      ["--bitcode"; artefact P.replace dir inputs.cache_dir (S.append hash ".bc") build]
-    in
-    L.append (L.concat_map bitcode (Array.to_list inputs.c_sources))
+    let compiler = compiler_key dir inputs in
+    let bitcodes = L.concat_map (fun bc -> ["--bitcode"; bc]) (compile_bitcode dir compiler inputs) in
+    L.append bitcodes
       (library_inputs dir inputs.cache_dir compiler (Array.to_list inputs.c_libraries))
 
 let jit_inputs dir (inputs : Native_inputs.t) =
@@ -142,10 +137,26 @@ let link_native output bytes (inputs : Native_inputs.t) =
     write_file file bytes;
     let names = Array.to_list inputs.c_libraries in
     let runtime = match Linker.resolve dir names with _, paths -> paths in
-    invoke (concat [
-      [A.clang (); Opt_level.flag inputs.opt]; preprocessing inputs.opt;
-      [Linker.quiet; "-Wno-override-module"; file;
-       "-pthread"; "-I"; A.include_dir ()];
-      L.map source (Array.to_list inputs.c_sources);
-      Linker.flags (); runtime; L.map Linker.library names; Linker.runtime_args (); ["-o"; source output]
-    ]) 0))
+    let tail = concat [Linker.flags (); runtime; L.map Linker.library names; Linker.runtime_args (); ["-o"; source output]] in
+    match Opt_level.optimise inputs.opt, Int.gt (Array.length inputs.c_sources) 0 with
+    | true, true ->
+      let compiler = compiler_key dir inputs in
+      let bitcodes = compile_bitcode dir compiler inputs in
+      let linked = Path.join dir "linked.bc" in
+      let status = invoke (concat [[A.jit (); "--link-bitcode"; linked; file]; bitcodes]) 0 in
+      (match Int.equal status 0 with
+       | false -> status
+       | true ->
+         invoke (concat [
+           [A.clang (); Opt_level.flag inputs.opt; Linker.quiet; "-Wno-override-module";
+            linked; "-pthread"];
+           tail
+         ]) 0)
+    | _ ->
+      invoke (concat [
+        [A.clang (); Opt_level.flag inputs.opt]; preprocessing inputs.opt;
+        [Linker.quiet; "-Wno-override-module"; file;
+         "-pthread"; "-I"; A.include_dir ()];
+        L.map source (Array.to_list inputs.c_sources);
+        tail
+      ]) 0))

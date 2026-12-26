@@ -23,6 +23,10 @@
 
 #include <assert.h>
 #include <pthread.h>
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -258,6 +262,7 @@ static buf_t build_extern_module(const char *sym_name) {
     put_bytes(&b, sym_name, nlen);
     put_u8(&b, 2); /* 2 params */
     put_u8(&b, ABI_PLAIN_PTR_GC);
+    put_u8(&b, 0); /* flags */
     put_u8(&b, ABI_PLAIN_I64);
     put_u8(&b, ABI_PLAIN_I64);
     put_u32(&b, 1);
@@ -433,7 +438,7 @@ static void reentrant_output_cb(void *ctx_raw, const unsigned char *data, size_t
     reentrant_ctx_t *ctx = (reentrant_ctx_t *)ctx_raw;
     ctx->called = true;
     stag_str_t empty = (stag_str_t)(uintptr_t)stag_rt_empty_bytes();
-    stag_str_t vms = stag_str_new(ctx->vm_bytes, ctx->vm_len);
+    stag_str_t vms = stag_rt_str_new(stag_rt_current(), ctx->vm_bytes, ctx->vm_len);
     stag_str_t err = empty;
     ctx->reentrant_rc = stag_live_load_expr(ctx->inst_id, vms, empty, empty, 0, empty, &err);
 }
@@ -483,13 +488,12 @@ static void test_global_copy(stag_rt_t *rt) {
 }
 
 static void test_reentrant_load_rejected_cleanly(stag_rt_t *rt) {
-    (void)rt;
     int64_t inst = stag_live_instance_create(STAG_LIVE_ENGINE_VM, 0, 0, 0, 0u);
     assert(inst > 0);
 
     buf_t m1 = build_print_module("hello");
     stag_str_t empty = (stag_str_t)(uintptr_t)stag_rt_empty_bytes();
-    stag_str_t vms1 = stag_str_new(m1.data, m1.len);
+    stag_str_t vms1 = stag_rt_str_new(rt, m1.data, m1.len);
     stag_str_t err = empty;
     int64_t e1 = stag_live_load_expr(inst, vms1, empty, empty, 0, empty, &err);
     assert(e1 > 0);
@@ -515,7 +519,7 @@ static void test_reentrant_load_rejected_cleanly(stag_rt_t *rt) {
     assert(stag_live_instance_copy_shared_global(inst, empty, inst, empty) == -1);
 
     /* Subsequent load & eval must work cleanly with zero dangling pointers. */
-    vms1 = stag_str_new(m1.data, m1.len);
+    vms1 = stag_rt_str_new(rt, m1.data, m1.len);
     int64_t e2 = stag_live_load_expr(inst, vms1, empty, empty, 0, empty, &err);
     assert(e2 > 0);
     capture_t cap = {0};
@@ -630,7 +634,7 @@ static void test_host_exn_caught_by_guest_and_nested_fuel(stag_rt_t *rt) {
 
     buf_t m_try = build_try_print_module(false);
     stag_str_t empty = (stag_str_t)(uintptr_t)stag_rt_empty_bytes();
-    stag_str_t vms = stag_str_new(m_try.data, m_try.len);
+    stag_str_t vms = stag_rt_str_new(rt, m_try.data, m_try.len);
     stag_str_t eval_err = empty;
     int64_t expr_try = stag_live_load_expr(inst, vms, empty, empty, 0, empty, &eval_err);
     if (expr_try <= 0) fprintf(stderr, "load try: %.*s\n", (int)stag_str_len(eval_err), stag_str_data(eval_err));
@@ -648,7 +652,7 @@ static void test_host_exn_caught_by_guest_and_nested_fuel(stag_rt_t *rt) {
     g_throw_calls = 0;
     g_throw_cap_len = 0;
     buf_t again = build_try_print_module(true);
-    vms = stag_str_new(again.data, again.len);
+    vms = stag_rt_str_new(rt, again.data, again.len);
     free(again.data);
     int64_t rethrow = stag_live_load_expr(inst, vms, empty, empty, 0, empty, &eval_err);
     assert(rethrow > 0);
@@ -668,7 +672,7 @@ static void test_host_exn_caught_by_guest_and_nested_fuel(stag_rt_t *rt) {
     int64_t inst_inner = stag_live_instance_create(STAG_LIVE_ENGINE_VM, 0, 0, 0, 0u);
     assert(inst_inner > 0);
     buf_t m_inner = build_print_module("inner");
-    stag_str_t vms_in = stag_str_new(m_inner.data, m_inner.len);
+    stag_str_t vms_in = stag_rt_str_new(rt, m_inner.data, m_inner.len);
     g_nested_inner_expr = stag_live_load_expr(inst_inner, vms_in, empty, empty, 0, empty, &eval_err);
     assert(g_nested_inner_expr > 0);
     g_nested_inner_st = -1;
@@ -679,7 +683,7 @@ static void test_host_exn_caught_by_guest_and_nested_fuel(stag_rt_t *rt) {
     int64_t inst_outer = stag_live_instance_create(STAG_LIVE_ENGINE_VM, 0, 0, 0, nested_cb_box);
     assert(inst_outer > 0);
     buf_t m_outer = build_print_then_loop_module(5000);
-    stag_str_t vms_out = stag_str_new(m_outer.data, m_outer.len);
+    stag_str_t vms_out = stag_rt_str_new(rt, m_outer.data, m_outer.len);
     int64_t expr_outer = stag_live_load_expr(inst_outer, vms_out, empty, empty, 0, empty, &eval_err);
     assert(expr_outer > 0);
 
@@ -726,7 +730,7 @@ static void *thread2_fn(void *arg) {
     assert(inst2 > 0);
     buf_t m2 = build_print_module("from-t2");
     stag_str_t empty = (stag_str_t)(uintptr_t)stag_rt_empty_bytes();
-    stag_str_t vms2 = stag_str_new(m2.data, m2.len);
+    stag_str_t vms2 = stag_rt_str_new(rt2, m2.data, m2.len);
     stag_str_t err = empty;
     int64_t e2 = stag_live_load_expr(inst2, vms2, empty, empty, 0, empty, &err);
     assert(e2 > 0);
@@ -767,7 +771,7 @@ static void test_two_threads_independent_rt_teardown(void) {
     assert(inst1 > 0);
     buf_t m1 = build_print_module("from-t1");
     stag_str_t empty = (stag_str_t)(uintptr_t)stag_rt_empty_bytes();
-    stag_str_t vms1 = stag_str_new(m1.data, m1.len);
+    stag_str_t vms1 = stag_rt_str_new(rt1, m1.data, m1.len);
     stag_str_t err = empty;
     int64_t e1 = stag_live_load_expr(inst1, vms1, empty, empty, 0, empty, &err);
     assert(e1 > 0);
@@ -797,6 +801,91 @@ static void test_two_threads_independent_rt_teardown(void) {
     printf("PASS test_two_threads_independent_rt_teardown\n");
 }
 
+static void test_compiled_reentry_suspends_ffi_alloc(stag_rt_t *rt) {
+    char *err = NULL;
+    size_t rt_count = 0;
+    const stag_rt_symbol_t *rt_syms = stag_rt_exported_symbols(&rt_count);
+    const stag_rt_symbol_t host_syms[] = {
+        {"stag_input", (void (*)(void))stag_input},
+        {"stag_output", (void (*)(void))stag_output},
+        {"stag_write_file", (void (*)(void))stag_write_file},
+    };
+    stag_orc_t *orc = stag_orc_create_with_symbols(0, rt_syms, rt_count,
+                                                   host_syms, 3, &err);
+    assert(orc != NULL);
+    stag_interop_session_t *session = NULL;
+    assert(stag_interop_create(rt, orc, &session, &err) == STAG_INTEROP_OK);
+    assert(session != NULL);
+
+    /* Compiled Stag function calling stag_str_new directly (as a misannotated
+       [@@noalloc] C function would, with no stag_rt_ffi_enter). */
+    const char *ir =
+        "declare i64 @stag_str_new(ptr, i64)\n"
+        "@s = private constant [2 x i8] c\"hi\"\n"
+        "define tailcc i64 @guest_bad_noalloc(ptr %rt) {\n"
+        "  %r = call i64 @stag_str_new(ptr @s, i64 2)\n"
+        "  ret i64 %r\n"
+        "}\n"
+        "define tailcc i64 @guest_ok(ptr %rt) {\n"
+        "  ret i64 42\n"
+        "}\n";
+    assert(stag_orc_load_ir(orc, "reentry_ffi_mod", ir, strlen(ir), &err) == 0);
+    void *bad_fn = stag_orc_lookup(orc, "reentry_ffi_mod", "guest_bad_noalloc", &err);
+    void *ok_fn = stag_orc_lookup(orc, "reentry_ffi_mod", "guest_ok", &err);
+    assert(bad_fn != NULL && ok_fn != NULL);
+
+    size_t outer = stag_rt_ffi_enter(rt);
+    stag_str_t pin = stag_str_new((const uint8_t *)"outer-pin", 9);
+
+    /* Normal compiled re-entry succeeds and restores outer ffi_alloc_allowed + pins. */
+    uint64_t rv = 0;
+    assert(stag_interop_call_native(session, ok_fn, 0u, NULL, NULL, TY_I64, &rv, &err) == STAG_INTEROP_OK);
+    assert(rv == 42u);
+    stag_str_t after = stag_str_new((const uint8_t *)"still-allowed", 13);
+    assert(stag_str_len(after) == 13);
+    stag_rt_collect(rt);
+    assert(stag_str_len(pin) == 9 && !memcmp(stag_str_data(pin), "outer-pin", 9));
+
+    /* Compiled re-entry calling stag_str_new without ffi_enter must SIGABRT,
+       both through stag_interop_call_native and when calling a raw bridge
+       obtained directly from stag_interop_get_bridge. */
+    stag_interop_bridge_fn bridge = NULL;
+    assert(stag_interop_get_bridge(session, 0u, NULL, TY_I64, &bridge, &err) == STAG_INTEROP_OK);
+    assert(bridge != NULL);
+
+    rv = 0;
+    bridge(ok_fn, rt, NULL, &rv);
+    assert(rv == 42u);
+    stag_str_t after_direct = stag_str_new((const uint8_t *)"after-direct", 12);
+    assert(stag_str_len(after_direct) == 12);
+    stag_rt_collect(rt);
+    assert(stag_str_len(pin) == 9 && !memcmp(stag_str_data(pin), "outer-pin", 9));
+
+    for (int direct = 0; direct < 2; ++direct) {
+        fflush(stdout);
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            struct rlimit core = {0, 0};
+            if (setrlimit(RLIMIT_CORE, &core)) _exit(2);
+            if (direct) {
+                bridge(bad_fn, rt, NULL, &rv);
+            } else {
+                (void)stag_interop_call_native(session, bad_fn, 0u, NULL, NULL, TY_I64, &rv, &err);
+            }
+            _exit(0);
+        }
+        int status = 0;
+        assert(waitpid(pid, &status, 0) == pid);
+        assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    }
+
+    stag_rt_ffi_leave(rt, outer);
+    stag_interop_destroy(session);
+    stag_orc_destroy(orc);
+    printf("PASS test_compiled_reentry_suspends_ffi_alloc\n");
+}
+
 int main(void) {
     test_reserved_live_externs_rejected();
 
@@ -810,6 +899,7 @@ int main(void) {
         test_global_copy(rt);
         test_reentrant_load_rejected_cleanly(rt);
         test_host_exn_caught_by_guest_and_nested_fuel(rt);
+        test_compiled_reentry_suspends_ffi_alloc(rt);
 
         stag_rt_destroy(rt);
     }

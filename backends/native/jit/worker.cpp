@@ -1,15 +1,20 @@
 // Batch host for trusted, terminating Stag programs. Each module and its
 // runtime live in their own ORC symbol table and are unloaded together.
+#include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/ExecutionEngine/Orc/ExecutionUtils.h>
 #include <llvm/ExecutionEngine/Orc/CompileUtils.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/IRReader/IRReader.h>
+#include <llvm/Linker/Linker.h>
+#include <llvm/Support/FileSystem.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Target/TargetMachine.h>
+#include <llvm/TargetParser/Triple.h>
+#include <utility>
 #include <vector>
 #include <chrono>
 #include <cstdio>
@@ -62,7 +67,7 @@ struct Inputs {
 // Trust is attached to one compiler-supplied input, never to the batch.
 enum class ModuleUse { Batch, Runtime, Exec };
 
-static std::unique_ptr<Module> loadModule(const char *path, LLVMContext &ctx, ModuleUse use) {
+static std::unique_ptr<Module> parseAndVerify(const char *path, LLVMContext &ctx) {
   SMDiagnostic diagnostic;
   auto module = parseIRFile(path, diagnostic, ctx);
   if (!module) {
@@ -71,6 +76,12 @@ static std::unique_ptr<Module> loadModule(const char *path, LLVMContext &ctx, Mo
   }
   if (verifyModule(*module, &errs()))
     return nullptr;
+  return module;
+}
+
+static std::unique_ptr<Module> loadModule(const char *path, LLVMContext &ctx, ModuleUse use) {
+  auto module = parseAndVerify(path, ctx);
+  if (!module) return nullptr;
   // The differential harness registers process-wide exit callbacks whose
   // lifetime exceeds this module. It requires the executable runner.
   for (const char *symbol : {"stag_test_init", "atexit", "at_quick_exit", "stag_exit", "stag_jit_run"}) {
@@ -88,6 +99,303 @@ static std::unique_ptr<Module> loadModule(const char *path, LLVMContext &ctx, Mo
     }
   }
   return module;
+}
+
+static bool compatibleOS(Triple::OSType a, Triple::OSType b) {
+  if (a == b) return true;
+  // LLVM's process triple on macOS uses Triple::Darwin while Clang emits Triple::MacOSX.
+  // Never conflate macOS with iOS/tvOS/watchOS/XROS.
+  return (a == Triple::Darwin && b == Triple::MacOSX) ||
+         (a == Triple::MacOSX && b == Triple::Darwin);
+}
+
+static bool compatibleTriple(const Triple &a, const Triple &b) {
+  if (a.str() == b.str()) return true;
+  return a.getArch() == b.getArch() &&
+         a.getVendor() == b.getVendor() &&
+         compatibleOS(a.getOS(), b.getOS()) &&
+         a.getEnvironment() == b.getEnvironment();
+}
+
+// Minimum baseline CPU and feature set per supported native target so LLVM's
+// TTI.areInlineCompatible accepts baseline Clang -O2 C helpers into Stag's
+// target-neutral IR without ever copying attributes from a user C function
+// (which may carry __attribute__((target(...))) overrides).
+// Supported baselines:
+// - x86-64 Linux / generic ELF: "x86-64" (x86-64 v1 baseline)
+// - x86-64 macOS (Darwin):      "core2" (<10.12) / "penryn" (>=10.12)
+// - AArch64 Linux:              "generic" with ARMv8-A + FP/NEON + outline-atomics
+// - AArch64 macOS (Darwin):     "apple-m1" with "+ccidx"
+static std::pair<std::string, std::string> baselineTarget(const Triple &t) {
+  if (t.getArch() == Triple::x86_64) {
+    if (t.isOSDarwin())
+      return {t.isMacOSXVersionLT(10, 12) ? "core2" : "penryn", ""};
+    return {"x86-64", ""};
+  }
+  if (t.isAArch64()) {
+    if (t.isOSDarwin()) return {"apple-m1", "+ccidx"};
+    return {"generic", "+fp-armv8,+neon,+outline-atomics,+v8a"};
+  }
+  return {"", ""};
+}
+
+static bool isReservedUserSymbol(StringRef name) {
+  for (StringRef exact : {"main", "_setjmp", "_longjmp", "stag_input", "stag_output",
+                          "stag_write_file", "__stag_live_host_slot"}) {
+    if (name == exact) return true;
+  }
+  for (StringRef prefix : {"stag_rt_", "stag_str_", "stag_orc_", "stag_vm_",
+                           "stag_interop_", "stag_live_", "stag_bg_jit_",
+                           "stag_host_", "stag2_", "stag."}) {
+    if (name.starts_with(prefix)) return true;
+  }
+  return false;
+}
+
+static bool validateUserSymbols(const Module &src, const char *path) {
+  for (const GlobalValue &gv : src.global_values()) {
+    if (gv.isDeclaration() || gv.hasLocalLinkage()) continue;
+    if (isReservedUserSymbol(gv.getName())) {
+      errs() << path << ": user C bitcode cannot define reserved symbol '"
+             << gv.getName() << "'\n";
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool sameAbiType(const Type *a, const Type *b) {
+  if (a == b) return true;
+  if (a->getTypeID() != b->getTypeID()) return false;
+  if (a->isIntegerTy())
+    return a->getIntegerBitWidth() == b->getIntegerBitWidth();
+  if (a->isPointerTy())
+    return a->getPointerAddressSpace() == b->getPointerAddressSpace();
+  if (a->isVoidTy() || a->isFloatTy() || a->isDoubleTy() ||
+      a->isHalfTy() || a->isBFloatTy() || a->isFP128Ty() ||
+      a->isX86_FP80Ty() || a->isPPC_FP128Ty())
+    return true;
+  return false;
+}
+
+static bool hasForbiddenAbiAttr(const AttributeSet &attrs) {
+  static constexpr Attribute::AttrKind kForbidden[] = {
+      Attribute::StructRet,
+      Attribute::ByVal,
+      Attribute::ByRef,
+      Attribute::InAlloca,
+      Attribute::Preallocated,
+      Attribute::InReg,
+      Attribute::Nest,
+      Attribute::SwiftSelf,
+      Attribute::SwiftAsync,
+      Attribute::SwiftError,
+  };
+  for (Attribute::AttrKind kind : kForbidden) {
+    if (attrs.hasAttribute(kind)) return true;
+  }
+  return false;
+}
+
+static bool extAttrsMatch(bool targetUsesNarrowExt,
+                          bool declSext, bool declZext,
+                          bool defSext, bool defZext) {
+  if (!targetUsesNarrowExt && !defSext && !defZext) return true;
+  return declSext == defSext && declZext == defZext;
+}
+
+static bool validateGuestAbi(const Module &dest, const Module &src,
+                             const char *path, const Triple &triple) {
+  const bool targetUsesNarrowExt =
+      triple.getArch() == Triple::x86_64 || triple.isOSDarwin();
+  for (const Function &decl : dest) {
+    if (!decl.isDeclaration()) continue;
+    const GlobalValue *gv = src.getNamedValue(decl.getName());
+    if (!gv || gv->isDeclaration() || gv->hasLocalLinkage()) continue;
+    const Function *def = dyn_cast<Function>(gv);
+    if (const auto *alias = dyn_cast<GlobalAlias>(gv)) {
+      def = dyn_cast_or_null<Function>(alias->getAliaseeObject());
+    }
+    if (!def || def->isDeclaration()) {
+      errs() << path << ": C ABI symbol '" << decl.getName()
+             << "' is not a function definition\n";
+      return false;
+    }
+    if (def->getCallingConv() != CallingConv::C ||
+        decl.getCallingConv() != CallingConv::C) {
+      errs() << path << ": calling convention mismatch for '" << decl.getName() << "'\n";
+      return false;
+    }
+    const FunctionType *declTy = decl.getFunctionType();
+    const FunctionType *defTy = def->getFunctionType();
+    if (declTy->isVarArg() != defTy->isVarArg() ||
+        !sameAbiType(declTy->getReturnType(), defTy->getReturnType()) ||
+        declTy->getNumParams() != defTy->getNumParams()) {
+      errs() << path << ": C ABI signature mismatch for '" << decl.getName() << "'\n";
+      return false;
+    }
+    const AttributeList defAttrs = def->getAttributes();
+    if (hasForbiddenAbiAttr(defAttrs.getRetAttrs())) {
+      errs() << path << ": unsupported C ABI return attribute for '"
+             << decl.getName() << "'\n";
+      return false;
+    }
+    for (unsigned i = 0; i < declTy->getNumParams(); ++i) {
+      if (hasForbiddenAbiAttr(defAttrs.getParamAttrs(i))) {
+        errs() << path << ": unsupported C ABI parameter " << i
+               << " attribute for '" << decl.getName() << "'\n";
+        return false;
+      }
+      if (!sameAbiType(declTy->getParamType(i), defTy->getParamType(i))) {
+        errs() << path << ": C ABI parameter " << i << " type mismatch for '"
+               << decl.getName() << "'\n";
+        return false;
+      }
+      if (!extAttrsMatch(targetUsesNarrowExt,
+                         decl.hasParamAttribute(i, Attribute::SExt),
+                         decl.hasParamAttribute(i, Attribute::ZExt),
+                         def->hasParamAttribute(i, Attribute::SExt),
+                         def->hasParamAttribute(i, Attribute::ZExt))) {
+        errs() << path << ": C ABI parameter " << i << " extension mismatch for '"
+               << decl.getName() << "'\n";
+        return false;
+      }
+    }
+    if (!extAttrsMatch(targetUsesNarrowExt,
+                       decl.hasRetAttribute(Attribute::SExt),
+                       decl.hasRetAttribute(Attribute::ZExt),
+                       def->hasRetAttribute(Attribute::SExt),
+                       def->hasRetAttribute(Attribute::ZExt))) {
+      errs() << path << ": C ABI return extension mismatch for '"
+             << decl.getName() << "'\n";
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool validateUserBitcode(
+    const Module &dest,
+    const std::vector<std::pair<const char *, const Module *>> &sources,
+    const Triple *expectedTriple = nullptr,
+    const DataLayout *expectedDL = nullptr) {
+  if (sources.empty()) return true;
+  // Validate that all user C bitcode modules declare identical, non-empty
+  // target triples and data layouts (and match LLJIT when running in JIT mode).
+  const DataLayout &firstDL = sources.front().second->getDataLayout();
+  const Triple firstTriple = sources.front().second->getTargetTriple();
+  if (firstDL.isDefault() || firstTriple.str().empty()) {
+    errs() << sources.front().first
+           << ": user C bitcode must declare target triple and data layout\n";
+    return false;
+  }
+  if (expectedDL && firstDL != *expectedDL) {
+    errs() << sources.front().first << ": incompatible data layout for host JIT\n";
+    return false;
+  }
+  if (expectedTriple && !compatibleTriple(firstTriple, *expectedTriple)) {
+    errs() << sources.front().first << ": incompatible target triple '"
+           << firstTriple.str() << "' for host JIT '" << expectedTriple->str() << "'\n";
+    return false;
+  }
+  if (!dest.getDataLayout().isDefault() && dest.getDataLayout() != firstDL) {
+    errs() << "stag-jit: guest module data layout mismatches user C bitcode\n";
+    return false;
+  }
+  if (!dest.getTargetTriple().empty() &&
+      !compatibleTriple(dest.getTargetTriple(), firstTriple)) {
+    errs() << "stag-jit: guest module target triple mismatches user C bitcode\n";
+    return false;
+  }
+  for (const auto &[srcPath, src] : sources) {
+    if (src->getDataLayout().isDefault() || src->getTargetTriple().str().empty()) {
+      errs() << srcPath << ": user C bitcode must declare target triple and data layout\n";
+      return false;
+    }
+    if (src->getDataLayout() != firstDL) {
+      errs() << srcPath << ": mismatched data layout across user C bitcode inputs\n";
+      return false;
+    }
+    if (src->getTargetTriple().str() != firstTriple.str()) {
+      errs() << srcPath << ": mismatched target triple across user C bitcode inputs\n";
+      return false;
+    }
+    if (!validateUserSymbols(*src, srcPath))
+      return false;
+    if (!validateGuestAbi(dest, *src, srcPath, firstTriple))
+      return false;
+  }
+  return true;
+}
+
+static bool linkUserBitcode(Module &dest,
+                            std::vector<std::pair<const char *, std::unique_ptr<Module>>> &sources,
+                            const Triple *expectedTriple = nullptr,
+                            const DataLayout *expectedDL = nullptr) {
+  if (sources.empty()) return true;
+  std::vector<std::pair<const char *, const Module *>> views;
+  views.reserve(sources.size());
+  for (const auto &[srcPath, src] : sources)
+    views.emplace_back(srcPath, src.get());
+  if (!validateUserBitcode(dest, views, expectedTriple, expectedDL))
+    return false;
+  const DataLayout &firstDL = sources.front().second->getDataLayout();
+  const Triple firstTriple = sources.front().second->getTargetTriple();
+  if (dest.getDataLayout().isDefault())
+    dest.setDataLayout(firstDL);
+  if (dest.getTargetTriple().empty())
+    dest.setTargetTriple(firstTriple);
+  // Stamp the target's baseline CPU and features (never copied from user C
+  // functions, which may carry __attribute__((target(...))) overrides) onto
+  // Stag's target-neutral definitions so LLVM inlines baseline C helpers
+  // while refusing to inline target-specialised C functions into baseline callers.
+  auto [cpu, features] = baselineTarget(firstTriple);
+  if (!cpu.empty() || !features.empty()) {
+    for (Function &fn : dest) {
+      if (fn.isDeclaration()) continue;
+      if (!cpu.empty() && !fn.hasFnAttribute("target-cpu"))
+        fn.addFnAttr("target-cpu", cpu);
+      if (!features.empty() && !fn.hasFnAttribute("target-features"))
+        fn.addFnAttr("target-features", features);
+    }
+  }
+  Linker linker(dest);
+  for (auto &[srcPath, src] : sources) {
+    if (linker.linkInModule(std::move(src)))
+      return false;
+  }
+  return !verifyModule(dest, &errs());
+}
+
+static int linkBitcodeCommand(int argc, char **argv) {
+  const char *outPath = argv[2];
+  const char *progPath = argv[3];
+  LLVMContext ctx;
+  auto dest = parseAndVerify(progPath, ctx);
+  if (!dest) return 1;
+  std::vector<std::pair<const char *, std::unique_ptr<Module>>> sources;
+  sources.reserve(argc - 4);
+  for (int i = 4; i < argc; ++i) {
+    auto src = parseAndVerify(argv[i], ctx);
+    if (!src) return 1;
+    sources.emplace_back(argv[i], std::move(src));
+  }
+  if (!linkUserBitcode(*dest, sources))
+    return 1;
+  std::error_code ec;
+  raw_fd_ostream out(outPath, ec, sys::fs::OF_None);
+  if (ec) {
+    errs() << outPath << ": " << ec.message() << "\n";
+    return 1;
+  }
+  WriteBitcodeToFile(*dest, out);
+  out.flush();
+  if (out.has_error()) {
+    errs() << outPath << ": " << out.error().message() << "\n";
+    out.clear_error();
+    return 1;
+  }
+  return 0;
 }
 
 static int run(LLJIT &jit, const Inputs &inputs, char *path, unsigned index, bool offsets, bool quiet,
@@ -131,17 +439,48 @@ static int run(LLJIT &jit, const Inputs &inputs, char *path, unsigned index, boo
   for (auto object : inputs.objects)
     check(jit.addObjectFile(scope, check(errorOrToExpected(MemoryBuffer::getFile(object)))));
   // Both kinds of C bitcode have already been optimised by Clang.
-  auto addBitcode = [&](const char *file, ModuleUse role) {
+  if (inputs.runtimeBitcode) {
     auto ctx = std::make_unique<LLVMContext>();
-    auto input = loadModule(file, *ctx, role);
-    if (!input) return false;
+    auto input = loadModule(inputs.runtimeBitcode, *ctx, ModuleUse::Runtime);
+    if (!input) return 1;
     check(jit.addIRModule(scope, ThreadSafeModule(std::move(input), std::move(ctx))));
-    return true;
-  };
-  if (inputs.runtimeBitcode && !addBitcode(inputs.runtimeBitcode, ModuleUse::Runtime))
-    return 1;
-  for (auto file : inputs.bitcode)
-    if (!addBitcode(file, use)) return 1;
+  }
+  if (!inputs.bitcode.empty()) {
+    const Triple jitTriple = jit.getTargetTriple();
+    const DataLayout &jitDL = jit.getDataLayout();
+    if (inputs.level != OptimizationLevel::O0) {
+      std::vector<std::pair<const char *, std::unique_ptr<Module>>> userModules;
+      userModules.reserve(inputs.bitcode.size());
+      for (auto file : inputs.bitcode) {
+        auto input = loadModule(file, *context, use);
+        if (!input) return 1;
+        userModules.emplace_back(file, std::move(input));
+      }
+      if (!linkUserBitcode(*module, userModules, &jitTriple, &jitDL))
+        return 1;
+    } else {
+      struct LoadedBitcode {
+        const char *path;
+        std::unique_ptr<LLVMContext> ctx;
+        std::unique_ptr<Module> mod;
+      };
+      std::vector<LoadedBitcode> loaded;
+      std::vector<std::pair<const char *, const Module *>> views;
+      loaded.reserve(inputs.bitcode.size());
+      views.reserve(inputs.bitcode.size());
+      for (auto file : inputs.bitcode) {
+        auto ctx = std::make_unique<LLVMContext>();
+        auto input = loadModule(file, *ctx, use);
+        if (!input) return 1;
+        views.emplace_back(file, input.get());
+        loaded.push_back({file, std::move(ctx), std::move(input)});
+      }
+      if (!validateUserBitcode(*module, views, &jitTriple, &jitDL))
+        return 1;
+      for (auto &item : loaded)
+        check(jit.addIRModule(scope, ThreadSafeModule(std::move(item.mod), std::move(item.ctx))));
+    }
+  }
   inputs.optimise(*module);
   if (inputs.level != OptimizationLevel::O0 && verifyModule(*module, &errs())) return 1;
   check(jit.addIRModule(scope, ThreadSafeModule(std::move(module), std::move(context))));
@@ -175,9 +514,13 @@ static int run(LLJIT &jit, const Inputs &inputs, char *path, unsigned index, boo
 
 int main(int argc, char **argv) {
   auto usage = []() {
-    errs() << "usage: stag-jit --exec [INPUT...] [--runtime-bitcode FILE] PROGRAM.ll [ARG...]\n       stag-jit [INPUT...] [--offsets [--events FILE] | --quiet] (--no-runtime | --runtime-bitcode FILE | RUNTIME.a) PROGRAM.ll... (offsets require seekable stdout)\nINPUT is -O0..-O3, --bitcode FILE, --object FILE, --archive FILE or --library FILE\n";
+    errs() << "usage: stag-jit --link-bitcode OUTPUT.bc PROGRAM.ll BITCODE...\n       stag-jit --exec [INPUT...] [--runtime-bitcode FILE] PROGRAM.ll [ARG...]\n       stag-jit [INPUT...] [--offsets [--events FILE] | --quiet] (--no-runtime | --runtime-bitcode FILE | RUNTIME.a) PROGRAM.ll... (offsets require seekable stdout)\nINPUT is -O0..-O3, --bitcode FILE, --object FILE, --archive FILE or --library FILE\n";
     return 1;
   };
+  if (argc >= 2 && StringRef(argv[1]) == "--link-bitcode") {
+    if (argc < 5) return usage();
+    return linkBitcodeCommand(argc, argv);
+  }
   // Single executable mode owns this process, including stdin and exit().
   const bool exec = argc >= 3 && StringRef(argv[1]) == "--exec";
   bool quiet = false;

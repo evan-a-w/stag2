@@ -22,12 +22,12 @@ static _Noreturn void fail(stag_rt_t *rt, unsigned tag, stag_str_t text) {
     stag_rt_shadow_pop(rt);
     stag_rt_raise(rt, p);
 }
-static stag_str_t str(const char *s) {
-    return stag_str_new((const uint8_t *)s, strlen(s));
+static stag_str_t str(stag_rt_t *rt, const char *s) {
+    return stag_rt_str_new(rt, (const uint8_t *)s, strlen(s));
 }
 _Noreturn void stag_rt_invalid(stag_rt_t *rt, stag_str_t x) { fail(rt, STAG_INVALID_ARGUMENT, x); }
 static void io(stag_rt_t *rt, int err) {
-    if (err) fail(rt, STAG_SYS_ERROR, str(strerror(err)));
+    if (err) fail(rt, STAG_SYS_ERROR, str(rt, strerror(err)));
 }
 static void print(stag_rt_t *rt, stag_str_t s, int fd, int newline) {
     io(rt, stag_output(fd, stag_str_data(s), stag_str_len(s), newline));
@@ -80,7 +80,7 @@ static void finish_io(stag_rt_t *rt, char *path, int err) {
     path = resize(path, n + 2 + m, 1);
     memcpy(path + n, ": ", 2);
     if (m) memcpy(path + n + 2, reason, m);
-    stag_str_t message = stag_str_new((const uint8_t *)path, n + 2 + m);
+    stag_str_t message = stag_rt_str_new(rt, (const uint8_t *)path, n + 2 + m);
     free(path);
     fail(rt, STAG_SYS_ERROR, message);
 }
@@ -91,7 +91,7 @@ static stag_str_t input(stag_rt_t *rt, char *path) {
     finish_io(rt, path, err);
     if (!result) return 0;
     uint64_t *buf = (void *)(uintptr_t)result;
-    stag_str_t s = stag_str_new((const uint8_t *)(buf + 1), *buf);
+    stag_str_t s = stag_rt_str_new(rt, (const uint8_t *)(buf + 1), *buf);
     free(buf);
     return s;
 }
@@ -105,7 +105,7 @@ void stag_rt_write_file(stag_rt_t *rt, stag_str_t x, stag_str_t y) {
 stag_str_t stag_rt_argv(stag_rt_t *rt) {
     uint64_t *pair = push_pair(rt, 0, 0);
     for (int i = rt->argc; i > 1;) {
-        pair[0] = str(rt->argv[--i]);
+        pair[0] = str(rt, rt->argv[--i]);
         void *node = stag_rt_gc_alloc(rt, stag_header_ptr_only(2));
         memcpy(node, pair, 2 * sizeof *pair);
         pair[1] = (uintptr_t)node;
@@ -124,7 +124,7 @@ uint8_t stag_rt_string_equal(stag_rt_t *rt, stag_str_t x, stag_str_t y) {
     return stag_rt_string_compare(rt, x, y) == 0;
 }
 static size_t plus(stag_rt_t *rt, size_t n, size_t k) {
-    if (k > STAG_MAX_PAYLOAD - n) stag_rt_invalid(rt, str("string too long"));
+    if (k > STAG_MAX_PAYLOAD - n) stag_rt_invalid(rt, str(rt, "string too long"));
     return n + k;
 }
 static uint8_t *copy(uint8_t *p, stag_str_t s) {
@@ -163,27 +163,25 @@ stag_str_t stag_rt_string_sub(stag_rt_t *rt, stag_str_t x, int64_t y, int64_t z)
         char msg[160];
         snprintf(msg, sizeof msg, "String.sub: invalid substring (position %" PRId64
                  ", length %" PRId64 ") of a string of length %zu", y, z, n);
-        stag_rt_invalid(rt, str(msg));
+        stag_rt_invalid(rt, str(rt, msg));
     }
     uint8_t *out = buffer(rt, (size_t)z, x, 0);
     if (z) memcpy(out, stag_str_data(x) + y, (size_t)z);
     return (uintptr_t)out;
 }
 stag_str_t stag_rt_int_to_string(stag_rt_t *rt, int64_t x) {
-    (void)rt;
     char buf[32];
     snprintf(buf, sizeof buf, "%" PRId64, x);
-    return str(buf);
+    return str(rt, buf);
 }
 stag_str_t stag_rt_char_to_string(stag_rt_t *rt, uint8_t x) {
-    (void)rt;
-    return stag_str_new(&x, 1);
+    return stag_rt_str_new(rt, &x, 1);
 }
 uint8_t stag_rt_char_of_code(stag_rt_t *rt, int64_t x) {
     if ((uint64_t)x > 255) {
         char msg[80];
         snprintf(msg, sizeof msg, "Char.of_code: invalid character code %" PRId64, x);
-        stag_rt_invalid(rt, str(msg));
+        stag_rt_invalid(rt, str(rt, msg));
     }
     return (uint8_t)x;
 }

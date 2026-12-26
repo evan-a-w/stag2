@@ -350,31 +350,51 @@ size_t stag_str_len(stag_str_t s) {
 size_t stag_rt_ffi_enter(stag_rt_t *rt) {
     if (rt->ffi_depth == rt->ffi_room) {
         rt->ffi_room = rt->ffi_room ? 2 * rt->ffi_room : 8;
-        rt->ffi_marks = resize(rt->ffi_marks, rt->ffi_room, sizeof(size_t));
+        rt->ffi_marks = resize(rt->ffi_marks, rt->ffi_room, sizeof *rt->ffi_marks);
     }
-    rt->ffi_marks[rt->ffi_depth++] = rt->pin_count;
+    rt->ffi_marks[rt->ffi_depth++] = (ffi_mark_entry){
+        .pin_count = rt->pin_count,
+        .prev_alloc_allowed = rt->ffi_alloc_allowed,
+    };
+    rt->ffi_alloc_allowed = true;
     return rt->ffi_depth;
 }
 void stag_rt_ffi_leave(stag_rt_t *rt, size_t mark) {
     if (!mark || mark != rt->ffi_depth) abort();
-    rt->pin_count = rt->ffi_marks[--rt->ffi_depth];
+    ffi_mark_entry prev = rt->ffi_marks[--rt->ffi_depth];
+    rt->pin_count = prev.pin_count;
+    rt->ffi_alloc_allowed = prev.prev_alloc_allowed;
+}
+bool stag_rt_ffi_suspend(stag_rt_t *rt) {
+    if (!rt) abort();
+    bool saved = rt->ffi_alloc_allowed;
+    rt->ffi_alloc_allowed = false;
+    return saved;
+}
+void stag_rt_ffi_resume(stag_rt_t *rt, bool saved) {
+    if (!rt) abort();
+    rt->ffi_alloc_allowed = saved;
+}
+stag_str_t stag_rt_str_new(stag_rt_t *rt, const uint8_t *data, size_t len) {
+    if (!len) return (uintptr_t)stag_rt_empty_bytes();
+    if (!rt || !data) abort();
+    uintptr_t addr = (uintptr_t)data;
+    void *root = addr >= rt->heap_lo && addr < rt->heap_hi
+        ? stag_rt_heap_block_start(rt, data) : NULL;
+    if (root) stag_rt_register_roots(rt, &root, 1);
+    void *p = stag_rt_gc_alloc(rt, stag_header_bytes(len));
+    memcpy(p, data, len);
+    if (root) stag_rt_unregister_roots(rt, &root);
+    return (uintptr_t)p;
 }
 stag_str_t stag_str_new(const uint8_t *data, size_t len) {
+    if (!current || !current->ffi_alloc_allowed) abort();
     if (!len) return (uintptr_t)stag_rt_empty_bytes();
-    if (!current || !data) abort();
-    uintptr_t addr = (uintptr_t)data;
-    void *root = addr >= current->heap_lo && addr < current->heap_hi
-        ? stag_rt_heap_block_start(current, data) : NULL;
-    if (root) stag_rt_register_roots(current, &root, 1);
-    void *p = stag_rt_gc_alloc(current, stag_header_bytes(len));
-    memcpy(p, data, len);
-    if (root) stag_rt_unregister_roots(current, &root);
-    if (current->ffi_depth) {
-        if (current->pin_count == current->pin_room) {
-            current->pin_room = current->pin_room ? 2 * current->pin_room : 16;
-            current->ffi_pins = resize(current->ffi_pins, current->pin_room, sizeof(void *));
-        }
-        current->ffi_pins[current->pin_count++] = p;
+    stag_str_t s = stag_rt_str_new(current, data, len);
+    if (current->pin_count == current->pin_room) {
+        current->pin_room = current->pin_room ? 2 * current->pin_room : 16;
+        current->ffi_pins = resize(current->ffi_pins, current->pin_room, sizeof(void *));
     }
-    return (uintptr_t)p;
+    current->ffi_pins[current->pin_count++] = (void *)(uintptr_t)s;
+    return s;
 }
