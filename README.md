@@ -136,6 +136,31 @@ Here `numeric` is `Some "int"`. A node carries its elaborated form, type shape a
 
 The tree records the types at the definition of the quote. Generic variables stay generic when the code is subsequently instantiated. A nested quote is a leaf, and unfilled splice slots appear as holes. `Sealed` protects private code using the same lexical visibility rules as `Stag.Code.erase`. Forms without a dedicated constructor use `Other`, and unsupported type shapes use `Opaque`. Type shapes omit modes and layout details and cannot serve as type equality witnesses.
 
+### Structured inspection
+
+`Stag.Code.typed` returns a `Stag.Typed.Expr.t`. It enforces the same visibility rules as `Stag.Code.inspect`, which projects the structured tree into the older list-of-children format. Neither operation evaluates the quotation.
+
+```stag
+module E = Stag.Typed.Expr
+module R = Stag.Typed.Reference
+
+let global q =
+  match Stag.Code.typed q with
+  | E.Node (_, _, _, *(E.Var (R.Global r, _))) -> Some r
+  | _ -> None
+
+let same_global a b =
+  match global a, global b with
+  | Some x, Some y -> Stag.Value_ref.equal x y
+  | _ -> false
+```
+
+Compare resolved references within one program using `equal` in `Stag.Value_ref`, `Type_ref`, `Constructor_ref` or `Field_ref`. Display names alone cannot distinguish shadowed bindings. Local numbers and generic variable numbers each have their own scope within one inspection.
+
+A visible node contains a type shape, source origin, representation metadata and boxed descriptor. `Origin.Source` carries a project root, relative path, 64-bit FNV-1a content fingerprint and half-open byte range. The fingerprint can flag stale source and can collide. It is separate from the expansion-local handles used by macro diagnostics.
+
+`Instantiation.Arguments` carries scheme arguments in quantifier order. `Unavailable` means that no final scheme is available, including for primitives. `Stag.Typed.iter` visits expressions in preorder. Match arms and coroutine parameters expose patterns separately. Consumers translating code should reject unsupported forms, including opaque extensions, sealed nodes and unresolved holes.
+
 ## Numeric types
 
 An unsuffixed integer has type `int` (signed 64-bit). A decimal with a fractional part or an exponent defaults to `f64`. Use a suffix to choose the width explicitly.
