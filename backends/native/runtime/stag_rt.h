@@ -9,6 +9,7 @@
    registration. All traced words must be initialised at every safepoint. */
 typedef struct stag_rt stag_rt_t;
 stag_rt_t *stag_rt_init(void);
+stag_rt_t *stag_rt_current(void);
 /* ABI v2 entry point emitted by generated LLVM IR: requires the inline
    call_args prefix at offset STAG_CALL_ARGS_OFFSET in struct stag_rt. */
 stag_rt_t *stag_rt_init_v2(void);
@@ -55,7 +56,9 @@ uint64_t *stag_rt_shadow_push(stag_rt_t *rt, const stag_shadow_frame_desc_t *des
 void stag_rt_shadow_pop(stag_rt_t *rt);
 
 enum stag_exn_id { STAG_DIVISION_BY_ZERO, STAG_INVALID_ARGUMENT, STAG_FAILURE, STAG_SYS_ERROR };
-void stag_rt_register_exn(stag_rt_t *rt, unsigned id, const char *name);
+void stag_rt_register_exn(stag_rt_t *rt, uint32_t id, const char *name);
+uint32_t stag_rt_alloc_exn_tag(stag_rt_t *rt, const char *name);
+int64_t stag_rt_fresh_tag(stag_rt_t *rt);
 /* Push before calling _setjmp(frame.state.env) in the handler's own
    activation. Pair normal return with pop. A raise pops before _longjmp.
    Keep locals modified after _setjmp volatile if used by the handler. */
@@ -90,4 +93,14 @@ int64_t stag_rt_int_div(stag_rt_t *rt, int64_t x, int64_t y);
 int64_t stag_rt_int_rem(stag_rt_t *rt, int64_t x, int64_t y);
 _Noreturn void stag_rt_invalid(stag_rt_t *rt, stag_str_t x);
 void stag_rt_set_args(stag_rt_t *rt, int32_t x, char ** y);
+void stag_rt_get_args(const stag_rt_t *rt, int32_t *argc_out, char ***argv_out);
+/* Per-stag_rt_t live-engine state, two-phase teardown hooks, and scoped output
+   sink. Kept strictly per-rt (never process-global) so independent stag_rt_t
+   instances on different threads never interfere or race on teardown. */
+void *stag_rt_get_live_state(const stag_rt_t *rt);
+void stag_rt_set_live_state(stag_rt_t *rt, void *state,
+                            void (*pre_destroy)(stag_rt_t *, void *),
+                            void (*post_destroy)(void *));
+void *stag_rt_get_output_sink(const stag_rt_t *rt);
+void stag_rt_set_output_sink(stag_rt_t *rt, void *sink);
 #endif

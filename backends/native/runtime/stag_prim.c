@@ -43,7 +43,7 @@ void stag_rt_print_int(stag_rt_t *rt, int64_t x) {
     io(rt, stag_output(1, (const uint8_t *)buf, (size_t)n, 0));
 }
 _Noreturn void stag_rt_exit(stag_rt_t *rt, int64_t x) {
-    (void)rt;
+    stag_rt_shutdown_live(rt);
     if ((uint64_t)x > 255) {
         char message[96];
         snprintf(message, sizeof message, "Error: exit %" PRId64 ": the exit code must be in 0..255\n", x);

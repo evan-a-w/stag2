@@ -4,6 +4,9 @@
 #define _GNU_SOURCE
 #endif
 #include "host.h"
+#ifdef STAG_HOST_WITH_RT
+#include "stag_rt.h"
+#endif
 #include <time.h>
 #include <errno.h>
 #include <limits.h>
@@ -68,7 +71,51 @@ static void consume_write_signal(const sigset_t *before, int signo) {
 #endif
 }
 
-int stag_output(int fd, const unsigned char *data, size_t size, int newline) {
+#ifdef STAG_HOST_WITH_RT
+static stag_host_output_sink_t *get_output_sink(void) {
+  stag_rt_t *rt = stag_rt_current();
+  return rt ? (stag_host_output_sink_t *)stag_rt_get_output_sink(rt) : NULL;
+}
+
+static void set_output_sink(stag_host_output_sink_t *sink) {
+  stag_rt_t *rt = stag_rt_current();
+  if (rt) stag_rt_set_output_sink(rt, sink);
+}
+#else
+static _Thread_local stag_host_output_sink_t *current_output_sink = NULL;
+
+static stag_host_output_sink_t *get_output_sink(void) {
+  return current_output_sink;
+}
+
+static void set_output_sink(stag_host_output_sink_t *sink) {
+  current_output_sink = sink;
+}
+#endif
+
+void stag_host_push_output_sink(stag_host_output_sink_t *sink,
+                                stag_host_output_fn fn, void *ctx) {
+  sink->fn = fn;
+  sink->ctx = ctx;
+  sink->prev = get_output_sink();
+  set_output_sink(sink);
+}
+
+void stag_host_pop_output_sink(stag_host_output_sink_t *sink) {
+  if (get_output_sink() == sink) {
+    set_output_sink(sink->prev);
+  }
+}
+
+stag_host_output_sink_t *stag_host_current_output_sink(void) {
+  return get_output_sink();
+}
+
+void stag_host_restore_output_sink(stag_host_output_sink_t *sink) {
+  set_output_sink(sink);
+}
+
+static int write_fd(int fd, const unsigned char *data, size_t size, int newline) {
   sigset_t mask, old, pending;
   sigemptyset(&mask);
   sigaddset(&mask, SIGPIPE);
@@ -87,10 +134,22 @@ int stag_output(int fd, const unsigned char *data, size_t size, int newline) {
   return err ? err : restore;
 }
 
+int stag_output(int fd, const unsigned char *data, size_t size, int newline) {
+  stag_host_output_sink_t *sink = (fd == STDOUT_FILENO) ? get_output_sink() : NULL;
+  if (sink != NULL) {
+    set_output_sink(sink->prev);
+    if (size > 0 && sink->fn) sink->fn(sink->ctx, data, size);
+    if (newline && sink->fn) sink->fn(sink->ctx, (const unsigned char *)"\n", 1);
+    set_output_sink(sink);
+    return 0;
+  }
+  return write_fd(fd, data, size, newline);
+}
+
 int stag_write_file(const char *path, const unsigned char *data, size_t size) {
   int fd = open_file(path, O_WRONLY | O_CREAT | O_TRUNC);
   if (fd < 0) return errno;
-  int err = stag_output(fd, data, size, 0);
+  int err = write_fd(fd, data, size, 0);
   /* Retrying close after EINTR may close a re-used descriptor. */
   if (close(fd) < 0 && !err) err = errno;
   return err;

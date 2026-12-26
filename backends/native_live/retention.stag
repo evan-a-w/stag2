@@ -1,0 +1,194 @@
+(* Retention analysis for native live revisions. Unlike the interpreter's
+   scalar-only retention, native live instances share one stag_rt_t GC heap,
+   so both scalars AND heap-backed GC/mutable values (Ptr.t, records, variants,
+   lists, closures) with matching concrete types, unchanged initialisers, and
+   surviving dependencies can be retained across revise. *)
+module E = Typed.Expr
+module N = Names.Binder
+module T = Types.Ty
+module L = Core.List
+module M = Core.Map
+module S = Core.String
+module A = Syntax.Ast.Expr
+module Lit = Syntax.Literal
+
+let binder_key (id : N.t) =
+  S.concat "." (L.append (N.path id) [id.name; Int.to_string id.slot])
+
+let for_all2 f xs ys =
+  let loop a b =
+    match a, b with
+    | [], [] -> true
+    | Cons *(x, rx), Cons *(y, ry) ->
+      (match f x y with true -> loop rx ry | false -> false)
+    | _ -> false
+  in
+  loop xs ys
+
+module FP = Types.Fingerprint
+module Sig = Types.Signature
+
+let environment bodies = Typed.Fingerprints.environment bodies true
+
+(* A live exception tag identifies its payload layout as well as its name.
+   Only explicitly compatible declarations inherit an allocated tag. *)
+let exceptions bodies =
+  match environment bodies with
+  | None -> M.empty
+  | Some env ->
+  let insert m (c : Sig.constructor) =
+    let key = S.concat "." (env.path_of c.tag) in
+    match FP.exn_payload env c with None -> m | Some fp -> M.add S.compare m key fp
+  in
+  let visit m (api : Sig.t) =
+    let child acc pair = match pair with _, entry ->
+      let item : Sig.child = entry in
+      match item.sharing with Sig.Alias_of -> acc | Sig.View -> visit acc item.api
+    in
+    L.fold_left child (L.fold_left insert m api.exceptions) api.modules
+  in
+  L.fold_left (fun m b -> visit m (Typed.Body.exports b)) M.empty bodies
+
+let shared_exceptions before after =
+  let old = exceptions before in
+  let collect name fp acc =
+    match M.find S.compare old name with
+    | Some prior -> (match FP.equivalent prior fp with true -> Cons (Box.make (name, acc)) | false -> acc)
+    | None -> acc
+  in
+  M.fold collect (exceptions after) []
+
+let compatible prior next (old : E.binding) (current : E.binding) =
+  let fingerprint env (scheme : Types.Scheme.t) =
+    match env with
+    | None -> None
+    | Some context ->
+      match scheme.modes with
+      | None -> FP.binding context scheme.value scheme.body
+      | Some _ ->
+        match Typed.Fingerprints.instantiate context scheme with
+        | None -> None
+        | Some (value, body) -> FP.binding context value body
+  in
+  match old.scheme.quantified, current.scheme.quantified with
+  | [], [] ->
+    (match old.kind, current.kind with
+     | A.Mutable, A.Mutable
+     | A.Nonrecursive, A.Nonrecursive
+     | A.Recursive, A.Recursive ->
+       (match fingerprint prior old.scheme, fingerprint next current.scheme with
+        | Some a, Some b -> FP.equivalent a b
+        | _ -> false)
+     | _ -> false)
+  | _ -> false
+
+let same_expr reference (a : E.t) (b : E.t) =
+  let pair x y u v =
+    match same_expr reference x u with
+    | false -> false
+    | true -> same_expr reference y v
+  in
+  let same_list xs ys = for_all2 (same_expr reference) xs ys in
+  let same_step x y =
+    match x, y with
+    | Types.Step.Index i, Types.Step.Index j -> Int.equal i j
+    | Types.Step.Label s, Types.Step.Label t -> S.equal s t
+    | _ -> false
+  in
+  match a.desc.*, b.desc.* with
+  | E.Literal x, E.Literal y -> Lit.equal x y
+  | E.Primitive (x, _), E.Primitive (y, _) -> Types.Primitive_codec.equal x y
+  | E.Var (x, _), E.Var (y, _) -> reference x y
+  | E.Load x, E.Load y | E.Deref x, E.Deref y -> same_expr reference x y
+  | E.Seq (x, y), E.Seq (u, v)
+  | E.Apply (x, y), E.Apply (u, v)
+  | E.Store (x, y), E.Store (u, v)
+  | E.Index (x, y), E.Index (u, v)
+  | E.Array_cell (x, y), E.Array_cell (u, v) -> pair x y u v
+  | E.Index_set (x, y, z), E.Index_set (u, v, w) ->
+    (match pair x y u v with true -> same_expr reference z w | false -> false)
+  | E.Field (x, sx), E.Field (y, sy)
+  | E.Field_cell (x, sx), E.Field_cell (y, sy) ->
+    (match same_step sx sy with true -> same_expr reference x y | false -> false)
+  | E.Tuple xs, E.Tuple ys | E.Array xs, E.Array ys -> same_list xs ys
+  | E.Record (bx, _, xs), E.Record (by, _, ys) ->
+    let same_base =
+      match bx, by with
+      | None, None -> true
+      | Some u, Some v -> same_expr reference u v
+      | _ -> false
+    in
+    (match same_base with
+     | true ->
+       for_all2 (fun p q ->
+         match p, q with (sx, vx), (sy, vy) ->
+           match same_step sx sy with true -> same_expr reference vx vy | false -> false) xs ys
+     | false -> false)
+  | E.Construct (cx, xs), E.Construct (cy, ys) ->
+    let same_tag =
+      match cx, cy with
+      | Typed.Pattern.Static tx, Typed.Pattern.Static ty ->
+        let px = L.append (N.path tx) [tx.name] in
+        let py = L.append (N.path ty) [ty.name] in
+        L.equal S.equal px py
+      | _ -> false
+    in
+    (match same_tag with true -> same_list xs ys | false -> false)
+  | _ -> false
+
+let definitions bodies =
+  let add table (pair : Typed.Body.origin * E.binding) =
+    match pair with
+    | Typed.Body.Definition N.Ordinary, binding ->
+      (match binding.name with
+       | Some id -> M.add N.compare table id binding
+       | None -> table)
+    | _ -> table
+  in
+  L.fold_left add M.empty (Typed.Body.selected_declarations bodies)
+
+let retain old_bodies bodies matches is_ready =
+  let prior_env = environment old_bodies in
+  let next_env = environment bodies in
+  let before = definitions old_bodies in
+  let after = definitions bodies in
+  let ids = Ptr.make M.empty in
+  let candidates = Array.of_list matches in
+  let size = Array.length candidates in
+  let users = Typed.Dependants.create size in
+  let eligible = Array.make size None in
+  L.iteri (fun i pair ->
+    match pair with _, id -> ids.* <- M.add N.compare ids.* id i) matches;
+  let consider i pair =
+    let reference x y =
+      match M.find N.compare ids.* y with
+      | None -> false
+      | Some j ->
+        Typed.Dependants.reference users i j;
+        match candidates.[j] with prior, _ -> N.equal prior x
+    in
+    match pair with
+    | old, current ->
+      match M.find N.compare before old, M.find N.compare after current, is_ready old with
+      | Some a, Some b, true ->
+        (match compatible prior_env next_env a b with
+         | false -> ()
+         | true ->
+           match same_expr reference a.value b.value with
+           | true -> eligible.[i] <- Some (old, current)
+           | false -> ())
+      | _ -> ()
+  in
+  L.iteri consider matches;
+  let missing = Ptr.make [] in
+  L.iteri (fun i _ ->
+    match eligible.[i] with
+    | None -> missing.* <- Cons (Box.make (i, missing.*))
+    | Some _ -> ()) matches;
+  let invalid = Typed.Dependants.closure users missing.* in
+  let kept = Ptr.make [] in
+  L.iteri (fun i _ ->
+    match invalid.[i], eligible.[i] with
+    | false, Some item -> kept.* <- Cons (Box.make (item, kept.*))
+    | _ -> ()) matches;
+  L.rev kept.*

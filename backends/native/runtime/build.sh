@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from any directory. The batch worker supplies host I/O itself.
+# Archive and bitcode share runtime-owned I/O, including nested output sinks.
 set -euo pipefail
 unset CDPATH
 out=${1:-_build}
@@ -9,10 +9,10 @@ tmp=$(mktemp -d "$out/.runtime.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 cd -- "$(dirname -- "$0")/.."
 
-flags=(-std=c11 -O2 -fPIC -Iinclude -Iruntime)
+flags=(-DSTAG_HOST_WITH_RT -std=c11 -O2 -fPIC -Iinclude -Iruntime)
 objects=()
 modules=()
-for source in runtime/stag_{heap,stack,gc,exn,prim}.c; do
+for source in runtime/stag_{heap,stack,gc,exn,prim,rt_symbols}.c jit/host.c; do
     name=${source##*/}
     object="$tmp/${name%.c}.o"
     module="$tmp/${name%.c}.bc"
@@ -21,7 +21,6 @@ for source in runtime/stag_{heap,stack,gc,exn,prim}.c; do
     objects+=("$object")
     modules+=("$module")
 done
-clang "${flags[@]}" -c jit/host.c -o "$tmp/host.o"
-llvm-ar rcsD "$tmp/libstag_rt.a" "${objects[@]}" "$tmp/host.o"
+llvm-ar rcsD "$tmp/libstag_rt.a" "${objects[@]}"
 llvm-link "${modules[@]}" -o "$tmp/stag_rt.bc"
 mv "$tmp/libstag_rt.a" "$tmp/stag_rt.bc" "$out/"

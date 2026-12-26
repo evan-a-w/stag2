@@ -1,23 +1,25 @@
 module T = Syntax.Ast.Type_expr
 module VM = Interpreter.Run
+module NE = Native_engine
 
 type view['a] = {
   annotation : Source.Span.t -> T.t;
   decode : VM.output -> option['a];
 }
 
-type t['a] = {
-  run : int -> option[result[VM.output, string]];
-  notices : list[Source.Diagnostic.t];
-  convert : VM.output -> option['a];
-}
+type t['a] = NE.checked['a]
+
+let native_available {N : NE.S} (_ : unit) = N.available ()
+
+let not_applicable (_ : unit) = Engine.Not_applicable
+let not_applicable_wait (_ : int) = Engine.Not_applicable
 
 module type Read = sig
   type t
   val view : unit -> view[t]
 end
 
-let builtin name decode =
+let builtin name decode_lit =
   let annotation span =
     let path = {
       Syntax.Path.reference = Some (Names.Reference.Builtin name);
@@ -28,52 +30,47 @@ let builtin name decode =
     } in
     {T.desc = Box.make (T.Named (path, [])); span = span}
   in
+  let decode v =
+    match VM.literal v with
+    | Some lit -> decode_lit lit
+    | None -> None
+  in
   {annotation = annotation; decode = decode}
 
 implicit module Read_int : Read with type t = int = struct
   type t = int
-  let view (_ : unit) = builtin "int" (fun v ->
-    match VM.literal v with
-    | Some (Syntax.Literal.Int x) -> Some x
-    | _ -> None)
+  let view (_ : unit) = builtin "int" (fun lit ->
+    match lit with Syntax.Literal.Int x -> Some x | _ -> None)
 end
 
 implicit module Read_char : Read with type t = char = struct
   type t = char
-  let view (_ : unit) = builtin "char" (fun v ->
-    match VM.literal v with
-    | Some (Syntax.Literal.Char x) -> Some x
-    | _ -> None)
+  let view (_ : unit) = builtin "char" (fun lit ->
+    match lit with Syntax.Literal.Char x -> Some x | _ -> None)
 end
 
 implicit module Read_bool : Read with type t = bool = struct
   type t = bool
-  let view (_ : unit) = builtin "bool" (fun v ->
-    match VM.literal v with
-    | Some (Syntax.Literal.Bool x) -> Some x
-    | _ -> None)
+  let view (_ : unit) = builtin "bool" (fun lit ->
+    match lit with Syntax.Literal.Bool x -> Some x | _ -> None)
 end
 
 implicit module Read_string : Read with type t = string = struct
   type t = string
-  let view (_ : unit) = builtin "string" (fun v ->
-    match VM.literal v with
-    | Some (Syntax.Literal.String x) -> Some x
-    | _ -> None)
+  let view (_ : unit) = builtin "string" (fun lit ->
+    match lit with Syntax.Literal.String x -> Some x | _ -> None)
 end
 
 implicit module Read_unit : Read with type t = unit = struct
   type t = unit
-  let view (_ : unit) = builtin "unit" (fun v ->
-    match VM.literal v with
-    | Some (Syntax.Literal.Unit) -> Some ()
-    | _ -> None)
+  let view (_ : unit) = builtin "unit" (fun lit ->
+    match lit with Syntax.Literal.Unit -> Some () | _ -> None)
 end
 
 let scalar kind convert =
-  builtin (Source.Scalar.name kind) (fun value ->
-    match VM.literal value with
-    | Some (Syntax.Literal.Scalar (actual, bits)) ->
+  builtin (Source.Scalar.name kind) (fun lit ->
+    match lit with
+    | Syntax.Literal.Scalar (actual, bits) ->
       (match Source.Scalar.equal kind actual with
        | true -> Some (convert bits)
        | false -> None)
@@ -149,6 +146,17 @@ implicit module Read_pair {A : Read} {B : Read} : Read with type t = A.t * B.t =
     {annotation = annotation; decode = decode}
 end
 
+let wrap_vm_run decode run fuel =
+  let convert result =
+    match result with
+    | Error message -> Error message
+    | Ok value ->
+      match decode value with
+      | Some x -> Ok x
+      | None -> Error "Interpreter result does not match the checked representation"
+  in
+  Core.Option.map convert (run fuel)
+
 let prepare {R : Read} compile (_ : Stag.Type.t[R.t]) snapshot =
   match Syntax.Parser.expression snapshot with
   | Error ds -> Error ds
@@ -156,7 +164,13 @@ let prepare {R : Read} compile (_ : Stag.Type.t[R.t]) snapshot =
     let view = R.view () in
     match compile tree (view.annotation tree.span) with
     | Error ds -> Error ds
-    | Ok (run, notices) -> Ok {run = run; notices = notices; convert = view.decode}
+    | Ok (run, notices) ->
+      Ok {
+        NE.run = wrap_vm_run view.decode run;
+        notices = notices;
+        status = not_applicable;
+        wait = not_applicable_wait;
+      }
 
 let check_in {R : Read} context path (ty : Stag.Type.t[R.t]) snapshot =
   let compile tree expected =
@@ -169,44 +183,222 @@ let check_in {R : Read} context path (ty : Stag.Type.t[R.t]) snapshot =
   in
   prepare {R} compile ty snapshot
 
-type instance = Compiler.instance
-let instance context output = Compiler.instance context output
-let revise {K : Ord} runtime program
+type instance =
+  | Interp of Compiler.instance * Host.t
+  | Native of NE.t
+  | Native_unavailable of Engine.t
+
+let check_native {N : NE.S} runtime path ty snapshot =
+  let fail code message =
+    let span = Source.Span.create snapshot 0 0 in
+    Error [Source.Diagnostic.error code (Source.Origin.direct span) message]
+  in
+  match runtime with
+  | Interp (_, _) -> fail "native-engine-required" "A native engine is required"
+  | Native_unavailable _ -> fail "native-unavailable" "Native live execution is not available on this platform"
+  | Native ni ->
+    match Syntax.Parser.expression snapshot with
+    | Error ds -> Error ds
+    | Ok tree -> N.prepare (NE.state ni) path ty tree
+
+let literal_expr span (lit : Syntax.Literal.t) : Syntax.Ast.Expr.t =
+  {Syntax.Ast.Expr.desc = Box.make (Syntax.Ast.Expr.Literal lit); span = span}
+
+let build_interpreted_host_context (host : Host.t) context =
+  match Host.is_empty host with
+  | true -> Ok (context, [])
+  | false ->
+    let snap = Source.Snapshot.create (Source.File_id.create "<host>" "host") "" in
+    let span = Source.Span.create snap 0 0 in
+    let mk_name text = {Syntax.Name.text = text; span = span} in
+    let binding_decl (b : Host.binding) =
+      match b.literal with
+      | None ->
+        Error (Source.Diagnostic.error "host-binding" (Source.Origin.direct span)
+          (Core.String.concat "" ["Interpreted host binding '"; b.name; "' requires Session.Host.bind_value (or a native engine)"]))
+      | Some lit ->
+        match Type_bridge.to_ast span b.ty_expr with
+        | Error msg -> Error (Source.Diagnostic.error "host-binding" (Source.Origin.direct span) msg)
+        | Ok ann ->
+          let lb = {
+            Syntax.Ast.Expr.name = Some (mk_name b.name);
+            kind = Syntax.Ast.Expr.Nonrecursive;
+            implicit_params = [];
+            parameters = [];
+            annotation = Some ann;
+            value = literal_expr span lit;
+            binding_span = span;
+          } in
+          Ok {Syntax.Ast.Declaration.desc = Syntax.Ast.Declaration.Let lb; span = span}
+    in
+    let module_decls items =
+      let loop acc rem =
+        match rem with
+        | [] -> Ok (Core.List.rev acc)
+        | Cons *(Host.Value b, rest) ->
+          (match binding_decl b with
+           | Error d -> Error d
+           | Ok decl -> loop (Cons (Box.make (decl, acc))) rest)
+        | Cons *(Host.Module (mname, children), rest) ->
+          (match module_decls children with
+           | Error d -> Error d
+           | Ok sub ->
+             let mexpr = {Syntax.Ast.Declaration.expr_desc = Box.make (Syntax.Ast.Declaration.Structure sub); expr_span = span} in
+             let mdecl = {
+               Syntax.Ast.Declaration.desc = Syntax.Ast.Declaration.Module (mk_name mname, None, mexpr);
+               span = span;
+             } in
+             loop (Cons (Box.make (mdecl, acc))) rest)
+      in
+      loop [] items
+    in
+    let host_items = Host.items host in
+    let top_values = Ptr.make [] in
+    let mod_inputs = Ptr.make [] in
+    let collect item =
+      match item with
+      | Host.Value b ->
+        (match binding_decl b with
+         | Error d -> Error d
+         | Ok decl ->
+           top_values.* <- Cons (Box.make ((b.name, decl), top_values.*));
+           Ok ())
+      | Host.Module (mname, children) ->
+        (match module_decls children with
+         | Error d -> Error d
+         | Ok decls ->
+           let parsed = {Syntax.Parser.first_span = span; declarations = decls; diagnostics = []} in
+           mod_inputs.* <- Cons (Box.make ({Input.name = mname; implementation = parsed; interface_file = None}, mod_inputs.*));
+           Ok ())
+    in
+    let loop_items items =
+      match items with
+      | [] -> Ok ()
+      | Cons *(x, rest) ->
+        match collect x with
+        | Error d -> Error d
+        | Ok () -> loop_items rest
+    in
+    match loop_items host_items with
+    | Error d -> Error [d]
+    | Ok () ->
+      let extra_inputs =
+        let mods = Core.List.rev mod_inputs.* in
+        match top_values.* with
+        | [] -> mods
+        | vals ->
+          let decls = Core.List.map (fun pair -> match pair with _, d -> d) (Core.List.rev vals) in
+          let parsed = {Syntax.Parser.first_span = span; declarations = decls; diagnostics = []} in
+          Core.List.append mods [{Input.name = "__Stag_host__"; implementation = parsed; interface_file = None}]
+      in
+      let top_names = Core.List.map (fun pair -> match pair with n, _ -> n) (Core.List.rev top_values.*) in
+      match Compiler.extend_with_units context extra_inputs with
+      | Error ds -> Error ds
+      | Ok combined -> Ok (combined, top_names)
+
+let wrap_expr_with_host_names top_names (tree : Syntax.Ast.Expr.t) =
+  let span = tree.span in
+  let mk_name text = {Syntax.Name.text = text; span = span} in
+  let wrap_one name body =
+    let ref_path = {
+      Syntax.Path.reference = None;
+      root = true;
+      modules = [mk_name "__Stag_host__"];
+      name = mk_name name;
+      span = span;
+    } in
+    let rhs = {Syntax.Ast.Expr.desc = Box.make (Syntax.Ast.Expr.Var ref_path); span = span} in
+    let binding = {
+      Syntax.Ast.Expr.name = Some (mk_name name);
+      kind = Syntax.Ast.Expr.Nonrecursive;
+      implicit_params = [];
+      parameters = [];
+      annotation = None;
+      value = rhs;
+      binding_span = span;
+    } in
+    {Syntax.Ast.Expr.desc = Box.make (Syntax.Ast.Expr.Let (binding, body)); span = span}
+  in
+  Core.List.fold_right wrap_one top_names tree
+
+let instance context output = Interp (Compiler.instance context output, Host.empty)
+
+let instance_with {N : NE.S} engine host context output =
+  match engine with
+  | Engine.Interpreted ->
+    (match build_interpreted_host_context host context with
+     | Ok (combined, _) -> Interp (Compiler.instance combined output, host)
+     | Error _ -> Interp (Compiler.instance context output, host))
+  | Engine.Native_vm | Engine.Background_jit _ | Engine.Native_jit _ ->
+    match N.available () with
+    | true -> Native (N.create engine host context output)
+    | false -> Native_unavailable engine
+
+let revise {K : Ord} (runtime : instance) program
     (previous : Declarations.site -> option[K.t]) (current : Declarations.site -> option[K.t]) =
-  Compiler.revise {K} runtime program previous current
-let check_live {R : Read} runtime path (ty : Stag.Type.t[R.t]) snapshot =
-  prepare {R} (Compiler.live_expression runtime path) ty snapshot
+  match runtime with
+  | Interp (vm, host) ->
+    (match build_interpreted_host_context host program with
+     | Error _ -> Error (Compiler.Identity_error Declarations.Invalid_program)
+     | Ok (combined, _) ->
+       match Compiler.revise {K} vm combined previous current with
+       | Error e -> Error e
+       | Ok next -> Ok (Interp (next, host)))
+  | Native ni ->
+    (match NE.revise {K} ni program previous current with
+     | Error e -> Error e
+     | Ok next -> Ok (Native next))
+  | Native_unavailable e -> Ok (Native_unavailable e)
+
+let check_live {R : Read} {N : NE.S} (runtime : instance) path (ty : Stag.Type.t[R.t]) snapshot =
+  match runtime with
+  | Native _ | Native_unavailable _ -> check_native {N} runtime path ty snapshot
+  | Interp (vm, host) ->
+    let top_names =
+      Core.List.filter_map (fun item ->
+        match item with Host.Value b -> Some b.name | Host.Module (_, _) -> None)
+        (Host.items host)
+    in
+    let compile tree expected =
+      let wrapped = match top_names with [] -> tree | _ -> wrap_expr_with_host_names top_names tree in
+      Compiler.live_expression vm path wrapped expected
+    in
+    prepare {R} compile ty snapshot
 
 let check {R : Read} (ty : Stag.Type.t[R.t]) snapshot =
   check_in {R} (Compiler.assemble []) [] ty snapshot
 
 let infer_live runtime path snapshot =
-  match Syntax.Parser.expression snapshot with
-  | Error ds -> Error ds
-  | Ok tree ->
-    match Compiler.infer_live runtime path tree with
+  match runtime with
+  | Native _ | Native_unavailable _ ->
+    let span = Source.Span.create snapshot 0 0 in
+    Error [Source.Diagnostic.error "infer-live-interpreted" (Source.Origin.direct span)
+             "infer_live requires an Interpreted instance"]
+  | Interp (vm, _) ->
+    match Syntax.Parser.expression snapshot with
     | Error ds -> Error ds
-    | Ok ((kind, run), notices) ->
-      let convert output =
-        match VM.literal output with
-        | Some value ->
-          (match Syntax.Literal.matches kind value with true -> Some value | false -> None)
-        | None -> None
-      in
-      Ok (kind, {run = run; notices = notices; convert = convert})
+    | Ok tree ->
+      match Compiler.infer_live vm path tree with
+      | Error ds -> Error ds
+      | Ok ((kind, run), notices) ->
+        let convert output =
+          match VM.literal output with
+          | Some value ->
+            (match Syntax.Literal.matches kind value with true -> Some value | false -> None)
+          | None -> None
+        in
+        Ok (kind, {
+          NE.run = wrap_vm_run convert run;
+          notices = notices;
+          status = not_applicable;
+          wait = not_applicable_wait;
+        })
 
-let warnings checked = checked.notices
+let warnings (checked : t['a]) = checked.notices
+let jit_status (checked : t['a]) = checked.status ()
+let wait_jit timeout_ms (checked : t['a]) = checked.wait timeout_ms
 
-let try_evaluate fuel checked =
-  let decode result =
-    match result with
-    | Error message -> Error message
-    | Ok value ->
-      match checked.convert value with
-      | Some x -> Ok x
-      | None -> Error "Interpreter result does not match the checked representation"
-  in
-  Core.Option.map decode (checked.run fuel)
+let try_evaluate fuel (checked : t['a]) = checked.run fuel
 
 let evaluate fuel checked =
   match try_evaluate fuel checked with

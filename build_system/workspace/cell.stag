@@ -4,13 +4,19 @@ module E = Session.Expression
 type generation = {version : int; runtime : E.instance}
 type environment = {
   state : I.State.t;
-  output : string -> unit;
+  instantiate : Session.Compiler.t -> E.instance;
   generation : I.Var.t[generation];
 }
 
+let environment_with {N : Session.Native_engine.S} state engine host program output =
+  let instantiate context = E.instance_with {N} engine host context output in
+  let initial = {version = 0; runtime = instantiate program} in
+  {state = state;
+   instantiate = instantiate;
+   generation = I.Var.create state initial}
+
 let environment state program output =
-  let initial = {version = 0; runtime = E.instance program output} in
-  {state = state; output = output; generation = I.Var.create state initial}
+  environment_with state Session.Engine.Interpreted Session.Host.empty program output
 
 let current_instance (env : environment) = (I.Var.value env.generation).runtime
 
@@ -22,7 +28,7 @@ let replace (env : environment) inputs =
   match Session.Compiler.check inputs with
   | Error diagnostics -> Error diagnostics
   | Ok program ->
-    install env (E.instance program env.output);
+    install env (env.instantiate program);
     Ok (Session.Compiler.warnings program)
 
 let revise {K : Ord} (env : environment) program
@@ -67,6 +73,7 @@ let outcome (p : publication['a]) n =
 type owner['a] = {
   state : I.State.t;
   current : I.Var.t[publication['a]];
+  latest_checked : ptr[option[int * E.t['a]]];
   identity : exn;
   owns : exn -> bool;
 }
@@ -95,26 +102,33 @@ type status['a] =
 type observation['a] = {revision : int; source : Source.Snapshot.t; warnings : list[Source.Diagnostic.t]; status : status['a]}
 type t['a] = {owner : owner['a]; node : I.t[observation['a]]}
 
-let make {R : E.Read} state attachment path (ty : Stag.Type.t[R.t]) source =
+let make_with check_scope state attachment path source =
   let input = {number = 0; source = source; attachment = attachment; path = path} in
   let current = I.Var.create state {input = input; outcome = None} in
+  let latest_checked = Ptr.make None in
   (* Node numbers are local to a Sink state. A generative tag keeps handles
      distinct across graphs without inspecting either stored value. *)
   let module Identity = struct
     exception Tag
     let owns x = match x with Tag -> true | _ -> false
   end in
-  let owner = {state = state; current = current; identity = Identity.Tag; owns = Identity.owns} in
+  let owner = {
+    state = state;
+    current = current;
+    latest_checked = latest_checked;
+    identity = Identity.Tag;
+    owns = Identity.owns;
+  } in
   let check (r : revision) n scope =
-    let checked =
-      match scope with
-      | Fresh program -> E.check_in program r.path ty r.source
-      | Live runtime -> E.check_live runtime r.path ty r.source
-    in
+    let checked = check_scope scope r.path r.source in
     let result =
       match checked with
-      | Error ds -> Error (Source.Diagnostic.partition ds)
-      | Ok expression -> Ok {owner = owner; number = n; checked = expression}
+      | Error ds ->
+        latest_checked.* <- None;
+        Error (Source.Diagnostic.partition ds)
+      | Ok expression ->
+        latest_checked.* <- Some (n, expression);
+        Ok {owner = owner; number = n; checked = expression}
     in
     (n, result)
   in
@@ -153,14 +167,53 @@ let make {R : E.Read} state attachment path (ty : Stag.Type.t[R.t]) source =
   let checked = I.bind input follow in
   {owner = owner; node = I.map2 checked published observe}
 
-let create {R : E.Read} state (ty : Stag.Type.t[R.t]) source =
-  make {R} state (Fixed (Fresh (Session.Compiler.assemble []))) [] ty source
+let make {R : E.Read} {N : Session.Native_engine.S} state attachment path (ty : Stag.Type.t[R.t]) source =
+  let check_scope scope p s =
+    match scope with
+    | Fresh program -> E.check_in {R} program p ty s
+    | Live runtime -> E.check_live {R} {N} runtime p ty s
+  in
+  make_with check_scope state attachment path source
 
-let create_in {R : E.Read} (env : environment) path (ty : Stag.Type.t[R.t]) source =
-  make {R} env.state (Following env) path ty source
+let create {R : E.Read} {N : Session.Native_engine.S} state (ty : Stag.Type.t[R.t]) source =
+  make {R} {N} state (Fixed (Fresh (Session.Compiler.assemble []))) [] ty source
+
+let create_in {R : E.Read} {N : Session.Native_engine.S} (env : environment) path (ty : Stag.Type.t[R.t]) source =
+  make {R} {N} env.state (Following env) path ty source
+
+let create_native_in {N : Session.Native_engine.S} (env : environment) path (ty : Stag.Type.t['a]) source =
+  let check_scope scope p s =
+    match scope with
+    | Fresh _ ->
+      let span = Source.Span.create s 0 0 in
+      Error [Source.Diagnostic.error "native-engine-required" (Source.Origin.direct span)
+               "Workspace.Cell.create_native_in requires a live native instance"]
+    | Live runtime -> E.check_native {N} runtime p ty s
+  in
+  make_with check_scope env.state (Following env) path source
+
+let current_checked (cell : t['a]) =
+  let cur_n = number (I.Var.value cell.owner.current).input in
+  match cell.owner.latest_checked.* with
+  | Some (checked_n, expr) ->
+    (match Int.equal checked_n cur_n with
+     | true -> Some expr
+     | false -> None)
+  | None -> None
+
+let jit_status (cell : t['a]) =
+  match current_checked cell with
+  | None -> Session.Engine.Not_applicable
+  | Some expr -> E.jit_status expr
+
+let wait_jit timeout_ms (cell : t['a]) =
+  match current_checked cell with
+  | None -> Session.Engine.Not_applicable
+  | Some expr -> E.wait_jit timeout_ms expr
 
 let edit (cell : t['a]) change =
   let owner = cell.owner in
+  owner.latest_checked.* <- None;
   let previous = (I.Var.value owner.current).input in
   let next = change previous in
   let base =

@@ -1,0 +1,435 @@
+module L = Core.List
+module S = Core.String
+module T = Ty
+module D = Signature
+module W = Source.Binary.Writer
+module N = Names.Binder
+
+type env = {
+  graph : Mode.Graph.t;
+  frames : option[N.t -> option[D.frame_witness]];
+  lookup : N.t -> option[D.declaration];
+  path_of : N.t -> list[string];
+}
+
+type param_binding =
+  | Formal of int
+  | Subst of T.t * list[int * param_binding] * list[N.t]
+
+let write_str w (s : string) =
+  W.u32le w (S.length s);
+  W.raw w s
+
+let write_path w (segs : list[string]) =
+  W.u32le w (L.length segs);
+  L.iter (write_str w) segs
+
+let write_bool w b =
+  W.u8 w (match b with true -> 1 | false -> 0)
+
+let write_modality w (m : D.modality) =
+  match m with
+  | D.Fixed pts ->
+    W.u8 w 0;
+    let indices = L.sort Int.compare (L.map Mode.Axis.point_index pts) in
+    W.u32le w (L.length indices);
+    L.iter (fun i -> W.u32le w i) indices
+  | D.Parameter idx ->
+    W.u8 w 1;
+    W.u32le w idx
+
+let find_seen (id : N.t) (seen : list[N.t]) =
+  let loop idx xs =
+    match xs with
+    | [] -> None
+    | Cons *(h, rest) ->
+      match N.equal id h with
+      | true -> Some idx
+      | false -> loop (Core.Int.succ idx) rest
+  in
+  loop 0 seen
+
+let collect_row_fields fields tail =
+  let loop acc fs t =
+    let next = L.append acc fs in
+    match t with
+    | None -> (next, None)
+    | Some rest ->
+      match T.view rest with
+      | T.Row (more, next_tail) -> loop next more next_tail
+      | _ -> (next, Some rest)
+  in
+  match loop [] fields tail with
+  | fs, rem ->
+    (L.sort (fun a b -> match a, b with (x, _), (y, _) -> S.compare x y) fs, rem)
+
+exception Unresolved
+module G = Mode.Graph
+
+type context = {
+  env : env;
+  ports : ptr[list[G.node]];
+  definitions : ptr[Core.Map.t[N.t, int, gc]];
+  next : ptr[int];
+  remaining : ptr[int];
+}
+
+let context env = {
+  env = env; ports = Ptr.make []; definitions = Ptr.make Core.Map.empty;
+  next = Ptr.make 0; remaining = Ptr.make 65536;
+}
+
+let charge budget =
+  match budget.* with
+  | 0 -> raise Unresolved
+  | count -> budget.* <- Core.Int.pred count
+
+(* Only imported or locally owned ports can participate in a proof. *)
+let write_port (e : context) w port =
+  match G.known e.env.graph port with
+  | None -> raise Unresolved
+  | Some n ->
+    let lo = G.lower e.env.graph n in
+    let hi = G.upper e.env.graph n in
+    (match Mode.Axis.same lo hi with
+     | true -> ()
+     | false -> e.ports.* <- Cons (Box.make (n, e.ports.*)));
+    W.u8 w (Mode.Axis.point_index lo);
+    W.u8 w (Mode.Axis.point_index hi)
+
+let write_cell e w (c : T.cell) =
+  write_port e w c.stage;
+  write_port e w c.provenance
+
+let write_value e w v = L.iter (write_port e w) (Mode.Value.nodes v)
+
+let formal_params (d : D.declaration) =
+  L.mapi (fun i pid -> (pid, Formal i)) d.parameters
+
+(* Each application writes its arguments separately. The shared definition
+   uses positional formals and includes the ports of its mode parameters,
+   so even recursive applications cannot capture another use's arguments. *)
+let parameters e w (d : D.declaration) =
+  W.u32le w (L.length d.parameters);
+  L.iter (fun key ->
+    match L.assoc Int.equal key d.mode_parameters with
+    | None -> W.u8 w 0
+    | Some t ->
+      match T.view t with
+      | T.Mode_argument cell -> W.u8 w 1; write_cell e w cell
+      | _ -> raise Unresolved) d.parameters
+
+let nominal (e : context) w (d : D.declaration) write =
+  match Core.Map.find N.compare e.definitions.* d.id with
+  | Some index -> W.u8 w 20; W.u32le w index
+  | None ->
+    let index = e.next.* in
+    e.next.* <- Core.Int.succ index;
+    e.definitions.* <- Core.Map.add N.compare e.definitions.* d.id index;
+    W.u8 w 22;
+    W.u32le w index;
+    write_path w (e.env.path_of d.id);
+    parameters e w d;
+    W.u32le w (L.length d.by_value);
+    L.iter (write_bool w) d.by_value;
+    write_bool w d.has_pointers;
+    let field = write (formal_params d) in
+    match d.definition with
+    | D.Record fields ->
+      W.u8 w 0;
+      W.u32le w (L.length fields);
+      L.iter (fun (f : D.field) ->
+        write_str w f.label;
+        write_modality w f.modality;
+        field f.field_ty) fields
+    | D.Variant cases ->
+      W.u8 w 1;
+      W.u32le w (L.length cases);
+      L.iter (fun (c : D.constructor) ->
+        write_str w c.tag.name;
+        W.u32le w (L.length c.fields);
+        L.iter (fun (a : D.argument) ->
+          write_modality w a.argument_mode;
+          field a.argument_ty) c.fields) cases
+    | _ -> raise Unresolved
+
+(* Substitute mode formals as well as ordinary type variables when an
+   alias disappears. No constraint or allocation in the caller's graph. *)
+let alias_body (d : D.declaration) sub rhs =
+  match d.mode_parameters with
+  | [] -> rhs
+  | _ ->
+    let cell_of t = match T.view t with
+      | T.Mode_argument c -> c
+      | _ -> raise Unresolved
+    in
+    let ports pair = match pair with key, formal ->
+      match L.assoc Int.equal key sub with
+      | Some (Subst (arg, _, _)) ->
+        let x = cell_of formal in
+        let y = cell_of arg in
+        [(x.stage, y.stage); (x.provenance, y.provenance)]
+      | _ -> raise Unresolved
+    in
+    let mapping = L.concat_map ports d.mode_parameters in
+    let replace n = match L.assoc G.same n mapping with Some p -> p | None -> n in
+    let cell (c : T.cell) = {T.stage = replace c.stage; provenance = replace c.provenance} in
+    let value v = match Mode.Value.nodes v with
+      | [s; p; l; a] -> Mode.Value.restore (replace s) (replace p) l a
+      | _ -> raise Unresolved
+    in
+    T.remap (T.arena []) value cell rhs
+
+let write_ty (e : context) w (seen : list[N.t]) (params : list[int * param_binding]) (t : T.t) =
+  charge e.remaining;
+  let rec_ty s p x = write_ty e w s p x in
+  let write_list s p xs =
+    W.u32le w (L.length xs);
+    L.iter (rec_ty s p) xs
+  in
+  let binder (id : N.t) =
+    write_path w (e.env.path_of id);
+    W.u32le w id.slot
+  in
+  let require_frames (_ : unit) = match e.env.frames with None -> raise Unresolved | Some f -> f in
+  match T.view t with
+  | T.Int -> W.u8 w 1
+  | T.Bool -> W.u8 w 2
+  | T.Char -> W.u8 w 3
+  | T.String -> W.u8 w 4
+  | T.Unit -> W.u8 w 5
+  | T.Exn -> W.u8 w 6
+  | T.Scalar k -> W.u8 w 7; Source.Scalar.write w k
+  | T.List a -> W.u8 w 8; rec_ty seen params a
+  | T.Array a -> W.u8 w 9; rec_ty seen params a
+  | T.Box a -> W.u8 w 10; rec_ty seen params a
+  | T.Ptr (a, c) -> W.u8 w 11; write_cell e w c; rec_ty seen params a
+  | T.Tuple ts -> W.u8 w 12; write_list seen params ts
+  | T.Arrow (pair, modes) ->
+    W.u8 w 13;
+    L.iter (write_value e w) [modes.domain; modes.result; modes.curry];
+    (match pair.* with a, b -> rec_ty seen params a; rec_ty seen params b)
+  | T.Coroutine c ->
+    let _ = require_frames () in
+    W.u8 w 14;
+    L.iter (write_value e w) [c.arg_mode; c.yield_mode; c.ret_mode];
+    (match T.view c.frame with
+     | T.Frame (_, _) | T.Sealed_frame _ -> rec_ty seen params c.frame
+     | _ -> raise Unresolved);
+    rec_ty seen params c.arg_ty;
+    rec_ty seen params c.yield_ty;
+    rec_ty seen params c.ret_ty
+  | T.Poly_record (fs, tail) ->
+    W.u8 w 15;
+    (match collect_row_fields fs tail with
+     | sorted, rem ->
+       W.u32le w (L.length sorted);
+       L.iter (fun pair -> match pair with l, ft -> write_str w l; rec_ty seen params ft) sorted;
+       match rem with
+       | None -> W.u8 w 0
+       | Some rt -> W.u8 w 1; rec_ty seen params rt)
+  | T.Variant (fs, tail) ->
+    W.u8 w 16;
+    (match collect_row_fields fs tail with
+     | sorted, rem ->
+       W.u32le w (L.length sorted);
+       L.iter (fun pair -> match pair with l, ft -> write_str w l; rec_ty seen params ft) sorted;
+       match rem with
+       | None -> W.u8 w 0
+       | Some rt -> W.u8 w 1; rec_ty seen params rt)
+  | T.Var i ->
+    (match L.assoc Int.equal i params with
+     | Some (Formal idx) -> W.u8 w 17; W.u32le w idx
+     | Some (Subst (sub_ty, enclosing, caller)) -> rec_ty caller enclosing sub_ty
+     | None -> raise Unresolved)
+  | T.Mode_argument cell -> W.u8 w 19; write_cell e w cell
+  | T.Named (id, args) ->
+    (match e.env.lookup id with
+     | None -> raise Unresolved
+     | Some d ->
+       (match Int.equal (L.length args) (L.length d.parameters) with
+        | true -> () | false -> raise Unresolved);
+       match d.definition with
+       | D.Alias rhs ->
+         (* Transparent aliases use the enclosing substitution. Guard both
+            cycles and the total expanded size of an acyclic alias tree. *)
+         (match find_seen id seen with
+          | Some _ -> raise Unresolved
+          | None ->
+            let bind key arg = (key, Subst (arg, params, seen)) in
+            let sub = L.map2_exn bind d.parameters args in
+            rec_ty (Cons (Box.make (id, seen))) sub (alias_body d sub rhs))
+       | D.Record _ | D.Variant _ ->
+         nominal e w d (rec_ty []);
+         write_list seen params args
+       | D.Abstract | D.Unsized -> raise Unresolved)
+  | T.Self -> W.u8 w 27
+  | T.Fix (a, b) -> W.u8 w 28; rec_ty seen params a; rec_ty seen params b
+  | T.Evidence (id, args) -> W.u8 w 29; write_path w (e.env.path_of id); write_list seen params args
+  | T.Package (id, eqs) ->
+    W.u8 w 30;
+    write_path w (e.env.path_of id);
+    W.u32le w (L.length eqs);
+    L.iter (fun pair -> match pair with n, et -> write_str w n; rec_ty seen params et) eqs
+  | T.Offset (a, b, cell) -> W.u8 w 31; write_cell e w cell; rec_ty seen params a; rec_ty seen params b
+  | T.Code a -> W.u8 w 32; rec_ty seen params a
+  | T.Frame (id, frame) ->
+    let _ = require_frames () in
+    W.u8 w 33;
+    binder id;
+    write_list seen params frame.args;
+    W.u32le w (L.length frame.held);
+    L.iter (fun (slot : T.slot) ->
+      binder slot.binder;
+      match slot.storage with
+      | T.Value ty -> W.u8 w 0; rec_ty seen params ty
+      | T.Cell ty -> W.u8 w 1; rec_ty seen params ty
+      | T.Shared_cell -> W.u8 w 2
+      | T.Instance -> W.u8 w 3) frame.held;
+    let cases = Frame_member.cases frame in
+    W.u32le w (L.length cases);
+    L.iter (fun indices ->
+      W.u32le w (L.length indices);
+      L.iter (W.u32le w) indices) cases;
+    L.iter (fun pair -> match pair with label, _ -> binder label) frame.live
+  | T.Sealed_frame sf ->
+    let resolve = require_frames () in
+    (match find_seen sf.id seen, resolve sf.id with
+     | None, Some witness ->
+       W.u8 w 34;
+       binder sf.id;
+       W.u8 w (match sf.ability with T.Opaque -> 0 | T.Freeable -> 1 | T.Copyable -> 2);
+       write_list seen params sf.sealed_args;
+       (match Int.equal (L.length witness.witness_params) (L.length sf.sealed_args) with
+        | false -> raise Unresolved
+        | true ->
+          let bind pair = match pair with i, arg -> (i, Subst (arg, params, seen)) in
+          let sub = L.map bind (L.zip_exn witness.witness_params sf.sealed_args) in
+          rec_ty (Cons (Box.make (sf.id, seen))) sub witness.witness_body)
+     | _ -> raise Unresolved)
+  | T.Presence b -> W.u8 w 35; write_bool w b
+  | T.Presence_join xs -> W.u8 w 36; write_list seen params xs
+  | T.Context_join xs -> W.u8 w 37; write_list seen params xs
+  | T.Maybe_present (a, b) -> W.u8 w 38; rec_ty seen params a; rec_ty seen params b
+  | T.Row (fs, tail) ->
+    W.u8 w 39;
+    (match collect_row_fields fs tail with
+     | sorted, rem ->
+       W.u32le w (L.length sorted);
+       L.iter (fun pair -> match pair with l, ft -> write_str w l; rec_ty seen params ft) sorted;
+       match rem with
+       | None -> W.u8 w 0
+       | Some rt -> W.u8 w 1; rec_ty seen params rt)
+
+(* Encode the observable relation, independent of solver slots, hidden
+   variables and clause order. Only non-singleton ports reach this walk.
+   Probes run on an isolated copy. Rejection is conservative if an exact
+   projection would require excessive branching or recursion. *)
+let projection (e : context) w =
+  let free = L.rev e.ports.* in
+  W.u32le w (L.length free);
+  match free with
+  | [] -> ()
+  | _ ->
+    (match Int.gt (L.length free) 256 with true -> raise Unresolved | false -> ());
+    let graph = G.create () in
+    let budget = Ptr.make 8192 in
+    let constraint_ rule = {G.rule = rule; reason = {span = None; message = "mode projection"}} in
+    let visit prefix ports =
+      match ports with
+      | [] -> ()
+      | Cons *(node, rest) ->
+        let branch point =
+          charge budget;
+          let exact = [constraint_ (G.Lower (node, point)); constraint_ (G.Upper (node, point))] in
+          let path = L.append exact prefix in
+          match G.probe graph path with
+          | Error _ -> W.u8 w 0
+          | Ok () -> W.u8 w 1; visit path rest
+        in
+        L.iter branch (Mode.Axis.points (G.axis node))
+    in
+    match G.instantiate graph (G.freeze e.env.graph free []) with
+    | Error _ -> raise Unresolved
+    | Ok nodes -> visit [] nodes
+
+let boundary env encode =
+  let e = context env in
+  let w = W.create () in
+  encode e w;
+  projection e w;
+  W.finish w
+
+let alias e w seen params rhs =
+  W.raw w "alias:";
+  write_ty e w seen params rhs
+
+let expanded_alias env rhs =
+  match boundary env (fun e w ->
+    W.u32le w 0;
+    alias e w [] [] rhs) with
+  | result -> Some result
+  | exception Unresolved -> None
+
+let declaration env (d : D.declaration) =
+  let encode e w =
+    match d.definition with
+    | D.Abstract | D.Unsized -> raise Unresolved
+    | D.Alias rhs ->
+      parameters e w d;
+      alias e w [d.id] (formal_params d) rhs
+    | _ ->
+      W.u32le w 0;
+      W.raw w "nominal:";
+      nominal e w d (write_ty e w [])
+  in
+  match boundary env encode with result -> result | exception Unresolved -> "abstract"
+
+(* Bounds alone lose relations between mode ports. Project the free
+   ports in traversal order and compare their joint admissible values. *)
+type contract = {shape : string; modes : option[G.scheme]; axes : list[Mode.Axis.t]}
+let contract env encode =
+  let e = context env in
+  match encode e with
+  | exception Unresolved -> None
+  | shape ->
+    let modes = match e.ports.* with
+      | [] -> None
+      | ns -> Some (G.freeze env.graph ns [])
+    in
+    Some {shape = shape; modes = modes; axes = L.map G.axis e.ports.*}
+
+let equivalent a b =
+  match S.equal a.shape b.shape, L.equal Mode.Axis.equal a.axes b.axes with
+  | true, true ->
+    (match a.modes, b.modes with
+     | None, None -> true
+     | Some x, Some y ->
+       let graph = G.create () in
+       let invariant = L.map (fun _ -> G.Invariant) a.axes in
+       let accepts left right =
+         match G.subsumes graph invariant left right with Ok () -> true | Error _ -> false
+       in
+       (match accepts x y with false -> false | true -> accepts y x)
+     | _ -> false)
+  | _ -> false
+
+let binding e value t =
+  contract e (fun context ->
+    let w = W.create () in
+    W.raw w "binding:";
+    write_value context w value;
+    write_ty context w [] [] t;
+    W.finish w)
+
+let payload (e : context) (c : D.constructor) : string =
+  let w = W.create () in
+  W.raw w "exn:";
+  write_str w c.tag.name;
+  W.u32le w (L.length c.fields);
+  L.iter (fun (a : D.argument) ->
+    write_modality w a.argument_mode;
+    write_ty e w [] [] a.argument_ty) c.fields;
+  W.finish w
+
+let exn_payload e c = contract e (fun context -> payload context c)

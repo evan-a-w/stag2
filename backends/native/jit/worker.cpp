@@ -14,7 +14,9 @@
 #include <chrono>
 #include <cstdio>
 #include <unistd.h>
+#include <optional>
 #include "host.h"
+#include "orc_common.hpp"
 
 using namespace llvm;
 using namespace llvm::orc;
@@ -39,25 +41,17 @@ struct Generator {
 
 struct Inputs {
   OptimizationLevel level = OptimizationLevel::O0;
-  std::unique_ptr<TargetMachine> machine;
+  std::optional<JITTargetMachineBuilder> jtmb;
+  mutable std::unique_ptr<TargetMachine> machine;
 
   void optimise(Module &module) const {
-    if (!machine) return;
-    if (module.getDataLayout().isDefault())
-      module.setDataLayout(machine->createDataLayout());
-    if (module.getTargetTriple().empty())
-      module.setTargetTriple(machine->getTargetTriple());
-    LoopAnalysisManager loops;
-    FunctionAnalysisManager functions;
-    CGSCCAnalysisManager scc;
-    ModuleAnalysisManager modules;
-    PassBuilder builder(machine.get());
-    builder.registerModuleAnalyses(modules);
-    builder.registerCGSCCAnalyses(scc);
-    builder.registerFunctionAnalyses(functions);
-    builder.registerLoopAnalyses(loops);
-    builder.crossRegisterProxies(loops, functions, scc, modules);
-    builder.buildPerModuleDefaultPipeline(level).run(module, modules);
+    if (level == OptimizationLevel::O0 || !jtmb) return;
+    if (!machine) {
+      ExitOnError check("stag-jit: ");
+      auto builder = *jtmb;
+      machine = check(builder.createTargetMachine());
+    }
+    stag_orc_common::optimiseModule(module, machine.get(), level);
   }
 
   const char *runtimeBitcode = nullptr;
@@ -113,20 +107,17 @@ static int run(LLJIT &jit, const Inputs &inputs, char *path, unsigned index, boo
     return 1;
   }
   auto &scope = check(jit.createJITDylib("case-" + std::to_string(index)));
+  // Search the case (including lazy archives) before standalone I/O.
+  // Nested execution must use the callbacks owned by the case's runtime.
+  scope.addToLinkOrder(jit.getMainJITDylib());
   SymbolMap host;
-  auto expose = [&](const char *name, auto fn) {
-    host[jit.mangleAndIntern(name)] =
-        ExecutorSymbolDef(ExecutorAddr::fromPtr(fn), JITSymbolFlags::Exported);
-  };
-  expose("stag_input", &stag_input);
-  expose("stag_output", &stag_output);
-  expose("stag_write_file", &stag_write_file);
   if (module->getFunction("stag2_checkpoint")) {
     if (!offsets) {
       errs() << "expect tests require --offsets\n";
       return 1;
     }
-    expose("stag2_checkpoint", &checkpoint);
+    host[jit.mangleAndIntern("stag2_checkpoint")] =
+        ExecutorSymbolDef(ExecutorAddr::fromPtr(&checkpoint), JITSymbolFlags::Exported);
   }
   check(scope.define(absoluteSymbols(std::move(host))));
   for (const auto &input : inputs.generators) {
@@ -152,7 +143,7 @@ static int run(LLJIT &jit, const Inputs &inputs, char *path, unsigned index, boo
   for (auto file : inputs.bitcode)
     if (!addBitcode(file, use)) return 1;
   inputs.optimise(*module);
-  if (inputs.machine && verifyModule(*module, &errs())) return 1;
+  if (inputs.level != OptimizationLevel::O0 && verifyModule(*module, &errs())) return 1;
   check(jit.addIRModule(scope, ThreadSafeModule(std::move(module), std::move(context))));
   auto mainFn = check(jit.lookup(scope, "main")).toPtr<int(int, char **)>();
   check(jit.initialize(scope));
@@ -257,24 +248,11 @@ int main(int argc, char **argv) {
   if (InitializeNativeTarget() || InitializeNativeTargetAsmPrinter() || InitializeNativeTargetAsmParser())
     return 1;
   ExitOnError check("stag-jit: ");
-  auto target = check(JITTargetMachineBuilder::detectHost());
-  const CodeGenOptLevel levels[] = {CodeGenOptLevel::None, CodeGenOptLevel::Less,
-                                    CodeGenOptLevel::Default, CodeGenOptLevel::Aggressive};
-  target.setCodeGenOptLevel(levels[inputs.level.getSpeedupLevel()]);
-  LLJITBuilder builder;
-  builder.setJITTargetMachineBuilder(std::move(target));
-  // Use the same target machine after LLJIT has selected the linker's
-  // relocation and code models. This worker compiles synchronously.
-  if (inputs.level != OptimizationLevel::O0) {
-    builder.setCompileFunctionCreator([&](JITTargetMachineBuilder configured)
-        -> Expected<std::unique_ptr<IRCompileLayer::IRCompiler>> {
-      auto machine = configured.createTargetMachine();
-      if (!machine) return machine.takeError();
-      inputs.machine = std::move(*machine);
-      return std::make_unique<SimpleCompiler>(*inputs.machine);
-    });
-  }
-  auto jit = check(builder.create());
+  auto jit = check(stag_orc_common::createLLJIT(
+      inputs.level, inputs.level != OptimizationLevel::O0 ? &inputs.jtmb : nullptr));
+  SymbolMap fallback;
+  stag_orc_common::exposeHostCallbacks(*jit, fallback);
+  check(jit->getMainJITDylib().define(absoluteSymbols(std::move(fallback))));
   if (exec)
     return run(*jit, inputs, argv[argi], 0, false, true, argc - argi, argv + argi);
   for (int i = argi; i < argc; ++i)

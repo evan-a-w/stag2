@@ -16,7 +16,16 @@
         let llvm = pkgs.llvmPackages_21;
         in llvm.stdenv.mkDerivation {
           name = "stag-jit";
-          src = ./backends/native/jit;
+          src = pkgs.lib.fileset.toSource {
+            root = ./backends/native/jit;
+            fileset = pkgs.lib.fileset.unions [
+              ./backends/native/jit/build.sh
+              ./backends/native/jit/worker.cpp
+              ./backends/native/jit/orc_common.hpp
+              ./backends/native/jit/host.c
+              ./backends/native/jit/host.h
+            ];
+          };
           nativeBuildInputs = [ llvm.llvm.dev ];
           buildInputs = [ llvm.llvm ];
           dontConfigure = true;
@@ -27,7 +36,9 @@
           '';
         };
       runtimeFor = pkgs:
-        let llvm = pkgs.llvmPackages_21;
+        let
+          llvm = pkgs.llvmPackages_21;
+          orcExt = if pkgs.stdenv.hostPlatform.isDarwin then "dylib" else "so";
         in llvm.stdenv.mkDerivation {
           name = "stag-runtime";
           src = pkgs.lib.fileset.toSource {
@@ -35,15 +46,29 @@
             fileset = pkgs.lib.fileset.unions [
               ./backends/native/include
               ./backends/native/runtime
+              ./backends/native/vm
+              ./backends/native/interop
               ./backends/native/jit/host.c
               ./backends/native/jit/host.h
+              ./backends/native/jit/build-orc.sh
+              ./backends/native/jit/stag_orc.cpp
+              ./backends/native/jit/stag_orc.h
+              ./backends/native/jit/orc_common.hpp
             ];
           };
-          nativeBuildInputs = [ llvm.llvm ];
+          nativeBuildInputs = [ llvm.llvm llvm.llvm.dev ];
+          buildInputs = [ llvm.llvm ];
           dontConfigure = true;
-          buildPhase = "bash runtime/build.sh build";
+          buildPhase = ''
+            bash runtime/build.sh build
+            bash vm/build.sh build
+            bash interop/build.sh build
+            bash jit/build-orc.sh "build/libstag_orc.${orcExt}"
+          '';
           installPhase = ''
-            install -Dm644 -t "$out/lib/stag2/runtime" build/libstag_rt.a build/stag_rt.bc
+            install -Dm644 -t "$out/lib/stag2/runtime" \
+              build/libstag_rt.a build/stag_rt.bc build/libstag_vm.a build/libstag_interop.a
+            install -Dm755 "build/libstag_orc.${orcExt}" "$out/lib/stag2/runtime/libstag_orc.${orcExt}"
           '';
         };
       eachSystem = nixpkgs.lib.genAttrs [

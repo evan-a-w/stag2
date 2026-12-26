@@ -31,6 +31,19 @@ test "$status" = 2
 grep -Fq 'usage: stag2' err
 echo 'CLI argument forwarding passed'
 
+# Nested modules cannot impersonate the embedding library's compilation unit.
+cat > native_live.stag <<'STAG'
+module Backend = struct
+  external busy : int -> int = "native_embed_instance_is_busy"
+end
+let _ = print_int (Backend.busy 1)
+STAG
+if "${driver[@]}" compile --target=llvm -o spoof.ll native_live.stag 2>err; then
+  echo "unexpected embedding adapter import" >&2
+  exit 1
+fi
+grep -Fq 'conflicting-c-symbol' err
+
 cat > foreign.stag <<'STAG'
 external identity : int -> int = "identity" [@@js]
 let before = print_int 1
@@ -81,7 +94,46 @@ if [[ -n ${STAG2_JIT:-} ]]; then
 fi
 "${driver[@]}" compile --target=llvm -o out.ll "${sources[@]}"
 test -s out.ll
-for flags in 'compile --target=llvm -O2 -o bad' 'check --unknown' 'parse --jit' '-O2 run --jit' 'run -o -O4' 'run --jit -O4' 'run -O0' 'check -O2' 'compile --target=js -O1 -o bad' 'run --jit -O1 -O2'; do
+
+cat > exitcode.stag <<'STAG'
+let _ : unit = print_endline "exiting"; exit 7
+STAG
+cat > fail.stag <<'STAG'
+let _ : unit = raise (Failure "boom-cli")
+STAG
+if [[ $compiler == *.mjs ]]; then
+  for flag in --vm --background-jit; do
+    status=0
+    "${driver[@]}" run "$flag" "${sources[@]}" >actual 2>err || status=$?
+    test "$status" -eq 1
+    grep -Fq 'requires a native stag2 binary' err
+  done
+  echo 'JS --vm/--background-jit graceful rejection passed'
+else
+  "${driver[@]}" run --vm "${sources[@]}" -- "${args[@]}" > actual
+  cmp expected actual
+  "${driver[@]}" run --background-jit -O2 "${sources[@]}" -- "${args[@]}" > actual
+  cmp expected actual
+  status=0
+  "${driver[@]}" run --vm exitcode.stag > actual || status=$?
+  test "$status" -eq 7
+  grep -qx exiting actual
+  status=0
+  "${driver[@]}" run --background-jit -O1 exitcode.stag > actual || status=$?
+  test "$status" -eq 7
+  grep -qx exiting actual
+  status=0
+  "${driver[@]}" run --vm fail.stag > actual 2>err || status=$?
+  test "$status" -eq 1
+  grep -Fq 'boom-cli' err
+  status=0
+  "${driver[@]}" run --background-jit -O2 fail.stag > actual 2>err || status=$?
+  test "$status" -eq 1
+  grep -Fq 'boom-cli' err
+  echo 'Native --vm and --background-jit CLI execution passed'
+fi
+
+for flags in 'compile --target=llvm -O2 -o bad' 'check --unknown' 'parse --jit' '-O2 run --jit' 'run -o -O4' 'run --jit -O4' 'run -O0' 'run --vm -O2' 'run --vm --jit' 'run --vm --background-jit' 'run --jit --background-jit' 'run --background-jit -O4' 'check -O2' 'compile --target=js -O1 -o bad' 'run --jit -O1 -O2'; do
   status=0
   "${driver[@]}" $flags "${sources[@]}" 2>err || status=$?
   test "$status" = 2

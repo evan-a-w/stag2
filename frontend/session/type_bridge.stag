@@ -1,0 +1,524 @@
+module A = Syntax.Ast.Type_expr
+module M = Syntax.Mode
+module T = Types.Ty
+module D = Types.Signature
+module L = Core.List
+module S = Core.String
+module N = Names.Binder
+
+let mk_name span text = {Syntax.Name.text = text; span = span}
+
+let split_last xs =
+  let loop rev rem =
+    match rem with
+    | [] -> None
+    | [last] -> Some (L.rev rev, last)
+    | Cons *(h, t) -> loop (Cons (Box.make (h, rev))) t
+  in
+  loop [] xs
+
+let map_results f xs =
+  let loop acc rem =
+    match rem with
+    | [] -> Ok (L.rev acc)
+    | Cons *(x, rest) ->
+      match f x with
+      | Error e -> Error e
+      | Ok y -> loop (Cons (Box.make (y, acc))) rest
+  in
+  loop [] xs
+
+let boundary_atom_allowed (a : Stag.Mode_expr.Atom.t) =
+  match a with
+  | Stag.Mode_expr.Atom.Local
+  | Stag.Mode_expr.Atom.Regional
+  | Stag.Mode_expr.Atom.Read_only
+  | Stag.Mode_expr.Atom.External -> false
+  | Stag.Mode_expr.Atom.Const
+  | Stag.Mode_expr.Atom.Portable
+  | Stag.Mode_expr.Atom.Nonportable
+  | Stag.Mode_expr.Atom.Static
+  | Stag.Mode_expr.Atom.Gc
+  | Stag.Mode_expr.Atom.Global
+  | Stag.Mode_expr.Atom.Writable -> true
+
+let check_boundary_mode_expr (m : Stag.Mode_expr.t) : result[unit, string] =
+  match m with
+  | Stag.Mode_expr.Atoms atoms ->
+    (match L.for_all boundary_atom_allowed atoms with
+     | true -> Ok ()
+     | false -> Error "Non-global, read-only, or external mode cannot cross native host/guest boundary")
+  | _ -> Error "Unsupported or polymorphic mode expression at native host/guest boundary"
+
+let convert_atom (a : Stag.Mode_expr.Atom.t) : M.atom =
+  match a with
+  | Stag.Mode_expr.Atom.Const -> M.Const
+  | Stag.Mode_expr.Atom.Portable -> M.Portable
+  | Stag.Mode_expr.Atom.Nonportable -> M.Nonportable
+  | Stag.Mode_expr.Atom.Static -> M.Static
+  | Stag.Mode_expr.Atom.Gc -> M.Gc
+  | Stag.Mode_expr.Atom.External -> M.External
+  | Stag.Mode_expr.Atom.Global -> M.Global
+  | Stag.Mode_expr.Atom.Regional -> M.Regional
+  | Stag.Mode_expr.Atom.Local -> M.Local
+  | Stag.Mode_expr.Atom.Writable -> M.Writable
+  | Stag.Mode_expr.Atom.Read_only -> M.Read_only
+
+let convert_mode span (m : Stag.Mode_expr.t) : result[M.t, string] =
+  match check_boundary_mode_expr m with
+  | Error e -> Error e
+  | Ok () ->
+    match m with
+    | Stag.Mode_expr.Atoms atoms ->
+      Ok {M.desc = Box.make (M.Atoms (L.map convert_atom atoms)); span = span}
+    | _ -> Error "Unsupported mode expression at native host/guest boundary"
+
+let collect_row span (row : Stag.Type_expr.Row.t) =
+  match row with
+  | Stag.Type_expr.Row.Empty -> Ok ([], None)
+  | Stag.Type_expr.Row.Var _ -> Error "Open row type is not supported at native boundary"
+  | Stag.Type_expr.Row.Absent p ->
+    (match p.* with _, rest -> collect_row span rest)
+  | Stag.Type_expr.Row.Extend p ->
+    match p.* with
+    | label, ty, rest ->
+      match to_ast span ty, collect_row span rest with
+      | Error e, _ | _, Error e -> Error e
+      | Ok ast_ty, Ok (fields, tail) ->
+        Ok (Cons (Box.make ((mk_name span label, ast_ty), fields)), tail)
+
+let frame_error =
+  "Coroutine frames have producer-specific layouts. Return a closure that resumes the coroutine instead."
+
+let to_ast span (ty : Stag.Type_expr.t) : result[A.t, string] =
+  let node desc = {A.desc = Box.make desc; span = span} in
+  let convert_arg (arg : Stag.Type_expr.Arg.t) =
+    match arg with
+    | Stag.Type_expr.Arg.Ty t -> to_ast span t
+    | Stag.Type_expr.Arg.Mode m ->
+      (match convert_mode span m with
+       | Ok mode -> Ok (node (A.Mode_argument mode))
+       | Error e -> Error e)
+    | Stag.Type_expr.Arg.Row _ ->
+      Error "Row type arguments are not supported at native boundary"
+  in
+  match ty with
+  | Stag.Type_expr.Var _ | Stag.Type_expr.Wildcard ->
+    Error "Native boundary type must be concrete and monomorphic"
+  | Stag.Type_expr.Moded p ->
+    (match p.* with
+     | inner, mode_expr ->
+       match convert_mode span mode_expr, to_ast span inner with
+       | Error e, _ | _, Error e -> Error e
+       | Ok m, Ok t -> Ok (node (A.Moded (Some t, m))))
+  | Stag.Type_expr.Modality p ->
+    (match p.* with
+     | inner, mode_expr ->
+       match convert_mode span mode_expr, to_ast span inner with
+       | Error e, _ | _, Error e -> Error e
+       | Ok m, Ok t -> Ok (node (A.Modality (t, m))))
+  | Stag.Type_expr.Con (path, args) ->
+    let syntax_path =
+      match path with
+      | Stag.Path.Ref r ->
+        (match Stag.Type_ref.path r with
+         | Stag.Type_ref.Path.Prelude [single] ->
+           Ok {
+             Syntax.Path.reference = Some (Names.Reference.Builtin single);
+             root = false;
+             modules = [];
+             name = mk_name span single;
+             span = span;
+           }
+         | Stag.Type_ref.Path.Prelude segments | Stag.Type_ref.Path.Program segments ->
+           (match split_last segments with
+            | None -> Error "Empty type reference path"
+            | Some (mods, last) ->
+              Ok {
+                Syntax.Path.reference = None;
+                root = true;
+                modules = L.map (mk_name span) mods;
+                name = mk_name span last;
+                span = span;
+              }))
+      | Stag.Path.Name raw ->
+        (match split_last (S.split_on_char '.' raw) with
+         | None -> Error "Empty type name"
+         | Some (mods, last) ->
+           Ok {
+             Syntax.Path.reference = None;
+             root = false;
+             modules = L.map (mk_name span) mods;
+             name = mk_name span last;
+             span = span;
+           })
+    in
+    (match syntax_path, map_results convert_arg args with
+     | Error e, _ | _, Error e -> Error e
+     | Ok p, Ok ast_args -> Ok (node (A.Named (p, ast_args))))
+  | Stag.Type_expr.Tuple ts ->
+    (match map_results (to_ast span) ts with
+     | Error e -> Error e
+     | Ok items -> Ok (node (A.Tuple items)))
+  | Stag.Type_expr.Arrow p ->
+    (match p.* with
+     | a, b ->
+       match to_ast span a, to_ast span b with
+       | Error e, _ | _, Error e -> Error e
+       | Ok aa, Ok ab -> Ok (node (A.Arrow (aa, ab))))
+  | Stag.Type_expr.Curried_arrow _ ->
+    Error "Explicit curry modes require a signature and cannot cross the native boundary"
+  | Stag.Type_expr.Coroutine _ | Stag.Type_expr.Unboxed_arrow _ ->
+    Error frame_error
+  | Stag.Type_expr.Record row ->
+    (match collect_row span row with
+     | Error e -> Error e
+     | Ok (fields, tail) -> Ok (node (A.Poly_record {A.fields = fields; tail = tail})))
+  | Stag.Type_expr.Variant row ->
+    (match collect_row span row with
+     | Error e -> Error e
+     | Ok (fields, tail) ->
+       let cases = L.map (fun pair -> match pair with n, t -> (n, Some t)) fields in
+       Ok (node (A.Poly_variant (cases, tail))))
+  | _ -> Error "Unsupported type expression at native host/guest boundary"
+
+let unwrap_and_check_mode (ty : Stag.Type_expr.t) : result[Stag.Type_expr.t, string] =
+  match ty with
+  | Stag.Type_expr.Moded p ->
+    (match p.* with
+     | inner, mode_expr ->
+       match check_boundary_mode_expr mode_expr with
+       | Error e -> Error e
+       | Ok () -> unwrap_and_check_mode inner)
+  | Stag.Type_expr.Modality p ->
+    (match p.* with
+     | inner, mode_expr ->
+       match check_boundary_mode_expr mode_expr with
+       | Error e -> Error e
+       | Ok () -> unwrap_and_check_mode inner)
+  | other -> Ok other
+
+let to_global_ast span (ty : Stag.Type_expr.t) : result[A.t, string] =
+  match unwrap_and_check_mode ty with
+  | Error e -> Error e
+  | Ok inner ->
+    match to_ast span inner with
+    | Error e -> Error e
+    | Ok ast_ty ->
+      let mode : M.t = {M.desc = Box.make (M.Atoms [M.Global; M.Writable]); span = span} in
+      Ok {A.desc = Box.make (A.Moded (Some ast_ty, mode)); span = span}
+
+let expected_row_fields (row : Stag.Type_expr.Row.t) =
+  let loop acc r =
+    match r with
+    | Stag.Type_expr.Row.Empty -> Ok acc
+    | Stag.Type_expr.Row.Absent p -> (match p.* with _, rest -> loop acc rest)
+    | Stag.Type_expr.Row.Extend p ->
+      (match p.* with label, ty, rest -> loop (Cons (Box.make ((label, ty), acc))) rest)
+    | Stag.Type_expr.Row.Var _ -> Error "Open row type at native boundary"
+  in
+  match loop [] row with
+  | Error e -> Error e
+  | Ok fs ->
+    Ok (L.sort (fun a b -> match a, b with (x, _), (y, _) -> S.compare x y) fs)
+
+let actual_row_fields fields tail =
+  let loop acc fs t =
+    let next = L.append acc fs in
+    match t with
+    | None -> Ok next
+    | Some rest ->
+      match T.view rest with
+      | T.Row (more, next_tail) -> loop next more next_tail
+      | _ -> Error "Open or unexpected row representation at native boundary"
+  in
+  match loop [] fields tail with
+  | Error e -> Error e
+  | Ok fs ->
+    Ok (L.sort (fun a b -> match a, b with (x, _), (y, _) -> S.compare x y) fs)
+
+exception Unknown_port
+
+let check_scheme_mode (env : Types.Fingerprint.env) root body =
+  let g = env.graph in
+  let resolve n =
+    match Mode.Graph.known g n with
+    | Some port -> port
+    | None -> raise Unknown_port
+  in
+  let check limit v =
+    let loc = Mode.Value.component v Mode.Axis.Locality in
+    let acc = Mode.Value.component v Mode.Axis.Access in
+    let prov = Mode.Value.component v Mode.Axis.Provenance in
+    let loc_lo = Mode.Graph.lower g (resolve loc) in
+    let acc_lo = Mode.Graph.lower g (resolve acc) in
+    let prov_lo = Mode.Graph.lower g (resolve prov) in
+    match Mode.Axis.le loc_lo limit,
+          Mode.Axis.same acc_lo Mode.Axis.Writable,
+          Mode.Axis.same prov_lo Mode.Axis.External with
+    | false, _, _ -> Error "Local or regional value cannot cross native host/guest boundary"
+    | _, false, _ -> Error "Read-only value cannot cross native host/guest boundary"
+    | _, _, true -> Error "External-provenance value cannot cross native host/guest boundary"
+    | true, true, false -> Ok ()
+  in
+  let result = Ptr.make (check Mode.Axis.Global root) in
+  let inspect limit value =
+    match result.* with Ok () -> result.* <- check limit value | Error _ -> ()
+  in
+  let cell (c : T.cell) =
+    let _ = resolve c.stage in
+    match Mode.Axis.same (Mode.Graph.lower g (resolve c.provenance)) Mode.Axis.External with
+    | true -> result.* <- Error "External pointer storage cannot cross the native boundary"
+    | false -> ()
+  in
+  let visited = Ptr.make Core.Map.empty in
+  let walk ty = T.iter (fun ty ->
+    match T.view ty with
+    | T.Arrow (_, m) ->
+      inspect Mode.Axis.Global m.domain;
+      inspect Mode.Axis.Global m.result;
+      (* Curry describes the intermediate application, not a transported
+         value. Closure.finish bounds the final curry port at Regional. *)
+      inspect Mode.Axis.Regional m.curry
+    | T.Ptr (_, c) | T.Mode_argument c | T.Offset (_, _, c) -> cell c
+    | T.Named (id, _) ->
+      (match Core.Map.mem N.compare visited.* id with
+       | true -> ()
+       | false ->
+         visited.* <- Core.Map.add N.compare visited.* id ();
+         match env.lookup id with
+         | None -> result.* <- Error "Missing boundary declaration"
+         | Some d ->
+           match d.definition with
+           | D.Record fields -> L.iter (fun (f : D.field) -> walk f.field_ty) fields
+           | D.Variant cases -> L.iter (fun c -> L.iter walk (D.argument_types c)) cases
+           | D.Alias rhs -> walk rhs
+           | D.Abstract | D.Unsized -> result.* <- Error "Opaque boundary declaration")
+    | T.Coroutine _ | T.Frame (_, _) | T.Sealed_frame _ -> result.* <- Error frame_error
+    | _ -> ()) ty
+  in
+  match walk body with
+  | () -> result.*
+  | exception Unknown_port -> Error "Unresolved mode in boundary declaration"
+
+type boundary_error = Mode_error of string | Type_error of string
+
+let verify_boundary host_fp (bodies : list[Typed.Body.t]) (expected : Stag.Type_expr.t) (scheme : Types.Scheme.t) =
+  match Typed.Fingerprints.environment bodies false with
+  | None -> Error (Mode_error "Incompatible native boundary mode imports")
+  | Some guest_fp_env ->
+  let check_cell (cell : T.cell) mode =
+    let graph = guest_fp_env.graph in
+    let exact port expected =
+      match Mode.Axis.same expected (Mode.Graph.lower graph port) with
+      | false -> false
+      | true -> Mode.Axis.same expected (Mode.Graph.upper graph port)
+    in
+    let agrees atom =
+      let expected = Check.Annotation_mode.point (convert_atom atom) in
+      match Mode.Axis.axis expected with
+      | Mode.Axis.Stage -> exact cell.stage expected
+      | Mode.Axis.Provenance -> exact cell.provenance expected
+      | _ -> false
+    in
+    match mode with
+    | None ->
+      (match exact cell.stage Mode.Axis.Nonportable, exact cell.provenance Mode.Axis.Gc with
+       | true, true -> Ok ()
+       | _ -> Error "Unresolved or mismatched pointer storage mode")
+    | Some (Stag.Mode_expr.Atoms atoms) ->
+      (match L.for_all agrees atoms with
+       | true -> Ok ()
+       | false -> Error "Mismatched native mode argument")
+    | _ -> Error "Unresolved native mode argument"
+  in
+  let check_ty (expected_ty : Stag.Type_expr.t) (actual : T.t) : result[unit, string] =
+    let mismatch msg = Error msg in
+    let check_list xs ys =
+      match Int.equal (L.length xs) (L.length ys) with
+      | false -> mismatch "Arity mismatch across native boundary"
+      | true ->
+        let loop a b =
+          match a, b with
+          | [], [] -> Ok ()
+          | Cons *(x, rx), Cons *(y, ry) ->
+            (match check_ty x y with
+             | Error e -> Error e
+             | Ok () -> loop rx ry)
+          | _ -> mismatch "Arity mismatch across native boundary"
+        in
+        loop xs ys
+    in
+    let check_arg_list (expected_args : list[Stag.Type_expr.Arg.t]) (actual_args : list[T.t]) =
+      let loop ea aa =
+        match ea, aa with
+        | [], [] -> Ok ()
+        | Cons *(Stag.Type_expr.Arg.Ty et, er), Cons *(at_, ar) ->
+          (match check_ty et at_ with
+           | Error e -> Error e
+           | Ok () -> loop er ar)
+        | Cons *(Stag.Type_expr.Arg.Mode m, er), Cons *(actual_mode, ar) ->
+          (match T.view actual_mode with
+           | T.Mode_argument cell ->
+             (match check_cell cell (Some m) with
+              | Error e -> Error e
+              | Ok () -> loop er ar)
+           | _ -> mismatch "Expected a mode argument")
+        | _ -> mismatch "Type argument mismatch across native boundary"
+      in
+      loop expected_args actual_args
+    in
+    match unwrap_and_check_mode expected_ty with
+    | Error e -> Error e
+    | Ok exp ->
+      let act = T.view actual in
+      match exp, act with
+      | Stag.Type_expr.Con (Stag.Path.Ref r, args), _ ->
+        (match Stag.Type_ref.path r, args, act with
+         | Stag.Type_ref.Path.Prelude ["int"], [], T.Int -> Ok ()
+         | Stag.Type_ref.Path.Prelude ["bool"], [], T.Bool -> Ok ()
+         | Stag.Type_ref.Path.Prelude ["char"], [], T.Char -> Ok ()
+         | Stag.Type_ref.Path.Prelude ["string"], [], T.String -> Ok ()
+         | Stag.Type_ref.Path.Prelude ["unit"], [], T.Unit -> Ok ()
+         | Stag.Type_ref.Path.Prelude ["exn"], [], T.Exn -> Ok ()
+         | Stag.Type_ref.Path.Prelude [scalar_name], [], T.Scalar k ->
+           (match S.equal scalar_name (Source.Scalar.name k) with
+            | true -> Ok ()
+            | false -> mismatch "Scalar type mismatch across native boundary")
+         | Stag.Type_ref.Path.Prelude ["list"], [Stag.Type_expr.Arg.Ty e], T.List a ->
+           check_ty e a
+         | Stag.Type_ref.Path.Prelude ["box"], [Stag.Type_expr.Arg.Ty e], T.Box a ->
+           check_ty e a
+         | Stag.Type_ref.Path.Prelude ["array"], [Stag.Type_expr.Arg.Ty e], T.Array a ->
+           check_ty e a
+         | Stag.Type_ref.Path.Prelude ["ptr"], [Stag.Type_expr.Arg.Ty e], T.Ptr (a, cell) ->
+           let held = match e with
+             | Stag.Type_expr.Modality p -> (match p.* with _, m -> Some m)
+             | _ -> None
+           in
+           (match check_cell cell held with
+            | Error e -> Error e
+            | Ok () -> check_ty e a)
+         | (Stag.Type_ref.Path.Prelude exp_path | Stag.Type_ref.Path.Program exp_path), _, T.Named (id, actual_args) ->
+           let actual_path = L.append (N.path id) [id.name] in
+           (match L.equal S.equal exp_path actual_path with
+            | false ->
+              mismatch (S.concat "" [
+                "Nominal type identity mismatch: expected ";
+                S.concat "." exp_path; " but guest expression has ";
+                S.concat "." actual_path
+              ])
+            | true ->
+              let hfp = host_fp r in
+              match S.equal hfp "abstract" with
+              | true ->
+                mismatch (S.concat "" [
+                  "Abstract type "; S.concat "." exp_path;
+                  " cannot cross native host/guest boundary"
+                ])
+              | false ->
+                match guest_fp_env.lookup id with
+                | None ->
+                  mismatch (S.concat "" [
+                    "Missing or abstract guest declaration for type ";
+                    S.concat "." actual_path
+                  ])
+                | Some gdecl ->
+                  let gfp = Types.Fingerprint.declaration guest_fp_env gdecl in
+                  match S.equal gfp "abstract" with
+                  | true ->
+                    mismatch (S.concat "" [
+                      "Abstract guest type "; S.concat "." actual_path;
+                      " cannot cross native host/guest boundary"
+                    ])
+                  | false ->
+                    match S.equal hfp gfp with
+                    | false ->
+                      mismatch (S.concat "" [
+                        "Structural layout mismatch for type ";
+                        S.concat "." exp_path;
+                        " across native host/guest boundary"
+                      ])
+                    | true -> check_arg_list args actual_args)
+         | (Stag.Type_ref.Path.Prelude exp_path | Stag.Type_ref.Path.Program exp_path), [], _ ->
+           (* Handle the case where a host alias was expanded by the guest checker:
+              compare the alias's structural fingerprint directly against guest's expanded type. *)
+           let hfp = host_fp r in
+           (match Types.Fingerprint.expanded_alias guest_fp_env actual with
+            | None -> mismatch "Unresolved alias at native boundary"
+            | Some fp ->
+              match S.equal hfp fp with
+              | true -> Ok ()
+              | false -> mismatch (S.append "Type mismatch across native boundary for " (S.concat "." exp_path)))
+         | _ -> mismatch "Nominal type mismatch across native boundary")
+      | Stag.Type_expr.Tuple es, T.Tuple ats -> check_list es ats
+      | Stag.Type_expr.Arrow ep, T.Arrow (ap, _) ->
+        (match ep.*, ap.* with
+         | (ea, eb), (aa, ab) ->
+           match check_ty ea aa with
+           | Error e -> Error e
+           | Ok () -> check_ty eb ab)
+      | Stag.Type_expr.Curried_arrow ep, T.Arrow (ap, _) ->
+        (match ep.*, ap.* with
+         | (ea, m, eb), (aa, ab) ->
+           match check_boundary_mode_expr m with
+           | Error e -> Error e
+           | Ok () ->
+             match check_ty ea aa with
+             | Error e -> Error e
+             | Ok () -> check_ty eb ab)
+      | _, (T.Coroutine _ | T.Sealed_frame _ | T.Frame (_, _)) -> mismatch frame_error
+      | Stag.Type_expr.Record erow, T.Poly_record (afields, atail) ->
+        (match expected_row_fields erow, actual_row_fields afields atail with
+         | Error e, _ | _, Error e -> Error e
+         | Ok efs, Ok afs ->
+           match Int.equal (L.length efs) (L.length afs) with
+           | false -> mismatch "Record field mismatch across native boundary"
+           | true ->
+             let loop xs ys =
+               match xs, ys with
+               | [], [] -> Ok ()
+               | Cons *((el, et), rx), Cons *((al, at_), ry) ->
+                 (match S.equal el al with
+                  | false -> mismatch "Record field label mismatch across native boundary"
+                  | true ->
+                    match check_ty et at_ with
+                    | Error e -> Error e
+                    | Ok () -> loop rx ry)
+               | _ -> mismatch "Record field mismatch across native boundary"
+             in
+             loop efs afs)
+      | Stag.Type_expr.Variant erow, T.Variant (afields, atail) ->
+        (match expected_row_fields erow, actual_row_fields afields atail with
+         | Error e, _ | _, Error e -> Error e
+         | Ok efs, Ok afs ->
+           match Int.equal (L.length efs) (L.length afs) with
+           | false -> mismatch "Variant constructor mismatch across native boundary"
+           | true ->
+             let loop xs ys =
+               match xs, ys with
+               | [], [] -> Ok ()
+               | Cons *((el, et), rx), Cons *((al, at_), ry) ->
+                 (match S.equal el al with
+                  | false -> mismatch "Variant constructor label mismatch across native boundary"
+                  | true ->
+                    match check_ty et at_ with
+                    | Error e -> Error e
+                    | Ok () -> loop rx ry)
+               | _ -> mismatch "Variant constructor mismatch across native boundary"
+             in
+             loop efs afs)
+      | _ -> mismatch "Type mismatch across native host/guest boundary"
+  in
+  match scheme.quantified with
+  | Cons _ -> Error (Type_error "Native boundary expression must be monomorphic")
+  | [] ->
+    match Typed.Fingerprints.instantiate guest_fp_env scheme with
+    | None -> Error (Mode_error "Invalid mode constraints at native boundary")
+    | Some (root, body) ->
+    match check_ty expected body with
+    | Error e -> Error (Type_error e)
+    | Ok () ->
+      match check_scheme_mode guest_fp_env root body with
+      | Error e -> Error (Mode_error e)
+      | Ok () -> Ok ()

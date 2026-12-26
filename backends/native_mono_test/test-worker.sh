@@ -26,6 +26,19 @@ reject 'usage: stag-jit' --no-runtime "${runtime[@]}" dummy.ll
 reject 'usage: stag-jit' --exec --runtime-bitcode
 reject 'usage: stag-jit' "${runtime[@]}"
 
+# Without a runtime the worker itself must provide stdout.
+cat > "$d/output.ll" <<'EOF'
+@msg = private constant [8 x i8] c"fallback"
+declare i32 @stag_output(i32, ptr, i64, i32)
+define i32 @main(i32 %argc, ptr %argv) {
+  %status = call i32 @stag_output(i32 1, ptr @msg, i64 8, i32 1)
+  ret i32 %status
+}
+EOF
+"$jit" --quiet --no-runtime "$d/output.ll" > "$d/stdout"
+printf 'fallback\n' > "$d/expected"
+cmp "$d/expected" "$d/stdout"
+
 # A callback alias is a named global, but not an LLVM Function.
 cat > "$d/callback.ll" <<'EOF'
 define void @init() { ret void }
