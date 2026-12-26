@@ -16,8 +16,10 @@
 #include <llvm/TargetParser/Triple.h>
 #include <utility>
 #include <vector>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <unistd.h>
 #include <optional>
 #include "host.h"
@@ -590,6 +592,11 @@ int main(int argc, char **argv) {
   }
   if (InitializeNativeTarget() || InitializeNativeTargetAsmPrinter() || InitializeNativeTargetAsmParser())
     return 1;
+  std::string jitPid = std::to_string(getpid());
+  if (setenv("STAG_JIT_PID", jitPid.c_str(), 1) != 0) {
+    errs() << "stag-jit: failed to set STAG_JIT_PID: " << strerror(errno) << "\n";
+    return 1;
+  }
   ExitOnError check("stag-jit: ");
   auto jit = check(stag_orc_common::createLLJIT(
       inputs.level, inputs.level != OptimizationLevel::O0 ? &inputs.jtmb : nullptr));

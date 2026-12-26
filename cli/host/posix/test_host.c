@@ -5,7 +5,7 @@
 Str host_digest(Str input);
 
 struct bytes { size_t size; uint8_t data[]; };
-static struct bytes *allocated[512];
+static struct bytes *allocated[4096];
 static size_t used;
 Str stag_str_new(const uint8_t *p, size_t n) {
   struct bytes *b = malloc(sizeof *b + n + 1);
@@ -221,6 +221,78 @@ static void processes(void) {
   assert(host_spawn(command("bad", ""), 0, &result) == EACCES);
 }
 
+static Str encode_ids(const int64_t *ids, size_t n) {
+  uint8_t *buf = malloc(n * 8 + 1);
+  assert(buf);
+  for (size_t i = 0; i < n; ++i) {
+    uint64_t v = (uint64_t)ids[i];
+    for (int b = 0; b < 8; ++b) buf[i * 8 + (size_t)b] = (uint8_t)((v >> (8 * b)) & 0xffu);
+  }
+  Str s = stag_str_new(buf, n * 8);
+  free(buf);
+  return s;
+}
+
+static void async_processes(void) {
+  assert(host_cpu_count() >= 1);
+  assert(host_pid() == (int64_t)getpid());
+  Str exe;
+  assert(!host_executable(&exe));
+
+  /* Empty wait_any returns missing (None). */
+  int64_t out_id = 0, out_status = 0;
+  assert(host_wait_any(string(""), 0, &out_id, &out_status) == missing);
+
+  /* Missing binary fails immediately on spawn_async. */
+  int64_t bad_p = 0;
+  assert(host_spawn_async(redirected("no-such-binary-xyz", "", "input", "output", "errors"), &bad_p) == ENOENT);
+
+  /* Parallel spawn_async + wait_any + non-blocking poll + bounded timeout + kill_process. */
+  int64_t p1 = 0, p2 = 0, p3 = 0;
+  assert(!host_spawn_async(redirected(chars(exe), "sleep80", "/dev/null", "/dev/null", "/dev/null"), &p1));
+  assert(!host_spawn_async(redirected(chars(exe), "sleep80", "/dev/null", "/dev/null", "/dev/null"), &p2));
+  assert(!host_spawn_async(redirected(chars(exe), "block", "/dev/null", "/dev/null", "/dev/null"), &p3));
+  assert(p1 != p2 && p2 != p3);
+
+  /* Non-blocking poll on blocker returns missing. */
+  assert(host_wait_any(encode_ids(&p3, 1), 0, &out_id, &out_status) == missing);
+  /* Short bounded timeout on blocker returns missing. */
+  assert(host_wait_any(encode_ids(&p3, 1), 20, &out_id, &out_status) == missing);
+
+  /* Wait for p1 and p2 via wait_any. */
+  int64_t pair[2] = {p1, p2};
+  int got1 = 0, got2 = 0;
+  for (int k = 0; k < 2; ++k) {
+    int64_t active[2];
+    size_t n = 0;
+    if (!got1) active[n++] = pair[0];
+    if (!got2) active[n++] = pair[1];
+    assert(!host_wait_any(encode_ids(active, n), 5000, &out_id, &out_status));
+    assert(out_status == 0);
+    if (out_id == p1) got1 = 1;
+    else if (out_id == p2) got2 = 1;
+    else assert(0);
+  }
+  assert(got1 && got2);
+
+  /* Kill p3 and reap via wait_any -> Signaled SIGKILL (-SIGKILL). */
+  assert(!host_kill_process(p3));
+  assert(!host_wait_any(encode_ids(&p3, 1), 5000, &out_id, &out_status));
+  assert(out_id == p3 && out_status == -SIGKILL);
+
+  /* Stale handle kill returns ESRCH. */
+  assert(host_kill_process(p3) == ESRCH);
+
+  /* Huge timeout (INT64_MAX) must not signed-overflow or expire early. */
+  int64_t p4 = 0;
+  assert(!host_spawn_async(redirected(chars(exe), "sleep80", "/dev/null", "/dev/null", "/dev/null"), &p4));
+  assert(!host_wait_any(encode_ids(&p4, 1), INT64_MAX, &out_id, &out_status));
+  assert(out_id == p4 && out_status == 0);
+
+  /* Zero zombies left behind. */
+  assert(waitpid(-1, NULL, WNOHANG) < 0 && errno == ECHILD);
+}
+
 int main(int argc, char **argv) {
   if (argc == 2) {
     if (!strcmp(argv[1], "terminal")) {
@@ -229,6 +301,11 @@ int main(int argc, char **argv) {
       return 1;
     }
     if (!strcmp(argv[1], "block")) { alarm(5); for (;;) pause(); }
+    if (!strcmp(argv[1], "sleep80")) {
+      struct timespec ts = {0, 80000000L};
+      nanosleep(&ts, NULL);
+      return 0;
+    }
     if (!strcmp(argv[1], "signal")) raise(SIGTERM);
     assert(getchar() == 'x');
     putchar('y');
@@ -241,6 +318,7 @@ int main(int argc, char **argv) {
   assert(!chdir(chars(root)));
   files();
   processes();
+  async_processes();
   assert(!chdir("/"));
   assert(!host_remove_tree(root) && !host_remove_tree(root));
   while (used) free(allocated[--used]);
