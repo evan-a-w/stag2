@@ -170,6 +170,250 @@ try {
   } finally {
     process.umask(mask)
   }
+
+  // ---- Async OS process pool & persistent framed-IPC worker tests ----
+  const mkArray = items => ({ $buf: items, $len: items.length })
+  const mkList = items => items.reduceRight((tail, head) => ({
+    $tag: 'Cons', _0: { $box: [head, tail] }
+  }), { $tag: 'Nil' })
+
+  assert.ok(host.cpu_count() >= 1n)
+  assert.equal(host.pid(), BigInt(process.pid))
+
+  // Empty wait_any returns None
+  assert.deepEqual(ok(host.wait_any(mkList([]), 0n)), { $tag: 'None' })
+
+  // Missing command fails immediately on spawn_async
+  assert.equal(
+    host.spawn_async(mkArray([encode('no-such-binary-xyz-stag')]),
+      { $tag: 'Null' }, { $tag: 'Null' }, { $tag: 'Null' }).$tag,
+    'Error'
+  )
+
+  // Parallel spawn_async + wait_any + kill_process
+  const sleepCmd = mkArray([process.execPath, '-e', 'setTimeout(() => process.exit(0), 120)'].map(encode))
+  const blockCmd = mkArray([process.execPath, '-e', 'setInterval(() => {}, 1000)'].map(encode))
+  const p1 = ok(host.spawn_async(sleepCmd, { $tag: 'Null' }, { $tag: 'Null' }, { $tag: 'Null' }))
+  const p2 = ok(host.spawn_async(sleepCmd, { $tag: 'Null' }, { $tag: 'Null' }, { $tag: 'Null' }))
+  const p3 = ok(host.spawn_async(blockCmd, { $tag: 'Null' }, { $tag: 'Null' }, { $tag: 'Null' }))
+  assert.notEqual(host.process_id(p1), host.process_id(p2))
+
+  // Non-blocking poll and bounded timeout on blocker return None
+  assert.deepEqual(ok(host.wait_any(mkList([p3]), 0n)), { $tag: 'None' })
+  assert.deepEqual(ok(host.wait_any(mkList([p3]), 25n)), { $tag: 'None' })
+
+  // Reap p1 and p2 via wait_any
+  const remainingProcs = new Set([p1, p2])
+  while (remainingProcs.size > 0) {
+    const res = ok(host.wait_any(mkList([...remainingProcs]), 5000n))
+    assert.equal(res.$tag, 'Some')
+    const [doneId, outcome] = res._0
+    assert.deepEqual(outcome, { $tag: 'Exited', _0: 0n })
+    assert.ok(remainingProcs.delete(doneId))
+  }
+
+  // Kill p3 and verify Signaled 9 (SIGKILL)
+  ok(host.kill_process(p3))
+  const killed = ok(host.wait_any(mkList([p3]), 5000n))
+  assert.equal(killed.$tag, 'Some')
+  assert.equal(killed._0[0], p3)
+  assert.equal(killed._0[1].$tag, 'Signaled')
+
+  // Regression [HIGH #1]: Monotonic parent-side IDs across coordinator restart.
+  // Coordinator just shut down (0 active handles). Spawn A, reap A (stops coordinator),
+  // spawn B -> stale handle A must NOT match or kill B.
+  const quickCmd = mkArray([process.execPath, '-e', 'process.exit(0)'].map(encode))
+  const procA = ok(host.spawn_async(quickCmd, { $tag: 'Null' }, { $tag: 'Null' }, { $tag: 'Null' }))
+  const reapA = ok(host.wait_any(mkList([procA]), 5000n))
+  assert.equal(reapA.$tag, 'Some')
+  assert.equal(reapA._0[0], procA)
+  const procB = ok(host.spawn_async(blockCmd, { $tag: 'Null' }, { $tag: 'Null' }, { $tag: 'Null' }))
+  assert.notEqual(host.process_id(procA), host.process_id(procB))
+  assert.equal(host.kill_process(procA).$tag, 'Error')
+  assert.equal(host.wait_any(mkList([procA]), 0n).$tag, 'Error')
+  // B must still be running (non-blocking poll returns None)
+  assert.deepEqual(ok(host.wait_any(mkList([procB]), 0n)), { $tag: 'None' })
+  ok(host.kill_process(procB))
+  const reapB = ok(host.wait_any(mkList([procB]), 5000n))
+  assert.equal(reapB.$tag, 'Some')
+  assert.equal(reapB._0[0], procB)
+
+  // Regression [HIGH #2]: Invalid spawn args (empty, NUL byte, bad redirect path) fail immediately without hanging.
+  assert.equal(host.spawn_async(mkArray([]), { $tag: 'Null' }, { $tag: 'Null' }, { $tag: 'Null' }).$tag, 'Error')
+  assert.equal(
+    host.spawn_async(mkArray([encode(process.execPath), encode('bad\0arg')]),
+      { $tag: 'Null' }, { $tag: 'Null' }, { $tag: 'Null' }).$tag,
+    'Error'
+  )
+  assert.equal(
+    host.spawn_async(quickCmd, { $tag: 'File', _0: encode(join(dir, 'no-such-input-file')) },
+      { $tag: 'Null' }, { $tag: 'Null' }).$tag,
+    'Error'
+  )
+
+  // Regression [MEDIUM #4]: Huge timeout (> 2^31 - 1 ms) must NOT wrap to 1ms.
+  const pHuge = ok(host.spawn_async(sleepCmd, { $tag: 'Null' }, { $tag: 'Null' }, { $tag: 'Null' }))
+  const hugeRes = ok(host.wait_any(mkList([pHuge]), 1n << 40n))
+  assert.equal(hugeRes.$tag, 'Some')
+  assert.equal(hugeRes._0[0], pHuge)
+  assert.deepEqual(hugeRes._0[1], { $tag: 'Exited', _0: 0n })
+
+  // Regression [HIGH #2]: Repeated short 0ms & 1ms timeouts on a live silent child must never hang.
+  const pSilent = ok(host.spawn_async(blockCmd, { $tag: 'Null' }, { $tag: 'Null' }, { $tag: 'Null' }))
+  for (let i = 0; i < 20; i++) {
+    assert.deepEqual(ok(host.wait_any(mkList([pSilent]), 0n)), { $tag: 'None' })
+    assert.deepEqual(ok(host.wait_any(mkList([pSilent]), 1n)), { $tag: 'None' })
+  }
+  ok(host.kill_process(pSilent))
+  const silentReap = ok(host.wait_any(mkList([pSilent]), 5000n))
+  assert.equal(silentReap.$tag, 'Some')
+
+  // Regression [HIGH #1]: Pre-handler coordinator boot failure must fail cleanly (not hang forever).
+  const failPreload = join(dir, 'fail_in_worker.cjs')
+  writeFileSync(failPreload,
+    'const { isMainThread } = require("node:worker_threads");\n' +
+    'if (!isMainThread) throw new Error("simulated pre-handler worker boot crash");\n'
+  )
+  const bootCrashRes = spawnSync(process.execPath, [
+    '-r', failPreload, '--input-type=module', '-e',
+    `import * as h from ${JSON.stringify(new URL('./platform.mjs', import.meta.url).href)};
+     const r = h.spawn_async({ $buf: [${JSON.stringify(encode(process.execPath))}, '-e', '0'], $len: 3 },
+       { $tag: 'Null' }, { $tag: 'Null' }, { $tag: 'Null' });
+     if (r.$tag !== 'Error') { console.error('expected Error, got', r); process.exit(2); }`
+  ], { timeout: 10000, encoding: 'utf8' })
+  assert.equal(bootCrashRes.status, 0,
+    `Expected clean coordinator startup error without hanging: status=${bootCrashRes.status} signal=${bootCrashRes.signal} stderr=${bootCrashRes.stderr}`)
+
+  // Regression [MEDIUM]: Non-blocking async stdio open (FIFO) in a subprocess with
+  // STAG_HOST_NODE_HEARTBEAT_MS=50 and STAG_HOST_NODE_STALL_MS=250 while FIFO writer delays 700ms
+  // (>2.5x stall threshold). Would strictly fail if synchronous openSync blocked the coordinator loop!
+  const fifoPath = join(dir, 'slow.fifo')
+  const fifoOutPath = join(dir, 'fifo.out')
+  const mkfifoRes = spawnSync('mkfifo', [fifoPath])
+  if (mkfifoRes.status === 0) {
+    const fifoSub = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      import { spawn } from 'node:child_process';
+      import { readFileSync } from 'node:fs';
+      import * as h from ${JSON.stringify(new URL('./platform.mjs', import.meta.url).href)};
+      const enc = s => Buffer.from(s).toString('latin1');
+      const arr = xs => ({ $buf: xs, $len: xs.length });
+      const lst = xs => xs.reduceRight((t, hd) => ({ $tag: 'Cons', _0: { $box: [hd, t] } }), { $tag: 'Nil' });
+      const ok_ = r => { assert.equal(r.$tag, 'Ok', r._0); return r._0; };
+      const blk = arr([process.execPath, '-e', 'setInterval(() => {}, 1000)'].map(enc));
+      const childA = ok_(h.spawn_async(blk, { $tag: 'Null' }, { $tag: 'Null' }, { $tag: 'Null' }));
+      const writer = spawn(process.execPath, ['-e',
+        'const fs = require("node:fs"); setTimeout(() => fs.writeFileSync(' + ${JSON.stringify(JSON.stringify(fifoPath))} + ', "fifo-payload"), 700);'
+      ], { stdio: 'ignore' });
+      const cat = arr([process.execPath, '-e', 'const fs = require("node:fs"); process.stdout.write(fs.readFileSync(0, "utf8"));'].map(enc));
+      const childB = ok_(h.spawn_async(
+        cat,
+        { $tag: 'File', _0: enc(${JSON.stringify(fifoPath)}) },
+        { $tag: 'File', _0: enc(${JSON.stringify(fifoOutPath)}) },
+        { $tag: 'Null' }
+      ));
+      const reapB = ok_(h.wait_any(lst([childB]), 5000n));
+      assert.equal(reapB.$tag, 'Some');
+      assert.equal(reapB._0[0], childB);
+      assert.deepEqual(reapB._0[1], { $tag: 'Exited', _0: 0n });
+      assert.equal(readFileSync(${JSON.stringify(fifoOutPath)}, 'utf8'), 'fifo-payload');
+      await new Promise((res, rej) => writer.on('exit', c => c === 0 ? res() : rej(Error('writer ' + c))));
+      assert.deepEqual(ok_(h.wait_any(lst([childA]), 0n)), { $tag: 'None' });
+      ok_(h.kill_process(childA));
+      const reapA = ok_(h.wait_any(lst([childA]), 5000n));
+      assert.equal(reapA.$tag, 'Some');
+      assert.equal(reapA._0[0], childA);
+    `], {
+      env: { ...process.env, STAG_HOST_NODE_HEARTBEAT_MS: '50', STAG_HOST_NODE_STALL_MS: '250' },
+      timeout: 10000,
+      encoding: 'utf8',
+    })
+    assert.equal(fifoSub.status, 0, `FIFO async-open regression failed: ${fifoSub.stderr}`)
+  }
+
+  // Regression [HIGH #1]: Coordinator reset after child exit (before wait_any consumes it)
+  // must NEVER invoke parent process.kill(reapedPid, ...).
+  {
+    const pidFile = join(dir, 'exited.pid')
+    const shortCmd = mkArray([process.execPath, '-e',
+      `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); process.exit(0);`
+    ].map(encode))
+    ok(host.spawn_async(shortCmd, { $tag: 'Null' }, { $tag: 'Null' }, { $tag: 'Null' }))
+    const waitCell = new Int32Array(new SharedArrayBuffer(4))
+    let childPid = 0
+    for (let i = 0; i < 200; i++) {
+      if (existsSync(pidFile)) {
+        const txt = readFileSync(pidFile, 'utf8').trim()
+        if (txt) { childPid = Number(txt); break }
+      }
+      Atomics.wait(waitCell, 0, 0, 10)
+    }
+    assert.ok(childPid > 0, 'expected short child to write its PID')
+    // Wait until the OS/libuv has genuinely reaped childPid (process.kill(pid, 0) -> ESRCH)
+    let reaped = false
+    for (let i = 0; i < 200; i++) {
+      try { process.kill(childPid, 0) } catch (e) { if (e.code === 'ESRCH') { reaped = true; break } }
+      Atomics.wait(waitCell, 0, 0, 10)
+    }
+    assert.ok(reaped, 'expected short child to be reaped before abort')
+    const killCalls = []
+    const origKill = process.kill
+    process.kill = (...args) => { killCalls.push(args); return origKill.apply(process, args) }
+    try {
+      host._testAbortCoordinator()
+    } finally {
+      process.kill = origKill
+    }
+    assert.equal(killCalls.length, 0, `Expected 0 parent process.kill calls, got ${JSON.stringify(killCalls)}`)
+  }
+
+  // Regression [HIGH #2]: Coordinator failure after spawn before reply ack must kill the
+  // newly spawned child via its ChildProcess handle (no orphan, 0 parent process.kill calls).
+  // Coordinator writes child.pid synchronously right after spawn before throwing, so the
+  // PID file and bounded ESRCH assertions run unconditionally.
+  {
+    const pidFile = join(dir, 'orphan.pid')
+    const holdCmd = mkArray([process.execPath, '-e', 'setInterval(() => {}, 1000)'].map(encode))
+    const killCalls = []
+    const origKill = process.kill
+    process.kill = (...args) => { killCalls.push(args); return origKill.apply(process, args) }
+    let res
+    try {
+      res = host._testSpawnFailAfterSpawn(holdCmd, { $tag: 'Null' }, { $tag: 'Null' }, { $tag: 'Null' }, pidFile)
+    } finally {
+      process.kill = origKill
+    }
+    assert.equal(res.$tag, 'Error')
+    assert.equal(killCalls.length, 0, `Expected 0 parent process.kill calls, got ${JSON.stringify(killCalls)}`)
+    assert.ok(existsSync(pidFile), 'expected coordinator to write spawned child PID before throwing')
+    const orphanPid = Number(readFileSync(pidFile, 'utf8').trim())
+    assert.ok(Number.isInteger(orphanPid) && orphanPid > 0, `expected valid positive PID, got ${orphanPid}`)
+    const waitCell = new Int32Array(new SharedArrayBuffer(4))
+    let dead = false
+    for (let i = 0; i < 200; i++) {
+      try { process.kill(orphanPid, 0) } catch (e) { if (e.code === 'ESRCH') { dead = true; break } }
+      Atomics.wait(waitCell, 0, 0, 10)
+    }
+    assert.ok(dead, `Child ${orphanPid} was orphaned after post-spawn coordinator crash`)
+  }
+
+  // Regression [HIGH #3]: Post-spawn signal error (EPERM from child.kill) must return a single
+  // error (not success) AND retain ownership of the live child so subsequent kill/wait_any work.
+  {
+    const pLive = ok(host.spawn_async(blockCmd, { $tag: 'Null' }, { $tag: 'Null' }, { $tag: 'Null' }))
+    ok(host._testFailNextKillEperm(pLive))
+    const killErr = host.kill_process(pLive)
+    assert.equal(killErr.$tag, 'Error')
+    assert.equal(killErr._0, 'EPERM')
+    // Live child must still be owned and running
+    assert.deepEqual(ok(host.wait_any(mkList([pLive]), 0n)), { $tag: 'None' })
+    // Subsequent real kill + wait_any must succeed and reap it cleanly
+    ok(host.kill_process(pLive))
+    const reapedLive = ok(host.wait_any(mkList([pLive]), 5000n))
+    assert.equal(reapedLive.$tag, 'Some')
+    assert.equal(reapedLive._0[0], pLive)
+    assert.equal(reapedLive._0[1].$tag, 'Signaled')
+  }
 } finally {
   if (previous === undefined) delete process.env.TMPDIR
   else process.env.TMPDIR = previous

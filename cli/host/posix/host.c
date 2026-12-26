@@ -78,6 +78,15 @@ int64_t host_clock(void) {
   return ts.tv_sec * INT64_C(1000000000) + ts.tv_nsec;
 }
 
+int64_t host_cpu_count(void) {
+  long n = sysconf(_SC_NPROCESSORS_ONLN);
+  return n >= 1 ? (int64_t)n : 1;
+}
+
+int64_t host_pid(void) {
+  return (int64_t)getpid();
+}
+
 uint8_t host_darwin(void) {
 #ifdef __APPLE__
   return 1;
@@ -598,9 +607,14 @@ struct deadline {
 static int remaining(const struct deadline *d, int64_t *left) {
   struct timespec now;
   if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) return errno;
-  int64_t elapsed = (now.tv_sec - d->start.tv_sec) * INT64_C(1000000000)
-                    + now.tv_nsec - d->start.tv_nsec;
-  *left = d->timeout_ms * INT64_C(1000000) - elapsed;
+  const int64_t max_ms = INT64_MAX / INT64_C(1000000);
+  const int64_t max_sec = INT64_MAX / INT64_C(1000000000) - 1;
+  int64_t limit_ns = (d->timeout_ms > max_ms ? max_ms : d->timeout_ms) * INT64_C(1000000);
+  int64_t dsec = (int64_t)now.tv_sec - (int64_t)d->start.tv_sec;
+  if (dsec > max_sec) { *left = 0; return deadline_expired; }
+  int64_t elapsed = dsec < 0 ? 0 : dsec * INT64_C(1000000000) + ((int64_t)now.tv_nsec - (int64_t)d->start.tv_nsec);
+  if (elapsed < 0) elapsed = 0;
+  *left = limit_ns - elapsed;
   return *left > 0 ? 0 : deadline_expired;
 }
 
@@ -780,9 +794,9 @@ static int spawn_argv(char **argv, int64_t timeout_ms, const struct redirect str
   return 0;
 }
 
-int64_t host_spawn(Str command, int64_t timeout, int64_t *out) {
+static int parse_spawn_command(Str command, struct redirect streams[3],
+                               char ***argv_out, size_t *count_out) {
   struct cursor c = {stag_str_data(command), stag_str_len(command)};
-  struct redirect streams[3] = {0};
   int err = 0;
   for (int i = 0; i < 3 && !err; ++i) {
     if (!c.left || *c.p > file_path) { err = EINVAL; break; }
@@ -794,12 +808,199 @@ int64_t host_spawn(Str command, int64_t timeout, int64_t *out) {
   size_t count = 0;
   if (!err && !(argv = calloc(c.left / 4 + 1, sizeof *argv))) err = ENOMEM;
   while (!err && c.left) err = field(&c, &argv[count++]);
-  if (!err) err = spawn_argv(argv, timeout, streams, out);
+  if (err) {
+    for (size_t i = 0; i < count; ++i) free(argv[i]);
+    free(argv);
+    for (int i = 0; i < 3; ++i) { free(streams[i].path); streams[i].path = NULL; }
+    return err;
+  }
+  *argv_out = argv;
+  *count_out = count;
+  return 0;
+}
+
+static void free_spawn_command(struct redirect streams[3], char **argv, size_t count) {
   for (size_t i = 0; i < count; ++i) free(argv[i]);
   free(argv);
   for (int i = 0; i < 3; ++i) free(streams[i].path);
+}
+
+int64_t host_spawn(Str command, int64_t timeout, int64_t *out) {
+  struct redirect streams[3] = {0};
+  char **argv = NULL;
+  size_t count = 0;
+  int err = parse_spawn_command(command, streams, &argv, &count);
+  if (!err) err = spawn_argv(argv, timeout, streams, out);
+  free_spawn_command(streams, argv, count);
   return err;
 }
+
+/* ---- Async OS process pool ---- */
+
+struct async_proc {
+  int64_t id;
+  pid_t pid;
+};
+
+static struct async_proc *async_procs = NULL;
+static size_t async_proc_count = 0;
+static size_t async_proc_cap = 0;
+static int64_t next_async_proc_id = 1;
+
+static int find_async_proc(int64_t id, size_t *index_out) {
+  for (size_t i = 0; i < async_proc_count; ++i) {
+    if (async_procs[i].id == id) {
+      *index_out = i;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static void remove_async_proc_at(size_t index) {
+  if (index + 1 < async_proc_count) {
+    async_procs[index] = async_procs[async_proc_count - 1];
+  }
+  --async_proc_count;
+}
+
+int64_t host_spawn_async(Str command, int64_t *id_out) {
+  struct redirect streams[3] = {0};
+  char **argv = NULL;
+  size_t count = 0;
+  int err = parse_spawn_command(command, streams, &argv, &count);
+  if (!err && (!argv[0] || !argv[0][0])) err = EINVAL;
+  struct sigaction disposition;
+  if (!err && sigaction(SIGCHLD, NULL, &disposition) < 0) err = errno;
+  if (!err && (disposition.sa_handler != SIG_DFL ||
+               (disposition.sa_flags & SA_NOCLDWAIT))) err = ECHILD;
+  if (!err && async_proc_count == async_proc_cap) {
+    size_t cap = async_proc_cap ? async_proc_cap * 2 : 16;
+    struct async_proc *grown = realloc(async_procs, cap * sizeof *grown);
+    if (!grown) err = ENOMEM;
+    else { async_procs = grown; async_proc_cap = cap; }
+  }
+  pid_t child = -1;
+  if (!err) {
+    posix_spawnattr_t attr;
+    err = posix_spawnattr_init(&attr);
+    if (!err) {
+      sigset_t mask;
+      sigemptyset(&mask);
+      err = posix_spawnattr_setsigmask(&attr, &mask);
+      sigaddset(&mask, SIGTERM);
+      sigaddset(&mask, SIGINT);
+      sigaddset(&mask, SIGPIPE);
+      if (!err) err = posix_spawnattr_setsigdefault(&attr, &mask);
+      if (!err) err = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+      struct deadline none = {0};
+      if (!err) err = launch(&child, argv, &attr, streams, &none);
+      posix_spawnattr_destroy(&attr);
+    }
+  }
+  free_spawn_command(streams, argv, count);
+  if (err) return err;
+  int64_t id = next_async_proc_id++;
+  async_procs[async_proc_count++] = (struct async_proc){.id = id, .pid = child};
+  *id_out = id;
+  return 0;
+}
+
+static int parse_id_list(Str bytes, int64_t **ids_out, size_t *count_out) {
+  size_t n = stag_str_len(bytes);
+  if (n % 8 != 0) return EINVAL;
+  size_t count = n / 8;
+  if (count == 0) {
+    *ids_out = NULL;
+    *count_out = 0;
+    return 0;
+  }
+  int64_t *ids = malloc(count * sizeof *ids);
+  if (!ids) return ENOMEM;
+  const uint8_t *p = stag_str_data(bytes);
+  for (size_t i = 0; i < count; ++i) {
+    uint64_t v = 0;
+    for (int b = 0; b < 8; ++b) v |= (uint64_t)p[i * 8 + (size_t)b] << (8 * b);
+    ids[i] = (int64_t)v;
+  }
+  *ids_out = ids;
+  *count_out = count;
+  return 0;
+}
+
+int64_t host_wait_any(Str ids_bytes, int64_t timeout_ms, int64_t *out_id, int64_t *out_status) {
+  int64_t *ids = NULL;
+  size_t count = 0;
+  int err = parse_id_list(ids_bytes, &ids, &count);
+  if (err) return err;
+  if (count == 0) return missing;
+  for (size_t i = 0; i < count; ++i) {
+    size_t idx;
+    if (!find_async_proc(ids[i], &idx)) {
+      free(ids);
+      return EINVAL;
+    }
+  }
+  struct deadline d = {.timeout_ms = timeout_ms > 0 ? timeout_ms : 0};
+  if (timeout_ms > 0 && clock_gettime(CLOCK_MONOTONIC, &d.start) < 0) {
+    err = errno;
+    free(ids);
+    return err;
+  }
+  int64_t sleep_ns = 200000; /* 0.2 ms initial backoff, capped at 5 ms */
+  for (;;) {
+    for (size_t i = 0; i < count; ++i) {
+      size_t idx;
+      if (!find_async_proc(ids[i], &idx)) { free(ids); return EINVAL; }
+      int status = 0;
+      pid_t r = waitpid(async_procs[idx].pid, &status, WNOHANG);
+      if (r == async_procs[idx].pid) {
+        *out_id = ids[i];
+        *out_status = WIFSIGNALED(status) ? -WTERMSIG(status) : WEXITSTATUS(status);
+        remove_async_proc_at(idx);
+        free(ids);
+        return 0;
+      }
+      if (r < 0 && errno != EINTR) {
+        err = errno;
+        free(ids);
+        return err;
+      }
+    }
+    if (timeout_ms == 0) {
+      free(ids);
+      return missing;
+    }
+    int64_t wait_ns = sleep_ns;
+    if (timeout_ms > 0) {
+      int64_t left = 0;
+      int rem_err = remaining(&d, &left);
+      if (rem_err) {
+        free(ids);
+        return rem_err == deadline_expired ? missing : rem_err;
+      }
+      if (left < wait_ns) wait_ns = left;
+    }
+    struct timespec req = {wait_ns / 1000000000, wait_ns % 1000000000};
+    if (nanosleep(&req, NULL) < 0 && errno != EINTR) {
+      err = errno;
+      free(ids);
+      return err;
+    }
+    if (sleep_ns < 5000000) {
+      sleep_ns *= 2;
+      if (sleep_ns > 5000000) sleep_ns = 5000000;
+    }
+  }
+}
+
+int64_t host_kill_process(int64_t id) {
+  size_t idx;
+  if (!find_async_proc(id, &idx)) return ESRCH;
+  if (kill(async_procs[idx].pid, SIGKILL) < 0 && errno != ESRCH) return errno;
+  return 0;
+}
+
 
 int64_t host_read_stdin(Str *out) {
   uint8_t buffer[16384];
