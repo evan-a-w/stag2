@@ -166,7 +166,11 @@ stag_interop_status_t stag_interop_bind_tiered_module(stag_interop_session_t *se
      `stag_interop_bind_tiered_module`: intra-module direct calls target
      compiled `@stag.fn.<id>` directly for full `-O2` inlining, while
      indirect calls, closures, and coroutines use shared stable `stub_ptr`s).
-   - Publishes every function slot's target via `memory_order_release`.
+   - Publishes every function slot's target via `memory_order_release` while
+     holding `session->mu`, and monotonically advances `vm_mod`'s per-module
+     revision floor (clamped at `UINT64_MAX`, so submitting `UINT64_MAX`
+     saturates the revision space) so stale background JIT jobs cannot
+     overwrite synchronous tier-ups.
      Note on publication semantics: individual slots publish sequentially, and
      because Tier-0 and Tier-1 share identical globals, immortal statics,
      dynamic exception tags, and stable dispatch stubs, any transitional

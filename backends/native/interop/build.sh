@@ -11,7 +11,8 @@ cd -- "$(dirname -- "$0")/.."
 
 cc=${CC:-clang}
 ar=${AR:-ar}
-flags=(-std=c11 -Wall -Wextra -Werror -O2 -fPIC -Iinclude -Iruntime -Ivm -Ijit -Iinterop)
+flags=(-std=c11 -Wall -Wextra -Werror -O2 -fPIC -pthread -Iinclude -Iruntime -Ivm -Ijit -Iinterop)
 "$cc" "${flags[@]}" -c interop/stag_interop.c -o "$tmp/stag_interop.o"
-"$ar" rcs "$tmp/libstag_interop.a" "$tmp/stag_interop.o"
+"$cc" "${flags[@]}" -c interop/stag_bg_jit.c -o "$tmp/stag_bg_jit.o"
+"$ar" rcs "$tmp/libstag_interop.a" "$tmp/stag_interop.o" "$tmp/stag_bg_jit.o"
 mv "$tmp/libstag_interop.a" "$out/"

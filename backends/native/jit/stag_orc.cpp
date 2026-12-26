@@ -24,12 +24,14 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace llvm;
 using namespace llvm::orc;
 
 struct stag_orc {
+  int default_opt_level = 0;
   OptimizationLevel level = OptimizationLevel::O0;
   std::optional<JITTargetMachineBuilder> jtmb;
   std::unique_ptr<LLJIT> jit;
@@ -40,6 +42,8 @@ struct stag_orc {
   std::unordered_map<std::string, void *> runtime_symbols;
   std::unordered_map<std::string, void *> host_symbols;
   std::unordered_map<std::string, JITDylib *> modules;
+  std::unordered_set<std::string> reserved_names;
+  std::unordered_set<void *> claimed_bind_addrs;
   std::vector<JITDylib *> module_order;
 };
 
@@ -87,6 +91,7 @@ stag_orc_t *stag_orc_create(int opt_level, char **err_out) {
   const OptimizationLevel opt_levels[] = {
       OptimizationLevel::O0, OptimizationLevel::O1,
       OptimizationLevel::O2, OptimizationLevel::O3};
+  orc->default_opt_level = opt_level;
   orc->level = opt_levels[opt_level];
 
   auto jit = stag_orc_common::createLLJIT(orc->level, &orc->jtmb);
@@ -133,13 +138,22 @@ stag_orc_t *stag_orc_create(int opt_level, char **err_out) {
   return orc.release();
 }
 
-int stag_orc_load_ir(stag_orc_t *orc, const char *module_name,
-                     const char *ir_text, size_t ir_len, char **err_out) {
+int stag_orc_load_ir_opt(stag_orc_t *orc, const char *module_name,
+                         const char *ir_text, size_t ir_len,
+                         int opt_level, char **err_out) {
   clear_error(err_out);
   if (!orc || !module_name || !*module_name || (!ir_text && ir_len > 0)) {
     set_error(err_out, "stag_orc_load_ir: invalid arguments");
     return -1;
   }
+  if (opt_level < 0 || opt_level > 3) {
+    set_error(err_out, "stag_orc_load_ir_opt: opt_level must be in 0..3");
+    return -1;
+  }
+  const OptimizationLevel opt_levels[] = {
+      OptimizationLevel::O0, OptimizationLevel::O1,
+      OptimizationLevel::O2, OptimizationLevel::O3};
+  const OptimizationLevel level = opt_levels[opt_level];
   std::string name(module_name);
 
   auto ctx = std::make_unique<LLVMContext>();
@@ -165,14 +179,15 @@ int stag_orc_load_ir(stag_orc_t *orc, const char *module_name,
     }
   }
 
-  if (orc->level != OptimizationLevel::O0 && orc->jtmb) {
+  if (level != OptimizationLevel::O0 && orc->jtmb) {
     auto builder = *orc->jtmb;
+    builder.setCodeGenOptLevel(stag_orc_common::codeGenOptLevel(level));
     auto machine = builder.createTargetMachine();
     if (!machine) {
       set_error(err_out, "stag_orc_load_ir: " + take_error_string(machine.takeError()));
       return -1;
     }
-    stag_orc_common::optimiseModule(*mod, machine->get(), orc->level);
+    stag_orc_common::optimiseModule(*mod, machine->get(), level);
     std::string verify_err;
     raw_string_ostream os(verify_err);
     if (verifyModule(*mod, &os)) {
@@ -219,6 +234,17 @@ int stag_orc_load_ir(stag_orc_t *orc, const char *module_name,
   orc->modules.emplace(std::move(name), &jd);
   orc->module_order.push_back(&jd);
   return 0;
+}
+
+int stag_orc_load_ir(stag_orc_t *orc, const char *module_name,
+                     const char *ir_text, size_t ir_len, char **err_out) {
+  if (!orc) {
+    clear_error(err_out);
+    set_error(err_out, "stag_orc_load_ir: invalid arguments");
+    return -1;
+  }
+  return stag_orc_load_ir_opt(orc, module_name, ir_text, ir_len,
+                              orc->default_opt_level, err_out);
 }
 
 void *stag_orc_lookup(stag_orc_t *orc, const char *module_name,
@@ -290,6 +316,25 @@ int stag_orc_release_owner(stag_orc_t *orc, void *owner) {
   std::lock_guard<std::mutex> lock(orc->mu);
   if (orc->owner != owner) return -1;
   orc->owner = nullptr;
+  return 0;
+}
+
+int stag_orc_claim_bind_addr(stag_orc_t *orc, void *bind_addr) {
+  if (!orc || !bind_addr) return -1;
+  std::lock_guard<std::mutex> lock(orc->mu);
+  auto res = orc->claimed_bind_addrs.insert(bind_addr);
+  return res.second ? 0 : -1;
+}
+
+int stag_orc_reserve_module_name(stag_orc_t *orc, const char *module_name) {
+  if (!orc || !module_name || !*module_name) return -1;
+  std::lock_guard<std::mutex> lock(orc->mu);
+  std::string key(module_name);
+  if (orc->modules.find(key) != orc->modules.end() ||
+      orc->reserved_names.find(key) != orc->reserved_names.end()) {
+    return -1;
+  }
+  orc->reserved_names.insert(std::move(key));
   return 0;
 }
 

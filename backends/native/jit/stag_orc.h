@@ -26,8 +26,13 @@ typedef struct stag_orc stag_orc_t;
    optimisation run concurrently outside the mutex on a fresh per-call
    TargetMachine). Loaded IR modules' static constructors / initialisers MUST
    NOT call back into the same stag_orc_t (re-entrant stag_orc_* calls during
-   stag_orc_load_ir would deadlock). stag_orc_destroy must only be called once
-   no other thread is calling into orc or executing code owned by orc.
+   stag_orc_load_ir would deadlock). Tiered LLVM IR modules loaded concurrently
+   on background threads (e.g. via stag_bg_jit, matching
+   Native_llvm.Emit.tiered_module_) MUST be constructor-free (no
+   @llvm.global_ctors) and callback-free so module initialisation never touches
+   stag_rt_t or re-enters ORC/interop from a worker thread. stag_orc_destroy
+   must only be called once no other thread is calling into orc or executing
+   code owned by orc.
    Note that stag_rt_t itself remains single-mutator per thread. */
 
 /* Create a persistent LLVM ORC LLJIT session at opt_level (0..3),
@@ -41,9 +46,19 @@ stag_orc_t *stag_orc_create(int opt_level, char **err_out);
    ir_len bytes; need not be NUL-terminated) into its own JITDylib named
    module_name, linked to the host/runtime symbols.
    ir_text may be NULL only when ir_len == 0 (loads an empty module).
+   Uses the default opt_level configured at stag_orc_create.
    Returns 0 on success, non-zero on failure (populating *err_out). */
 int stag_orc_load_ir(stag_orc_t *orc, const char *module_name,
                      const char *ir_text, size_t ir_len, char **err_out);
+
+/* Same as stag_orc_load_ir, but runs the per-module LLVM IR PassBuilder
+   optimisation pipeline at explicit opt_level (0..3) rather than orc's
+   default opt_level (note: LLJIT's backend codegen still uses the
+   CodeGenOptLevel configured at stag_orc_create).
+   Returns 0 on success, non-zero on failure (populating *err_out). */
+int stag_orc_load_ir_opt(stag_orc_t *orc, const char *module_name,
+                         const char *ir_text, size_t ir_len,
+                         int opt_level, char **err_out);
 
 /* Look up an exported symbol defined in module_name.
    Returns the symbol address on success, or NULL on failure
@@ -70,6 +85,24 @@ int stag_orc_claim_owner(stag_orc_t *orc, void *owner);
 /* Release exclusive interop-session ownership of orc iff current owner == owner.
    Returns 0 on success, non-zero if orc or owner is NULL or owner does not match. */
 int stag_orc_release_owner(stag_orc_t *orc, void *owner);
+
+/* Atomically claim a tiered module's @<prefix>_bind entry-point address
+   `bind_addr` on `orc` (thread-safe, protected by orc->mu). Claims persist
+   for the entire lifetime of `orc` (surviving interop session teardown when
+   `orc` is borrowed) so no successor session can re-invoke @<prefix>_bind on
+   an already-bound ORC module (which would trap on @stag.bind_done).
+   Returns 0 if newly claimed, -1 if orc/bind_addr is NULL or already claimed. */
+int stag_orc_claim_bind_addr(stag_orc_t *orc, void *bind_addr);
+
+/* Atomically reserve `module_name` on `orc` (thread-safe, protected by
+   orc->mu) so duplicate module names are deterministically rejected upfront
+   for the entire lifetime of `orc` (including across recreated `stag_bg_jit_t`
+   managers or modules already loaded via `stag_orc_load_ir`).
+   `stag_orc_load_ir` / `stag_orc_load_ir_opt` still permit loading a reserved
+   name once (after which `orc`'s loaded-module table rejects any second load).
+   Returns 0 if newly reserved, -1 if orc/module_name is NULL/empty or already
+   loaded or reserved. */
+int stag_orc_reserve_module_name(stag_orc_t *orc, const char *module_name);
 
 /* Deinitialise all loaded modules and destroy the ORC session.
    NULL is a no-op. */

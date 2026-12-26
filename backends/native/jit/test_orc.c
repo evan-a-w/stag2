@@ -244,6 +244,18 @@ static void test_edge_and_error_paths(const char *ir_a, size_t len_a) {
     free(err);
     assert(stag_orc_load_ir(orc, "mod_a", ir_a, len_a, NULL) != 0);
 
+    /* Explicit per-module opt_level via stag_orc_load_ir_opt (valid 0..3 & invalid). */
+    assert(stag_orc_load_ir_opt(orc, "mod_opt_bad1", ir_a, len_a, -1, &err) != 0 && err != NULL);
+    free(err);
+    assert(stag_orc_load_ir_opt(orc, "mod_opt_bad2", ir_a, len_a, 4, &err) != 0 && err != NULL);
+    free(err);
+    assert(stag_orc_load_ir_opt(orc, "mod_opt_o0", ir_a, len_a, 0, &err) == 0 && err == NULL);
+    assert(stag_orc_load_ir_opt(orc, "mod_opt_o2", ir_a, len_a, 2, &err) == 0 && err == NULL);
+    assert(stag_orc_load_ir_opt(orc, "mod_opt_o3", ir_a, len_a, 3, &err) == 0 && err == NULL);
+    assert(stag_orc_lookup(orc, "mod_opt_o0", "mod_a_entry", &err) != NULL && err == NULL);
+    assert(stag_orc_lookup(orc, "mod_opt_o2", "mod_a_entry", &err) != NULL && err == NULL);
+    assert(stag_orc_lookup(orc, "mod_opt_o3", "mod_a_entry", &err) != NULL && err == NULL);
+
     /* Unknown module / missing symbol / runtime symbol / internal & private symbol isolation. */
     assert(stag_orc_lookup(orc, "no_such_mod", "mod_a_entry", &err) == NULL && err != NULL);
     free(err);

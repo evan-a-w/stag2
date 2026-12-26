@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "stag_interop.h"
+#include "stag_interop_internal.h"
 
 #include <inttypes.h>
 #include <pthread.h>
@@ -12,26 +12,6 @@ _Static_assert(offsetof(stag_dispatch_slot_t, target) == 0,
                "stag_dispatch_slot_t.target must be at offset 0 for stub atomic loads");
 _Static_assert(sizeof(stag_atomic_ptr_t) == sizeof(void *),
                "stag_atomic_ptr_t must match pointer size");
-
-typedef struct {
-    uint64_t sig_hash;
-    uint32_t fn_count;
-    uint32_t global_count;
-    uint32_t static_count;
-    uint32_t exn_count;
-} stag_tiered_meta_t;
-
-_Static_assert(sizeof(stag_tiered_meta_t) == 24u, "stag_tiered_meta_t layout mismatch");
-_Static_assert(offsetof(stag_tiered_meta_t, sig_hash) == 0u, "sig_hash offset");
-_Static_assert(offsetof(stag_tiered_meta_t, fn_count) == 8u, "fn_count offset");
-_Static_assert(offsetof(stag_tiered_meta_t, global_count) == 12u, "global_count offset");
-_Static_assert(offsetof(stag_tiered_meta_t, static_count) == 16u, "static_count offset");
-_Static_assert(offsetof(stag_tiered_meta_t, exn_count) == 20u, "exn_count offset");
-
-typedef void (*stag_tiered_bind_fn)(void *const *globals_ptrs,
-                                    void *const *statics_ptrs,
-                                    const uint32_t *exn_ids,
-                                    void *const *stub_ptrs);
 
 #define INTEROP_MAX_REG_GPRS 7u
 #define INTEROP_MAX_REG_FPRS 8u
@@ -421,8 +401,13 @@ static void emit_from_i64(ir_buf_t *b, uint8_t ty, const char *src_name, const c
 
 typedef struct {
     stag_vm_module_t *vm_mod;
+    stag_dispatch_slot_t *slots;
     uint32_t first_slot;
     uint32_t fn_count;
+    uint64_t min_allowed_revision;
+    bool has_published;
+    uint64_t max_published_revision;
+    uint64_t max_known_revision;
 } registered_vm_mod_t;
 
 typedef struct {
@@ -460,9 +445,8 @@ struct stag_interop_session {
     uint32_t vm_mod_count;
     uint32_t vm_mod_cap;
 
-    void **bound_bind_fns;
-    uint32_t bound_bind_count;
-    uint32_t bound_bind_cap;
+    /* Exclusive background-JIT manager attached to this session (if any). */
+    void *bg_jit_owner;
 
     /* Thread-safe bridge cache (always unlocked before calling any bridge!) */
     pthread_mutex_t bridge_mu;
@@ -628,18 +612,12 @@ static bool reserve_vm_mods_locked(stag_interop_session_t *s, uint32_t add) {
     return true;
 }
 
-static bool reserve_bound_bind_fns_locked(stag_interop_session_t *s, uint32_t add) {
-    if (add > UINT32_MAX - s->bound_bind_count) return false;
-    uint32_t need = s->bound_bind_count + add;
-    if (need <= s->bound_bind_cap) return true;
-    uint32_t nc = 0;
-    grow_u32_cap(s->bound_bind_cap, need, 8u, &nc);
-    if ((size_t)nc > SIZE_MAX / sizeof *s->bound_bind_fns) return false;
-    void **nb = realloc(s->bound_bind_fns, (size_t)nc * sizeof *nb);
-    if (!nb) return false;
-    s->bound_bind_fns = nb;
-    s->bound_bind_cap = nc;
-    return true;
+static registered_vm_mod_t *find_registered_vm_mod_locked(stag_interop_session_t *s,
+                                                          const stag_vm_module_t *vm_mod) {
+    for (uint32_t i = 0; i < s->vm_mod_count; ++i) {
+        if (s->vm_mods[i].vm_mod == vm_mod) return &s->vm_mods[i];
+    }
+    return NULL;
 }
 
 static bool is_known_stub_or_vm_entry_locked(const stag_interop_session_t *s, void *ptr) {
@@ -977,7 +955,6 @@ void stag_interop_destroy(stag_interop_session_t *session) {
     free(session->slot_blocks);
     free(session->slot_index);
     free(session->vm_mods);
-    free(session->bound_bind_fns);
     for (size_t i = 0; i < session->bridge_cap; ++i) {
         free(session->bridges[i].key);
     }
@@ -1175,7 +1152,16 @@ stag_interop_status_t stag_interop_register_vm_module(stag_interop_session_t *se
         session->slot_index[base_slot + i] = &mod_slots[i];
     }
     session->slot_count = base_slot + fn_count;
-    session->vm_mods[session->vm_mod_count++] = (registered_vm_mod_t){vm_mod, base_slot, fn_count};
+    session->vm_mods[session->vm_mod_count++] = (registered_vm_mod_t){
+        .vm_mod = vm_mod,
+        .slots = mod_slots,
+        .first_slot = base_slot,
+        .fn_count = fn_count,
+        .min_allowed_revision = 0u,
+        .has_published = false,
+        .max_published_revision = 0u,
+        .max_known_revision = 0u,
+    };
     pthread_mutex_unlock(&session->mu);
 
     free(uids);
@@ -1257,6 +1243,84 @@ stag_interop_status_t stag_interop_tier_up(stag_interop_session_t *session,
     return STAG_INTEROP_OK;
 }
 
+/* Unified commit path (caller holds session->mu). Used by BOTH synchronous
+   bind_or_tier_up_module and async stag_interop_commit_tiered_module. */
+static stag_interop_status_t commit_tiered_module_locked(stag_interop_session_t *session,
+                                                         registered_vm_mod_t *reg,
+                                                         bool check_revision,
+                                                         uint64_t revision,
+                                                         bool publish_all,
+                                                         void *bind_addr,
+                                                         void *const *compiled_fns,
+                                                         uint32_t fn_count,
+                                                         void *const *globals_ptrs,
+                                                         void *const *statics_ptrs,
+                                                         const uint32_t *exn_ids,
+                                                         void *const *stub_ptrs,
+                                                         const char *err_prefix,
+                                                         bool *stale_out,
+                                                         char **err_out) {
+    if (stale_out) *stale_out = false;
+    const char *pfx = err_prefix ? err_prefix : "stag_interop_tier_up_module";
+
+    if (!bind_addr || fn_count != reg->fn_count ||
+        (fn_count > 0u && (!compiled_fns || !stub_ptrs))) {
+        set_err(err_out, "%s: invalid commit arguments", pfx);
+        return STAG_INTEROP_ERR_INVALID_ARG;
+    }
+
+    if (check_revision) {
+        if (revision < reg->min_allowed_revision ||
+            (reg->has_published && revision <= reg->max_published_revision)) {
+            if (stale_out) *stale_out = true;
+            return STAG_INTEROP_OK;
+        }
+    }
+
+    for (uint32_t i = 0; i < fn_count; ++i) {
+        if (!compiled_fns[i] || is_known_stub_or_vm_entry_locked(session, compiled_fns[i])) {
+            set_err(err_out, "%s: invalid compiled function pointer at index %" PRIu32, pfx, i);
+            return STAG_INTEROP_ERR_INVALID_ARG;
+        }
+    }
+
+    if (stag_interop_claim_bind_fn(session, bind_addr) != STAG_INTEROP_OK) {
+        set_err(err_out, "%s: tiered ORC module already bound", pfx);
+        return STAG_INTEROP_ERR_INVALID_ARG;
+    }
+
+    /* Invoke @<prefix>_bind once (pure stores into freshly-loaded module's
+       private globals; zero GC/callbacks; happens-before slot publications). */
+    stag_tiered_bind_fn bind_fn = NULL;
+    memcpy(&bind_fn, &bind_addr, sizeof bind_fn);
+    bind_fn(globals_ptrs, statics_ptrs, exn_ids, stub_ptrs);
+
+    if (publish_all) {
+        for (uint32_t i = 0; i < fn_count; ++i) {
+            stag_atomic_ptr_store(&reg->slots[i].target, compiled_fns[i]);
+        }
+        if (check_revision) {
+            reg->has_published = true;
+            reg->max_published_revision = revision;
+            if (revision > reg->max_known_revision) {
+                reg->max_known_revision = revision;
+            }
+        } else {
+            uint64_t sync_rev = reg->has_published
+                ? (reg->max_published_revision < UINT64_MAX
+                       ? reg->max_published_revision + 1u
+                       : UINT64_MAX)
+                : 1u;
+            if (reg->min_allowed_revision > sync_rev) sync_rev = reg->min_allowed_revision;
+            if (reg->max_known_revision > sync_rev) sync_rev = reg->max_known_revision;
+            reg->has_published = true;
+            reg->max_published_revision = sync_rev;
+            reg->max_known_revision = sync_rev;
+        }
+    }
+    return STAG_INTEROP_OK;
+}
+
 static stag_interop_status_t bind_or_tier_up_module(stag_interop_session_t *session,
                                                     stag_vm_module_t *vm_mod,
                                                     const char *orc_module_name,
@@ -1319,13 +1383,7 @@ static stag_interop_status_t bind_or_tier_up_module(stag_interop_session_t *sess
     free(sym_buf);
 
     pthread_mutex_lock(&session->mu);
-    const registered_vm_mod_t *reg = NULL;
-    for (uint32_t i = 0; i < session->vm_mod_count; ++i) {
-        if (session->vm_mods[i].vm_mod == vm_mod) {
-            reg = &session->vm_mods[i];
-            break;
-        }
-    }
+    registered_vm_mod_t *reg = find_registered_vm_mod_locked(session, vm_mod);
     if (!reg) {
         pthread_mutex_unlock(&session->mu);
         set_err(err_out, "stag_interop_tier_up_module: VM module not registered in session");
@@ -1363,28 +1421,6 @@ static stag_interop_status_t bind_or_tier_up_module(stag_interop_session_t *sess
         return STAG_INTEROP_ERR_INVALID_ARG;
     }
 
-    for (uint32_t i = 0; i < session->bound_bind_count; ++i) {
-        if (session->bound_bind_fns[i] == bind_addr) {
-            pthread_mutex_unlock(&session->mu);
-            set_err(err_out, "stag_interop_tier_up_module: tiered ORC module already bound");
-            return STAG_INTEROP_ERR_INVALID_ARG;
-        }
-    }
-
-    for (uint32_t i = 0; i < vm_fn_count; ++i) {
-        if (!compiled_fns[i] || is_known_stub_or_vm_entry_locked(session, compiled_fns[i])) {
-            pthread_mutex_unlock(&session->mu);
-            set_err(err_out, "stag_interop_tier_up_module: invalid compiled function pointer at index %" PRIu32, i);
-            return STAG_INTEROP_ERR_INVALID_ARG;
-        }
-    }
-
-    if (!reserve_bound_bind_fns_locked(session, 1u)) {
-        pthread_mutex_unlock(&session->mu);
-        set_err(err_out, "stag_interop_tier_up_module: out of memory");
-        return STAG_INTEROP_ERR_OOM;
-    }
-
     void **globals_ptrs = NULL;
     if (vm_global_count > 0u) {
         globals_ptrs = malloc((size_t)vm_global_count * sizeof *globals_ptrs);
@@ -1404,20 +1440,15 @@ static stag_interop_status_t bind_or_tier_up_module(stag_interop_session_t *sess
         }
     }
 
-    /* Record bind_addr and invoke @<prefix>_bind once (zero GC/callbacks). */
-    session->bound_bind_fns[session->bound_bind_count++] = bind_addr;
-    stag_tiered_bind_fn bind_fn = NULL;
-    memcpy(&bind_fn, &bind_addr, sizeof bind_fn);
-    bind_fn(globals_ptrs, statics_ptrs, exn_ids, stub_ptrs);
+    stag_interop_status_t st = commit_tiered_module_locked(
+        session, reg, /*check_revision=*/false, /*revision=*/0u, publish_all,
+        bind_addr, compiled_fns, vm_fn_count,
+        globals_ptrs, statics_ptrs, exn_ids, stub_ptrs,
+        "stag_interop_tier_up_module", NULL, err_out);
     free(globals_ptrs);
-
-    if (publish_all) {
-        for (uint32_t i = 0; i < vm_fn_count; ++i) {
-            stag_dispatch_slot_t *slot = session->slot_index[reg->first_slot + i];
-            stag_atomic_ptr_store(&slot->target, compiled_fns[i]);
-        }
-    }
     pthread_mutex_unlock(&session->mu);
+
+    if (st != STAG_INTEROP_OK) return st;
 
     if (compiled_fns_out) *compiled_fns_out = compiled_fns;
     if (fn_count_out) *fn_count_out = vm_fn_count;
@@ -1597,4 +1628,137 @@ char *stag_interop_format_bridge_ir(uint32_t argc, const uint8_t *arg_tys, uint8
         return NULL;
     }
     return ir.data;
+}
+
+/* ============================================================================
+ * Package-private helpers for Milestone I4 (stag_bg_jit.c)
+ * ============================================================================ */
+
+bool stag_interop_claim_bg_jit(stag_interop_session_t *session, void *owner) {
+    if (!session || !owner) return false;
+    pthread_mutex_lock(&session->mu);
+    if (session->bg_jit_owner != NULL) {
+        pthread_mutex_unlock(&session->mu);
+        return false;
+    }
+    session->bg_jit_owner = owner;
+    pthread_mutex_unlock(&session->mu);
+    return true;
+}
+
+void stag_interop_release_bg_jit(stag_interop_session_t *session, void *owner) {
+    if (!session || !owner) return;
+    pthread_mutex_lock(&session->mu);
+    if (session->bg_jit_owner == owner) {
+        session->bg_jit_owner = NULL;
+    }
+    pthread_mutex_unlock(&session->mu);
+}
+
+bool stag_interop_lookup_vm_mod_slots(stag_interop_session_t *session,
+                                      const stag_vm_module_t *vm_mod,
+                                      stag_dispatch_slot_t **slots_out,
+                                      uint32_t *fn_count_out) {
+    if (slots_out) *slots_out = NULL;
+    if (fn_count_out) *fn_count_out = 0u;
+    if (!session || !vm_mod) return false;
+    pthread_mutex_lock(&session->mu);
+    bool found = false;
+    for (uint32_t i = 0; i < session->vm_mod_count; ++i) {
+        if (session->vm_mods[i].vm_mod == vm_mod) {
+            if (slots_out) *slots_out = session->vm_mods[i].slots;
+            if (fn_count_out) *fn_count_out = session->vm_mods[i].fn_count;
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&session->mu);
+    return found;
+}
+
+stag_interop_status_t stag_interop_claim_bind_fn(stag_interop_session_t *session,
+                                                 void *bind_addr) {
+    if (!session || !bind_addr) return STAG_INTEROP_ERR_INVALID_ARG;
+    return stag_orc_claim_bind_addr(session->orc, bind_addr) == 0
+               ? STAG_INTEROP_OK
+               : STAG_INTEROP_ERR_ALREADY_REGISTERED;
+}
+
+bool stag_interop_check_revision_stale(stag_interop_session_t *session,
+                                       const stag_vm_module_t *vm_mod,
+                                       uint64_t revision,
+                                       bool record_if_active) {
+    if (!session || !vm_mod) return true;
+    pthread_mutex_lock(&session->mu);
+    registered_vm_mod_t *reg = find_registered_vm_mod_locked(session, vm_mod);
+    if (!reg) {
+        pthread_mutex_unlock(&session->mu);
+        return true;
+    }
+    bool stale = (revision < reg->min_allowed_revision) ||
+                 (reg->has_published && revision <= reg->max_published_revision);
+    if (!stale && record_if_active && revision > reg->max_known_revision) {
+        reg->max_known_revision = revision;
+    }
+    pthread_mutex_unlock(&session->mu);
+    return stale;
+}
+
+stag_interop_status_t stag_interop_supersede_vm_mod(stag_interop_session_t *session,
+                                                    const stag_vm_module_t *vm_mod,
+                                                    uint64_t min_revision) {
+    if (!session || !vm_mod) return STAG_INTEROP_ERR_INVALID_ARG;
+    pthread_mutex_lock(&session->mu);
+    registered_vm_mod_t *reg = find_registered_vm_mod_locked(session, vm_mod);
+    if (!reg) {
+        pthread_mutex_unlock(&session->mu);
+        return STAG_INTEROP_ERR_INVALID_ARG;
+    }
+    if (min_revision > reg->min_allowed_revision) {
+        reg->min_allowed_revision = min_revision;
+    }
+    if (min_revision > reg->max_known_revision) {
+        reg->max_known_revision = min_revision;
+    }
+    pthread_mutex_unlock(&session->mu);
+    return STAG_INTEROP_OK;
+}
+
+stag_interop_status_t stag_interop_commit_tiered_module(
+    stag_interop_session_t *session,
+    const stag_vm_module_t *vm_mod,
+    bool check_revision,
+    uint64_t revision,
+    bool publish_all,
+    void *bind_addr,
+    void *const *compiled_fns,
+    uint32_t fn_count,
+    void *const *globals_ptrs,
+    void *const *statics_ptrs,
+    const uint32_t *exn_ids,
+    void *const *stub_ptrs,
+    const char *err_prefix,
+    bool *stale_out,
+    char **err_out) {
+    clear_err(err_out);
+    if (stale_out) *stale_out = false;
+    const char *pfx = err_prefix ? err_prefix : "stag_interop_commit_tiered_module";
+    if (!session || !vm_mod) {
+        set_err(err_out, "%s: invalid arguments", pfx);
+        return STAG_INTEROP_ERR_INVALID_ARG;
+    }
+    pthread_mutex_lock(&session->mu);
+    registered_vm_mod_t *reg = find_registered_vm_mod_locked(session, vm_mod);
+    if (!reg) {
+        pthread_mutex_unlock(&session->mu);
+        set_err(err_out, "%s: VM module not registered in session", pfx);
+        return STAG_INTEROP_ERR_INVALID_ARG;
+    }
+    stag_interop_status_t st = commit_tiered_module_locked(
+        session, reg, check_revision, revision, publish_all,
+        bind_addr, compiled_fns, fn_count,
+        globals_ptrs, statics_ptrs, exn_ids, stub_ptrs,
+        pfx, stale_out, err_out);
+    pthread_mutex_unlock(&session->mu);
+    return st;
 }

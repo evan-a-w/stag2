@@ -2474,7 +2474,109 @@ static void test_q7_audit_regressions(int opt_level) {
         stag_orc_destroy(orc);
     }
 
-    printf("  [ok] q7 audit regressions (sig_hash, ORC owner, global stub set, 3-state lock, 256-arg stub unwind) (-O%d)\n", opt_level);
+    /* 6. Borrowed ORC bind-claim persistence across session teardown:
+          Session 1 binds a tiered ORC module (which flips @stag.bind_done = 1;
+          re-calling @_bind would execute @llvm.trap()). After destroying
+          Session 1 and creating Session 2 on the SAME borrowed stag_orc_t,
+          re-binding/tiering up the already-bound ORC module MUST be rejected
+          cleanly instead of trapping! */
+    {
+        stag_orc_t *orc = stag_orc_create(opt_level, &err);
+        assert(orc != NULL && err == NULL);
+
+        buf_t b = {0};
+        put_header(&b, 0u, 0u, 0u);
+        put_u32(&b, 0u); put_u32(&b, 0u); put_u32(&b, 0u); put_u32(&b, 0u); put_u32(&b, 0u);
+        put_u32(&b, 2u);
+        /* fn 0: () -> void */
+        put_u32(&b, 0u); put_u16(&b, 0u); put_u8(&b, TY_VOID); put_u8(&b, 0u);
+        put_u32(&b, VM_NO_SHADOW_DESC); put_u32(&b, 0u); put_u32(&b, 0u); put_u32(&b, 0u);
+        put_u32(&b, 0u); put_u32(&b, 0u); put_u32(&b, 0u);
+        put_u32(&b, 1u); put_instr(&b, OP_RET, 0u, 0u, 0u, 0u, 0u);
+        /* fn 1: (i64 x) -> i64 { ret x } */
+        put_u32(&b, 1u); put_u16(&b, 1u); put_u8(&b, TY_I64); put_u8(&b, 0u);
+        put_u8(&b, TY_I64);
+        put_u32(&b, VM_NO_SHADOW_DESC); put_u32(&b, 0u); put_u32(&b, 0u); put_u32(&b, 0u);
+        put_u32(&b, 0u); put_u32(&b, 0u); put_u32(&b, 0u);
+        put_u32(&b, 1u); put_instr(&b, OP_RET, 1u, 0u, 0u, 0u, 0u);
+
+        stag_rt_t *rt1 = stag_rt_init();
+        stag_interop_session_t *sess1 = NULL;
+        assert(stag_interop_create(rt1, orc, &sess1, &err) == STAG_INTEROP_OK && err == NULL);
+        stag_vm_module_t *mod1 = NULL;
+        assert(stag_vm_load(b.data, b.len, &mod1, &err) == STAG_VM_OK && err == NULL);
+        assert(stag_interop_register_vm_module(sess1, mod1, NULL, &err) == STAG_INTEROP_OK);
+        assert(stag_vm_init(mod1, rt1) == STAG_VM_OK);
+
+        uint64_t sig_hash = stag_vm_module_sig_hash(mod1);
+        char ir[2048];
+        snprintf(ir, sizeof ir,
+                 "@stag.bind_done = private global i8 0, align 1\n"
+                 "declare void @llvm.trap()\n"
+                 "define internal tailcc void @stag.fn.0(ptr %%rt) { ret void }\n"
+                 "define internal tailcc i64 @stag.fn.1(ptr %%rt, i64 %%x) {\n"
+                 "  %%r = add i64 %%x, 42\n"
+                 "  ret i64 %%r\n"
+                 "}\n"
+                 "define void @pers_bind(ptr %%g, ptr %%s, ptr %%e, ptr %%st) {\n"
+                 "  %%d = load i8, ptr @stag.bind_done, align 1\n"
+                 "  %%c = icmp ne i8 %%d, 0\n"
+                 "  br i1 %%c, label %%trap, label %%ok\n"
+                 "trap:\n"
+                 "  call void @llvm.trap()\n"
+                 "  unreachable\n"
+                 "ok:\n"
+                 "  store i8 1, ptr @stag.bind_done, align 1\n"
+                 "  ret void\n"
+                 "}\n"
+                 "@pers_meta = constant { i64, i32, i32, i32, i32 } "
+                 "{ i64 %" PRIu64 ", i32 2, i32 0, i32 0, i32 0 }, align 8\n"
+                 "@pers_fns = constant [2 x ptr] [ptr @stag.fn.0, ptr @stag.fn.1], align 8\n",
+                 sig_hash);
+        load_ir_ok(orc, "persist_bind_mod", ir);
+
+        assert(stag_interop_tier_up_module(sess1, mod1, "persist_bind_mod", "pers", &err) ==
+               STAG_INTEROP_OK && err == NULL);
+        stag_dispatch_slot_t *s1 = stag_interop_find_vm_slot(sess1, mod1, 1u);
+        uint8_t pty = TY_I64;
+        uint64_t arg = 10u, rv = 0u;
+        assert(stag_interop_call_native(sess1, s1->stub_ptr, 1u, &arg, &pty, TY_I64, &rv, &err) ==
+               STAG_INTEROP_OK && rv == 52u);
+
+        /* Tear down session 1 while keeping borrowed ORC alive! */
+        stag_rt_destroy(rt1);
+        stag_interop_destroy(sess1);
+        stag_vm_destroy(mod1);
+
+        /* Successor session 2 on the SAME borrowed ORC must reject re-binding! */
+        stag_rt_t *rt2 = stag_rt_init();
+        stag_interop_session_t *sess2 = NULL;
+        assert(stag_interop_create(rt2, orc, &sess2, &err) == STAG_INTEROP_OK && err == NULL);
+        stag_vm_module_t *mod2 = NULL;
+        assert(stag_vm_load(b.data, b.len, &mod2, &err) == STAG_VM_OK && err == NULL);
+        free(b.data);
+        assert(stag_interop_register_vm_module(sess2, mod2, NULL, &err) == STAG_INTEROP_OK);
+        assert(stag_vm_init(mod2, rt2) == STAG_VM_OK);
+
+        assert(stag_interop_tier_up_module(sess2, mod2, "persist_bind_mod", "pers", &err) ==
+               STAG_INTEROP_ERR_INVALID_ARG);
+        assert(err != NULL && strstr(err, "already bound") != NULL);
+        free(err);
+
+        void *const *fns = NULL;
+        uint32_t fcount = 0u;
+        assert(stag_interop_bind_tiered_module(sess2, mod2, "persist_bind_mod", "pers",
+                                               &fns, &fcount, &err) == STAG_INTEROP_ERR_INVALID_ARG);
+        assert(err != NULL && strstr(err, "already bound") != NULL && fns == NULL && fcount == 0u);
+        free(err);
+
+        stag_rt_destroy(rt2);
+        stag_interop_destroy(sess2);
+        stag_vm_destroy(mod2);
+        stag_orc_destroy(orc);
+    }
+
+    printf("  [ok] q7 audit regressions (sig_hash, ORC owner, global stub set, 3-state lock, 256-arg stub unwind, ORC bind persistence) (-O%d)\n", opt_level);
 }
 
 /* ============================================================================

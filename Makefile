@@ -64,8 +64,9 @@ $(vm_archive): $(vm_dir)/build.sh $(vm_dir)/stag_vm.c $(vm_dir)/stag_vm_abi.S $(
 	bash $(vm_dir)/build.sh $(@D)
 
 $(interop_archive): $(interop_dir)/build.sh $(interop_dir)/stag_interop.c $(interop_dir)/stag_interop.h \
-                    $(vm_dir)/stag_vm.h $(vm_dir)/stag_vm_format.h $(jit)/stag_orc.h \
-                    $(wildcard $(runtime)/*.h) $(native)/include/stag_ffi.h
+                    $(interop_dir)/stag_interop_internal.h $(interop_dir)/stag_bg_jit.c \
+                    $(interop_dir)/stag_bg_jit.h $(vm_dir)/stag_vm.h $(vm_dir)/stag_vm_format.h \
+                    $(jit)/stag_orc.h $(wildcard $(runtime)/*.h) $(native)/include/stag_ffi.h
 	mkdir -p $(@D)
 	bash $(interop_dir)/build.sh $(@D)
 
