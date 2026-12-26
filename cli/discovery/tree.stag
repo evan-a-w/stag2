@@ -4,7 +4,14 @@ module L = Core.List
 
 module F = Source.File_id
 
-type t = {root : string; manifest : Project.Manifest.t; settings : Project.Settings.t}
+type dep = {name : string; root : string; is_path : bool}
+
+type t = {
+  root : string;
+  manifest : Project.Manifest.t;
+  settings : Project.Settings.t;
+  deps : list[dep];
+}
 
 let join dir name =
   match dir with
@@ -38,6 +45,32 @@ let contents root overlays path =
   | Some text -> text
   | None -> read root path
 
+let overlays_for_root root overlays =
+  let prefix =
+    match S.ends_with "/" root with
+    | true -> root
+    | false -> S.append root "/"
+  in
+  let convert pair =
+    match pair with
+    | id, text ->
+      match S.equal (F.root id) root with
+      | true -> Some (id, text)
+      | false ->
+        match F.root id with
+        | "" -> None
+        | r ->
+          let full = join r (F.path id) in
+          match S.starts_with prefix full with
+          | false -> None
+          | true ->
+            let rel = S.drop_prefix full (S.length prefix) in
+            match S.is_empty rel with
+            | true -> None
+            | false -> Some (F.create root rel, text)
+  in
+  L.filter_map convert overlays
+
 module M = Core.Map
 module H = Host.Platform
 
@@ -63,8 +96,9 @@ let additions overlays =
   in
   L.fold_left add M.empty overlays
 
-let discover watch root settings overlays =
-  let virtuals = additions overlays in
+let discover_root watch root settings libraries_only overlays exclude_roots =
+  let root_overlays = overlays_for_root root overlays in
+  let virtuals = additions root_overlays in
   let stanzas = [||] in
   let sources = [||] in
   let walk relative on_disk =
@@ -121,16 +155,24 @@ let discover watch root settings overlays =
         (match S.get name 0 with
          | '.' | '_' -> ()
          | _ ->
-           match Project.Settings.ignored settings path with
+           let pruned =
+             match S.equal full root with
+             | true -> false
+             | false -> M.mem S.compare exclude_roots full
+           in
+           match pruned with
            | true -> ()
-           | false -> walk path (Core.Bool.not (Core.Option.is_some virtual_kind)))
+           | false ->
+             match Project.Settings.ignored settings path with
+             | true -> ()
+             | false -> walk path (Core.Bool.not (Core.Option.is_some virtual_kind)))
       | Ok Host.Platform.File ->
         match (name, source) with
         | "stag", _ ->
           watch full;
           Array.push
             stanzas
-            (Source.Snapshot.create (F.create root path) (contents root overlays path))
+            (Source.Snapshot.create (F.create root path) (contents root root_overlays path))
         | _, true -> Array.push sources (F.create root path)
         | _, false ->
           match S.ends_with ".c" name with
@@ -148,7 +190,7 @@ let discover watch root settings overlays =
       | Some st -> st
       | None ->
         let path = join relative "stag" in
-        let snap = Source.Snapshot.create (F.create root path) (contents root overlays path) in
+        let snap = Source.Snapshot.create (F.create root path) (contents root root_overlays path) in
         let st = match Project.Stanza.parse snap with Ok st -> st | Error _ -> None in
         cached.* <- Some st;
         st
@@ -167,19 +209,79 @@ let discover watch root settings overlays =
       | _ -> match unsaved names special_interface n with true -> entry n (Some k) | false -> ()) pending.*
   in
   walk "" true;
-  match
-    Project.Manifest.load (Array.to_list stanzas) (Array.to_list sources)
-  with
-  | Error errors -> Error errors
-  | Ok manifest -> Ok {root = root; manifest = manifest; settings = settings}
+  Project.Manifest.load_declarations libraries_only (Array.to_list stanzas) (Array.to_list sources)
 
-let load root overlays = load_tracking (fun _ -> ()) root overlays
+let is_root_target (tree : t) (target : Project.Target.declaration) =
+  let span = Source.Origin.primary (Project.Target.declared target).name.origin in
+  let file = Source.Snapshot.file (Source.Span.snapshot span) in
+  S.equal (F.root file) tree.root
 
-let load_tracking watch root overlays =
+let root_targets (tree : t) =
+  L.filter (is_root_target tree) (Project.Manifest.targets tree.manifest)
+
+let load_settings watch root overlays =
   watch (join root "stag-project");
+  let root_overlays = overlays_for_root root overlays in
   let file = F.create root "stag-project" in
-  let source = Source.Snapshot.create file (contents root overlays (F.path file)) in
-  match Project.Settings.parse source with
-  | Error errors -> Error errors
-  | Ok settings -> discover watch root settings overlays
+  let source = Source.Snapshot.create file (contents root root_overlays (F.path file)) in
+  Project.Settings.parse source
 
+let resolve_only mode root =
+  match load_settings (fun _ -> ()) root [] with
+  | Error errors -> Error errors
+  | Ok settings ->
+    match Deps.resolve mode (fun _ -> ()) root settings [] with
+    | Error errors -> Error errors
+    | Ok resolved ->
+      Ok (L.map (fun (r : Deps.resolved) -> {name = r.name; root = r.root; is_path = r.is_path}) resolved)
+
+let load_with_deps mode watch on_dep_root root overlays =
+  match load_settings watch root overlays with
+  | Error errors -> Error errors
+  | Ok settings ->
+    match Deps.resolve_tracking mode watch on_dep_root root settings overlays with
+    | Error errors -> Error errors
+    | Ok resolved ->
+      let errors = [||] in
+      let all_decls = [||] in
+      let collect res =
+        match res with
+        | Error ds -> L.iter (Array.push errors) ds
+        | Ok decls -> L.iter (Array.push all_decls) decls
+      in
+      let all_roots =
+        L.fold_left
+          (fun acc (r : Deps.resolved) -> M.add S.compare acc r.root ())
+          (M.add S.compare M.empty root ())
+          resolved
+      in
+      collect (discover_root watch root settings false overlays all_roots);
+      let seen_roots = Ptr.make (M.add S.compare M.empty root ()) in
+      L.iter
+        (fun (r : Deps.resolved) ->
+           match M.mem S.compare seen_roots.* r.root with
+           | true -> ()
+           | false ->
+             seen_roots.* <- M.add S.compare seen_roots.* r.root ();
+             collect (discover_root watch r.root r.settings true overlays all_roots))
+        resolved;
+      let deps = L.map (fun (r : Deps.resolved) -> {name = r.name; root = r.root; is_path = r.is_path}) resolved in
+      match Project.Manifest.create (Array.to_list all_decls) with
+      | Error ds ->
+        L.iter (Array.push errors) ds;
+        Error (Array.to_list errors)
+      | Ok manifest ->
+        match Array.length errors with
+        | 0 -> Ok {root = root; manifest = manifest; settings = settings; deps = deps}
+        | _ -> Error (Array.to_list errors)
+
+let load_with mode watch root overlays = load_with_deps mode watch (fun _ -> ()) root overlays
+
+let load root overlays = load_with Deps.Normal (fun _ -> ()) root overlays
+
+let load_mode mode root overlays = load_with mode (fun _ -> ()) root overlays
+
+let load_tracking watch root overlays = load_with Deps.Offline watch root overlays
+
+let load_tracking_with_deps watch on_dep_root root overlays =
+  load_with_deps Deps.Offline watch on_dep_root root overlays

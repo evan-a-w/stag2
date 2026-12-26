@@ -8,7 +8,11 @@ module L = Core.List
 
 module Stanza_flags = Cache_key.Flags
 
-type edit = Disk of string * option[string] | Overlay of string * option[string]
+type edit =
+  | Disk of string * option[string]
+  | Overlay of string * option[string]
+  | Disk_file of Source.File_id.t * option[string]
+  | Overlay_file of Source.File_id.t * option[string]
 type progress = Stable | Paused
 type observation['a] = Pending | Current of int * 'a | Closed
 type kind = Implementation | Interface
@@ -203,7 +207,7 @@ type group_output = {
   key : string;
   cacheable : bool;
   from_overlay : bool;
-  snapshots : M.t[string, Source.Snapshot.t, gc];
+  snapshots : M.t[Source.File_id.t, Source.Snapshot.t, gc];
 }
 
 type group_result = Shared.t[result[group_output, group_error]]
@@ -221,6 +225,7 @@ end
 
 module Cache_ctx = struct
   type t = {
+    workspace_root : string;
     store : option[Store.t];
     prelude_key : string;
     checked_groups_count : Shared.t[int];
@@ -390,10 +395,10 @@ end
 type t = {
   root : string;
   state : I.State.t;
-  files : H.t[string, Entry.t];
-  visible : Sink.Memo.t[string, visible_node];
-  implementations : Sink.Memo.t[string, parsed_file];
-  interfaces : Sink.Memo.t[string, parsed_file];
+  files : H.t[Source.File_id.t, Entry.t];
+  visible : Sink.Memo.t[Source.File_id.t, visible_node];
+  implementations : Sink.Memo.t[Source.File_id.t, parsed_file];
+  interfaces : Sink.Memo.t[Source.File_id.t, parsed_file];
   groups : Group_cache.t;
   cache_ctx : Cache_ctx.t;
   parsed_count : Shared.t[int];
@@ -410,22 +415,18 @@ type subscription['a] = {
 let bump (counter : Shared.t[int]) =
   Shared.set counter (Int.add (Shared.get counter) 1)
 
-let ensure_entry files state path =
-  H.find_or_add files path (fun (_ : unit) -> Entry.create state)
+let ensure_entry files state id =
+  H.find_or_add files id (fun (_ : unit) -> Entry.create state)
 
-let resolve_file root files state table id =
-  match String.equal (Source.File_id.root id) root with
-  | false -> None
-  | true ->
-    let path = Source.File_id.path id in
-    let _ = ensure_entry files state path in
-    Some (Sink.Memo.get table path)
+let resolve_file files state table id =
+  let _ = ensure_entry files state id in
+  Some (Sink.Memo.get table id)
 
-let resolve_units root files state visible implementations interfaces units =
+let resolve_units files state visible implementations interfaces units =
   let one (u : Project.Target.Unit.t) =
-    let impl_vis = resolve_file root files state visible u.implementation in
+    let impl_vis = resolve_file files state visible u.implementation in
     let impl_parsed =
-      resolve_file root files state implementations u.implementation
+      resolve_file files state implementations u.implementation
     in
     let api =
       match u.interface_file with
@@ -433,8 +434,8 @@ let resolve_units root files state visible implementations interfaces units =
       | Some id ->
         Some
           (id,
-           resolve_file root files state visible id,
-           resolve_file root files state interfaces id)
+           resolve_file files state visible id,
+           resolve_file files state interfaces id)
     in
     {
       Unit_nodes.name = u.name;
@@ -447,29 +448,35 @@ let resolve_units root files state visible implementations interfaces units =
   Array.of_list (Core.List.map one units)
 
 let merge_snapshots base extra =
-  M.fold (fun k v acc -> M.add String.compare acc k v) extra base
+  M.fold (fun k v acc -> M.add Source.File_id.compare acc k v) extra base
 
 type dep_acc = {
   da_groups : list[Session.Compiler.group];
   da_keys : list[string];
   da_cacheable : bool;
   da_overlay : bool;
-  da_snaps : M.t[string, Source.Snapshot.t, gc];
+  da_snaps : M.t[Source.File_id.t, Source.Snapshot.t, gc];
 }
 
 type vis_acc = {
   va_units : list[Cache_key.Unit_entry.t];
   va_overlay : bool;
-  va_snaps : M.t[string, Source.Snapshot.t, gc];
+  va_snaps : M.t[Source.File_id.t, Source.Snapshot.t, gc];
 }
 
 let group_body
     (dep_nodes : array[I.t[group_result]])
     (unit_nodes : array[Unit_nodes.t])
     (action : Group_action.t) =
+  let workspace_root =
+    match action with
+    | Group_action.Check (_, _, ctx) -> ctx.workspace_root
+    | Group_action.Reject_library_interface _ -> ""
+  in
   let shared_deps = Shared.make dep_nodes in
   let shared_units = Shared.make unit_nodes in
   let shared_action = Shared.make action in
+  let shared_root = Shared.make workspace_root in
   fun (reader : I.Reader.t) =>
     (* Phase 1: read dependency groups *)
     let read_deps
@@ -537,9 +544,8 @@ let group_body
             | None -> Shared.make (Error (Missing_file impl_id))
             | Some impl_vf ->
               let u = (Shared.get shared_units).[i] in
-              let impl_path = Source.File_id.path impl_id in
               let prev = Shared.get acc in
-              let snaps1 = M.add String.compare prev.va_snaps impl_path impl_vf.vf_snapshot in
+              let snaps1 = M.add Source.File_id.compare prev.va_snaps impl_id impl_vf.vf_snapshot in
               let ov1 =
                 match prev.va_overlay with
                 | true -> true
@@ -547,9 +553,10 @@ let group_body
               in
               match u.interface_file with
               | None ->
+                let ws_root = Shared.get shared_root in
                 let entry = {
                   Cache_key.Unit_entry.name = u.name;
-                  impl_path = impl_path;
+                  impl_id = Cache_key.normalize_id ws_root impl_id;
                   impl_digest = impl_vf.vf_digest;
                   api = None;
                 } in
@@ -570,20 +577,20 @@ let group_body
                 | None -> Shared.make (Error (Missing_file api_id))
                 | Some api_vf ->
                   let u2 = (Shared.get shared_units).[i] in
-                  let api_path = Source.File_id.path api_id in
                   let snaps2 =
-                    M.add String.compare (Shared.get shared_snaps1) api_path api_vf.vf_snapshot
+                    M.add Source.File_id.compare (Shared.get shared_snaps1) api_id api_vf.vf_snapshot
                   in
                   let ov2 =
                     match ov1 with
                     | true -> true
                     | false -> api_vf.vf_from_overlay
                   in
+                  let ws_root = Shared.get shared_root in
                   let entry = {
                     Cache_key.Unit_entry.name = u2.name;
-                    impl_path = impl_path;
+                    impl_id = Cache_key.normalize_id ws_root impl_id;
                     impl_digest = Shared.get shared_impl_digest;
-                    api = Some (api_path, api_vf.vf_digest);
+                    api = Some (Cache_key.normalize_id ws_root api_id, api_vf.vf_digest);
                   } in
                   read_visible
                     (Int.add i 1)
@@ -630,7 +637,9 @@ let group_body
                   (fun (u : Cache_key.Unit_entry.t) -> L.append namespace [u.name])
                   vis_info.va_units
               in
-              let snap_lookup path = M.find String.compare vis_info.va_snaps path in
+              let snap_lookup id =
+                M.find Source.File_id.compare vis_info.va_snaps (Cache_key.resolve_id ctx.workspace_root id)
+              in
               let hit =
                 match store.read key with
                 | None ->
@@ -702,7 +711,8 @@ let group_body
                       | Some store, true, false ->
                         store.write
                           key_final
-                          (Session.Compiler.encode_group
+                          (Session.Compiler.encode_group_for
+                             ctx.workspace_root
                              store.digest
                              d_final.da_groups
                              group)
@@ -833,7 +843,7 @@ let canonical_deps (deps : list[Group_cache.entry]) =
 
 let create_with_store (limits : Limits.t) (store : Store.t) (root : string) =
   let state = I.State.create () in
-  let files : H.t[string, Entry.t] = H.create 16 in
+  let files : H.t[Source.File_id.t, Entry.t] = H.create 16 in
   let parsed_count = Shared.make 0 in
   let checked_groups_count = Shared.make 0 in
   let cache_hits_count = Shared.make 0 in
@@ -850,6 +860,7 @@ let create_with_store (limits : Limits.t) (store : Store.t) (root : string) =
     | Some s -> Session.Compiler.prelude_digest s.digest
   in
   let cache_ctx : Cache_ctx.t = {
+    workspace_root = root;
     store = enabled_store;
     prelude_key = prelude_key;
     checked_groups_count = checked_groups_count;
@@ -862,11 +873,10 @@ let create_with_store (limits : Limits.t) (store : Store.t) (root : string) =
     Sink.Memo.create
       state
       {Sink.Memo.Config.warm = limits.visible}
-      (fun (path : string) ->
-         let entry : Entry.t = H.find_exn files path in
+      (fun (id : Source.File_id.t) ->
+         let entry : Entry.t = H.find_exn files id in
          let overlay = I.Var.watch entry.overlay in
          let disk = I.Var.watch entry.disk in
-         let id = Source.File_id.create root path in
          fun (reader : I.Reader.t) =>
            let current = yield_from (I.read overlay) reader in
            match
@@ -895,8 +905,8 @@ let create_with_store (limits : Limits.t) (store : Store.t) (root : string) =
     Sink.Memo.create
       state
       {Sink.Memo.Config.warm = warm}
-      (fun (path : string) ->
-         let node = Sink.Memo.get visible path in
+      (fun (id : Source.File_id.t) ->
+         let node = Sink.Memo.get visible id in
          fun (reader : I.Reader.t) =>
            let vis = yield_from (I.read node) reader in
            Shared.make
@@ -927,15 +937,17 @@ let create_with_limits (limits : Limits.t) (root : string) =
 
 let create (root : string) = create_with_limits Limits.default root
 
-let entry (t : t) path = ensure_entry t.files t.state path
+let entry (t : t) id = ensure_entry t.files t.state id
 
 let apply (t : t) edits =
   I.State.cancel t.state;
   Core.List.iter
     (fun edit ->
        match edit with
-       | Disk (path, bytes) -> I.Var.set (entry t path).disk bytes
-       | Overlay (path, bytes) -> I.Var.set (entry t path).overlay bytes)
+       | Disk (path, bytes) -> I.Var.set (entry t (Source.File_id.create t.root path)).disk bytes
+       | Overlay (path, bytes) -> I.Var.set (entry t (Source.File_id.create t.root path)).overlay bytes
+       | Disk_file (id, bytes) -> I.Var.set (entry t id).disk bytes
+       | Overlay_file (id, bytes) -> I.Var.set (entry t id).overlay bytes)
     edits;
   t.revision.* <- Int.add t.revision.* 1;
   t.pending.* <- true
@@ -945,12 +957,13 @@ let observe_node (t : t) pinned node =
   {owner = t; observer = Ptr.make (Some (I.Observer.create node)); pinned = pinned}
 
 let subscribe (t : t) path =
-  let _ = entry t path in
+  let id = Source.File_id.create t.root path in
+  let _ = entry t id in
   observe_node
     t
     []
     (I.map
-       (Sink.Memo.get t.visible path)
+       (Sink.Memo.get t.visible id)
        (fun v ->
           match Shared.get v with
           | None -> None
@@ -962,13 +975,13 @@ let parse (t : t) kind path =
     | Implementation -> t.implementations
     | Interface -> t.interfaces
   in
-  let _ = entry t path in
-  observe_node t [] (I.map (Sink.Memo.get memo path) Shared.get)
+  let id = Source.File_id.create t.root path in
+  let _ = entry t id in
+  observe_node t [] (I.map (Sink.Memo.get memo id) Shared.get)
 
 let check (t : t) units =
   let unit_nodes =
     resolve_units
-      t.root
       t.files
       t.state
       t.visible
@@ -1034,7 +1047,7 @@ let inspect_interfaces (t : t) plan =
   let resolved = H.create 16 in
   let find target = H.find_exn resolved (Project.Target.name target) in
   let parsed table id =
-    match resolve_file t.root t.files t.state table id with
+    match resolve_file t.files t.state table id with
     | None -> I.return t.state (Missing id)
     | Some node ->
       I.map node (fun data ->
@@ -1156,7 +1169,6 @@ let project_node (t : t) plan collect_all =
             (fun dep_nodes ->
                let unit_nodes =
                  resolve_units
-                   t.root
                    t.files
                    t.state
                    t.visible
@@ -1178,7 +1190,6 @@ let project_node (t : t) plan collect_all =
         let dep_nodes = Array.of_list (Core.List.map Resolved.node dep_resolved) in
         let unit_nodes =
           resolve_units
-            t.root
             t.files
             t.state
             t.visible
@@ -1206,7 +1217,7 @@ let project_node (t : t) plan collect_all =
      typechecking, so edits must not evict reusable Stag groups. *)
   let watch_sources target node =
     let watch id acc =
-      let visible = resolve_file t.root t.files t.state t.visible id in
+      let visible = resolve_file t.files t.state t.visible id in
       match visible with
       | None -> I.return t.state (Shared.make (Error (Origin (Missing_file id))))
       | Some source ->
