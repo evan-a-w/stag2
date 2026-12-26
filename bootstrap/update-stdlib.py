@@ -197,7 +197,6 @@ end
         + literals
         + expr
         + (ROOT / "bootstrap/macro_diagnostics.stag.in").read_text()
-        + (ROOT / "bootstrap/inspection.stag.in").read_text() + "\n"
         + (ROOT / "bootstrap/typed_tree.stag.in").read_text()
         + "\n"
         + section("  module Type = struct", "  module Layout = struct")

@@ -119,26 +119,7 @@ Use `Stag.Expansion.emit syntax` for a successful expansion without warnings. `S
 
 ## Inspecting quoted code
 
-`Stag.Code.inspect` describes a quote after its body has been checked. Inspection never runs the quoted expression. A macro can inspect syntax-only code, including a reference to a runtime parameter.
-
-```stag
-module I = Stag.Inspection
-
-let result_type q =
-  match Stag.Code.inspect q with
-  | I.Node (_, I.Shape.Named (ty, []), _) -> Some (Stag.Type_ref.name ty)
-  | _ -> None
-
-let numeric = result_type .< Int.div 1 0 >.
-```
-
-Here `numeric` is `Some "int"`. A node carries its elaborated form, type shape and immediate children. Application nodes contain the function and argument, including inserted implicit arguments. A match contains the subject followed by each pattern and body. A binding records its optional identifier, quantified variables and scheme body. Compare identifier numbers and type variable numbers only within their respective namespaces in one inspection. Use `Stag.Value_ref` and `Stag.Type_ref` for resolved global and nominal references.
-
-The tree records the types at the definition of the quote. Generic variables stay generic when the code is subsequently instantiated. A nested quote is a leaf, and unfilled splice slots appear as holes. `Sealed` protects private code using the same lexical visibility rules as `Stag.Code.erase`. Forms without a dedicated constructor use `Other`, and unsupported type shapes use `Opaque`. Type shapes omit modes and layout details and cannot serve as type equality witnesses.
-
-### Structured inspection
-
-`Stag.Code.typed` returns a `Stag.Typed.Expr.t`. It enforces the same visibility rules as `Stag.Code.inspect`, which projects the structured tree into the older list-of-children format. Neither operation evaluates the quotation.
+`Stag.Code.typed` returns a `Stag.Typed.Expr.t` after the checker has elaborated the quotation. It never executes the quoted expression. A macro can inspect syntax-only code, including a reference to a runtime parameter.
 
 ```stag
 module E = Stag.Typed.Expr
@@ -157,9 +138,11 @@ let same_global a b =
 
 Compare resolved references within one program using `equal` in `Stag.Value_ref`, `Type_ref`, `Constructor_ref` or `Field_ref`. Display names alone cannot distinguish shadowed bindings. Local numbers and generic variable numbers each have their own scope within one inspection.
 
+The compiler and the snapshot share descriptor definitions and traversal order through `Stag.Typed_tree.Make`. The snapshot owns its data. It contains no live solver cells or compiler placement information. To annotate a descriptor explicitly, use `E.desc[E.t, E.pattern, E.binding, E.arm]` for expressions or `E.pattern_desc[E.pattern]` for patterns. In a member pattern `E.Member (_, child)`, the first field is unit in the public snapshot.
+
 A visible node contains a type shape, source origin, representation metadata and boxed descriptor. `Origin.Source` carries a project root, relative path, 64-bit FNV-1a content fingerprint and half-open byte range. The fingerprint can flag stale source and can collide. It is separate from the expansion-local handles used by macro diagnostics.
 
-`Instantiation.Arguments` carries scheme arguments in quantifier order. `Unavailable` means that no final scheme is available, including for primitives. `Stag.Typed.iter` visits expressions in preorder. Match arms and coroutine parameters expose patterns separately. Consumers translating code should reject unsupported forms, including opaque extensions, sealed nodes and unresolved holes.
+`Instantiation.Arguments` carries scheme arguments in quantifier order. `Unavailable` means that no final scheme is available, including for primitives. `Stag.Typed.iter` visits expressions in preorder. Structural record extensions visit the new field values before the base. Record updates visit the base first. Match arms and coroutine parameters expose patterns separately. Consumers translating code should reject unsupported forms, including opaque extensions, sealed nodes and unresolved holes.
 
 ## Numeric types
 
