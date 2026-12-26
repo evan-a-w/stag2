@@ -1,5 +1,5 @@
 # Let the Stag project driver track source and dependency changes.
-.PHONY: all stag2 stag2_build js vm interop prepare clean
+.PHONY: all stag2 stag2_build js vm interop orc prepare clean
 
 all: stag2 stag2_build
 stag2: _build/stag2
@@ -23,7 +23,7 @@ export NODE_OPTIONS := --max-old-space-size=12288 $(NODE_OPTIONS)
 .PHONY: native-assets
 native-assets:
 	@real=$$(pwd -P); set --; \
-	case "$$STAG2_RUNTIME_A" in $(archive)|./$(archive)|"$$PWD/$(archive)"|"$$real/$(archive)") set -- "$$@" $(archive);; esac; \
+	case "$$STAG2_RUNTIME_A" in $(archive)|./$(archive)|"$$PWD/$(archive)"|"$$real/$(archive)") set -- "$$@" $(archive) $(vm_archive) $(interop_archive) $(orc_lib);; esac; \
 	case "$$STAG2_RUNTIME_BC" in $(bitcode)|./$(bitcode)|"$$PWD/$(bitcode)"|"$$real/$(bitcode)") set -- "$$@" $(bitcode);; esac; \
 	case "$$STAG2_JIT" in $(worker)|./$(worker)|"$$PWD/$(worker)"|"$$real/$(worker)") set -- "$$@" $(worker);; esac; \
 	if [ "$$#" -gt 0 ]; then $(MAKE) "$$@"; fi
@@ -49,10 +49,18 @@ vm_dir := $(native)/vm
 vm_archive := _build/libstag_vm.a
 interop_dir := $(native)/interop
 interop_archive := _build/libstag_interop.a
+orc_ext := $(if $(filter Darwin,$(shell uname -s)),dylib,so)
+orc_lib := _build/libstag_orc.$(orc_ext)
+
+orc: $(orc_lib)
 
 $(worker): $(jit)/build.sh $(jit)/worker.cpp $(jit)/orc_common.hpp $(jit)/host.c $(jit)/host.h
 	mkdir -p $(@D)
 	bash $(jit)/build.sh $@
+
+$(orc_lib): $(jit)/build-orc.sh $(jit)/stag_orc.cpp $(jit)/stag_orc.h $(jit)/orc_common.hpp $(runtime)/stag_rt_symbols.h
+	mkdir -p $(@D)
+	bash $(jit)/build-orc.sh $@
 
 $(archive) $(bitcode) &: $(runtime)/build.sh $(wildcard $(runtime)/stag_*.c $(runtime)/*.h) \
                                       $(native)/include/stag_ffi.h $(jit)/host.c $(jit)/host.h
@@ -65,10 +73,11 @@ $(vm_archive): $(vm_dir)/build.sh $(vm_dir)/stag_vm.c $(vm_dir)/stag_vm_abi.S $(
 
 $(interop_archive): $(interop_dir)/build.sh $(interop_dir)/stag_interop.c $(interop_dir)/stag_interop.h \
                     $(interop_dir)/stag_interop_internal.h $(interop_dir)/stag_bg_jit.c \
-                    $(interop_dir)/stag_bg_jit.h $(vm_dir)/stag_vm.h $(vm_dir)/stag_vm_format.h \
-                    $(jit)/stag_orc.h $(wildcard $(runtime)/*.h) $(native)/include/stag_ffi.h
+                    $(interop_dir)/stag_bg_jit.h $(interop_dir)/stag_live.c $(interop_dir)/stag_live.h \
+                    $(vm_dir)/stag_vm.h $(vm_dir)/stag_vm_format.h \
+                    $(jit)/stag_orc.h $(jit)/host.h $(wildcard $(runtime)/*.h) $(native)/include/stag_ffi.h
 	mkdir -p $(@D)
 	bash $(interop_dir)/build.sh $(@D)
 
 clean:
-	rm -f _build/stag2 _build/stag2_build _build/stag2.mjs _build/stag2_build.mjs $(worker) $(archive) $(bitcode) $(vm_archive) $(interop_archive)
+	rm -f _build/stag2 _build/stag2_build _build/stag2.mjs _build/stag2_build.mjs $(worker) $(archive) $(bitcode) $(vm_archive) $(interop_archive) $(orc_lib)

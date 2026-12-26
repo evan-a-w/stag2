@@ -96,6 +96,7 @@ _Noreturn void stag_rt_raise(stag_rt_t *rt, void *exn) {
     stag_exn_frame_t *f = rt->handler;
     if (!f) {
         stag_rt_print_exn(rt, stderr, exn);
+        stag_rt_shutdown_live(rt);
         exit(EXIT_FAILURE);
     }
     rt->pending = exn;

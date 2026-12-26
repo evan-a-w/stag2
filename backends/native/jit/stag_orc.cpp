@@ -4,7 +4,9 @@
 #endif
 
 #include "stag_orc.h"
+#ifndef STAG_ORC_NO_DEFAULT_CREATE
 #include "host.h"
+#endif
 #include "orc_common.hpp"
 #include "stag_rt_symbols.h"
 
@@ -76,10 +78,19 @@ static bool init_native_target_once() {
   return ok;
 }
 
-stag_orc_t *stag_orc_create(int opt_level, char **err_out) {
+stag_orc_t *stag_orc_create_with_symbols(int opt_level,
+                                         const stag_rt_symbol_t *rt_syms,
+                                         size_t rt_count,
+                                         const stag_rt_symbol_t *host_syms,
+                                         size_t host_count,
+                                         char **err_out) {
   clear_error(err_out);
   if (opt_level < 0 || opt_level > 3) {
     set_error(err_out, "stag_orc_create: opt_level must be in 0..3");
+    return nullptr;
+  }
+  if ((rt_count > 0 && !rt_syms) || (host_count > 0 && !host_syms)) {
+    set_error(err_out, "stag_orc_create: invalid symbol table");
     return nullptr;
   }
   if (!init_native_target_once()) {
@@ -116,18 +127,48 @@ stag_orc_t *stag_orc_create(int opt_level, char **err_out) {
   orc->host_jd = &*host_jd;
 
   SymbolMap symbols;
-  size_t rt_count = 0;
-  const stag_rt_symbol_t *rt_syms = stag_rt_exported_symbols(&rt_count);
-  for (size_t i = 0; i < rt_count; ++i) {
-    void *addr = reinterpret_cast<void *>(rt_syms[i].addr);
-    symbols[orc->jit->mangleAndIntern(rt_syms[i].name)] = ExecutorSymbolDef(
-        ExecutorAddr::fromPtr(addr), JITSymbolFlags::Exported);
-    orc->runtime_symbols.emplace(rt_syms[i].name, addr);
-  }
-  stag_orc_common::exposeHostCallbacks(*orc->jit, symbols);
-  for (const auto &kv : symbols) {
-    orc->runtime_symbols.emplace(std::string(*kv.first),
-                                 kv.second.getAddress().toPtr<void *>());
+  auto add_table = [&](const stag_rt_symbol_t *table, size_t count) -> bool {
+    for (size_t i = 0; i < count; ++i) {
+      if (!table[i].name || !*table[i].name || !table[i].addr) {
+        set_error(err_out, "stag_orc_create: null symbol entry");
+        return false;
+      }
+      void *addr = reinterpret_cast<void *>(table[i].addr);
+      auto mangled = orc->jit->mangleAndIntern(table[i].name);
+      auto mangled_str = std::string(*mangled);
+      auto existing_sym = symbols.find(mangled);
+      if (existing_sym != symbols.end() &&
+          existing_sym->second.getAddress() != ExecutorAddr::fromPtr(addr)) {
+        set_error(err_out,
+                  std::string("stag_orc_create: conflicting duplicate symbol ") +
+                      table[i].name);
+        return false;
+      }
+      auto existing_raw = orc->runtime_symbols.find(table[i].name);
+      if (existing_raw != orc->runtime_symbols.end() &&
+          existing_raw->second != addr) {
+        set_error(err_out,
+                  std::string("stag_orc_create: conflicting duplicate symbol ") +
+                      table[i].name);
+        return false;
+      }
+      auto existing_mangled = orc->runtime_symbols.find(mangled_str);
+      if (existing_mangled != orc->runtime_symbols.end() &&
+          existing_mangled->second != addr) {
+        set_error(err_out,
+                  std::string("stag_orc_create: conflicting duplicate symbol ") +
+                      table[i].name);
+        return false;
+      }
+      symbols[mangled] = ExecutorSymbolDef(
+          ExecutorAddr::fromPtr(addr), JITSymbolFlags::Exported);
+      orc->runtime_symbols.emplace(table[i].name, addr);
+      orc->runtime_symbols.emplace(std::move(mangled_str), addr);
+    }
+    return true;
+  };
+  if (!add_table(rt_syms, rt_count) || !add_table(host_syms, host_count)) {
+    return nullptr;
   }
 
   if (auto err = orc->runtime_jd->define(absoluteSymbols(std::move(symbols)))) {
@@ -137,6 +178,20 @@ stag_orc_t *stag_orc_create(int opt_level, char **err_out) {
 
   return orc.release();
 }
+
+#ifndef STAG_ORC_NO_DEFAULT_CREATE
+stag_orc_t *stag_orc_create(int opt_level, char **err_out) {
+  size_t rt_count = 0;
+  const stag_rt_symbol_t *rt_syms = stag_rt_exported_symbols(&rt_count);
+  const stag_rt_symbol_t host_syms[] = {
+      {"stag_input", reinterpret_cast<void (*)()>(stag_input)},
+      {"stag_output", reinterpret_cast<void (*)()>(stag_output)},
+      {"stag_write_file", reinterpret_cast<void (*)()>(stag_write_file)},
+  };
+  return stag_orc_create_with_symbols(opt_level, rt_syms, rt_count,
+                                      host_syms, 3, err_out);
+}
+#endif
 
 int stag_orc_load_ir_opt(stag_orc_t *orc, const char *module_name,
                          const char *ir_text, size_t ir_len,
@@ -155,6 +210,12 @@ int stag_orc_load_ir_opt(stag_orc_t *orc, const char *module_name,
       OptimizationLevel::O2, OptimizationLevel::O3};
   const OptimizationLevel level = opt_levels[opt_level];
   std::string name(module_name);
+
+  std::lock_guard<std::mutex> lock(orc->mu);
+  if (orc->modules.find(name) != orc->modules.end()) {
+    set_error(err_out, "stag_orc_load_ir: duplicate module name: " + name);
+    return -1;
+  }
 
   auto ctx = std::make_unique<LLVMContext>();
   SMDiagnostic diag;
@@ -194,12 +255,6 @@ int stag_orc_load_ir_opt(stag_orc_t *orc, const char *module_name,
       set_error(err_out, "stag_orc_load_ir: invalid optimised IR: " + verify_err);
       return -1;
     }
-  }
-
-  std::lock_guard<std::mutex> lock(orc->mu);
-  if (orc->modules.find(name) != orc->modules.end()) {
-    set_error(err_out, "stag_orc_load_ir: duplicate module name: " + name);
-    return -1;
   }
 
   auto jd_or_err = orc->jit->createJITDylib("stag.mod." + name);

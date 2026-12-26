@@ -593,7 +593,7 @@ static stag_vm_status_t test_native_hook(void *ctx, stag_rt_t *rt, void *callee,
     return STAG_VM_OK;
 }
 
-static void test_multimodule_ffi_and_hooks(void) {
+static void test_multimodule_ffi_and_hooks(bool tail_first) {
     /* Module A: exports static closure for fn 1(env: gc, x: i64) -> x + 100;
        entry returns pointer to fn 1 via stag_vm_call.
        Also tests Extern_c_call to host_make_greeting, malloc, free, Checkpoint,
@@ -704,6 +704,10 @@ static void test_multimodule_ffi_and_hooks(void) {
     char *err = NULL;
     assert(stag_vm_load(ba.data, ba.len, &mod_a, &err) == STAG_VM_OK);
     assert(stag_vm_load(bb.data, bb.len, &mod_b, &err) == STAG_VM_OK);
+    stag_vm_module_t *successor = NULL, *middle = NULL, *caller = NULL;
+    assert(stag_vm_load(ba.data, ba.len, &successor, &err) == STAG_VM_OK);
+    assert(stag_vm_load(ba.data, ba.len, &middle, &err) == STAG_VM_OK);
+    assert(stag_vm_load(bb.data, bb.len, &caller, &err) == STAG_VM_OK);
     free(ba.data);
     free(bb.data);
 
@@ -747,9 +751,65 @@ static void test_multimodule_ffi_and_hooks(void) {
     stag_rt_collect(rt);
     assert(stag_rt_gc_check_invariants(rt));
 
+    assert(rt->vm_modules == mod_b);
     stag_rt_destroy(rt);
+    /* Delayed disposal of A's rooted global must never unregister from
+       a successor runtime, even when the allocator reuses the address. */
+    stag_rt_t *next_rt = stag_rt_init();
+    void *next_root = NULL;
+    stag_rt_register_roots(next_rt, &next_root, 1);
+    roots *sentinel = next_rt->globals;
+    assert(!next_rt->vm_modules);
+    assert(stag_vm_register_extern(successor, "host_make_greeting", greeting_ptr) == STAG_VM_OK);
+    assert(stag_vm_set_fn_code_ptr(successor, 1, &custom_stub_slot) == STAG_VM_OK);
+    assert(stag_vm_init(successor, next_rt) == STAG_VM_OK);
+    roots *owned = next_rt->globals;
+    assert(owned->base == stag_vm_global_ptr(successor, 0) && owned->next == sentinel);
     stag_vm_destroy(mod_a);
     stag_vm_destroy(mod_b);
+    assert(next_rt->vm_modules == successor && next_rt->globals == owned);
+    stag_rt_collect(next_rt);
+    assert(stag_rt_gc_check_invariants(next_rt));
+    /* The caller at the head must still reach the tail after unlinking
+       a rooted module from the middle of the runtime's registry, while
+       rt->constants and descriptors stay valid for GC invariant checks
+       until stag_rt_destroy(next_rt) precedes stag_vm_destroy. */
+    assert(stag_vm_register_extern(middle, "host_make_greeting", greeting_ptr) == STAG_VM_OK);
+    assert(stag_vm_init(middle, next_rt) == STAG_VM_OK);
+    assert(stag_vm_init(caller, next_rt) == STAG_VM_OK);
+    assert(next_rt->globals->base == stag_vm_global_ptr(middle, 0));
+    assert(next_rt->globals->next == owned);
+    stag_vm_unlink(middle, next_rt);
+    stag_vm_unlink(middle, next_rt); /* idempotent */
+    assert(stag_vm_init(middle, next_rt) == STAG_VM_ERR_ALREADY_INIT);
+    assert(stag_vm_call(middle, 0, 0, NULL, NULL, &cross_ret) == STAG_VM_ERR_NOT_INIT);
+    assert(next_rt->vm_modules == caller && next_rt->globals == owned);
+    stag_rt_collect(next_rt);
+    assert(stag_rt_gc_check_invariants(next_rt));
+    cross_ret = 0;
+    assert(stag_vm_call(caller, 1, 3, cross_args, NULL, &cross_ret) == STAG_VM_OK);
+    assert(cross_ret == 123);
+    if (tail_first) {
+        stag_vm_unlink(successor, next_rt);
+        assert(next_rt->vm_modules == caller && next_rt->globals == sentinel);
+        stag_rt_collect(next_rt);
+        assert(stag_rt_gc_check_invariants(next_rt));
+        stag_vm_unlink(caller, next_rt);
+    } else {
+        stag_vm_unlink(caller, next_rt);
+        assert(next_rt->vm_modules == successor && next_rt->globals == owned);
+        stag_rt_collect(next_rt);
+        assert(stag_rt_gc_check_invariants(next_rt));
+        stag_vm_unlink(successor, next_rt);
+    }
+    assert(!next_rt->vm_modules && next_rt->globals == sentinel);
+    stag_rt_collect(next_rt);
+    assert(stag_rt_gc_check_invariants(next_rt));
+    stag_rt_unregister_roots(next_rt, &next_root);
+    stag_rt_destroy(next_rt);
+    stag_vm_destroy(middle);
+    stag_vm_destroy(successor);
+    stag_vm_destroy(caller);
     puts("  [ok] multi-module closures, C FFI, checkpoint & I3 native hook");
 }
 
@@ -2294,7 +2354,8 @@ int main(void) {
     test_tail_recursion_200k();
     test_fuel_exhaustion_unwind();
     test_nested_exn_and_aligned_slots();
-    test_multimodule_ffi_and_hooks();
+    test_multimodule_ffi_and_hooks(false);
+    test_multimodule_ffi_and_hooks(true);
     test_uncaught_exn_to_c_handler();
     test_arith_and_nan_edge_cases();
     test_hardened_validation_regressions();

@@ -1,5 +1,7 @@
 #pragma once
+#ifndef STAG_ORC_NO_DEFAULT_CREATE
 #include "host.h"
+#endif
 #include <llvm/ExecutionEngine/Orc/CompileUtils.h>
 #include <llvm/ExecutionEngine/Orc/ExecutionUtils.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
@@ -19,6 +21,7 @@ inline llvm::CodeGenOptLevel codeGenOptLevel(llvm::OptimizationLevel level) {
   return levels[level.getSpeedupLevel()];
 }
 
+#ifndef STAG_ORC_NO_DEFAULT_CREATE
 inline void exposeHostCallbacks(llvm::orc::LLJIT &jit, llvm::orc::SymbolMap &symbols) {
   auto expose = [&](const char *name, auto fn) {
     symbols[jit.mangleAndIntern(name)] = llvm::orc::ExecutorSymbolDef(
@@ -28,6 +31,7 @@ inline void exposeHostCallbacks(llvm::orc::LLJIT &jit, llvm::orc::SymbolMap &sym
   expose("stag_output", &stag_output);
   expose("stag_write_file", &stag_write_file);
 }
+#endif
 
 // All LLJIT calls are serialised (single-threaded in worker.cpp, mutex-guarded
 // in stag_orc.cpp), so TMOwningSimpleCompiler is safe and avoids per-compile

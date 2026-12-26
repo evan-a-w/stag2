@@ -1,0 +1,442 @@
+module E = Session.Expression
+implicit module Live : Session.Native_engine.S = Native_live.Backend.Provider
+module Eng = Session.Engine
+module H = Session.Host
+module C = Session.Compiler
+module W = Workspace.Cell
+module I = Sink.Incr
+
+type linked['a : mode, 'b : mode] = {send : string @ 'a -> string @ 'a; receive : string @ 'b -> string @ 'b}
+type callback = {f : ptr[int] @ global -> int}
+type point = {x : int; y : int}
+type other_point = {x : int; y : int}
+type shape = Circle of int | Rect of int * int
+
+let shared_source = {|
+  type point = {x : int; y : int}
+  type other_point = {x : int; y : int}
+  type shape = Circle of int | Rect of int * int
+|}
+
+let snap name text = Source.Snapshot.create (Source.File_id.create "runner" name) text
+
+let unwrap r =
+  match r with
+  | Ok v -> v
+  | Error ds -> raise (Failure (Source.Diagnostic.message (Core.List.hd_exn ds)))
+
+let unit_input name text =
+  {Session.Input.name = name; implementation = Syntax.Parser.parse (snap name text); interface_file = None}
+
+let shared_context text =
+  let inputs = [
+    unit_input "Main" shared_source;
+    unit_input "Guest" text;
+  ] in
+  unwrap (C.check inputs)
+
+let eval_ok fuel expr =
+  match E.evaluate fuel expr with
+  | Ok v -> v
+  | Error msg -> raise (Failure (Core.String.append "eval failed: " msg))
+
+let assert_eq label expected actual =
+  match Int.equal expected actual with
+  | true -> ()
+  | false ->
+    raise (Failure (Core.String.concat "" [
+      label; ": expected "; Int.to_string expected; ", got "; Int.to_string actual
+    ]))
+
+let reject expected result =
+  match result with
+  | Error ds ->
+    let code = Source.Diagnostic.code (Core.List.hd_exn ds) in
+    (match String.equal expected code with
+     | true -> ()
+     | false -> raise (Failure (String.concat "" ["expected "; expected; ", got "; code])))
+  | Ok _ -> raise (Failure (String.append "expected rejection: " expected))
+
+let check_boundaries (_ : unit) =
+  let changed = unwrap (C.check [unit_input "Main"
+    "type point = {x : string; y : int} let p = {x = \"bad\"; y = 1}"]) in
+  let instance host = E.instance_with Eng.Native_vm host changed print_string in
+  let plain = instance H.empty in
+  reject "nominal-type-mismatch" (E.check_native plain ["Main"] (type point) (snap "point" "p"));
+  let bound = instance (H.bind "origin" (type point) {x = 1; y = 2} H.empty) in
+  reject "host-binding" (E.check_native bound ["Main"] (type int) (snap "host" "1"));
+  let callback = unwrap (E.check_native plain ["Main"] (type (int -> box[int]))
+    (snap "global" "fun x -> Box.make x")) in
+  assert_eq "global callback" 42 ((eval_ok 10000 callback) 42).*;
+  reject "mode-mismatch" (E.check_native plain ["Main"] (type box[int])
+    (snap "stack" "stack_ (Box.make 1)"));
+  reject "native-type" (E.check_native plain ["Main"] (type (box[int] @ local -> int))
+    (snap "arg" "fun _ -> 1"));
+  reject "native-type" (E.check_native plain ["Main"] (type (int -> box[int] @ local))
+    (snap "ret" "fun x -> Box.make x"));
+  let callbacks mode =
+    let src = String.concat "" ["type callback = {f : ptr[int] @ "; mode;
+      " -> int} let item = {f = fun p -> p.*}"] in
+    E.instance_with Eng.Native_vm H.empty (unwrap (C.check [unit_input "Main" src])) print_string
+  in
+  let check mode = E.check_native (callbacks mode) ["Main"] (type callback) (snap "field" "item") in
+  let matching = unwrap (check "global") in
+  assert_eq "matching callback" 42 ((eval_ok 10000 matching).f (Ptr.make 42));
+  reject "nominal-type-mismatch" (check "local");
+  (* All four callback ports have the same individual bounds. The two
+     declarations differ only in which result shares each argument mode. *)
+  let relation source =
+    let program = unwrap (C.check [unit_input "Main" source]) in
+    let guest = E.instance_with Eng.Native_vm H.empty program print_string in
+    E.check_native guest ["Main"] (type linked[nonportable gc, nonportable gc])
+      (snap "relation" "raise (Failure \"not evaluated\")")
+  in
+  let _ = unwrap (relation "type linked['a : mode, 'b : mode] = {send : string @ 'a -> string @ 'a; receive : string @ 'b -> string @ 'b}") in
+  reject "nominal-type-mismatch" (relation "type linked['a : mode, 'b : mode] = {send : string @ 'a -> string @ 'b; receive : string @ 'b -> string @ 'a}");
+  let valid = E.instance_with Eng.Native_vm
+    (H.bind "origin" (type point) {x = 1; y = 2} H.empty) (shared_context "let v = 1") print_string in
+  let read = unwrap (E.check_native valid ["Guest"] (type int) (snap "read" "origin.y")) in
+  assert_eq "prior host" 2 (eval_ok 10000 read);
+  let key (site : Session.Declarations.site) = Some site.name in
+  (match E.revise valid changed key key with
+   | Error (C.Host_error [diagnostic]) ->
+     (match String.equal (Source.Diagnostic.code diagnostic) "host-binding" with
+      | true -> ()
+      | false -> raise (Failure (Source.Diagnostic.message diagnostic)))
+   | _ -> raise (Failure "invalid host revision accepted"));
+  assert_eq "host after rejected revision" 2 (eval_ok 10000 read);
+  print_endline "PASS layout and mode checks"
+
+let check_retention (_ : unit) =
+  let revise inst next =
+    let key (site : Session.Declarations.site) = Some site.name in
+    match E.revise inst next key key with
+    | Ok result -> result | Error _ -> raise (Failure "revision")
+  in
+  let eval inst src =
+    eval_ok 10000 (unwrap (E.check_native inst ["Guest"] (type int) (snap "eval" src)))
+  in
+  let before = shared_context {|
+    type flag = A | B | C
+    type payload = Empty | Carry of int
+    let mut state = A
+    let cell = Ptr.make Empty
+    exception Boom of int
+    let boom = Boom 1
+  |} in
+  let after = shared_context {|
+    type flag = C | B | A
+    type payload = Empty | Carry of string
+    let mut state = A
+    let cell = Ptr.make Empty
+    exception Boom of string
+  |} in
+  let inst = E.instance_with Eng.Native_vm H.empty before print_string in
+  assert_eq "write" 0 (eval inst "state <- B; cell.* <- Carry 1; 0");
+  let old = eval_ok 10000 (unwrap (E.check_native inst ["Guest"] (type exn) (snap "ex" "boom"))) in
+  let catches runtime = eval_ok 10000 (unwrap
+    (E.check_native runtime ["Guest"] (type (exn -> int))
+      (snap "catch" "fun e -> match e with Boom _ -> 1 | _ -> 0"))) in
+  assert_eq "initial tag" 1 (catches inst old);
+  let next = revise inst after in
+  assert_eq "variant reset" 1 (eval next "match state with A -> 1 | _ -> 0");
+  assert_eq "payload reset" 1 (eval next "match cell.* with Empty -> 1 | _ -> 0");
+  assert_eq "new exception tag" 0 (catches next old);
+  let contract mode = shared_context (String.concat "" [
+    "type callback = {f : ptr[int] @ "; mode;
+    " -> int} let mut callbacks : list[callback] = []"]) in
+  let callbacks = E.instance_with Eng.Native_vm H.empty (contract "global") print_string in
+  assert_eq "write callbacks" 1 (eval callbacks
+    "callbacks <- [{f = fun p -> p.*}]; Core.List.length callbacks");
+  let unchanged = revise callbacks (contract "global") in
+  assert_eq "preserve callback contract" 1 (eval unchanged "Core.List.length callbacks");
+  let local = revise unchanged (contract "local") in
+  assert_eq "reset callback contract" 0 (eval local "Core.List.length callbacks");
+  (* End-to-end reset smoke test. The direct Retention.compatible test
+     isolates the frame contract from changes to the initialiser. *)
+  let captured initial use = shared_context (String.concat "" [
+    "let make capture = Ptr.make (fun (x : int) => let y = yield (Int.add x (";
+    use; ")) in Int.add x y) let active = make "; initial]) in
+  let old_frame = captured "10" "Int.add capture 0" in
+  let new_frame = captured "\"abc\"" "String.length capture" in
+  let runtime = E.instance_with Eng.Native_vm H.empty old_frame print_string in
+  let resume_one = "match resume active 5 with Yield n -> n | Return _ -> -1" in
+  assert_eq "previous frame" 15 (eval runtime resume_one);
+  let updated = revise runtime new_frame in
+  assert_eq "reset frame" 8 (eval updated resume_one);
+  print_endline "PASS revision layout and exception changes"
+
+let run_suite (_ : unit) =
+  check_boundaries ();
+  check_retention ();
+  (match E.native_available () with
+   | true -> ()
+   | false -> raise (Failure "native_available must be true in native executable"));
+
+  let host_offset = Ptr.make 100 in
+  let host_closure (n : int) = Int.add n host_offset.* in
+  let host_area (s : shape) =
+    match s with Circle r -> Int.mul r r | Rect (w, h) -> Int.mul w h
+  in
+  let geom =
+    let g1 = H.bind "area" (type (shape -> int)) host_area H.empty in
+    H.bind "factor" (type int) 5 g1
+  in
+  let host =
+    let h1 = H.bind "origin" (type point) {x = 3; y = 4} H.empty in
+    let h2 = H.bind "tag" (type shape) (Rect (6, 7)) h1 in
+    let h3 = H.bind "bump" (type (int -> int)) host_closure h2 in
+    H.module_ "Geom" geom h3
+  in
+  let ctx = shared_context {|
+    let fib n =
+      match Int.le n 1 with
+      | true -> n
+      | false -> Int.add (fib (Int.sub n 1)) (fib (Int.sub n 2))
+    let sum_loop acc n =
+      match Int.le n 0 with
+      | true -> acc
+      | false -> sum_loop (Int.add acc (Int.rem (Int.mul n 17) 97)) (Int.sub n 1)
+    let make_adder k = fun x -> Int.add x k
+    let make_coro start =
+      Ptr.make (fun (step : int) =>
+        let a = Int.add start step in
+        let b = yield a in
+        Int.add a b)
+  |} in
+
+  let test_engine name eng =
+    let inst = E.instance_with eng host ctx print_string in
+    let e1 = unwrap (E.check_native inst ["Guest"] (type int)
+      (snap "e1" "Int.add (bump (Int.add origin.x origin.y)) (Int.add (Geom.area tag) Geom.factor)")) in
+    assert_eq (Core.String.append name " host_call") 154 (eval_ok 100000 e1);
+
+    let e_pt = unwrap (E.check_native inst ["Guest"] (type point)
+      (snap "pt" "{Main.x = Int.add origin.x 10; y = Int.mul origin.y 2}")) in
+    let pt : point = eval_ok 100000 e_pt in
+    assert_eq (Core.String.append name " pt.x") 13 pt.x;
+    assert_eq (Core.String.append name " pt.y") 8 pt.y;
+
+    let e_sh = unwrap (E.check_native inst ["Guest"] (type shape)
+      (snap "sh" "Main.Circle 9")) in
+    (match eval_ok 100000 e_sh with
+     | Circle 9 -> ()
+     | _ -> raise (Failure "shape mismatch"));
+
+    let e_fn = unwrap (E.check_native inst ["Guest"] (type (int -> int))
+      (snap "fn" "fun n -> Int.add (fib 8) (make_adder 10 n)")) in
+    let fn : int -> int = eval_ok 100000 e_fn in
+    assert_eq (Core.String.append name " fn pre") 42 (fn 11);
+
+    (match eng with
+     | Eng.Background_jit {`opt = _; `hot_threshold = 0} ->
+       (match E.wait_jit 10000 e_fn with
+        | Eng.Ready -> ()
+        | _ -> raise (Failure "bg_jit(0) wait_jit failed"))
+     | Eng.Background_jit {`opt = _; `hot_threshold = 20} ->
+       let loop i =
+         match Int.lt i 25 with
+         | false -> ()
+         | true ->
+           let _ = fn 1 in
+           let _ = eval_ok 100000 e_fn in
+           loop (Core.Int.succ i)
+       in
+       loop 0;
+       (match E.wait_jit 10000 e_fn with
+        | Eng.Ready -> ()
+        | _ -> raise (Failure "bg_jit(20) wait_jit failed"))
+     | Eng.Native_jit _ ->
+       (match E.jit_status e_fn with
+        | Eng.Ready -> ()
+        | _ -> raise (Failure "native_jit not ready"))
+     | _ -> ());
+
+    assert_eq (Core.String.append name " fn post") 42 (fn 11);
+
+    (* A frame is owned by its producer. Only the guest resumes it. *)
+    (match E.check_native inst ["Guest"]
+        (type ptr[(int =[int]=> int)[_]]) (snap "raw" "make_coro 10") with
+     | Error [d] ->
+       (match String.equal (Source.Diagnostic.code d) "native-type" with
+        | true -> () | false -> raise (Failure (Source.Diagnostic.message d)))
+     | _ -> raise (Failure "raw guest coroutine accepted"));
+    let local_frame = Ptr.make (fun (n : int) => let v = yield n in Int.add n v) in
+    let invalid = H.bind "raw" (type ptr[(int =[int]=> int)[_]]) local_frame H.empty in
+    let bad = E.instance_with eng invalid ctx print_string in
+    (match E.check_native bad ["Guest"] (type int) (snap "raw_host" "1") with
+     | Error [d] ->
+       (match String.equal (Source.Diagnostic.code d) "host-binding" with
+        | true -> () | false -> raise (Failure (Source.Diagnostic.message d)))
+     | _ -> raise (Failure "raw host coroutine accepted"));
+    let e_co = unwrap (E.check_native inst ["Guest"] (type (int -> int))
+      (snap "co" "let c = make_coro 10 in fun n -> match resume c n with Yield y -> y | Return r -> r")) in
+    let step = eval_ok 100000 e_co in
+    (match step 5 with 15 -> () | _ -> raise (Failure "coro yield"));
+    (match eng with
+     | Eng.Background_jit cfg ->
+       let warm left =
+         match left with
+         | 0 -> ()
+         | _ -> let _ = eval_ok 100000 e_co in warm (Core.Int.pred left)
+       in
+       warm cfg.`hot_threshold;
+       (match E.wait_jit 30000 e_co with Eng.Ready -> () | _ -> raise (Failure "coroutine tier-up"))
+     | _ -> ());
+    (match step 27 with 42 -> () | _ -> raise (Failure "coro return"));
+
+    (* Negative nominal type mismatch *)
+    (match E.check_native inst ["Guest"] (type other_point) (snap "bad" "origin") with
+     | Error _ -> ()
+     | Ok _ -> raise (Failure "nominal mismatch accepted"));
+    print_endline (Core.String.append "PASS engine: " name)
+  in
+  test_engine "Native_vm" Eng.Native_vm;
+  test_engine "Background_jit(O2,0)" (Eng.Background_jit {`opt = Eng.O2; `hot_threshold = 0});
+  test_engine "Background_jit(O2,20)" (Eng.Background_jit {`opt = Eng.O2; `hot_threshold = 20});
+  test_engine "Native_jit(O2)" (Eng.Native_jit {`opt = Eng.O2});
+
+  (* Output isolation & exception recovery *)
+  let captured = [||] in
+  let out_inst = E.instance_with Eng.Native_vm H.empty ctx (Array.push captured) in
+  let e_out = unwrap (E.check_native out_inst ["Guest"] (type int)
+    (snap "out" "print_string \"iso-\"; print_endline \"ok\"; 7")) in
+  assert_eq "out val" 7 (eval_ok 10000 e_out);
+  (match String.equal (String.concat "" (Array.to_list captured)) "iso-ok\n" with
+   | true -> ()
+   | false -> raise (Failure "output capture failed"));
+  Array.clear captured;
+  let e_exn = unwrap (E.check_native out_inst ["Guest"] (type int)
+    (snap "exn" "print_string \"pre-exn\"; raise (Failure \"boom\")")) in
+  (match E.evaluate 10000 e_exn with
+   | Error "boom" -> ()
+   | _ -> raise (Failure "expected boom"));
+  (match String.equal (String.concat "" (Array.to_list captured)) "pre-exn" with
+   | true -> ()
+   | false -> raise (Failure "pre-exn output mismatch"));
+  print_endline "PASS output isolation & exception recovery";
+
+  (* Fuel exhaustion *)
+  let fuel_ctx = shared_context "let spin n = spin (Int.add n 1) let ok_val = 99" in
+  let fuel_inst = E.instance_with Eng.Native_vm H.empty fuel_ctx print_string in
+  let e_spin = unwrap (E.check_native fuel_inst ["Guest"] (type int) (snap "spin" "spin 0")) in
+  (match E.evaluate 500 e_spin with
+   | Error _ -> ()
+   | Ok _ -> raise (Failure "expected fuel exhaustion"));
+  let e_ok = unwrap (E.check_native fuel_inst ["Guest"] (type int) (snap "ok" "ok_val")) in
+  assert_eq "post-fuel ok" 99 (eval_ok 10000 e_ok);
+  print_endline "PASS fuel exhaustion";
+
+  (* Workspace.Cell + Sink.Incr + revise preserving heap-backed mutable cells *)
+  let st = I.State.create () in
+  let p1 = shared_context {|
+    let heap_cell = Ptr.make [10; 20]
+    let mut count = 3
+    let factor = 10
+    let total _ = Int.add (Int.mul count factor) (Core.List.length heap_cell.*)
+  |} in
+  let p2 = shared_context {|
+    let heap_cell = Ptr.make [10; 20]
+    let mut count = 3
+    let factor = 100
+    let total _ = Int.add (Int.mul count factor) (Core.List.length heap_cell.*)
+  |} in
+  let env = W.environment_with st (Eng.Background_jit {`opt = Eng.O2; `hot_threshold = 0}) H.empty p1 print_string in
+  let cell = W.create_native_in env ["Guest"] (type (int * list[int]))
+    (snap "c1" "count <- Int.add count 1; heap_cell.* <- Cons (Box.make (99, heap_cell.*)); (total (), heap_cell.*)") in
+  let obs = I.Observer.create (W.watch cell) in
+  I.State.stabilize st;
+  (match (I.Observer.value_exn obs).status with
+   | W.Pending req -> (match W.evaluate 100000 req with W.Completed -> () | _ -> raise (Failure "eval 1"))
+   | _ -> raise (Failure "expected pending 1"));
+  I.State.stabilize st;
+  (match (I.Observer.value_exn obs).status with
+   | W.Evaluated (43, [99; 10; 20]) -> ()
+   | _ -> raise (Failure "cell 1 mismatch"));
+  (match W.wait_jit 10000 cell with Eng.Ready -> () | _ -> raise (Failure "cell wait_jit failed"));
+  let id (site : Session.Declarations.site) = Some site.name in
+  (match W.revise env p2 id id with Ok () -> () | Error _ -> raise (Failure "revise failed"));
+  W.update cell (snap "c2" "(total (), heap_cell.*)");
+  (match W.jit_status cell, W.wait_jit 0 cell with
+   | Eng.Not_applicable, Eng.Not_applicable -> ()
+   | _ -> raise (Failure "edit retained stale JIT status"));
+  I.State.stabilize st;
+  (match (I.Observer.value_exn obs).status with
+   | W.Pending req -> (match W.evaluate 100000 req with W.Completed -> () | _ -> raise (Failure "eval 2"))
+   | _ -> raise (Failure "expected pending 2"));
+  I.State.stabilize st;
+  (match (I.Observer.value_exn obs).status with
+   | W.Evaluated (403, [99; 10; 20]) -> ()
+   | _ -> raise (Failure "cell 2 revised mismatch"));
+  I.Observer.disallow_future_use obs;
+  print_endline "PASS Workspace.Cell revise heap-backed cells"
+
+let run_bench (_ : unit) =
+  let ctx = shared_context {|
+    let sum_loop acc n =
+      match Int.le n 0 with
+      | true -> acc
+      | false -> sum_loop (Int.add acc (Int.rem (Int.mul n 17) 97)) (Int.sub n 1)
+  |} in
+  let now_ns (_ : unit) = Host.Platform.monotonic_ns () in
+  (* Warm up one-time engine/compiler init before measuring steady-state cold edits. *)
+  let warm_inst = E.instance_with Eng.Native_vm H.empty ctx print_string in
+  let warm_expr = unwrap (E.check_native warm_inst ["Guest"] (type int) (snap "warm" "sum_loop 0 10")) in
+  let _ = eval_ok 100000 warm_expr in
+
+  let t0 = now_ns () in
+  let vm_inst = E.instance_with Eng.Native_vm H.empty ctx print_string in
+  let cold_vm_expr = unwrap (E.check_native vm_inst ["Guest"] (type (int -> int))
+    (snap "bench_vm" "fun n -> sum_loop 0 n")) in
+  let vm_fn : int -> int = eval_ok 100000000 cold_vm_expr in
+  let _ = vm_fn 100 in
+  let t1 = now_ns () in
+
+  let t2 = now_ns () in
+  let jit_inst = E.instance_with (Eng.Native_jit {`opt = Eng.O2}) H.empty ctx print_string in
+  let cold_jit_expr = unwrap (E.check_native jit_inst ["Guest"] (type (int -> int))
+    (snap "bench_jit" "fun n -> sum_loop 0 n")) in
+  let jit_fn : int -> int = eval_ok 100000000 cold_jit_expr in
+  let _ = jit_fn 100 in
+  let t3 = now_ns () in
+
+  let t4 = now_ns () in
+  let bg_inst = E.instance_with (Eng.Background_jit {`opt = Eng.O2; `hot_threshold = 0}) H.empty ctx print_string in
+  let bg_expr = unwrap (E.check_native bg_inst ["Guest"] (type (int -> int))
+    (snap "bench_bg" "fun n -> sum_loop 0 n")) in
+  let bg_fn : int -> int = eval_ok 100000000 bg_expr in
+  let _ = bg_fn 100 in
+  let t5 = now_ns () in
+  let _ = E.wait_jit 30000 bg_expr in
+
+  (* Warm throughput comparison: sum_loop 0 200000 *)
+  let n_iters = 200000 in
+  let tv0 = now_ns () in
+  let vm_sum = vm_fn n_iters in
+  let tv1 = now_ns () in
+  let tj0 = now_ns () in
+  let jit_sum = bg_fn n_iters in
+  let tj1 = now_ns () in
+  assert_eq "bench sum parity" vm_sum jit_sum;
+
+  let interp_inst = E.instance_with Eng.Interpreted H.empty ctx print_string in
+  let interp_expr = unwrap (E.check_live interp_inst ["Guest"] (type int)
+    (snap "bench_interp" "sum_loop 0 200000")) in
+  let ti0 = now_ns () in
+  let interp_sum = eval_ok 100000000 interp_expr in
+  let ti1 = now_ns () in
+  assert_eq "bench interp parity" vm_sum interp_sum;
+
+  let to_us ns = Int.div ns 1000 in
+  print_endline (Core.String.concat "" ["BENCH cold_native_vm_us="; Int.to_string (to_us (Int.sub t1 t0))]);
+  print_endline (Core.String.concat "" ["BENCH cold_bg_jit_first_us="; Int.to_string (to_us (Int.sub t5 t4))]);
+  print_endline (Core.String.concat "" ["BENCH cold_native_jit_O2_us="; Int.to_string (to_us (Int.sub t3 t2))]);
+  print_endline (Core.String.concat "" ["BENCH warm_interp_200k_us="; Int.to_string (to_us (Int.sub ti1 ti0))]);
+  print_endline (Core.String.concat "" ["BENCH warm_native_vm_200k_us="; Int.to_string (to_us (Int.sub tv1 tv0))]);
+  print_endline (Core.String.concat "" ["BENCH warm_bg_jit_O2_200k_us="; Int.to_string (to_us (Int.sub tj1 tj0))])
+
+let main =
+  run_suite ();
+  match Core.List.exists (Core.String.equal "--bench") (argv ()) with
+  | true -> run_bench ()
+  | false -> ()

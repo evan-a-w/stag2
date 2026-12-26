@@ -33,10 +33,11 @@ test -r "$work/libstag_interop.a"
 
 inc=(-Ibackends/native/include -Ibackends/native/runtime -Ibackends/native/vm -Ibackends/native/jit -Ibackends/native/interop)
 llvm_cxxflags=($(llvm-config --cxxflags))
+llvm_inc=$(llvm-config --includedir)
 llvm_link=($(llvm-config --ldflags --libs orcjit native irreader passes --system-libs))
 
 echo "=== Compiling test_bg_jit (-O0, -O2, ASan+UBSan, and TSan) ==="
-"$cxx" "${llvm_cxxflags[@]}" -std=c++17 -Wall -Wextra -Werror -O2 "${inc[@]}" \
+"$cxx" "${llvm_cxxflags[@]}" -isystem "$llvm_inc" -std=c++17 -Wall -Wextra -Werror -O2 "${inc[@]}" \
   -c backends/native/jit/stag_orc.cpp -o "$work/stag_orc.O2.o"
 
 "$cc" -std=c11 -Wall -Wextra -Werror -O0 -pthread -Wp,-U_FORTIFY_SOURCE "${inc[@]}" \
@@ -66,7 +67,7 @@ asan_flags=(-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -pthread
   -c backends/native/interop/stag_bg_jit.c -o "$work/stag_bg_jit.asan.o"
 "$cc" -std=c11 -Wall -Wextra -Werror "${asan_flags[@]}" "${inc[@]}" \
   -c backends/native/interop/test_bg_jit.c -o "$work/test_bg_jit.asan.o"
-"$cxx" "${llvm_cxxflags[@]}" -std=c++17 -Wall -Wextra -Werror "${asan_flags[@]}" "${inc[@]}" \
+"$cxx" "${llvm_cxxflags[@]}" -isystem "$llvm_inc" -std=c++17 -Wall -Wextra -Werror "${asan_flags[@]}" "${inc[@]}" \
   -c backends/native/jit/stag_orc.cpp -o "$work/stag_orc.asan.o"
 "$cxx" "${asan_flags[@]}" \
   "$work/test_bg_jit.asan.o" "$work/stag_interop.asan.o" "$work/stag_bg_jit.asan.o" \
@@ -84,7 +85,7 @@ tsan_flags=(-O1 -g -fsanitize=thread -fno-omit-frame-pointer -pthread)
   -c backends/native/interop/stag_bg_jit.c -o "$work/stag_bg_jit.tsan.o"
 "$cc" -std=c11 -Wall -Wextra -Werror "${tsan_flags[@]}" "${inc[@]}" \
   -c backends/native/interop/test_bg_jit.c -o "$work/test_bg_jit.tsan.o"
-"$cxx" "${llvm_cxxflags[@]}" -std=c++17 -Wall -Wextra -Werror "${tsan_flags[@]}" "${inc[@]}" \
+"$cxx" "${llvm_cxxflags[@]}" -isystem "$llvm_inc" -std=c++17 -Wall -Wextra -Werror "${tsan_flags[@]}" "${inc[@]}" \
   -c backends/native/jit/stag_orc.cpp -o "$work/stag_orc.tsan.o"
 "$cxx" "${tsan_flags[@]}" \
   "$work/test_bg_jit.tsan.o" "$work/stag_interop.tsan.o" "$work/stag_bg_jit.tsan.o" \

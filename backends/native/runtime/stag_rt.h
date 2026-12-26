@@ -93,4 +93,14 @@ int64_t stag_rt_int_div(stag_rt_t *rt, int64_t x, int64_t y);
 int64_t stag_rt_int_rem(stag_rt_t *rt, int64_t x, int64_t y);
 _Noreturn void stag_rt_invalid(stag_rt_t *rt, stag_str_t x);
 void stag_rt_set_args(stag_rt_t *rt, int32_t x, char ** y);
+void stag_rt_get_args(const stag_rt_t *rt, int32_t *argc_out, char ***argv_out);
+/* Per-stag_rt_t live-engine state, two-phase teardown hooks, and scoped output
+   sink. Kept strictly per-rt (never process-global) so independent stag_rt_t
+   instances on different threads never interfere or race on teardown. */
+void *stag_rt_get_live_state(const stag_rt_t *rt);
+void stag_rt_set_live_state(stag_rt_t *rt, void *state,
+                            void (*pre_destroy)(stag_rt_t *, void *),
+                            void (*post_destroy)(void *));
+void *stag_rt_get_output_sink(const stag_rt_t *rt);
+void stag_rt_set_output_sink(stag_rt_t *rt, void *sink);
 #endif

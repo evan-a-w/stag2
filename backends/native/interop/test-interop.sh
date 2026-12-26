@@ -27,10 +27,11 @@ test -r "$work/libstag_interop.a"
 
 inc=(-Ibackends/native/include -Ibackends/native/runtime -Ibackends/native/vm -Ibackends/native/jit -Ibackends/native/interop)
 llvm_cxxflags=($(llvm-config --cxxflags))
+llvm_inc=$(llvm-config --includedir)
 llvm_link=($(llvm-config --ldflags --libs orcjit native irreader passes --system-libs))
 
 echo "=== Compiling test_interop (-O0, -O2, and ASan+UBSan) ==="
-"$cxx" "${llvm_cxxflags[@]}" -std=c++17 -Wall -Wextra -Werror -O2 "${inc[@]}" \
+"$cxx" "${llvm_cxxflags[@]}" -isystem "$llvm_inc" -std=c++17 -Wall -Wextra -Werror -O2 "${inc[@]}" \
   -c backends/native/jit/stag_orc.cpp -o "$work/stag_orc.O2.o"
 "$cc" -std=c11 -Wall -Wextra -Werror -O0 -Wp,-U_FORTIFY_SOURCE "${inc[@]}" \
   -c backends/native/interop/stag_interop.c -o "$work/stag_interop.O0.o"
@@ -53,7 +54,7 @@ asan_flags=(-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer)
   -c backends/native/interop/stag_interop.c -o "$work/stag_interop.asan.o"
 "$cc" -std=c11 -Wall -Wextra -Werror "${asan_flags[@]}" "${inc[@]}" \
   -c backends/native/interop/test_interop.c -o "$work/test_interop.asan.o"
-"$cxx" "${llvm_cxxflags[@]}" -std=c++17 -Wall -Wextra -Werror "${asan_flags[@]}" "${inc[@]}" \
+"$cxx" "${llvm_cxxflags[@]}" -isystem "$llvm_inc" -std=c++17 -Wall -Wextra -Werror "${asan_flags[@]}" "${inc[@]}" \
   -c backends/native/jit/stag_orc.cpp -o "$work/stag_orc.asan.o"
 "$cxx" "${asan_flags[@]}" -pthread \
   "$work/test_interop.asan.o" "$work/stag_interop.asan.o" "$work/stag_orc.asan.o" \

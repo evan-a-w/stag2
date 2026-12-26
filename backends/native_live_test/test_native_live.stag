@@ -1,0 +1,478 @@
+module E = Session.Expression
+implicit module Live : Session.Native_engine.S = Native_live.Backend.Provider
+module Eng = Session.Engine
+module H = Session.Host
+module C = Session.Compiler
+module W = Workspace.Cell
+module I = Sink.Incr
+
+type point = {x : int; y : int}
+type other_point = {x : int; y : int}
+type shape = Circle of int | Rect of int * int
+
+let shared_source = {|
+  type point = {x : int; y : int}
+  type other_point = {x : int; y : int}
+  type shape = Circle of int | Rect of int * int
+|}
+
+let snap name text = Source.Snapshot.create (Source.File_id.create "live" name) text
+
+let unwrap r =
+  match r with
+  | Ok v -> v
+  | Error ds -> raise (Failure (Source.Diagnostic.message (Core.List.hd_exn ds)))
+
+let check_program inputs =
+  unwrap (C.check inputs)
+
+let unit_input name text =
+  {Session.Input.name = name; implementation = Syntax.Parser.parse (snap name text); interface_file = None}
+
+(* Test targets have no library prefix. Match the reflected unit owner. *)
+let shared_context text =
+  check_program [unit_input "Test_native_live" shared_source; unit_input "Guest" text]
+
+let eval_ok fuel expr =
+  match E.evaluate fuel expr with
+  | Ok v -> v
+  | Error msg -> raise (Failure (Core.String.append "eval failed: " msg))
+
+module Retention = Native_live.Retention
+module G = Mode.Graph
+module V = Mode.Value
+module T = Types.Ty
+module FP = Types.Fingerprint
+
+let%expect_test "callback contracts retain correlations between free ports" =
+  let callback linked constrained =
+    match Typed.Fingerprints.environment [] true with
+    | None -> raise (Failure "mode environment")
+    | Some env ->
+      let arg = V.fresh env.graph in
+      let result = match linked with true -> arg | false -> V.fresh env.graph in
+      (match constrained with
+       | false -> ()
+       | true ->
+         let locality v = V.component v Mode.Axis.Locality in
+         let rule = G.Le (locality arg, Mode.Axis.Identity, locality result) in
+         match G.add env.graph [{G.rule = rule; reason = {span = None; message = "callback"}}] with
+         | Ok () -> ()
+         | Error _ -> raise (Failure "inconsistent test modes"));
+      let arrow = {T.domain = arg; result = result; curry = V.fresh env.graph} in
+      let make = T.make (T.arena []) in
+      let ty = make (T.Arrow (Box.make (make T.Int, make T.Int), arrow)) in
+      match FP.binding env (V.fresh env.graph) ty with
+      | Some contract -> contract
+      | None -> raise (Failure "unknown callback mode")
+  in
+  let linked = callback true false in
+  let free = callback false false in
+  let ordered = callback false true in
+  match FP.equivalent linked (callback true false), FP.equivalent linked free,
+        FP.equivalent ordered free, FP.equivalent free ordered with
+  | true, false, false, false -> print_endline "correlation preserved"; [%expect {| correlation preserved |}]
+  | _ -> raise (Failure "mode correlation comparison")
+
+let%expect_test "boundary projection never constrains the source graph" =
+  match Typed.Fingerprints.environment [] false with
+  | None -> raise (Failure "missing graph")
+  | Some env ->
+    let make = T.make (T.arena []) in
+    let cell _ = make (T.Mode_argument {
+      T.stage = G.fresh env.graph Mode.Axis.Stage;
+      provenance = G.fresh env.graph Mode.Axis.Provenance}) in
+    let cells = Core.List.init 8 cell in
+    let body = make (T.Tuple cells) in
+    let ports = T.mode_nodes body in
+    let snapshot _ = G.freeze env.graph ports [] in
+    let prior = snapshot () in
+    let simple = Core.List.hd_exn cells in
+    let before = FP.expanded_alias env simple in
+    let exhausted = FP.expanded_alias env body in
+    let after = FP.expanded_alias env simple in
+    let invariant = Core.List.map (fun _ -> G.Invariant) ports in
+    let same a b = G.subsumes (G.create ()) invariant a b in
+    let current = snapshot () in
+    (match before, exhausted, after, same prior current, same current prior with
+     | Some a, None, Some b, Ok (), Ok () ->
+       (match String.equal a b with true -> print_endline "unchanged" | false -> raise (Failure "projection"))
+     | _ -> raise (Failure "mode graph changed"));
+    [%expect {| unchanged |}]
+
+let%expect_test "reflection shares diamond declarations and preserves actual arguments" =
+  let fingerprint source =
+    let bodies = C.units (check_program [unit_input "Specimen" source]) in
+    let find (b : Typed.Body.t) =
+      Core.List.find (fun (d : Types.Signature.declaration) -> String.equal d.id.name "root")
+        (Typed.Body.exports b).declarations
+    in
+    match Typed.Fingerprints.environment bodies false, Core.List.find_map find bodies with
+    | Some env, Some d ->
+      (match FP.declaration env d with
+       | "abstract" -> raise (Failure "unresolved declaration")
+       | bytes ->
+         (match String.equal bytes (FP.declaration env d) with
+          | true -> bytes | false -> raise (Failure "unstable projection")))
+    | _ -> raise (Failure "missing root")
+  in
+  let level i =
+    let previous = Int.to_string i in
+    String.concat "" ["type t"; Int.to_string (Core.Int.succ i);
+      " = {left : box[t"; previous; "]; right : box[t"; previous; "]}"]
+  in
+  let diamond = String.concat "\n" (Core.List.init 30 level) in
+  let source = String.concat "\n" ["type t0 = {leaf : int}"; diamond;
+    "type root = {node : t30}"; "let witness = (type root)"] in
+  let fp = fingerprint source in
+  let state prefix leaf =
+    let text = String.concat "\n" [prefix; leaf; diamond; "let mut state : list[t30] = []"] in
+    let bodies = C.units (check_program [unit_input "Specimen" text]) in
+    match Core.List.concat_map Typed.Body.bindings bodies with
+    | [b] -> (Retention.environment bodies, b)
+    | _ -> raise (Failure "missing diamond cell")
+  in
+  let check prior current =
+    match prior, current with (env, a), (next, b) -> Retention.compatible env next a b
+  in
+  let start = state "" "type t0 = {leaf : int}" in
+  let same = state "type extra = Unrelated" "type t0 = {leaf : int}" in
+  let changed = state "" "type t0 = {leaf : string}" in
+  (match check start same, check start changed with
+   | true, false -> () | _ -> raise (Failure "diamond retention"));
+  let nested = fingerprint "type id['a] = 'a type root = id[id[int]]" in
+  (match String.equal nested (fingerprint "type root = int") with
+   | true -> () | false -> raise (Failure "nested alias"));
+  let generic arg = fingerprint (String.concat "" [
+    "type item['a] = {payload : 'a} type root = {x : item[int]; y : item["; arg; "]}"]) in
+  let alias = fingerprint "type pair['a] = 'a * 'a type root = pair[int]" in
+  let direct = fingerprint "type root = int * int" in
+  (match String.equal alias direct with
+   | true -> () | false -> raise (Failure "alias substitution"));
+  let named = fingerprint "type root['a : mode, 'b : mode] = {send : string @ 'a -> string @ 'a; receive : string @ 'b -> string @ 'b}" in
+  let crossed = fingerprint "type root['a : mode, 'b : mode] = {send : string @ 'a -> string @ 'b; receive : string @ 'b -> string @ 'a}" in
+  (match Int.lt (String.length fp) 8192, String.equal fp (fingerprint source),
+         String.equal (generic "int") (generic "string"), String.equal named crossed with
+   | true, true, false, false -> print_endline "shared definitions, distinct arguments and modes"
+   | _ -> raise (Failure "fingerprint graph"));
+  [%expect {| shared definitions, distinct arguments and modes |}]
+
+module Codec = Typed.Codec
+module Checker = Check.Checker
+
+let%expect_test "monomorphic cell survives typed body serialisation" =
+  let snapshot = snap "main.stag" "let mut state = Ptr.make 7" in
+  let original = unwrap (Checker.check ["Main"] [] (Syntax.Parser.parse snapshot) None) in
+  (* Keep this test interpreter-compatible like the other codec fixtures.
+     Compare the full encoding after decoding, including the payload. *)
+  let digest _ = Core.String.make 64 '0' in
+  let resolve path =
+    match String.equal path (Source.File_id.path (Source.Snapshot.file snapshot)) with
+    | true -> Some snapshot
+    | false -> None
+  in
+  let env = {
+    Codec.digest = digest;
+    prelude = (fun _ -> Some (Checker.prelude ()));
+    core = Checker.ensure_core_component;
+    deps = [];
+    snapshots = Checker.snapshot_resolver resolve;
+  } in
+  let bytes = Codec.encode_group digest [] [original] in
+  let cell body =
+    match Typed.Body.bindings body with
+    | [b] ->
+      (match b.scheme.modes with
+       | None -> b
+       | Some _ -> raise (Failure "cell was generalised"))
+    | _ -> raise (Failure "expected a single cell")
+  in
+  (match Codec.decode_group env [["Main"]] bytes with
+   | Ok [copy] ->
+     (match String.equal bytes (Codec.encode_group digest [] [copy]) with
+      | true -> () | false -> raise (Failure "changed cell encoding"));
+     (match Retention.compatible (Retention.environment [original]) (Retention.environment [copy])
+              (cell original) (cell copy) with
+      | true -> print_endline "retained"
+      | false -> raise (Failure "cell modes lost"))
+   | Ok _ -> raise (Failure "expected a single body")
+   | Error message -> raise (Failure message));
+  [%expect {| retained |}]
+
+(* Compare the checked contracts directly, independently of whether the
+   producer expression is eligible for sharing. *)
+let%expect_test "frame captures and callback modes participate in retention" =
+  let specimen source =
+    let units = C.units (check_program [unit_input "Specimen" source]) in
+    let binding = Core.List.find_map (fun (pair : Names.Binder.t * Typed.Expr.binding) -> match pair with id, binding ->
+      match String.equal id.name "state" with true -> Some binding | false -> None)
+      (Core.Map.to_list (Retention.definitions units)) in
+    match binding with
+    | Some b -> (Retention.environment units, b)
+    | None -> raise (Failure "missing state")
+  in
+  let check a b =
+    match specimen a, specimen a, specimen b with
+    | (prior, old), (same, copy), (next, changed) ->
+      match Retention.compatible prior same old copy, Retention.compatible prior next old changed with
+      | true, false -> print_endline "preserve then reset"
+      | true, true -> raise (Failure "layout change accepted")
+      | false, _ -> raise (Failure "matching layout rejected")
+  in
+  check
+    "let make p = Ptr.make (fun (x : int) => let y = yield x in Int.add p y) let state = make 1"
+    "let make p = Ptr.make (fun (x : int) => let y = yield x in Int.add (String.length p) y) let state = make \"a\"";
+  check
+    "type callback = {f : ptr[int] @ global -> int} let mut state : list[callback] = []"
+    "type callback = {f : ptr[int] @ local -> int} let mut state : list[callback] = []";
+  [%expect {|
+    preserve then reset
+    preserve then reset
+  |}]
+
+let%expect_test "Interpreted engine supports instance_with, Host.bind_value, Host.module_ and rejects check_native" =
+  let host =
+    let h1 = H.bind_value "base" (type int) 30 H.empty in
+    H.module_ "Math" (H.bind_value "bonus" (type int) 12 H.empty) h1
+  in
+  let ctx = check_program [unit_input "M" "let scale n = Int.mul n 2"] in
+  let inst = E.instance_with Eng.Interpreted host ctx print_string in
+  let expr = unwrap (E.check_live inst ["M"] (type int) (snap "e" "Int.add base (Math.bonus)")) in
+  print_endline (Int.to_string (eval_ok 10000 expr));
+  (match E.jit_status expr, E.wait_jit 10 expr with
+   | Eng.Not_applicable, Eng.Not_applicable -> print_endline "jit=na"
+   | _ -> print_endline "jit=unexpected");
+  (match E.check_native inst ["M"] (type int) (snap "e2" "base") with
+   | Error [d] -> print_endline (Source.Diagnostic.code d)
+   | _ -> print_endline "unexpected");
+  [%expect {|
+    42
+    jit=na
+    native-engine-required
+  |}]
+
+let%expect_test "Native live engines: VM, Background_jit, Native_jit, Host zero-copy, closures, coroutines, revise, output & fuel" =
+  match E.native_available () with
+  | false ->
+    (* Portable fallback on JS / Interpreter: native_available is false and
+       check_native returns native-unavailable cleanly. *)
+    let ctx = check_program [unit_input "M" "let x = 1"] in
+    let inst = E.instance_with Eng.Native_vm H.empty ctx print_string in
+    (match E.check_native inst ["M"] (type int) (snap "e" "x") with
+     | Error [d] ->
+       (match String.equal (Source.Diagnostic.code d) "native-unavailable" with
+        | true -> print_endline "all-ok"
+        | false -> print_endline (Source.Diagnostic.code d))
+     | _ -> print_endline "unexpected-ok");
+    [%expect {|
+      all-ok
+    |}]
+  | true ->
+    (* 1. All native engines + Host.bind (scalars, records, variants, compiled host closures) + Host.module_ *)
+    let host_offset = Ptr.make 100 in
+    let host_closure (n : int) = Int.add n host_offset.* in
+    let host_shape_area (s : shape) =
+      match s with
+      | Circle r -> Int.mul r r
+      | Rect (w, h) -> Int.mul w h
+    in
+    let geom =
+      let g1 = H.bind "area" (type (shape -> int)) host_shape_area H.empty in
+      H.bind "factor" (type int) 5 g1
+    in
+    let host =
+      let h1 = H.bind "origin" (type point) {x = 3; y = 4} H.empty in
+      let h2 = H.bind "tag" (type shape) (Rect (6, 7)) h1 in
+      let h3 = H.bind "bump" (type (int -> int)) host_closure h2 in
+      let h4 = H.bind "alternate" (type other_point) {x = 8; y = 9} h3 in
+      H.module_ "Geom" geom h4
+    in
+    let ctx = shared_context {|
+      let fib n =
+        match Int.le n 1 with
+        | true -> n
+        | false -> Int.add (fib (Int.sub n 1)) (fib (Int.sub n 2))
+      let make_adder k = fun x -> Int.add x k
+      let make_coro start =
+        Ptr.make (fun (step : int) =>
+          let a = Int.add start step in
+          let b = yield a in
+          Int.add a b)
+    |} in
+    let run_engine eng =
+      let inst = E.instance_with eng host ctx print_string in
+      let e1 = unwrap (E.check_native inst ["Guest"] (type int)
+        (snap "host_call" "Int.add (bump (Int.add origin.x origin.y)) (Int.add (Geom.area tag) Geom.factor)")) in
+      let v1 = eval_ok 100000 e1 in
+      (match Int.equal v1 154 with true -> () | false -> raise (Failure "host_call mismatch"));
+      (* Zero-copy return of host record & variant *)
+      let e_pt = unwrap (E.check_native inst ["Guest"] (type point)
+        (snap "ret_pt" "{Test_native_live.x = Int.add origin.x 10; y = Int.mul origin.y 2}")) in
+      let pt : point = eval_ok 100000 e_pt in
+      (match Int.equal pt.x 13, Int.equal pt.y 8 with true, true -> () | _ -> raise (Failure "ret_pt mismatch"));
+      let e_sh = unwrap (E.check_native inst ["Guest"] (type shape)
+        (snap "ret_sh" "Test_native_live.Circle 9")) in
+      (match eval_ok 100000 e_sh with
+       | Circle 9 -> ()
+       | _ -> raise (Failure "ret_sh mismatch"));
+      (* Zero-copy guest closure invoked before AND after wait_jit tier-up *)
+      let e_fn = unwrap (E.check_native inst ["Guest"] (type (int -> int))
+        (snap "ret_fn" "fun n -> Int.add (fib 8) (make_adder 10 n)")) in
+      let fn : int -> int = eval_ok 100000 e_fn in
+      (match Int.equal (fn 11) 42 with true -> () | false -> raise (Failure "guest closure pre-tier mismatch"));
+      (match eng with
+       | Eng.Background_jit {`opt = _; `hot_threshold = 0} ->
+         (match E.wait_jit 10000 e_fn with
+          | Eng.Ready -> ()
+          | _ -> raise (Failure "expected Ready after wait_jit"))
+       | Eng.Background_jit {`opt = _; `hot_threshold = 20} ->
+         let loop i =
+           match Int.lt i 25 with
+           | false -> ()
+           | true ->
+             let _ = fn 1 in
+             let _ = eval_ok 100000 e_fn in
+             loop (Core.Int.succ i)
+         in
+         loop 0;
+         (match E.wait_jit 10000 e_fn with
+          | Eng.Ready -> ()
+          | _ -> raise (Failure "expected hot threshold Ready"))
+       | Eng.Native_jit _ ->
+         (match E.jit_status e_fn with
+          | Eng.Ready -> ()
+          | _ -> raise (Failure "expected Native_jit Ready"))
+       | _ -> ());
+      (match Int.equal (fn 11) 42 with true -> () | false -> raise (Failure "guest closure post-tier mismatch"));
+      (* A frame is owned by its producer. Only the guest resumes it. *)
+      (match E.check_native inst ["Guest"]
+          (type ptr[(int =[int]=> int)[_]]) (snap "raw" "make_coro 10") with
+       | Error [d] ->
+         (match String.equal (Source.Diagnostic.code d) "native-type" with
+          | true -> () | false -> raise (Failure (Source.Diagnostic.message d)))
+       | _ -> raise (Failure "raw guest coroutine accepted"));
+      let local_frame = Ptr.make (fun (n : int) => let v = yield n in Int.add n v) in
+      let invalid = H.bind "raw" (type ptr[(int =[int]=> int)[_]]) local_frame H.empty in
+      let bad = E.instance_with eng invalid ctx print_string in
+      (match E.check_native bad ["Guest"] (type int) (snap "raw_host" "1") with
+       | Error [d] ->
+         (match String.equal (Source.Diagnostic.code d) "host-binding" with
+          | true -> () | false -> raise (Failure (Source.Diagnostic.message d)))
+       | _ -> raise (Failure "raw host coroutine accepted"));
+      let e_co = unwrap (E.check_native inst ["Guest"] (type (int -> int))
+        (snap "co" "let c = make_coro 10 in fun n -> match resume c n with Yield y -> y | Return r -> r")) in
+      let step = eval_ok 100000 e_co in
+      (match step 5 with 15 -> () | _ -> raise (Failure "coro yield"));
+      (match eng with
+       | Eng.Background_jit cfg ->
+         let warm left =
+           match left with
+           | 0 -> ()
+           | _ -> let _ = eval_ok 100000 e_co in warm (Core.Int.pred left)
+         in
+         warm cfg.`hot_threshold;
+         (match E.wait_jit 30000 e_co with Eng.Ready -> () | _ -> raise (Failure "coroutine tier-up"))
+       | _ -> ());
+      (match step 27 with 42 -> () | _ -> raise (Failure "coro return"));
+
+      (* Same layout, distinct nominal identities. Both declarations must resolve. *)
+      let other = unwrap (E.check_native inst ["Guest"] (type other_point)
+        (snap "other" "alternate")) in
+      let p : other_point = eval_ok 100000 other in
+      (match p.x, p.y with 8, 9 -> () | _ -> raise (Failure "other_point mismatch"));
+      (match E.check_native inst ["Guest"] (type other_point)
+        (snap "bad_nom" "origin") with
+       | Error [d] ->
+         (match Source.Diagnostic.code d with
+          | "type-mismatch" -> ()
+          | code -> raise (Failure code))
+       | Error _ -> raise (Failure "expected one type mismatch")
+       | Ok _ -> raise (Failure "nominal mismatch accepted"))
+    in
+    run_engine Eng.Native_vm;
+    run_engine (Eng.Background_jit {`opt = Eng.O2; `hot_threshold = 0});
+    run_engine (Eng.Background_jit {`opt = Eng.O2; `hot_threshold = 20});
+    run_engine (Eng.Native_jit {`opt = Eng.O2});
+
+    (* 2. Output isolation & restoration on exception *)
+    let captured = [||] in
+    let out_inst = E.instance_with Eng.Native_vm H.empty ctx (Array.push captured) in
+    let e_out = unwrap (E.check_native out_inst ["Guest"] (type int)
+      (snap "out" "print_string \"hello \"; print_endline \"guest\"; 7")) in
+    (match Int.equal (eval_ok 10000 e_out) 7 with true -> () | false -> raise (Failure "out val"));
+    (match String.equal (String.concat "" (Array.to_list captured)) "hello guest\n" with
+     | true -> ()
+     | false -> raise (Failure "output capture mismatch"));
+    Array.clear captured;
+    let e_exn = unwrap (E.check_native out_inst ["Guest"] (type int)
+      (snap "exn" "print_string \"before-fail\"; raise (Failure \"boom\")")) in
+    (match E.evaluate 10000 e_exn with
+     | Error msg ->
+       (match String.equal msg "boom" with true -> () | false -> raise (Failure msg))
+     | Ok _ -> raise (Failure "expected exception"));
+    (match String.equal (String.concat "" (Array.to_list captured)) "before-fail" with
+     | true -> ()
+     | false -> raise (Failure "output before exception mismatch"));
+
+    (* 3. Fuel exhaustion without corrupting stag_rt_current *)
+    let fuel_ctx = shared_context "let spin n = spin (Int.add n 1) let ok_val = 99" in
+    let fuel_inst = E.instance_with Eng.Native_vm H.empty fuel_ctx print_string in
+    let e_spin = unwrap (E.check_native fuel_inst ["Guest"] (type int)
+      (snap "spin" "spin 0")) in
+    (match E.evaluate 500 e_spin with
+     | Error _ -> ()
+     | Ok _ -> raise (Failure "expected fuel exhaustion"));
+    let e_after = unwrap (E.check_native fuel_inst ["Guest"] (type int)
+      (snap "after" "ok_val")) in
+    (match Int.equal (eval_ok 10000 e_after) 99 with true -> () | false -> raise (Failure "rt corrupted after fuel"));
+
+    (* 4. Workspace.Cell.environment_with + create_native_in + revise retaining heap-backed mutable cells *)
+    let st = I.State.create () in
+    let prog1 = shared_context {|
+      let heap_cell = Ptr.make [10; 20]
+      let mut count = 3
+      let factor = 10
+      let total _ = Int.add (Int.mul count factor) (Core.List.length heap_cell.*)
+    |} in
+    let prog2 = shared_context {|
+      let heap_cell = Ptr.make [10; 20]
+      let mut count = 3
+      let factor = 100
+      let total _ = Int.add (Int.mul count factor) (Core.List.length heap_cell.*)
+    |} in
+    let env = W.environment_with st (Eng.Background_jit {`opt = Eng.O2; `hot_threshold = 0}) H.empty prog1 print_string in
+    let cell = W.create_native_in env ["Guest"] (type (int * list[int]))
+      (snap "cell" "count <- Int.add count 1; heap_cell.* <- Cons (Box.make (99, heap_cell.*)); (total (), heap_cell.*)") in
+    let obs = I.Observer.create (W.watch cell) in
+    I.State.stabilize st;
+    (match (I.Observer.value_exn obs).status with
+     | W.Pending req ->
+       (match W.evaluate 100000 req with W.Completed -> () | _ -> raise (Failure "cell eval 1"))
+     | _ -> raise (Failure "expected pending 1"));
+    I.State.stabilize st;
+    (match (I.Observer.value_exn obs).status with
+     | W.Evaluated (43, [99; 10; 20]) -> ()
+     | _ -> raise (Failure "cell value 1 mismatch"));
+    (match W.wait_jit 10000 cell with
+     | Eng.Ready -> ()
+     | _ -> raise (Failure "expected cell Ready"));
+    let id (site : Session.Declarations.site) = Some site.name in
+    (match W.revise env prog2 id id with
+     | Ok () -> ()
+     | Error _ -> raise (Failure "workspace revise failed"));
+    W.update cell (snap "cell2" "(total (), heap_cell.*)");
+    I.State.stabilize st;
+    (match (I.Observer.value_exn obs).status with
+     | W.Pending req ->
+       (match W.evaluate 100000 req with W.Completed -> () | _ -> raise (Failure "cell eval 2"))
+     | _ -> raise (Failure "expected pending 2"));
+    I.State.stabilize st;
+    (* count=4 retained + heap_cell=[99;10;20] retained + new factor=100 => 403 *)
+    (match (I.Observer.value_exn obs).status with
+     | W.Evaluated (403, [99; 10; 20]) -> ()
+     | _ -> raise (Failure "cell revised value mismatch"));
+    I.Observer.disallow_future_use obs;
+    print_endline "all-ok";
+    [%expect {|
+      all-ok
+    |}]

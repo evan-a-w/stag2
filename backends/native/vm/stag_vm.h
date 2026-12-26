@@ -72,10 +72,20 @@ typedef void (*stag_vm_checkpoint_fn)(void *ctx, int64_t id);
 stag_vm_status_t stag_vm_load(const uint8_t *bytes, size_t len,
                               stag_vm_module_t **out, char **err_out);
 
+/* Internal loader for stag_live: identical to stag_vm_load except it also
+   accepts the private host-slot lookup symbol "__stag_live_host_slot" with
+   the exact ABI (i64, i64) -> ptr(gc). */
+stag_vm_status_t stag_vm_load_live(const uint8_t *bytes, size_t len,
+                                   stag_vm_module_t **out, char **err_out);
+
 /* Register a host C function pointer for Extern_c_call resolution.
    Registered symbols are checked ahead of dlsym(RTLD_DEFAULT, name). */
 stag_vm_status_t stag_vm_register_extern(stag_vm_module_t *mod,
                                          const char *name, void *fn_ptr);
+
+/* Private internal binding for "__stag_live_host_slot" (used by stag_live). */
+stag_vm_status_t stag_vm_register_internal_extern(stag_vm_module_t *mod,
+                                                  const char *name, void *fn_ptr);
 
 /* Configure optional native-call / checkpoint hooks (for Milestone I3 / tests). */
 void stag_vm_set_native_call_hook(stag_vm_module_t *mod,
@@ -111,6 +121,8 @@ void stag_vm_set_checkpoint_hook(stag_vm_module_t *mod,
 uint32_t stag_vm_fn_count(const stag_vm_module_t *mod);
 uint32_t stag_vm_entry_fn(const stag_vm_module_t *mod);
 bool stag_vm_is_initialized(const stag_vm_module_t *mod);
+/* Returns true if the current thread is currently inside stag_vm execution. */
+bool stag_vm_is_executing(void);
 bool stag_vm_fn_sig(const stag_vm_module_t *mod, uint32_t fn_idx,
                     uint16_t *num_params_out,
                     const uint8_t **param_tys_out,
@@ -123,6 +135,26 @@ void *const *stag_vm_fn_code_ptrs(const stag_vm_module_t *mod, uint32_t *count_o
    once stag_vm_init(mod, rt) has succeeded). */
 uint32_t stag_vm_global_count(const stag_vm_module_t *mod);
 void *stag_vm_global_ptr(const stag_vm_module_t *mod, uint32_t idx);
+uint32_t stag_vm_global_size(const stag_vm_module_t *mod, uint32_t idx);
+const uint32_t *stag_vm_global_ptr_words(const stag_vm_module_t *mod,
+                                         uint32_t idx,
+                                         uint32_t *count_out);
+/* Bind global `idx` (STRICTLY BEFORE `stag_vm_init`) to an external,
+   caller-owned, already-GC-rooted buffer `external_mem` of at least
+   `expected_size` bytes. `stag_vm_init` reuses `external_mem` directly
+   without double-registering GC roots, and `stag_vm_destroy` does not free it. */
+stag_vm_status_t stag_vm_bind_external_global(stag_vm_module_t *mod,
+                                              uint32_t idx,
+                                              void *external_mem,
+                                              size_t expected_size);
+uint32_t stag_vm_exn_count(const stag_vm_module_t *mod);
+const char *stag_vm_exn_name(const stag_vm_module_t *mod, uint32_t idx);
+/* Bind user exception `idx` (STRICTLY BEFORE `stag_vm_init`) to an already-
+   allocated dynamic exception tag (must be > STAG_SYS_ERROR) so multiple live
+   modules in the same instance share identical exception identity. */
+stag_vm_status_t stag_vm_bind_external_exn_tag(stag_vm_module_t *mod,
+                                               uint32_t idx,
+                                               uint32_t tag);
 void *const *stag_vm_static_ptrs(const stag_vm_module_t *mod, uint32_t *count_out);
 const uint32_t *stag_vm_exn_ids(const stag_vm_module_t *mod, uint32_t *count_out);
 /* Canonical 64-bit FNV-1a signature hash matching Native_ir.Program.sig_hash. */
@@ -220,6 +252,14 @@ stag_vm_status_t stag_vm_call_split(stag_vm_module_t *mod,
 /* Destroy a loaded module and free all VM-owned memory. NULL is a no-op.
    If initialized, stag_rt_destroy(rt) MUST have been called first. */
 void stag_vm_destroy(stag_vm_module_t *mod);
+
+/* Unlink an initialised module from its owning runtime's registry and
+   unregister its owned GC global roots without freeing static blocks or
+   descriptors (which may still be referenced by rt->constants or surviving
+   heap objects until stag_rt_destroy(owner)). Call stag_vm_destroy(mod)
+   only after stag_rt_destroy(owner). Idempotent and safe on uninitialised
+   modules. */
+void stag_vm_unlink(stag_vm_module_t *mod, stag_rt_t *owner);
 
 #ifdef __cplusplus
 }

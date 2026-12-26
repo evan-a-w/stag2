@@ -12,6 +12,11 @@ void stag_rt_set_args(stag_rt_t *rt, int32_t argc, char **argv) {
     rt->argv = argv;
 }
 
+void stag_rt_get_args(const stag_rt_t *rt, int32_t *argc_out, char ***argv_out) {
+    if (argc_out) *argc_out = rt ? rt->argc : 0;
+    if (argv_out) *argv_out = rt ? rt->argv : NULL;
+}
+
 stag_rt_t *stag_rt_current(void) { return current; }
 
 stag_rt_t *stag_rt_init(void) {
@@ -34,8 +39,49 @@ stag_rt_t *stag_rt_init(void) {
 
 stag_rt_t *stag_rt_init_v2(void) { return stag_rt_init(); }
 
+void *stag_rt_get_live_state(const stag_rt_t *rt) {
+    return rt ? rt->live_state : NULL;
+}
+
+void stag_rt_set_live_state(stag_rt_t *rt, void *state,
+                            void (*pre_destroy)(stag_rt_t *, void *),
+                            void (*post_destroy)(void *)) {
+    if (!rt) return;
+    rt->live_state = state;
+    rt->live_pre_destroy = pre_destroy;
+    rt->live_post_destroy = post_destroy;
+}
+
+void *stag_rt_get_output_sink(const stag_rt_t *rt) {
+    return rt ? rt->output_sink : NULL;
+}
+
+void stag_rt_set_output_sink(stag_rt_t *rt, void *sink) {
+    if (!rt) return;
+    rt->output_sink = sink;
+}
+
+void stag_rt_shutdown_live(stag_rt_t *rt) {
+    if (!rt || current != rt) return;
+    void *state = rt->live_state;
+    void (*pre)(stag_rt_t *, void *) = rt->live_pre_destroy;
+    void (*post)(void *) = rt->live_post_destroy;
+    rt->live_state = NULL;
+    rt->live_pre_destroy = NULL;
+    rt->live_post_destroy = NULL;
+    if (pre) pre(rt, state);
+    if (post) post(state);
+}
+
 void stag_rt_destroy(stag_rt_t *rt) {
     if (!rt || current != rt) abort();
+    void *state = rt->live_state;
+    void (*pre)(stag_rt_t *, void *) = rt->live_pre_destroy;
+    void (*post)(void *) = rt->live_post_destroy;
+    rt->live_state = NULL;
+    rt->live_pre_destroy = NULL;
+    rt->live_post_destroy = NULL;
+    if (pre) pre(rt, state);
     stag_rt_sweep(rt, true);
     stag_rt_free_stacks(rt);
     while (rt->globals) stag_rt_unregister_roots(rt, rt->globals->base);
@@ -49,6 +95,7 @@ void stag_rt_destroy(stag_rt_t *rt) {
     free(rt->work);
     free(rt);
     current = NULL;
+    if (post) post(state);
 }
 
 uint64_t *stag_rt_call_args(stag_rt_t *rt, size_t count) {

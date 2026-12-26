@@ -14,5 +14,6 @@ ar=${AR:-ar}
 flags=(-std=c11 -Wall -Wextra -Werror -O2 -fPIC -pthread -Iinclude -Iruntime -Ivm -Ijit -Iinterop)
 "$cc" "${flags[@]}" -c interop/stag_interop.c -o "$tmp/stag_interop.o"
 "$cc" "${flags[@]}" -c interop/stag_bg_jit.c -o "$tmp/stag_bg_jit.o"
-"$ar" rcs "$tmp/libstag_interop.a" "$tmp/stag_interop.o" "$tmp/stag_bg_jit.o"
+"$cc" "${flags[@]}" -c interop/stag_live.c -o "$tmp/stag_live.o"
+"$ar" rcs "$tmp/libstag_interop.a" "$tmp/stag_interop.o" "$tmp/stag_bg_jit.o" "$tmp/stag_live.o"
 mv "$tmp/libstag_interop.a" "$out/"

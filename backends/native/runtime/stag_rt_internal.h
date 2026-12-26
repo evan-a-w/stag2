@@ -72,6 +72,13 @@ struct stag_rt {
     size_t nnames, name_room;
     uint64_t next_exn_tag;
     int64_t next_fresh_tag;
+    /* Shared by all VM modules on this mutator, including nested calls. */
+    uint32_t vm_exec_depth, vm_total_call_depth;
+    void *live_state;
+    void (*live_pre_destroy)(struct stag_rt *, void *);
+    void (*live_post_destroy)(void *);
+    void *output_sink;
+    struct stag_vm_module *vm_modules;
 };
 _Static_assert(offsetof(struct stag_rt, shadow) == 0, "shadow stack ABI prefix");
 _Static_assert(sizeof(stag_shadow_stack_abi_t) == STAG_CALL_ARGS_OFFSET, "shadow stack ABI size");
@@ -189,6 +196,9 @@ static inline bool stag_known_block(const stag_rt_t *rt, const void *p) {
 const void *stag_rt_data_start(const stag_rt_t *rt, const void *p);
 const void *stag_rt_segment_start(const segment *s, const void *p);
 typedef void (*stag_exn_writer)(void *context, const void *bytes, size_t length);
+/* Process exit only. Returned closures can still execute live code until
+   the owning runtime is destroyed. */
+void stag_rt_shutdown_live(stag_rt_t *rt);
 void stag_rt_format_exn(const stag_rt_t *rt, const void *exn, stag_exn_writer write, void *context);
 typedef void (*slot_fn)(void *context, void *slot);
 void stag_rt_visit_shadow(const stag_rt_t *rt, const stag_shadow_frame_t *last,

@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "stag_interop_internal.h"
+#include "host.h"
+#include "stag_rt_symbols.h"
 
 #include <inttypes.h>
 #include <pthread.h>
@@ -897,7 +899,15 @@ stag_interop_status_t stag_interop_create(stag_rt_t *rt,
         s->owns_orc = false;
     } else {
         char *orc_err = NULL;
-        s->orc = stag_orc_create(2, &orc_err);
+        size_t rt_count = 0;
+        const stag_rt_symbol_t *rt_syms = stag_rt_exported_symbols(&rt_count);
+        const stag_rt_symbol_t host_syms[] = {
+            {"stag_input", (void (*)(void))stag_input},
+            {"stag_output", (void (*)(void))stag_output},
+            {"stag_write_file", (void (*)(void))stag_write_file},
+        };
+        s->orc = stag_orc_create_with_symbols(2, rt_syms, rt_count,
+                                              host_syms, 3, &orc_err);
         if (!s->orc) {
             set_err(err_out, "stag_interop_create: %s", orc_err ? orc_err : "failed to create ORC");
             free(orc_err);
@@ -977,10 +987,23 @@ void stag_interop_set_fuel(stag_interop_session_t *session, uint64_t *fuel) {
     session->fuel = fuel;
 }
 
+uint64_t *stag_interop_get_fuel(const stag_interop_session_t *session) {
+    return session ? session->fuel : NULL;
+}
+
 stag_vm_status_t stag_interop_last_vm_status(const stag_interop_session_t *session) {
     return session ? (stag_vm_status_t)atomic_load_explicit(&((stag_interop_session_t *)session)->last_vm_status,
                                                             memory_order_relaxed)
                    : STAG_VM_ERR_INVALID_ARG;
+}
+
+void stag_interop_set_last_vm_status(stag_interop_session_t *session, stag_vm_status_t st) {
+    if (!session) return;
+    atomic_store_explicit(&session->last_vm_status, (int)st, memory_order_relaxed);
+}
+
+void stag_interop_clear_last_vm_status(stag_interop_session_t *session) {
+    stag_interop_set_last_vm_status(session, STAG_VM_OK);
 }
 
 stag_interop_status_t stag_interop_register_vm_module(stag_interop_session_t *session,

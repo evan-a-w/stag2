@@ -107,8 +107,10 @@ static int run(LLJIT &jit, const Inputs &inputs, char *path, unsigned index, boo
     return 1;
   }
   auto &scope = check(jit.createJITDylib("case-" + std::to_string(index)));
+  // Search the case (including lazy archives) before standalone I/O.
+  // Nested execution must use the callbacks owned by the case's runtime.
+  scope.addToLinkOrder(jit.getMainJITDylib());
   SymbolMap host;
-  stag_orc_common::exposeHostCallbacks(jit, host);
   if (module->getFunction("stag2_checkpoint")) {
     if (!offsets) {
       errs() << "expect tests require --offsets\n";
@@ -248,6 +250,9 @@ int main(int argc, char **argv) {
   ExitOnError check("stag-jit: ");
   auto jit = check(stag_orc_common::createLLJIT(
       inputs.level, inputs.level != OptimizationLevel::O0 ? &inputs.jtmb : nullptr));
+  SymbolMap fallback;
+  stag_orc_common::exposeHostCallbacks(*jit, fallback);
+  check(jit->getMainJITDylib().define(absoluteSymbols(std::move(fallback))));
   if (exec)
     return run(*jit, inputs, argv[argi], 0, false, true, argc - argi, argv + argi);
   for (int i = argi; i < argc; ++i)

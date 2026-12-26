@@ -199,6 +199,23 @@ static void test_edge_and_error_paths(const char *ir_a, size_t len_a) {
     free(err);
     assert(stag_orc_create(-1, NULL) == NULL);
 
+    /* Conflicting duplicate symbols rejected cleanly; identical duplicates accepted. */
+    const stag_rt_symbol_t dup_conflict_same[2] = {
+        {"dup_sym", (void (*)(void))stag_rt_init},
+        {"dup_sym", (void (*)(void))stag_rt_destroy},
+    };
+    assert(stag_orc_create_with_symbols(0, dup_conflict_same, 2, NULL, 0, &err) == NULL &&
+           err != NULL);
+    free(err);
+    const stag_rt_symbol_t dup_a[1] = {{"dup_cross", (void (*)(void))stag_rt_init}};
+    const stag_rt_symbol_t dup_b[1] = {{"dup_cross", (void (*)(void))stag_rt_destroy}};
+    assert(stag_orc_create_with_symbols(0, dup_a, 1, dup_b, 1, &err) == NULL &&
+           err != NULL);
+    free(err);
+    stag_orc_t *dup_ok = stag_orc_create_with_symbols(0, dup_a, 1, dup_a, 1, &err);
+    assert(dup_ok != NULL && err == NULL);
+    stag_orc_destroy(dup_ok);
+
     stag_orc_t *orc = stag_orc_create(0, NULL);
     assert(orc != NULL);
 

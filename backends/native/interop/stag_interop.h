@@ -85,9 +85,12 @@ stag_orc_t *stag_interop_orc(const stag_interop_session_t *session);
 /* Optional fuel pointer forwarded to `stag_vm_call` on Compiled -> VM entries
    (NULL = unlimited, the default). */
 void stag_interop_set_fuel(stag_interop_session_t *session, uint64_t *fuel);
+uint64_t *stag_interop_get_fuel(const stag_interop_session_t *session);
 
 /* Last non-OK VM status observed on a Compiled -> VM dispatch stub entry. */
 stag_vm_status_t stag_interop_last_vm_status(const stag_interop_session_t *session);
+void stag_interop_set_last_vm_status(stag_interop_session_t *session, stag_vm_status_t st);
+void stag_interop_clear_last_vm_status(stag_interop_session_t *session);
 
 /* Register all functions of `vm_mod` in `session`:
    - MUST be called STRICTLY BEFORE `stag_vm_init(vm_mod, rt)` so no default

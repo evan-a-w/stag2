@@ -7,6 +7,66 @@ source bootstrap/native-tools.sh
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+# Check the batch worker can host nested live execution using its own runtime
+# and stdout stack, without loading another copy of the runtime archive.
+cat > "$work/worker.c" <<'C'
+#include "host.h"
+#include "stag_rt.h"
+#include "stag_orc.h"
+#include <string.h>
+
+static void capture(void *ctx, const unsigned char *bytes, size_t size) {
+  if (size == 1 && bytes[0] == 'x') ++*(int *)ctx;
+}
+
+int main(int argc, char **argv) {
+  int captured = 0;
+  stag_host_output_sink_t sink;
+  stag_host_push_output_sink(&sink, capture, &captured);
+  if (stag_host_current_output_sink()) return 1;
+  stag_rt_t *rt = stag_rt_init();
+  if (!rt || stag_host_current_output_sink()) return 2;
+  stag_host_push_output_sink(&sink, capture, &captured);
+  size_t count = 0;
+  const stag_rt_symbol_t *symbols = stag_rt_exported_symbols(&count);
+  stag_rt_symbol_t output = {"stag_output", (void (*)(void))stag_output};
+  char *err = NULL;
+  stag_orc_t *orc = stag_orc_create_with_symbols(0, symbols, count, &output, 1, &err);
+  const char ir[] =
+    "declare ptr @stag_rt_current()\n"
+    "declare i32 @stag_output(i32, ptr, i64, i32)\n"
+    "define ptr @nested(ptr %msg) {\n"
+    "  call i32 @stag_output(i32 1, ptr %msg, i64 1, i32 0)\n"
+    "  %rt = call ptr @stag_rt_current()\n"
+    "  ret ptr %rt\n}\n";
+  if (!orc || stag_orc_load_ir(orc, "guest", ir, strlen(ir), &err)) return 3;
+  typedef stag_rt_t *(*guest_fn)(const char *);
+  guest_fn nested = (guest_fn)stag_orc_lookup(orc, "guest", "nested", &err);
+  if (!nested || nested("x") != rt || captured != 1) return 4;
+  if (stag_host_current_output_sink() != &sink) return 5;
+  stag_host_pop_output_sink(&sink);
+  if (stag_host_current_output_sink()) return 6;
+  stag_host_restore_output_sink(&sink);
+  stag_rt_destroy(rt);
+  stag_orc_destroy(orc);
+  return stag_host_current_output_sink() != NULL;
+}
+C
+"$STAG2_CLANG" -Ibackends/native/jit -Ibackends/native/runtime -Ibackends/native/include \
+  -S -emit-llvm "$work/worker.c" -o "$work/worker.ll"
+orc="$work/libstag_orc.so"
+if [[ $(uname -s) == Darwin ]]; then orc="$work/libstag_orc.dylib"; fi
+bash backends/native/jit/build-orc.sh "$orc"
+worker=("$STAG2_JIT" --quiet --library "$orc")
+"${worker[@]}" --runtime-bitcode "$STAG2_RUNTIME_BC" "$work/worker.ll" "$work/worker.ll"
+# JITLink cannot load native ELF TLS relocations (TLSLD/TLSDESC).
+# Exercise the positional archive loader with the same runtime compiled
+# for JIT TLS, leaving the production AOT archive on native TLS.
+"$STAG2_CLANG" -fPIC -femulated-tls -c "$STAG2_RUNTIME_BC" -o "$work/runtime.o"
+llvm-ar rcs "$work/runtime.a" "$work/runtime.o"
+"${worker[@]}" "$work/runtime.a" "$work/worker.ll" "$work/worker.ll"
+"$STAG2_JIT" --exec --library "$orc" --archive "$work/runtime.a" "$work/worker.ll"
+
 cat > "$work/mod_a.stag" <<'STAG'
 exception Alpha of exn
 
@@ -133,7 +193,7 @@ bootstrap/node "$work/gen.mjs" --module mod_c "$work/mod_c.stag" "$work/mod_c.op
 
 "${CC:-clang}" -std=c11 -Wall -Wextra -Werror -O2 -Ibackends/native/include -Ibackends/native/runtime -Ibackends/native/jit \
   -c backends/native/jit/test_orc.c -o "$work/test_orc.o"
-"${CXX:-clang++}" $(llvm-config --cxxflags) -std=c++17 -Wall -Wextra -Werror -O2 \
+"${CXX:-clang++}" $(llvm-config --cxxflags) -isystem "$(llvm-config --includedir)" -std=c++17 -Wall -Wextra -Werror -O2 \
   -Ibackends/native/include -Ibackends/native/runtime -Ibackends/native/jit \
   -c backends/native/jit/stag_orc.cpp -o "$work/stag_orc.o"
 "${CXX:-clang++}" -O2 -pthread "$work/test_orc.o" "$work/stag_orc.o" "$STAG2_RUNTIME_A" \
@@ -143,7 +203,7 @@ bootstrap/node "$work/gen.mjs" --module mod_c "$work/mod_c.stag" "$work/mod_c.op
 # Mechanical completeness check: stag_rt_exported_symbols() must match all
 # public stag_rt_*/stag_str_* declarations in stag_rt.h + stag_ffi.h, and every
 # externally-defined stag_rt_*/stag_str_* symbol in stag_rt.bc must be either
-# exported in stag_rt_symbols.c or declared as internal in stag_rt_internal.h.
+# exported in stag_rt_symbols.c or declared in the internal runtime or symbol table headers.
 "$work/test_orc" --list-rt-symbols | sort > "$work/exported_syms.txt"
 test "$(wc -l < "$work/exported_syms.txt")" -eq "$(sort -u "$work/exported_syms.txt" | wc -l)"
 extract_header_syms() {
@@ -157,7 +217,7 @@ extract_header_syms() {
 } | sort -u > "$work/public_header_syms.txt"
 diff -u "$work/public_header_syms.txt" "$work/exported_syms.txt"
 
-extract_header_syms backends/native/runtime/stag_rt_internal.h > "$work/internal_header_syms.txt"
+extract_header_syms backends/native/runtime/stag_rt_internal.h backends/native/runtime/stag_rt_symbols.h > "$work/internal_header_syms.txt"
 llvm-nm --defined-only --extern-only -j "$STAG2_RUNTIME_BC" \
   | grep -E '^stag_(rt|str)_' | sort -u > "$work/bc_syms.txt"
 comm -23 "$work/bc_syms.txt" "$work/exported_syms.txt" > "$work/bc_unexported.txt"
@@ -181,7 +241,7 @@ done
 "${CC:-clang}" -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
   -Ibackends/native/include -Ibackends/native/runtime -Ibackends/native/jit \
   -c backends/native/jit/test_orc.c -o "$work/test_orc.asan.o"
-"${CXX:-clang++}" $(llvm-config --cxxflags) -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+"${CXX:-clang++}" $(llvm-config --cxxflags) -isystem "$(llvm-config --includedir)" -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
   -Ibackends/native/include -Ibackends/native/runtime -Ibackends/native/jit \
   -c backends/native/jit/stag_orc.cpp -o "$work/stag_orc.asan.o"
 "${CXX:-clang++}" -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -pthread \

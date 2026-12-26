@@ -44,6 +44,8 @@ type state = {
   wrappers : ptr[M.t[K.t,int,gc]]; keys : ptr[M.t[K.t,int,gc]];
   resolving : ptr[M.t[K.t,unit,gc]];
   reducing : ptr[M.t[K.t,unit,gc]];
+  shared_cells : ptr[list[N.t * int * int]];
+  host_slots : M.t[N.t,int * int,gc];
 }
 type env = {scope : Co.scope; live : list[int]; ports : list[Regions.place]; marks : list[int]; caller_mark : option[int]; state : state; b : B.t; subst : K.subst; locals : locals; templates : list[N.t * template]}
 type tail = {join : bool; loop : int; out : option[int]; ret : C.t}
@@ -395,13 +397,22 @@ let reference_with e witnesses id (args : E.instantiation) =
     | Some binding -> use {(bare e.state e.b) with live = e.live; marks = e.marks; caller_mark = e.caller_mark} 0 {K.empty with names = witnesses} binding true
     | None -> raise (K.Unsupported (String.append "unbound " id.name))
 
-let global_value e key (binding : E.binding) =
+let global_value e (key : K.t) (binding : E.binding) =
   let l = match binding.kind with Ast.Mutable -> A.of_shape S.Ptr | _ -> layout e (type_of e binding.value) in
   let addr b id = B.def b B.raw (X.Global_addr id) in
   let table = e.state.cells in
   let ensure _ =
     let cell = B.global e.b.w l in
     let flag = B.global e.b.w (A.of_shape (S.scalar S.Scalar.I8)) in
+    let host_slot =
+      match key.binder with
+      | Some id -> M.find N.compare e.state.host_slots id
+      | None -> None
+    in
+    (match key.binder, key.args, key.witnesses, key.evidence, key.ports, host_slot with
+     | Some id, [], [], [], [], None ->
+       e.state.shared_cells.* <- B.cons (id, cell, flag) e.state.shared_cells.*
+     | _ -> ());
     let init = fresh e in
     table.* <- M.add (K.compare (context e)) table.* key (cell,init,None);
     let b = B.create e.b.w init None in
@@ -410,6 +421,7 @@ let global_value e key (binding : E.binding) =
     let start = B.label b in let done_ = B.label b in
     let status = B.load b state 0 R.I8 in
     B.guard b (B.cmp b X.Ne status (B.byte b 1)) "Cyclic global initialization";
+    B.guard b (B.cmp b X.Ne status (B.byte b 3)) "Global initialization previously failed";
     B.branch b (B.cmp b X.Eq status (B.byte b 2)) done_ start;
     B.mark b start;
     B.store b state 0 (B.byte b 1);
@@ -418,7 +430,16 @@ let global_value e key (binding : E.binding) =
        arguments. Preserve its static result while still running the guarded
        initializer in order. Recursive uses compiled above completion must
        continue to read the actual cell. *)
-    let result = match stored here binding (eval here None binding.value) with _,v -> v in
+    let result =
+      match host_slot with
+      | Some (table_id, slot) ->
+        let host_abi = {X.params = [X.Plain R.I64; X.Plain R.I64]; result = Some (X.Plain B.gc)} in
+        let box_ptr = B.def b B.gc (X.Extern_c_call ("__stag_live_host_slot", host_abi,
+          [B.word b table_id; B.word b slot])) in
+        Data (B.read b box_ptr 0 l)
+      | None ->
+        match stored here binding (eval here None binding.value) with _,v -> v
+    in
     B.write b (addr b cell) 0 l (force here result);
     leave here;
     B.store b state 0 (B.byte b 2);
@@ -1117,16 +1138,19 @@ let pure (x : E.t) =
   | E.Record (None,_,fields) -> L.for_all (fun pair -> match pair with _,v -> pure v) fields
   | _ -> false
 
-let prepare bodies selected events =
+let prepare_with_host bodies selected events host_slots =
   let bindings = Typed.Body.linked_bindings bodies selected in
   let named (b : E.binding) = match b.name with None -> None | Some k -> Some (k,b) in
   let w = B.world bodies in
   Foreign.prepare w.types bodies bindings selected;
   let state = {events = events; w = w; globals = M.of_list N.compare (L.filter_map named bindings);
     initialisers = Ptr.make M.empty; cells = Ptr.make M.empty; direct = Ptr.make M.empty; wrappers = Ptr.make M.empty;
-    keys = Ptr.make M.empty; resolving = Ptr.make M.empty; reducing = Ptr.make M.empty} in
+    keys = Ptr.make M.empty; resolving = Ptr.make M.empty; reducing = Ptr.make M.empty;
+    shared_cells = Ptr.make []; host_slots = M.of_list N.compare host_slots} in
   let b = B.create w 0 None in B.mark b 0;
   (state,b)
+
+let prepare bodies selected events = prepare_with_host bodies selected events []
 
 let initialise bodies e =
   let init (binding : E.binding) =
@@ -1170,12 +1194,62 @@ let publish (s : state) =
            statics = L.rev w.statics.*; exceptions = Exceptions.names w} in
   match Native_ir.Verify.program p with Ok () -> p | Error msg -> raise (K.Unsupported msg)
 
+type shared_global = {
+  binder : Names.Binder.t;
+  cell_index : int;
+  flag_index : int;
+}
+
+type live_result = {
+  program : Native_ir.Program.t;
+  result_global_index : int;
+  shared_globals : list[shared_global];
+}
+
 let program bodies =
   match prepare bodies [] None with state,b ->
   let e = enter (bare state b) in
   initialise bodies e;
   leave e; B.stop b (J.Return None); B.finish b;
   publish state
+
+let live_expression imports expr_body expr_binder host_slots =
+  let find_binding (bs : list[E.binding]) =
+    L.find (fun (b : E.binding) ->
+      match b.name with Some id -> N.equal id expr_binder | None -> false) bs
+  in
+  let expr_binding =
+    match find_binding (Typed.Body.bindings expr_body) with
+    | Some b -> b
+    | None -> raise (K.Unsupported "missing live expression binding")
+  in
+  let bodies = L.append imports [expr_body] in
+  match prepare_with_host bodies [expr_binding.value] None host_slots with state,b ->
+  let result_global = B.global state.w (A.of_shape S.Ptr) in
+  let e = enter (bare state b) in
+  let res = eval (binding_env e expr_binding) None expr_binding.value in
+  let res_ty = type_of e expr_binding.value in
+  let l = layout e res_ty in
+  let boxed = box_value (B.placed b Regions.Managed) l (force e res) in
+  B.store b (B.def b B.raw (X.Global_addr result_global)) 0 boxed;
+  leave e; B.stop b (J.Return None); B.finish b;
+  let p = publish state in
+  let gmap = M.of_list I.compare (L.mapi (fun idx (g : G.global) -> (g.id, idx)) p.globals) in
+  let idx id =
+    match M.find I.compare gmap id with
+    | Some i -> i
+    | None -> raise (Failure "missing global index")
+  in
+  let shared =
+    L.filter_map (fun item ->
+      match item with
+      | id, cell, flag ->
+        match N.equal id expr_binder with
+        | true -> None
+        | false -> Some {binder = id; cell_index = idx cell; flag_index = idx flag})
+      (L.rev state.shared_cells.*)
+  in
+  {program = p; result_global_index = idx result_global; shared_globals = shared}
 
 let suites bodies groups =
   let expr (test : Typed.Expect_test.t) = test.body in

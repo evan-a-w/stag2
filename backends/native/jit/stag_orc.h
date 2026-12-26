@@ -1,6 +1,7 @@
 #ifndef STAG_ORC_H
 #define STAG_ORC_H
 
+#include "stag_rt_symbols.h"
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -35,9 +36,25 @@ typedef struct stag_orc stag_orc_t;
    code owned by orc.
    Note that stag_rt_t itself remains single-mutator per thread. */
 
+/* Create a persistent LLVM ORC LLJIT session at opt_level (0..3) using
+   caller-supplied runtime and host symbol tables (so a shared libstag_orc
+   never links libstag_rt.a or duplicates _Thread_local stag_rt_t *current).
+   Both rt_syms[0..rt_count-1] and host_syms[0..host_count-1] are registered
+   in __stag_rt__ ahead of host_jd and process symbols.
+   On failure returns NULL and, if err_out is non-NULL, sets *err_out
+   to a heap-allocated error string that the caller frees with free(). */
+stag_orc_t *stag_orc_create_with_symbols(int opt_level,
+                                         const stag_rt_symbol_t *rt_syms,
+                                         size_t rt_count,
+                                         const stag_rt_symbol_t *host_syms,
+                                         size_t host_count,
+                                         char **err_out);
+
 /* Create a persistent LLVM ORC LLJIT session at opt_level (0..3),
    resolving runtime symbols (stag_rt_*, stag_str_*, stag_input,
    stag_output, stag_write_file) ahead of host process symbols.
+   Available when linked statically with libstag_rt.a (delegates to
+   stag_orc_create_with_symbols).
    On failure returns NULL and, if err_out is non-NULL, sets *err_out
    to a heap-allocated error string that the caller frees with free(). */
 stag_orc_t *stag_orc_create(int opt_level, char **err_out);

@@ -1,0 +1,420 @@
+module L = Core.List
+module M = Core.Map
+module S = Core.String
+module D = Source.Diagnostic
+module W = Source.Binary.Writer
+module Eng = Session.Engine
+module H = Session.Host
+module C = Session.Compiler
+module NE = Session.Native_engine
+module Bridge = Session.Type_bridge
+module F = Types.Foreign
+
+external raw_host_table_create : int -> int = "native_embed_host_table_create"
+external raw_host_table_set_ptr : int -> int -> box['a] -> int = "native_embed_host_table_set_ptr"
+external raw_instance_create : int -> int -> int -> int -> box[string -> unit] -> int = "native_embed_instance_create"
+external raw_instance_create_revised : int -> int -> int = "native_embed_instance_create_revised"
+external raw_instance_is_busy : int -> int = "native_embed_instance_is_busy"
+external raw_instance_global_state : int -> string -> int = "native_embed_instance_global_state"
+external raw_instance_copy_shared_global : int -> string -> int -> string -> int = "native_embed_instance_copy_shared_global"
+external raw_instance_copy_exn_tag : int -> int -> string -> int = "native_embed_instance_copy_exn_tag"
+external raw_supersede : int -> unit = "native_embed_supersede"
+external raw_destroy_instance : int -> unit = "native_embed_destroy_instance"
+external raw_load_expr : int -> string -> string -> string -> int -> string -> ptr[string] -> int = "native_embed_load_expr"
+external raw_eval_box : int -> int -> ptr[int] -> ptr[string] -> box['a] = "native_embed_eval_box_ret"
+external raw_status : int -> ptr[string] -> int = "native_embed_status"
+external raw_wait : int -> int -> ptr[string] -> int = "native_embed_wait"
+external raw_run_program : string -> string -> string -> int -> int -> string -> ptr[int] -> ptr[string] -> int = "native_embed_run_program"
+
+let prefix_seq = Ptr.make 1
+let next_prefix (_ : unit) =
+  let n = prefix_seq.* in
+  prefix_seq.* <- Core.Int.succ n;
+  (* Module exports must be disjoint from the reserved stag_live_ C ABI. *)
+  S.append "stag_guest_" (Int.to_string n)
+
+let engine_params (engine : Eng.t) =
+  match engine with
+  | Eng.Interpreted -> (0, 0, 0)
+  | Eng.Native_vm -> (0, 0, 0)
+  | Eng.Background_jit cfg -> (1, Eng.opt_level cfg.`opt, cfg.`hot_threshold)
+  | Eng.Native_jit cfg -> (2, Eng.opt_level cfg.`opt, 0)
+
+let map_jit_status code err_msg =
+  match code with
+  | 0 -> Eng.Pending_hot
+  | 1 -> Eng.Queued
+  | 2 -> Eng.Compiling
+  | 3 -> Eng.Ready
+  | 4 -> Eng.Failed err_msg
+  | 5 -> Eng.Cancelled
+  | _ -> Eng.Not_applicable
+
+let pack_shared_globals (items : list[Native_mono.Mono.shared_global]) =
+  let w = W.create () in
+  W.u32le w (L.length items);
+  L.iter (fun (g : Native_mono.Mono.shared_global) ->
+    let key = Retention.binder_key g.binder in
+    W.u32le w (S.length key);
+    W.raw w key;
+    W.u32le w g.cell_index;
+    W.u32le w g.flag_index) items;
+  W.finish w
+
+let pack_argv (args : list[string]) =
+  let w = W.create () in
+  W.u32le w (L.length args);
+  L.iter (fun arg ->
+    W.u32le w (S.length arg);
+    W.raw w arg) args;
+  W.finish w
+
+exception Rejected of D.t
+
+let check_native_imports bodies roots =
+  let bindings = Typed.Body.linked_bindings bodies roots in
+  let seen = Ptr.make M.empty in
+  let check _ span (f : F.t[Names.Binder.t]) =
+    let error code msg = D.error code (Source.Origin.direct span) (S.append msg f.symbol) in
+    match f.shape with
+    | F.C (args, result) ->
+      (match Native_mono.Foreign.check_symbol seen None f.symbol args result span with
+       | Ok () -> ()
+       | Error prior ->
+         let related =
+           match prior with
+           | None -> []
+           | Some first -> [{D.Related.span = first; message = "First declaration used here"}]
+         in
+         raise (Rejected (D.with_related
+           (error "conflicting-c-symbol" "Conflicting C declarations for ") related)))
+    | _ -> raise (Rejected (error "unsupported-external" "JavaScript external requires JS execution: "))
+  in
+  Native_mono.Foreign.iter_imports bindings roots check
+
+module A = Syntax.Ast
+module Sig = Types.Signature
+type slots = list[Names.Binder.t * (int * int)]
+type host_state = result[int * list[Typed.Body.t] * list[string] * slots, list[D.t]]
+
+(* Check declarations with the ordinary annotation checker. The initializer
+   cannot return. Only the validated binder-to-slot table passed to native
+   lowering can supply a value, and no getter is in guest lexical scope. *)
+let prepare_host_units (host : H.t) (imports : list[Typed.Body.t]) : host_state =
+  let snap = Source.Snapshot.create (Source.File_id.create "<host>" "host") "" in
+  let span = Source.Span.create snap 0 0 in
+  let reject msg = raise (Rejected (D.error "host-binding" (Source.Origin.direct span) msg)) in
+  let name text = {Syntax.Name.text = text; span = span} in
+  let path text = {Syntax.Path.reference = None; root = true; modules = []; name = name text; span = span} in
+  let expr desc = {A.Expr.desc = Box.make desc; span = span} in
+  let decl desc = {A.Declaration.desc = desc; span = span} in
+  let placeholder =
+    let msg = expr (A.Expr.Literal (Syntax.Literal.String "Unlinked host binding")) in
+    let error = expr (A.Expr.Construct (path "Failure", [msg])) in
+    expr (A.Expr.Apply (expr (A.Expr.Var (path "raise")), error))
+  in
+  let declaration item =
+    match item with
+    | H.Value b ->
+      let ann = match Session.Type_bridge.to_global_ast span b.ty_expr with
+        | Ok ty -> ty | Error msg -> reject msg
+      in
+      decl (A.Declaration.Let {
+        A.Expr.name = Some (name b.name); kind = A.Expr.Nonrecursive;
+        implicit_params = []; parameters = []; annotation = Some ann;
+        value = placeholder; binding_span = span})
+    | H.Module (n, children) ->
+      let body = {A.Declaration.expr_desc = Box.make (A.Declaration.Structure (L.map declaration children));
+                  expr_span = span} in
+      decl (A.Declaration.Module (name n, None, body))
+  in
+  let input pair = match pair with n, children ->
+    let parsed = {Syntax.Parser.first_span = span; declarations = L.map declaration children; diagnostics = []} in
+    {Session.Input.name = n; implementation = parsed; interface_file = None}
+  in
+  let build (_ : unit) =
+    let items = H.items host in
+    let top = L.filter (fun item -> match item with H.Value _ -> true | _ -> false) items in
+    let names = L.filter_map (fun item -> match item with H.Value b -> Some b.name | _ -> None) top in
+    let modules = L.filter_map (fun item -> match item with H.Module (n, xs) -> Some (n, xs) | _ -> None) items in
+    let groups = match top with [] -> modules | _ -> L.append modules [("__Stag_host__", top)] in
+    match C.check_units_in imports (L.map input groups) with
+    | Error ds -> Error ds
+    | Ok bodies ->
+      let all = L.append imports bodies in
+      let bindings = [||] in
+      let collect (api : Sig.t) item =
+        match item with
+        | H.Module (n, xs) ->
+          (match L.assoc S.equal n api.modules with
+           | Some child -> L.iter (collect child.api) xs
+           | None -> reject "Missing checked host module")
+        | H.Value b ->
+          match L.find (fun (v : Sig.value) -> S.equal b.name v.binder.name) api.values with
+          | None -> reject "Missing checked host binding"
+          | Some v ->
+            match Session.Type_bridge.verify_boundary Stag.Type_ref.fingerprint all b.ty_expr v.scheme with
+            | Error (Bridge.Type_error msg) -> reject msg
+            | Error (Bridge.Mode_error msg) ->
+              raise (Rejected (D.error "native-mode" (Source.Origin.direct span) msg))
+            | Ok () -> Array.push bindings (v.binder, b.boxed)
+      in
+      L.iter (fun pair -> match pair with (_, xs), body ->
+        L.iter (collect (Typed.Body.exports body)) xs) (L.zip_exn groups bodies);
+      let table = raw_host_table_create (Array.length bindings) in
+      (match Int.lt table 0 with true -> reject "Cannot allocate host slots" | false -> ());
+      let install i pair = match pair with id, packed ->
+        let module V = (val packed : H.Boxed_value) in
+        match raw_host_table_set_ptr table i V.value with
+        | 0 -> (id, (table, i))
+        | _ -> reject "Cannot initialise host slot"
+      in
+      Ok (table, all, names, L.mapi install (Array.to_list bindings))
+  in
+  match H.is_empty host with
+  | true -> Ok (0, imports, [], [])
+  | false -> match build () with result -> result | exception Rejected d -> Error [d]
+
+let wrap_top_names top_names (tree : Syntax.Ast.Expr.t) =
+  let span = tree.span in
+  let mk_name text = {Syntax.Name.text = text; span = span} in
+  let wrap_one name body =
+    let ref_path = {
+      Syntax.Path.reference = None;
+      root = true;
+      modules = [mk_name "__Stag_host__"];
+      name = mk_name name;
+      span = span;
+    } in
+    let rhs = {Syntax.Ast.Expr.desc = Box.make (Syntax.Ast.Expr.Var ref_path); span = span} in
+    let binding = {
+      Syntax.Ast.Expr.name = Some (mk_name name);
+      kind = Syntax.Ast.Expr.Nonrecursive;
+      implicit_params = [];
+      parameters = [];
+      annotation = None;
+      value = rhs;
+      binding_span = span;
+    } in
+    {Syntax.Ast.Expr.desc = Box.make (Syntax.Ast.Expr.Let (binding, body)); span = span}
+  in
+  L.fold_right wrap_one top_names tree
+
+(* Only this implementation can construct the state accepted by prepare.
+   Keep the handle, checked imports and slot table inseparable. *)
+exception Live of Eng.t * int * host_state
+
+let prepare_live state path (ty : Stag.Type.t['a]) (tree : Syntax.Ast.Expr.t) :
+    result[NE.checked['a], list[D.t]] =
+  match state with
+  | Live (engine, inst_id, host_state) ->
+    let expected = Stag.Type.expr ty in
+    let span = tree.span in
+    let fail code msg = Error [D.error code (Source.Origin.direct span) msg] in
+    (match host_state with
+    | Error ds -> Error ds
+    | Ok (_, combined_imports, top_names, slots) ->
+      match Session.Type_bridge.to_global_ast span expected with
+      | Error msg -> fail "native-type" msg
+      | Ok expected_ast ->
+        let wrapped = match top_names with [] -> tree | _ -> wrap_top_names top_names tree in
+        match C.check_expression_in combined_imports path wrapped (Some expected_ast) with
+        | Error ds -> Error ds
+        | Ok (body, item, warnings) ->
+          let all_bodies = L.append combined_imports [body] in
+          match Session.Type_bridge.verify_boundary Stag.Type_ref.fingerprint all_bodies expected item.scheme with
+          | Error problem ->
+            let report code msg =
+              Error (D.with_prior_warnings warnings [D.error code (Source.Origin.direct span) msg])
+            in
+            (match problem with
+             | Bridge.Type_error msg -> report "nominal-type-mismatch" msg
+             | Bridge.Mode_error msg -> report "native-mode" msg)
+          | Ok () ->
+            let compile (_ : unit) =
+              let expr_binding =
+                match L.find (fun (b : Typed.Expr.binding) ->
+                  match b.name with Some id -> Names.Binder.equal id item.binder | None -> false) (Typed.Body.bindings body) with
+                | Some b -> b
+                | None -> raise (Failure "missing expression binding")
+              in
+              check_native_imports all_bodies [expr_binding.value];
+              let live_res = Native_mono.Mono.live_expression combined_imports body item.binder slots in
+              match engine_params engine with
+              | kind, opt_lvl, _ ->
+              let opt_flag =
+                match kind with
+                | 0 -> false
+                | _ -> Int.gt opt_lvl 0
+              in
+              let opt_ir = Native_ir.Opt.run opt_flag live_res.program in
+              let vm_bytes = Native_vm.Emit.module_ opt_ir in
+              let prefix = next_prefix () in
+              let tiered_ir =
+                match kind with
+                | 0 -> ""
+                | _ -> Native_llvm.Emit.tiered_module_ prefix opt_ir
+              in
+              let shared_desc = pack_shared_globals live_res.shared_globals in
+              let err_ptr = Ptr.make "" in
+              let expr_id = raw_load_expr inst_id vm_bytes tiered_ir prefix live_res.result_global_index shared_desc err_ptr in
+              match Int.lt expr_id 0 with
+              | true -> Error (D.error "native-load" (Source.Origin.direct span) err_ptr.*)
+              | false ->
+                let run fuel =
+                  let code = Ptr.make 2 in
+                  let eval_err = Ptr.make "" in
+                  let value : box['a] = raw_eval_box expr_id fuel code eval_err in
+                  match code.* with
+                  | 0 -> Some (Ok value.*)
+                  | 1 -> None
+                  | _ -> Some (Error eval_err.*)
+                in
+                let status (_ : unit) =
+                  let e = Ptr.make "" in
+                  map_jit_status (raw_status expr_id e) e.*
+                in
+                let wait timeout_ms =
+                  let e = Ptr.make "" in
+                  map_jit_status (raw_wait expr_id timeout_ms e) e.*
+                in
+                Ok {NE.run = run; notices = warnings; status = status; wait = wait}
+            in
+            match compile () with
+            | exception Rejected d -> Error (D.with_prior_warnings warnings [d])
+            | exception Native_mono.Mono_key.Unsupported msg ->
+              Error (D.with_prior_warnings warnings [D.error "native-lowering" (Source.Origin.direct span) msg])
+            | exception Invalid_argument msg ->
+              Error (D.with_prior_warnings warnings [D.error "native-lowering" (Source.Origin.direct span) msg])
+            | Error d -> Error (D.with_prior_warnings warnings [d])
+            | Ok ne -> Ok ne)
+  | _ -> Error [D.error "native-engine" (Source.Origin.direct tree.span) "Incompatible native engine"]
+
+let make_native_instance engine host context inst_id host_state : NE.t =
+  let revise matches retired new_program =
+    let new_imports = C.units new_program in
+    let old_imports = C.units context in
+    match Int.equal (raw_instance_is_busy inst_id) 1 with
+    | true -> Error C.Evaluating
+    | false ->
+      let unique project =
+        let seen = Ptr.make M.empty in
+        let fresh pair =
+          let key = project pair in
+          match M.mem Names.Binder.compare seen.* key with
+          | true -> false
+          | false ->
+            seen.* <- M.add Names.Binder.compare seen.* key ();
+            true
+        in
+        L.for_all fresh matches
+      in
+      let released = L.fold_left
+        (fun acc id -> M.add Names.Binder.compare acc id ()) M.empty retired in
+      let active pair =
+        match pair with old, _ -> Core.Bool.not (M.mem Names.Binder.compare released old)
+      in
+      match Typed.Body.validate old_imports, Typed.Body.validate new_imports,
+            unique (fun p -> match p with a, _ -> a),
+            unique (fun p -> match p with _, b -> b),
+            L.for_all active matches with
+      | false, _, _, _, _ | _, false, _, _, _ | _, _, false, _, _ | _, _, _, false, _ | _, _, _, _, false ->
+        Error (C.Identity_error Session.Declarations.Invalid_program)
+      | true, true, true, true, true ->
+        (* Check if any active (non-retired) declaration failed/aborted init. *)
+        let old_defs = Retention.definitions old_imports in
+        let failed = Ptr.make None in
+        M.iter (fun id _ ->
+          match failed.* with
+          | Some _ -> ()
+          | None ->
+            match M.mem Names.Binder.compare released id with
+            | true -> ()
+            | false ->
+              let st = raw_instance_global_state inst_id (Retention.binder_key id) in
+              match Int.equal st 1, Int.equal st 3 with
+              | true, _ | _, true -> failed.* <- Some id
+              | _ -> ()) old_defs;
+        match failed.* with
+        | Some id -> Error (C.Failed_initialiser (Names.Binder.path id, id.name))
+        | None ->
+          let is_ready id =
+            Int.equal (raw_instance_global_state inst_id (Retention.binder_key id)) 2
+          in
+          let retained = Retention.retain old_imports new_imports matches is_ready in
+          let new_host_state = prepare_host_units host new_imports in
+          match new_host_state with
+          | Error diagnostics -> Error (C.Host_error diagnostics)
+          | Ok (new_table_id, _, _, _) ->
+            let new_inst_id = raw_instance_create_revised inst_id new_table_id in
+            match Int.lt new_inst_id 0 with
+            | true -> Error C.Evaluating
+            | false ->
+              let copy pair = match pair with old_id, new_id ->
+                Int.equal 0 (raw_instance_copy_shared_global inst_id (Retention.binder_key old_id)
+                              new_inst_id (Retention.binder_key new_id))
+              in
+              let copy_tag name = Int.equal 0 (raw_instance_copy_exn_tag inst_id new_inst_id name) in
+              match L.for_all copy retained, L.for_all copy_tag (Retention.shared_exceptions old_imports new_imports) with
+              | true, true ->
+                raw_supersede inst_id;
+                Ok (make_native_instance engine host new_program new_inst_id new_host_state)
+              | _ ->
+                raw_destroy_instance new_inst_id;
+                Error (C.Identity_error Session.Declarations.Invalid_program)
+  in
+  NE.wrap (Live (engine, inst_id, host_state)) context {NE.apply = revise}
+
+let create_instance (engine : Eng.t) (host : H.t) (context : C.t) (output : string -> unit) : NE.t =
+  match engine_params engine with
+  | kind, opt_lvl, threshold ->
+  let host_state = prepare_host_units host (C.units context) in
+  let table_id =
+    match host_state with
+    | Ok (tid, _, _, _) -> tid
+    | Error _ -> 0
+  in
+  let output_box = Box.make output in
+  let inst_id = raw_instance_create kind opt_lvl threshold table_id output_box in
+  make_native_instance engine host context inst_id host_state
+
+let available (_ : unit) = true
+
+implicit module Provider : NE.S = struct
+  let available (_ : unit) = true
+  let create = create_instance
+  let prepare = prepare_live
+end
+
+let run_in_process use_bg opt_lvl args checked =
+  let bodies = C.units checked in
+  match Typed.Body.validate bodies with
+  | false -> Error "Missing or stale checked dependency"
+  | true ->
+    let compile (_ : unit) =
+      check_native_imports bodies [];
+      let ir = Native_mono.Mono.program bodies in
+      let opt_ir = Native_ir.Opt.run (Int.gt opt_lvl 0) ir in
+      let vm_bytes = Native_vm.Emit.module_ opt_ir in
+      let prefix = next_prefix () in
+      let tiered_ir =
+        match use_bg with
+        | 0 -> ""
+        | _ -> Native_llvm.Emit.tiered_module_ prefix opt_ir
+      in
+      let exit_ptr = Ptr.make 0 in
+      let err_ptr = Ptr.make "" in
+      let rc = raw_run_program vm_bytes tiered_ir prefix use_bg opt_lvl (pack_argv args) exit_ptr err_ptr in
+      match rc with
+      | 0 -> Ok exit_ptr.*
+      | _ -> Error err_ptr.*
+    in
+    match compile () with
+    | exception Rejected d -> Error (D.format_at (Source.Origin.primary (D.origin d)) (D.code d) (D.message d))
+    | exception Native_mono.Mono_key.Unsupported msg -> Error msg
+    | exception Invalid_argument msg -> Error msg
+    | res -> res
+
+let run_vm args checked = run_in_process 0 0 args checked
+
+let run_background_jit opt args checked = run_in_process 1 (Eng.opt_level opt) args checked
