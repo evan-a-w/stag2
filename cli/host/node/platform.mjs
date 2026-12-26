@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { tmpdir, constants } from 'node:os'
-import { readSync, writeSync, chmodSync, closeSync, openSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
+import { readSync, writeSync, chmodSync, closeSync, constants as fsConstants, openSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
   readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { resolve, join } from 'node:path'
 import { createRequire, isBuiltin } from 'node:module'
@@ -50,6 +50,112 @@ export function ensureDirectory(path) {
     } catch (error) {
       if (error.code !== 'EEXIST' || !lstatSync(name).isDirectory()) throw error
     }
+  })
+}
+
+const PYTHON_FLOCK_FD3 =
+  'import errno,fcntl,os,sys\n' +
+  'while True:\n' +
+  ' try: fcntl.flock(3, fcntl.LOCK_EX | fcntl.LOCK_NB); sys.exit(0)\n' +
+  ' except InterruptedError: continue\n' +
+  ' except OSError as e:\n' +
+  '  if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN): sys.exit(11)\n' +
+  '  sys.stderr.write(os.strerror(e.errno) if e.errno else str(e))\n' +
+  '  sys.exit(12)\n'
+
+let cachedFlockBackend = null
+
+export function tryFlockFd(fd, backend, timeoutMs) {
+  const opts = { stdio: ['ignore', 'ignore', 'pipe', fd] }
+  if (timeoutMs !== undefined) {
+    opts.timeout = Math.max(1, timeoutMs)
+    opts.killSignal = 'SIGKILL'
+  }
+  let res
+  if (backend === 'flock') {
+    res = spawnSync('flock', ['-x', '-n', '-E', '11', '3'], opts)
+  } else if (backend === 'python3') {
+    res = spawnSync('python3', ['-c', PYTHON_FLOCK_FD3], opts)
+  } else {
+    throw Error(`Unknown lock backend: ${backend}`)
+  }
+  if (res.error) {
+    if (res.error.code === 'ENOENT') return { kind: 'missing' }
+    throw res.error
+  }
+  if (res.status === null) {
+    throw Error(`${backend} terminated abnormally${res.signal ? ` (signal ${res.signal})` : ''}`)
+  }
+  if (res.status === 0) return { kind: 'acquired' }
+  if (res.status === 11) return { kind: 'busy' }
+  const detail = res.stderr ? res.stderr.toString('utf8').trim() : ''
+  throw Error(detail || `${backend} failed with exit code ${res.status}`)
+}
+
+export function acquireLockWithBackend(path, forcedBackend) {
+  return attempt(() => {
+    if (!path || path.includes('\0')) throw Error('Invalid lock path')
+    const fd = openSync(bytes(path), fsConstants.O_CREAT | fsConstants.O_RDWR, 0o644)
+    const deadline = process.hrtime.bigint() + 120_000_000_000n
+    let delay = 10
+    try {
+      for (;;) {
+        const remainingNs = deadline - process.hrtime.bigint()
+        if (remainingNs <= 0n) {
+          throw Error('Timed out waiting for lock: ' + decode(path))
+        }
+        const remainingMs = Math.max(1, Number((remainingNs + 999_999n) / 1_000_000n))
+        let outcome
+        if (forcedBackend) {
+          outcome = tryFlockFd(fd, forcedBackend, remainingMs)
+          if (outcome.kind === 'missing') {
+            throw Error(`Lock backend '${forcedBackend}' not found on PATH`)
+          }
+        } else if (cachedFlockBackend) {
+          outcome = tryFlockFd(fd, cachedFlockBackend, remainingMs)
+          if (outcome.kind === 'missing') {
+            cachedFlockBackend = null
+            continue
+          }
+        } else {
+          outcome = tryFlockFd(fd, 'flock', remainingMs)
+          if (outcome.kind === 'missing') {
+            outcome = tryFlockFd(fd, 'python3', remainingMs)
+            if (outcome.kind === 'missing') {
+              throw Error('Cannot acquire kernel flock: neither flock nor python3 is available on PATH')
+            }
+            cachedFlockBackend = 'python3'
+          } else {
+            cachedFlockBackend = 'flock'
+          }
+        }
+        if (outcome.kind === 'acquired') return fd
+        if (process.hrtime.bigint() >= deadline) {
+          throw Error('Timed out waiting for lock: ' + decode(path))
+        }
+        Atomics.wait(retrySignal, 0, 0, delay)
+        delay = Math.min(delay * 2, 100)
+      }
+    } catch (error) {
+      try { closeSync(fd) } catch {}
+      throw error
+    }
+  })
+}
+
+export function acquireLock(path) {
+  return acquireLockWithBackend(path, null)
+}
+
+export function releaseLock(fd) {
+  return attempt(() => {
+    closeSync(fd)
+  })
+}
+
+export function renamePath(src, dst) {
+  return attempt(() => {
+    renameSync(bytes(src), bytes(dst))
   })
 }
 
@@ -185,6 +291,13 @@ export const temp_dir = prefix => attempt(() => {
   if (prefix.includes('/') || prefix.includes('\0')) throw Error('Invalid temporary directory prefix')
   const root = realpathSync.native(tmpdir())
   return encode(mkdtempSync((root.endsWith('/') ? root : root + '/') + decode(prefix)))
+})
+export const temp_dir_in = (dir, prefix) => attempt(() => {
+  if (dir.includes('\0') || prefix.includes('/') || prefix.includes('\0'))
+    throw Error('Invalid temporary directory prefix')
+  const root = realpathSync.native(bytes(dir), { encoding: 'buffer' })
+  const sep = root.length === 1 && root[0] === 0x2f ? Buffer.alloc(0) : Buffer.from('/')
+  return text(mkdtempSync(Buffer.concat([root, sep, bytes(prefix)]), { encoding: 'buffer' }))
 })
 export function temp_file(data) {
   return attempt(() => {

@@ -17,6 +17,10 @@ stag_rt_t *stag_rt_init_v2(void);
    Marks are nested and must be released in reverse order. */
 size_t stag_rt_ffi_enter(stag_rt_t *rt);
 void stag_rt_ffi_leave(stag_rt_t *rt, size_t mark);
+/* Suspend and resume FFI stag_str_new permission across C -> Stag re-entry
+   while keeping outer FFI pins intact for the enclosing C frame. */
+bool stag_rt_ffi_suspend(stag_rt_t *rt);
+void stag_rt_ffi_resume(stag_rt_t *rt, bool saved);
 void stag_rt_destroy(stag_rt_t *rt);
 /* Scratch buffer for tailcc overflow arguments. Not traced by GC and
    overwritten by the next wide call; callers and callees must transfer
@@ -71,6 +75,7 @@ void stag_rt_print_exn(const stag_rt_t *rt, FILE *out, const void *exn);
 uint64_t stag_rt_monotonic_ns(stag_rt_t *rt);
 void stag_rt_suite_diagnostic(stag_rt_t *rt, const void *exn);
 void stag_rt_print_string(stag_rt_t *rt, stag_str_t x);
+stag_str_t stag_rt_str_new(stag_rt_t *rt, const uint8_t *data, size_t len);
 void stag_rt_print_endline(stag_rt_t *rt, stag_str_t x);
 void stag_rt_prerr_endline(stag_rt_t *rt, stag_str_t x);
 void stag_rt_print_int(stag_rt_t *rt, int64_t x);

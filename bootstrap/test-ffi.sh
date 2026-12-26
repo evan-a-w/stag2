@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Pass the project driver command, including its launcher if necessary.
 set -euo pipefail
+repo_root=$(pwd)
+if [[ -z ${STAG2_LIBDIR:-} ]]; then export STAG2_LIBDIR="$repo_root"; fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
@@ -283,6 +285,314 @@ cat diagnostics
 grep -Eq '^conflict/test.stag:5:[0-9]+: conflicting-c-symbol:' diagnostics
 grep -Eq '^conflict/test.stag:4:[0-9]+: note: First declaration used here' diagnostics
 if grep -F 'test-backend:' diagnostics; then exit 1; fi
+
+cat > conflict/test.stag <<'EOF'
+external first : int -> int = "same_noalloc" [@@noalloc]
+external second : int -> int = "same_noalloc"
+let%expect_test "conflict-noalloc" =
+  print_int (first 1);
+  print_int (second 2)
+EOF
+if driver "$@" test --jit conflict 2>diagnostics; then exit 1; fi
+cat diagnostics
+grep -Eq '^conflict/test.stag:5:[0-9]+: conflicting-c-symbol:' diagnostics
+grep -Eq '^conflict/test.stag:4:[0-9]+: note: First declaration used here' diagnostics
+
+mkdir inline_lib inline_app
+cat > inline_lib/stag <<'EOF'
+(library (name inline_lib) (c_sources helper.c))
+EOF
+cat > inline_lib/helper.c <<'EOF'
+#include <stag_ffi.h>
+#include <stdint.h>
+int64_t stag_inline_probe_add(int64_t a, int64_t b) { return a * 7 + b + 3; }
+int64_t stag_inline_str_sum(stag_str_t s) {
+  const uint8_t *p = stag_str_data(s);
+  size_t n = stag_str_len(s);
+  int64_t total = 0;
+  for (size_t i = 0; i < n; ++i) total += p[i];
+  return total;
+}
+void stag_inline_bump(int32_t *x) { *x += 5; }
+EOF
+cat > inline_lib/api.stag <<'EOF'
+external probe_add : int -> int -> int = "stag_inline_probe_add" [@@noalloc]
+external str_sum : string -> int = "stag_inline_str_sum" [@@noalloc]
+external bump : ptr[i32] -> unit = "stag_inline_bump" [@@noalloc]
+let loop n acc =
+  match Int.equal n 0 with
+  | true -> acc
+  | false -> loop (Int.sub n 1) (probe_add acc n)
+let run (_ : unit) =
+  let p = Ptr.make 10i32 in
+  bump p;
+  let s = str_sum "ABC" in
+  let r = loop 3 1 in
+  print_int (Int.add (Int.add r s) (I32.to_int p.*))
+EOF
+echo '(executable (name inline_app) (libraries inline_lib))' > inline_app/stag
+echo 'let _ = Inline_lib.Api.run ()' > inline_app/main.stag
+for level in -O0 -O2; do
+  driver "$@" compile --target=native "$level" -o "inline$level" inline_app
+  test "$("./inline$level")" = 889
+  test "$(driver "$@" exec --jit "$level" inline_app)" = 889
+done
+# Verify cross-module C inlining in AOT -O2 (vs direct call at -O0) and absence of ffi_enter.
+objdump -d inline-O0 > inline-O0.dis
+objdump -d inline-O2 > inline-O2.dis
+grep -Eq '(callq?|bl)[[:space:]].*stag_inline_probe_add' inline-O0.dis
+if grep -Eq '(callq?|bl)[[:space:]].*stag_inline_probe_add' inline-O2.dis; then
+  echo "Expected stag_inline_probe_add to be inlined at -O2" >&2
+  exit 1
+fi
+if grep -Eq '(callq?|bl)[[:space:]].*stag_rt_ffi_enter' inline-O2.dis; then
+  echo "Unexpected stag_rt_ffi_enter call for [@@noalloc] program" >&2
+  exit 1
+fi
+if [[ -n ${STAG2_JIT:-} ]] && command -v opt >/dev/null 2>&1; then
+  driver "$@" compile --target=llvm -o inline.ll inline_app
+  clang -O2 -fPIC -I"$STAG2_LIBDIR/backends/native/include" -c -emit-llvm inline_lib/helper.c -o inline-helper.bc
+  "$STAG2_JIT" --link-bitcode inline-linked.bc inline.ll inline-helper.bc
+  opt -O2 -S inline-linked.bc -o inline-opt.ll
+  if grep -q 'call .*@stag_inline_probe_add(' inline-opt.ll; then
+    echo "Expected stag_inline_probe_add call to be inlined in linked IR at -O2" >&2
+    exit 1
+  fi
+  if grep -q 'call i64 @stag_rt_ffi_enter(' inline-opt.ll; then
+    echo "Unexpected stag_rt_ffi_enter call in linked IR for [@@noalloc] program" >&2
+    exit 1
+  fi
+fi
+
+# Cached -O2 AOT with c_sources must not depend on STAG2_RUNTIME_BC.
+if ! "$packaged"; then
+  (
+    export STAG_CACHE_DIR="$PWD/aot-no-rtbc" STAG_CACHE=1
+    export STAG2_RUNTIME_BC="$PWD/nonexistent-runtime.bc"
+    driver "$@" compile --target=native -O2 -o inline-no-rtbc inline_app
+    test "$(./inline-no-rtbc)" = 889
+  )
+fi
+
+# Multiversion C fixture: an __attribute__((target("avx2"))) function placed
+# FIRST must NOT taint Stag callers with avx2 or be inlined into baseline Stag,
+# while a baseline helper placed SECOND must still inline cleanly at -O2.
+if [[ $(uname -m) == x86_64 ]]; then
+  mkdir mv_lib mv_app
+  echo '(library (name mv_lib) (c_sources mv.c))' > mv_lib/stag
+  cat > mv_lib/mv.c <<'EOF'
+#include <stdint.h>
+__attribute__((target("avx2")))
+int64_t stag_mv_avx2_first(int64_t a, int64_t b) { return a * 5 + b; }
+int64_t stag_mv_base_second(int64_t a, int64_t b) { return a * 7 + b + 3; }
+EOF
+  cat > mv_lib/api.stag <<'EOF'
+external mv_avx2 : int -> int -> int = "stag_mv_avx2_first" [@@noalloc]
+external mv_base : int -> int -> int = "stag_mv_base_second" [@@noalloc]
+let run (use_avx2 : bool) =
+  let x = match use_avx2 with true -> mv_avx2 2 3 | false -> mv_base 2 3 in
+  print_int x
+EOF
+  echo '(executable (name mv_app) (libraries mv_lib))' > mv_app/stag
+  echo 'let _ = Mv_lib.Api.run (Int.gt (Core.List.length (argv ())) 99)' > mv_app/main.stag
+  driver "$@" compile --target=native -O2 -o mv-o2 mv_app
+  test "$(./mv-o2)" = 20
+  test "$(driver "$@" exec --jit -O2 mv_app)" = 20
+  objdump -d mv-o2 > mv-o2.dis
+  if grep -Eq '(callq?|bl)[[:space:]].*stag_mv_base_second' mv-o2.dis; then
+    echo "Expected baseline stag_mv_base_second to be inlined at -O2" >&2
+    exit 1
+  fi
+  grep -Eq '(callq?|bl)[[:space:]].*stag_mv_avx2_first' mv-o2.dis
+  if [[ -n ${STAG2_JIT:-} ]] && command -v opt >/dev/null 2>&1; then
+    driver "$@" compile --target=llvm -o mv.ll mv_app
+    clang -O2 -fPIC -c -emit-llvm mv_lib/mv.c -o mv-helper.bc
+    "$STAG2_JIT" --link-bitcode mv-linked.bc mv.ll mv-helper.bc
+    opt -O2 -S mv-linked.bc -o mv-opt.ll
+    if grep -q 'call .*@stag_mv_base_second(' mv-opt.ll; then
+      echo "Expected stag_mv_base_second to be inlined in linked IR" >&2
+      exit 1
+    fi
+    grep -q 'call .*@stag_mv_avx2_first(' mv-opt.ll
+    # Stag main must not inherit avx2 from stag_mv_avx2_first.
+    main_attr=$(grep -E '^define .*@main\(' mv-opt.ll | sed -n 's/.*#\([0-9][0-9]*\).*/\1/p')
+    if [[ -n "$main_attr" ]] && grep -E "^attributes #$main_attr = " mv-opt.ll | grep -q 'avx2'; then
+      echo "Stag main unexpectedly inherited avx2 target-features" >&2
+      exit 1
+    fi
+  fi
+fi
+
+# Reject user C bitcode defining reserved runtime/host symbols or mismatching C ABI (both -O0 and -O2).
+mkdir bad_sym_lib bad_sym_app
+echo '(library (name bad_sym_lib) (c_sources bad_sym.c))' > bad_sym_lib/stag
+cat > bad_sym_lib/bad_sym.c <<'EOF'
+#include <stdint.h>
+void stag_rt_collect(void *rt) { (void)rt; }
+int64_t ok_fn(int64_t x) { return x + 1; }
+EOF
+cat > bad_sym_lib/api.stag <<'EOF'
+external ok_fn : int -> int = "ok_fn" [@@noalloc]
+let run (_ : unit) = print_int (ok_fn 1)
+EOF
+echo '(executable (name bad_sym_app) (libraries bad_sym_lib))' > bad_sym_app/stag
+echo 'let _ = Bad_sym_lib.Api.run ()' > bad_sym_app/main.stag
+if driver "$@" compile --target=native -O2 -o bad-sym bad_sym_app 2>bad-sym.err; then
+  echo "Expected reserved runtime symbol in user C bitcode to be rejected (AOT)" >&2
+  exit 1
+fi
+grep -Fq 'cannot define reserved symbol' bad-sym.err
+for opt in -O0 -O2; do
+  if driver "$@" exec --jit "$opt" bad_sym_app 2>bad-sym-jit.err; then
+    echo "Expected reserved runtime symbol in user C bitcode to be rejected (JIT $opt)" >&2
+    exit 1
+  fi
+  grep -Fq 'cannot define reserved symbol' bad-sym-jit.err
+done
+
+mkdir bad_host_lib bad_host_app
+echo '(library (name bad_host_lib) (c_sources bad_host.c))' > bad_host_lib/stag
+cat > bad_host_lib/bad_host.c <<'EOF'
+#include <stdint.h>
+void stag_host_fake(void) {}
+int64_t ok_host_fn(int64_t x) { return x + 1; }
+EOF
+cat > bad_host_lib/api.stag <<'EOF'
+external ok_host_fn : int -> int = "ok_host_fn" [@@noalloc]
+let run (_ : unit) = print_int (ok_host_fn 1)
+EOF
+echo '(executable (name bad_host_app) (libraries bad_host_lib))' > bad_host_app/stag
+echo 'let _ = Bad_host_lib.Api.run ()' > bad_host_app/main.stag
+if driver "$@" compile --target=native -O2 -o bad-host bad_host_app 2>bad-host.err; then
+  echo "Expected reserved stag_host_ symbol in user C bitcode to be rejected (AOT)" >&2
+  exit 1
+fi
+grep -Fq 'cannot define reserved symbol' bad-host.err
+if driver "$@" exec --jit -O0 bad_host_app 2>bad-host-jit.err; then
+  echo "Expected reserved stag_host_ symbol in user C bitcode to be rejected (JIT -O0)" >&2
+  exit 1
+fi
+grep -Fq 'cannot define reserved symbol' bad-host-jit.err
+
+mkdir bad_abi_lib bad_abi_app
+echo '(library (name bad_abi_lib) (c_sources bad_abi.c))' > bad_abi_lib/stag
+cat > bad_abi_lib/bad_abi.c <<'EOF'
+#include <stdint.h>
+int64_t bad_sig(int64_t x) { return x + 1; }
+EOF
+cat > bad_abi_lib/api.stag <<'EOF'
+external bad_sig : i32 -> i32 = "bad_sig" [@@noalloc]
+let run (_ : unit) = print_int (I32.to_int (bad_sig 1i32))
+EOF
+echo '(executable (name bad_abi_app) (libraries bad_abi_lib))' > bad_abi_app/stag
+echo 'let _ = Bad_abi_lib.Api.run ()' > bad_abi_app/main.stag
+if driver "$@" compile --target=native -O2 -o bad-abi bad_abi_app 2>bad-abi.err; then
+  echo "Expected C ABI signature mismatch in user C bitcode to be rejected (AOT)" >&2
+  exit 1
+fi
+grep -Fq 'C ABI' bad-abi.err
+for opt in -O0 -O2; do
+  if driver "$@" exec --jit "$opt" bad_abi_app 2>bad-abi-jit.err; then
+    echo "Expected C ABI signature mismatch in user C bitcode to be rejected (JIT $opt)" >&2
+    exit 1
+  fi
+  grep -Fq 'C ABI' bad-abi-jit.err
+done
+
+# Reject aggregate byval/sret ABI attributes disguised as opaque ptr handle, and non-function globals.
+mkdir bad_byval_lib bad_byval_app
+echo '(library (name bad_byval_lib) (c_sources bad_byval.c))' > bad_byval_lib/stag
+cat > bad_byval_lib/bad_byval.c <<'EOF'
+#include <stdint.h>
+struct Big { int64_t a, b, c, d; };
+int64_t take_big(struct Big s) { return s.a + s.b + s.c + s.d; }
+struct Big make_big(void) { struct Big s = {1, 2, 3, 4}; return s; }
+void *make_dummy(void) { return (void *)0; }
+EOF
+cat > bad_byval_lib/api.stag <<'EOF'
+type h
+external make_dummy : unit -> h = "make_dummy" [@@noalloc]
+external take_big : h -> int = "take_big" [@@noalloc]
+external make_big : h -> unit = "make_big" [@@noalloc]
+let run (_ : unit) =
+  let p = make_dummy () in
+  make_big p;
+  print_int (take_big p)
+EOF
+echo '(executable (name bad_byval_app) (libraries bad_byval_lib))' > bad_byval_app/stag
+echo 'let _ = Bad_byval_lib.Api.run ()' > bad_byval_app/main.stag
+if driver "$@" compile --target=native -O2 -o bad-byval bad_byval_app 2>bad-byval.err; then
+  echo "Expected aggregate byval/sret C ABI mismatch to be rejected (AOT)" >&2
+  exit 1
+fi
+grep -Fq 'C ABI' bad-byval.err
+for opt in -O0 -O2; do
+  if driver "$@" exec --jit "$opt" bad_byval_app 2>bad-byval-jit.err; then
+    echo "Expected aggregate byval/sret C ABI mismatch to be rejected (JIT $opt)" >&2
+    exit 1
+  fi
+  grep -Fq 'C ABI' bad-byval-jit.err
+done
+
+mkdir bad_gv_lib bad_gv_app
+echo '(library (name bad_gv_lib) (c_sources bad_gv.c))' > bad_gv_lib/stag
+cat > bad_gv_lib/bad_gv.c <<'EOF'
+#include <stdint.h>
+int64_t not_a_func = 7;
+EOF
+cat > bad_gv_lib/api.stag <<'EOF'
+external not_a_func : unit -> int = "not_a_func" [@@noalloc]
+let run (_ : unit) = print_int (not_a_func ())
+EOF
+echo '(executable (name bad_gv_app) (libraries bad_gv_lib))' > bad_gv_app/stag
+echo 'let _ = Bad_gv_lib.Api.run ()' > bad_gv_app/main.stag
+if driver "$@" compile --target=native -O2 -o bad-gv bad_gv_app 2>bad-gv.err; then
+  echo "Expected non-function global variable collision to be rejected (AOT)" >&2
+  exit 1
+fi
+grep -Fq 'is not a function definition' bad-gv.err
+for opt in -O0 -O2; do
+  if driver "$@" exec --jit "$opt" bad_gv_app 2>bad-gv-jit.err; then
+    echo "Expected non-function global variable collision to be rejected (JIT $opt)" >&2
+    exit 1
+  fi
+  grep -Fq 'is not a function definition' bad-gv-jit.err
+done
+
+# A misannotated [@@noalloc] C function calling stag_str_new must abort with SIGABRT.
+mkdir bad_noalloc_lib bad_noalloc
+cat > bad_noalloc_lib/stag <<'EOF'
+(library (name bad_noalloc_lib) (c_sources bad.c))
+EOF
+cat > bad_noalloc_lib/bad.c <<'EOF'
+#include <stag_ffi.h>
+#include <stdint.h>
+int64_t bad_alloc(void) {
+  (void)stag_str_new((const uint8_t *)"oops", 4);
+  return 0;
+}
+EOF
+cat > bad_noalloc_lib/api.stag <<'EOF'
+external bad_alloc : unit -> int = "bad_alloc" [@@noalloc]
+let run (_ : unit) = print_int (bad_alloc ())
+EOF
+echo '(executable (name bad_noalloc) (libraries bad_noalloc_lib))' > bad_noalloc/stag
+echo 'let _ = Bad_noalloc_lib.Api.run ()' > bad_noalloc/main.stag
+driver "$@" compile --target=native -O2 -o bad-noalloc bad_noalloc
+abrt_rc=0
+(ulimit -c 0; ./bad-noalloc) || abrt_rc=$?
+if [[ "$abrt_rc" -le 128 ]] || [[ "$(kill -l $((abrt_rc - 128)))" != ABRT ]]; then
+  echo "Expected SIGABRT from misannotated [@@noalloc] (AOT), got exit $abrt_rc" >&2
+  exit 1
+fi
+abrt_sig=$(kill -l ABRT)
+jit_rc=0
+(ulimit -c 0; driver "$@" exec --jit -O2 bad_noalloc) 2>bad-noalloc-jit.err || jit_rc=$?
+if [[ "$jit_rc" -eq 0 ]] || ! grep -Fq "Terminated by signal $abrt_sig" bad-noalloc-jit.err; then
+  cat bad-noalloc-jit.err >&2
+  echo "Expected SIGABRT (signal $abrt_sig) from misannotated [@@noalloc] (JIT), got exit $jit_rc" >&2
+  exit 1
+fi
 
 mkdir mismatch
 echo '(executable (name mismatch))' > mismatch/stag

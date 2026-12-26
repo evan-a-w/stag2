@@ -6,11 +6,141 @@ module F = Source.File_id
 
 type backend = Interpreter | Js | Jit
 type rule = {directory : string; backend : option[backend]; milliseconds : int}
+module Dep = struct
+  type pin = Default | Ref of string | Rev of string
+  type git = {url : string; pin : pin; subdir : option[string]}
+  type source = Git of git | Path of string
+  type t = {name : string; span : Source.Span.t; source : source}
+end
 type t = {
   dirs : Core.Map.t[string, unit, gc];
   rules : list[rule];
   manual : Core.Map.t[string, Source.Span.t, gc];
+  deps : list[Dep.t];
 }
+
+let empty : t = {
+  dirs = Core.Map.empty;
+  rules = [];
+  manual = Core.Map.empty;
+  deps = [];
+}
+
+let deps (settings : t) = settings.deps
+
+let is_lower c =
+  let code = Char.code c in
+  match Int.ge code (Char.code 'a'), Int.le code (Char.code 'z') with
+  | true, true -> true
+  | _ -> false
+
+let is_digit c =
+  let code = Char.code c in
+  match Int.ge code (Char.code '0'), Int.le code (Char.code '9') with
+  | true, true -> true
+  | _ -> false
+
+let is_hex c =
+  let code = Char.code c in
+  match is_digit c with
+  | true -> true
+  | false ->
+    match Int.ge code (Char.code 'a'), Int.le code (Char.code 'f') with
+    | true, true -> true
+    | _ ->
+      match Int.ge code (Char.code 'A'), Int.le code (Char.code 'F') with
+      | true, true -> true
+      | _ -> false
+
+let valid_dep_name name =
+  let ok_char c =
+    match c with
+    | '-' | '_' -> true
+    | _ ->
+      match is_lower c with true -> true | false -> is_digit c
+  in
+  match S.length name with
+  | 0 -> false
+  | _ ->
+    let first = S.get name 0 in
+    match (match is_lower first with true -> true | false -> is_digit first) with
+    | false -> false
+    | true -> S.for_all ok_char name
+
+let valid_sha sha =
+  match Int.equal (S.length sha) 40 with
+  | false -> false
+  | true -> S.for_all is_hex sha
+
+let has_nul s = S.contains s (Core.Char.of_code_exn 0)
+
+let has_space s =
+  S.exists (fun c -> match c with ' ' | '\t' | '\n' | '\r' -> true | _ -> false) s
+
+let valid_subdir path =
+  let valid_part part =
+    match part with
+    | "" | "." | ".." -> false
+    | _ -> S.for_all (fun c -> match c with '\000' | '\\' -> false | _ -> true) part
+  in
+  match S.is_empty path with
+  | true -> false
+  | false -> Core.List.for_all valid_part (S.split_on_char '/' path)
+
+let valid_git_url url =
+  match S.is_empty url, has_nul url, S.starts_with "-" url with
+  | true, _, _ | _, true, _ | _, _, true -> false
+  | false, false, false ->
+    let has_scheme prefix =
+      match S.starts_with prefix url with
+      | false -> false
+      | true -> Int.gt (S.length url) (S.length prefix)
+    in
+    let is_scheme =
+      match has_scheme "https://" with
+      | true -> true
+      | false ->
+        match has_scheme "http://" with
+        | true -> true
+        | false ->
+          match has_scheme "ssh://" with
+          | true -> true
+          | false ->
+            match has_scheme "git://" with
+            | true -> true
+            | false -> has_scheme "file://"
+    in
+    let is_local =
+      match has_scheme "/" with
+      | true -> true
+      | false ->
+        match has_scheme "./" with
+        | true -> true
+        | false -> has_scheme "../"
+    in
+    let is_scp (_ : unit) =
+      match S.index url '@', S.index url ':' with
+      | Some at, Some colon ->
+        (match Int.gt at 0, Int.gt colon (Int.add at 1), Int.lt (Int.add colon 1) (S.length url) with
+         | true, true, true ->
+           let prefix = S.prefix url colon in
+           (match S.contains prefix '/', has_space prefix with
+            | false, false -> true
+            | _ -> false)
+         | _ -> false)
+      | _ -> false
+    in
+    match is_scheme with
+    | true -> true
+    | false ->
+      match is_local with
+      | true -> true
+      | false -> is_scp ()
+
+let valid_ref text =
+  match S.is_empty text, has_nul text, has_space text, S.starts_with "-" text with
+  | false, false, false, false -> true
+  | _ -> false
 
 let manual_test (settings : t) name = Core.Map.mem S.compare settings.manual name
 
@@ -89,9 +219,18 @@ let parse source =
     let dirs = Ptr.make Core.Map.empty in
     let rules = Ptr.make [] in
     let manual = Ptr.make Core.Map.empty in
+    let seen_deps = Ptr.make Core.Map.empty in
+    let dep_list = [||] in
     let errors = [||] in
     let error span msg =
       Array.push errors (D.error "invalid-project" (Source.Origin.direct span) msg)
+    in
+    let error_related span msg first_span first_msg =
+      Array.push
+        errors
+        (D.with_related
+           (D.error "invalid-project" (Source.Origin.direct span) msg)
+           [{D.Related.span = first_span; message = first_msg}])
     in
     let valid part =
       match part with
@@ -137,6 +276,106 @@ let parse source =
       | X.Atom (span, name) -> manual.* <- Core.Map.add S.compare manual.* name span
       | X.List (span, _) -> error span "Expected a test target name"
     in
+    let parse_git_options span url_span url options =
+      let ok = Ptr.make true in
+      let fail s msg = ok.* <- false; error s msg in
+      (match valid_git_url url with
+       | true -> ()
+       | false ->
+         fail url_span
+           "Expected an explicit git URL (https://, ssh://, git://, file://, user@host:path, or /, ./, ../ path); shorthand is not supported");
+      let ref_opt = Ptr.make None in
+      let rev_opt = Ptr.make None in
+      let subdir_opt = Ptr.make None in
+      let option item =
+        match item with
+        | X.List (opt_span, [X.Atom (_, "ref"); X.Atom (val_span, r)]) ->
+          (match ref_opt.*, rev_opt.* with
+           | Some _, _ -> fail opt_span "Duplicate (ref ...) in git dependency"
+           | _, Some _ -> fail opt_span "(ref ...) and (rev ...) are mutually exclusive"
+           | None, None ->
+             match valid_ref r with
+             | false -> fail val_span "Invalid git ref"
+             | true -> ref_opt.* <- Some r)
+        | X.List (opt_span, [X.Atom (_, "rev"); X.Atom (val_span, sha)]) ->
+          (match rev_opt.*, ref_opt.* with
+           | Some _, _ -> fail opt_span "Duplicate (rev ...) in git dependency"
+           | _, Some _ -> fail opt_span "(ref ...) and (rev ...) are mutually exclusive"
+           | None, None ->
+             match valid_sha sha with
+             | false -> fail val_span "Expected a 40-character hexadecimal git commit SHA"
+             | true -> rev_opt.* <- Some (S.lowercase sha))
+        | X.List (opt_span, [X.Atom (_, "subdir"); X.Atom (val_span, sub)]) ->
+          (match subdir_opt.* with
+           | Some _ -> fail opt_span "Duplicate (subdir ...) in git dependency"
+           | None ->
+             match valid_subdir sub with
+             | false ->
+               fail val_span
+                 "Expected a relative subdirectory without leading '/', empty, '.', '..' or '\\' components"
+             | true -> subdir_opt.* <- Some sub)
+        | X.List (opt_span, Cons *(X.Atom (_, ("ref" | "rev" | "subdir")), _)) ->
+          fail opt_span "Expected a single argument in git dependency option"
+        | _ ->
+          fail (X.span item) "Expected (ref REF), (rev SHA) or (subdir REL_PATH) in git dependency"
+      in
+      Core.List.iter option options;
+      match ok.* with
+      | false -> None
+      | true ->
+        let pin =
+          match ref_opt.*, rev_opt.* with
+          | Some r, None -> Dep.Ref r
+          | None, Some sha -> Dep.Rev sha
+          | None, None -> Dep.Default
+          | Some _, Some _ ->
+            error span "(ref ...) and (rev ...) are mutually exclusive";
+            Dep.Default
+        in
+        Some (Dep.Git {Dep.url = url; pin = pin; subdir = subdir_opt.*})
+    in
+    let parse_dep span args =
+      match args with
+      | [X.Atom (name_span, name); spec] ->
+        let name_ok =
+          match valid_dep_name name with
+          | false ->
+            error name_span
+              "Expected a package name starting with a lowercase letter or digit and containing only lowercase letters, digits, '-' or '_'";
+            false
+          | true ->
+            match Core.Map.find S.compare seen_deps.* name with
+            | Some first_span ->
+              error_related name_span (S.append "Duplicate dependency " name) first_span "First declaration";
+              false
+            | None ->
+              seen_deps.* <- Core.Map.add S.compare seen_deps.* name name_span;
+              true
+        in
+        let source_opt =
+          match spec with
+          | X.List (spec_span, Cons *(X.Atom (_, "git"), Cons *(X.Atom (url_span, url), options))) ->
+            parse_git_options spec_span url_span url options
+          | X.List (spec_span, [X.Atom (_, "path"); X.Atom (path_span, rel)]) ->
+            (match S.is_empty rel, has_nul rel with
+             | false, false -> Some (Dep.Path rel)
+             | _ -> error path_span "Expected a non-empty dependency path"; None)
+          | X.List (spec_span, Cons *(X.Atom (_, "git"), _)) ->
+            error spec_span "Expected (git URL [(ref REF) | (rev SHA)] [(subdir REL_PATH)])";
+            None
+          | X.List (spec_span, Cons *(X.Atom (_, "path"), _)) ->
+            error spec_span "Expected (path REL_PATH)";
+            None
+          | _ ->
+            error (X.span spec) "Expected (git ...) or (path ...) dependency source";
+            None
+        in
+        (match name_ok, source_opt with
+         | true, Some src ->
+           Array.push dep_list {Dep.name = name; span = name_span; source = src}
+         | _ -> ())
+      | _ -> error span "Expected (dep NAME (git ...) | (path ...))"
+    in
     let clause item =
       match item with
       | X.List (_, Cons *(X.Atom (_, "ignored_dirs"), paths)) ->
@@ -144,9 +383,10 @@ let parse source =
       | X.List (span, Cons *(X.Atom (_, "test_timeout"), args)) -> timeout span args
       | X.List (_, Cons *(X.Atom (_, "manual_tests"), names)) ->
         Core.List.iter manual_target names
-      | _ -> error (X.span item) "Expected ignored_dirs, test_timeout or manual_tests"
+      | X.List (span, Cons *(X.Atom (_, "dep"), args)) -> parse_dep span args
+      | _ -> error (X.span item) "Expected ignored_dirs, test_timeout, manual_tests or dep"
     in
     Core.List.iter clause clauses;
     match Array.length errors with
-    | 0 -> Ok {dirs = dirs.*; rules = rules.*; manual = manual.*}
+    | 0 -> Ok {dirs = dirs.*; rules = rules.*; manual = manual.*; deps = Array.to_list dep_list}
     | _ -> Error (Array.to_list errors)

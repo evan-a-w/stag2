@@ -132,6 +132,7 @@ typedef struct {
     char *name;
     uint8_t num_params;
     uint8_t ret_abi;
+    bool noalloc;
     uint8_t *param_abis;
     void *resolved_ptr;
 } vm_extern_t;
@@ -481,7 +482,8 @@ static bool reserved_extern_symbol(const char *name) {
     };
     static const char *const prefixes[] = {
         "stag_rt_", "stag_str_", "stag_orc_", "stag2_",
-        "stag_vm_", "stag_interop_", "stag_live_", "stag_bg_jit_", "native_embed_"
+        "stag_vm_", "stag_interop_", "stag_live_", "stag_bg_jit_",
+        "stag_host_", "native_embed_"
     };
     for (size_t i = 0; i < sizeof exact / sizeof *exact; ++i) {
         if (strcmp(name, exact[i]) == 0) return true;
@@ -493,11 +495,13 @@ static bool reserved_extern_symbol(const char *name) {
 }
 
 static bool valid_extern_name_and_sig(const char *name, uint8_t num_params,
-                                      uint8_t ret_abi, const uint8_t *param_abis,
+                                      uint8_t ret_abi, bool noalloc,
+                                      const uint8_t *param_abis,
                                       bool allow_live_host_slot) {
     if (!valid_c_ident(name)) return false;
     if (allow_live_host_slot && strcmp(name, "__stag_live_host_slot") == 0) {
-        return num_params == 2u &&
+        return !noalloc &&
+               num_params == 2u &&
                param_abis != NULL &&
                param_abis[0] == ABI_PLAIN_I64 &&
                param_abis[1] == ABI_PLAIN_I64 &&
@@ -1008,6 +1012,7 @@ static stag_vm_status_t vm_load_impl(const uint8_t *bytes, size_t len,
     mod->entry_ret_kind = entry_ret_kind;
 
     stag_vm_status_t status = STAG_VM_ERR_FORMAT;
+    uint32_t *extern_seen = NULL;
 
     /* Section 1: Fixed / shadow type descriptors (min 20 bytes each) */
     if (num_type_descs > rd_rem(&r) / 20u) {
@@ -1229,16 +1234,27 @@ static stag_vm_status_t vm_load_impl(const uint8_t *bytes, size_t len,
         mod->exn_names[i] = s;
     }
 
-    /* Section 6: External C signatures (min 6 bytes each) */
+    /* Section 6: External C signatures (min 8 bytes each: nlen + name>=1 + np + ret_abi + flags) */
     uint32_t num_externs = 0;
-    if (!rd_u32(&r, &num_externs) || num_externs > rd_rem(&r) / 6u) {
+    if (!rd_u32(&r, &num_externs) || num_externs > rd_rem(&r) / 8u) {
         set_err(err_out, "truncated externs section");
         goto fail;
     }
     mod->num_externs = num_externs;
+    size_t extern_seen_cap = 0;
     if (num_externs > 0) {
         mod->externs = calloc(num_externs, sizeof *mod->externs);
         if (!mod->externs) { status = STAG_VM_ERR_OOM; goto fail_oom; }
+        extern_seen_cap = 16u;
+        while (extern_seen_cap < (size_t)num_externs * 2u) {
+            if (extern_seen_cap > SIZE_MAX / 2u) {
+                status = STAG_VM_ERR_OOM;
+                goto fail_oom;
+            }
+            extern_seen_cap <<= 1u;
+        }
+        extern_seen = calloc(extern_seen_cap, sizeof *extern_seen);
+        if (!extern_seen) { status = STAG_VM_ERR_OOM; goto fail_oom; }
     }
     for (uint32_t i = 0; i < num_externs; ++i) {
         uint32_t nlen = 0;
@@ -1258,19 +1274,37 @@ static stag_vm_status_t vm_load_impl(const uint8_t *bytes, size_t len,
             goto fail;
         }
         s[nlen] = '\0';
+        uint64_t h = 14695981039346656037ULL;
+        for (uint32_t k = 0; k < nlen; ++k) {
+            h ^= (uint8_t)s[k];
+            h *= 1099511628211ULL;
+        }
+        size_t mask = extern_seen_cap - 1u;
+        size_t slot = (size_t)h & mask;
+        while (extern_seen[slot] != 0u) {
+            uint32_t prev = extern_seen[slot] - 1u;
+            if (strcmp(mod->externs[prev].name, s) == 0) {
+                free(s);
+                set_err(err_out, "duplicate extern symbol '%s'", mod->externs[prev].name);
+                goto fail;
+            }
+            slot = (slot + 1u) & mask;
+        }
+        extern_seen[slot] = i + 1u;
         mod->externs[i].name = s;
 
-        uint8_t np = 0, ret_abi = 0;
-        if (!rd_u8(&r, &np) || !rd_u8(&r, &ret_abi)) {
+        uint8_t np = 0, ret_abi = 0, flags = 0;
+        if (!rd_u8(&r, &np) || !rd_u8(&r, &ret_abi) || !rd_u8(&r, &flags)) {
             set_err(err_out, "truncated extern signature %" PRIu32, i);
             goto fail;
         }
-        if (ret_abi > ABI_BOOL || np > rd_rem(&r)) {
+        if (ret_abi > ABI_BOOL || (flags & ~VM_EXTERN_NOALLOC) != 0u || np > rd_rem(&r)) {
             set_err(err_out, "invalid extern signature %" PRIu32, i);
             goto fail;
         }
         mod->externs[i].num_params = np;
         mod->externs[i].ret_abi = ret_abi;
+        mod->externs[i].noalloc = (flags & VM_EXTERN_NOALLOC) != 0u;
         if (np > 0) {
             mod->externs[i].param_abis = malloc(np);
             if (!mod->externs[i].param_abis) { status = STAG_VM_ERR_OOM; goto fail_oom; }
@@ -1283,7 +1317,8 @@ static stag_vm_status_t vm_load_impl(const uint8_t *bytes, size_t len,
                 }
             }
         }
-        if (!valid_extern_name_and_sig(s, np, ret_abi, mod->externs[i].param_abis,
+        if (!valid_extern_name_and_sig(s, np, ret_abi, mod->externs[i].noalloc,
+                                       mod->externs[i].param_abis,
                                        allow_live_host_slot)) {
             set_err(err_out, "invalid or forbidden extern symbol '%s'", s);
             goto fail;
@@ -1293,6 +1328,8 @@ static stag_vm_status_t vm_load_impl(const uint8_t *bytes, size_t len,
             goto fail;
         }
     }
+    free(extern_seen);
+    extern_seen = NULL;
 
     /* Section 7: Functions (min 40 bytes header + at least 16 bytes code) */
     uint32_t num_fns = 0;
@@ -1579,6 +1616,7 @@ static stag_vm_status_t vm_load_impl(const uint8_t *bytes, size_t len,
 fail_oom:
     set_err(err_out, "out of memory");
 fail:
+    free(extern_seen);
     free_module_contents(mod);
     return status;
 }
@@ -2947,6 +2985,15 @@ static VM_NOINLINE stag_vm_status_t vm_exec_extern_c_call(stag_vm_module_t *cur_
         raw_args[k] = f->regs[cur_fn->arg_pool[ins.b + k]];
     }
     uint64_t rv = 0;
+    if (ex->noalloc) {
+        void *sym = resolve_extern(cur_mod, ex);
+        if (!sym) return STAG_VM_ERR_UNRESOLVED_EXTERN;
+        stag_vm_status_t est = vm_invoke_c_abi(sym, ex, raw_args, &rv);
+        if (est == STAG_VM_OK && ins.sub == 1u) {
+            vm_set_reg(f, ins.dst, rv);
+        }
+        return est;
+    }
     /* Bracket with stag_rt_ffi_enter / stag_rt_ffi_leave, and store any
        returned GC pointer into its shadow slot BEFORE leaving FFI. */
     size_t ffi_mark = stag_rt_ffi_enter(rt);
@@ -3027,7 +3074,7 @@ static VM_NOINLINE stag_vm_status_t vm_exec_runtime_call(stag_rt_t *rt,
     case RT_FRESH_TAG:        rv = (uint64_t)stag_rt_fresh_tag(rt); break;
     case RT_STRING_LEN:       rv = (uint64_t)stag_str_len((stag_str_t)a0); break;
     case RT_STRING_DATA:      rv = (uintptr_t)stag_str_data((stag_str_t)a0); break;
-    case RT_STRING_NEW:       rv = (uint64_t)stag_str_new((const uint8_t *)(uintptr_t)a0, (size_t)a1); break;
+    case RT_STRING_NEW:       rv = (uint64_t)stag_rt_str_new(rt, (const uint8_t *)(uintptr_t)a0, (size_t)a1); break;
     case RT_PRINT_STRING:     stag_rt_print_string(rt, (stag_str_t)a0); break;
     case RT_PRINT_ENDLINE:    stag_rt_print_endline(rt, (stag_str_t)a0); break;
     case RT_PRERR_ENDLINE:    stag_rt_prerr_endline(rt, (stag_str_t)a0); break;
@@ -4024,8 +4071,10 @@ static stag_vm_status_t vm_call_internal(stag_vm_module_t *mod,
         stag_rt_raise(rt, exn);
     }
 
+    bool saved_ffi_alloc = stag_rt_ffi_suspend(rt);
     uint64_t rv = 0;
     stag_vm_status_t st = vm_exec(ctx, mod, fn_idx, argc, init_args, &rv);
+    stag_rt_ffi_resume(rt, saved_ffi_alloc);
     stag_rt_exn_pop(rt, &run_guard);
     rt->vm_exec_depth = prev_exec_depth;
     rt->vm_total_call_depth = prev_total_depth;

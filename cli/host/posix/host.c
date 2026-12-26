@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -254,6 +255,75 @@ int64_t host_mkdir(Str value) {
   return err;
 }
 
+int64_t host_acquire_lock(Str value, int64_t *fd_out) {
+  char *path;
+  int err = text(value, &path);
+  if (err) return err;
+  if (!*path) { free(path); return EINVAL; }
+  struct timespec start;
+  if (clock_gettime(CLOCK_MONOTONIC, &start) < 0) {
+    err = errno;
+    free(path);
+    return err;
+  }
+  int fd;
+  do fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+  while (fd < 0 && errno == EINTR);
+  free(path);
+  if (fd < 0) return errno;
+  int64_t delay_ms = 10;
+  for (;;) {
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+      *fd_out = (int64_t)fd;
+      return 0;
+    }
+    if (errno == EINTR) continue;
+    if (errno != EWOULDBLOCK && errno != EAGAIN) {
+      err = errno;
+      close(fd);
+      return err;
+    }
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
+      err = errno;
+      close(fd);
+      return err;
+    }
+    int64_t elapsed_ms = (now.tv_sec - start.tv_sec) * 1000
+                       + (now.tv_nsec - start.tv_nsec) / 1000000;
+    if (elapsed_ms >= 120000) {
+      close(fd);
+      return ETIMEDOUT;
+    }
+    struct timespec req = {delay_ms / 1000, (delay_ms % 1000) * 1000000L}, rem;
+    while (nanosleep(&req, &rem) < 0 && errno == EINTR) req = rem;
+    if (delay_ms < 100) delay_ms = delay_ms * 2 > 100 ? 100 : delay_ms * 2;
+  }
+}
+
+int64_t host_release_lock(int64_t fd_val) {
+  int fd = (int)fd_val;
+  int unlock_err = 0;
+  while (flock(fd, LOCK_UN) < 0) {
+    if (errno != EINTR) { unlock_err = errno; break; }
+  }
+  int close_err = close(fd) < 0 ? errno : 0;
+  return unlock_err ? unlock_err : close_err;
+}
+
+int64_t host_rename(Str from, Str to) {
+  char *src, *dst;
+  int err = text(from, &src);
+  if (err) return err;
+  err = text(to, &dst);
+  if (!err) {
+    if (rename(src, dst)) err = errno;
+    free(dst);
+  }
+  free(src);
+  return err;
+}
+
 int64_t host_remove(Str value) {
   char *path;
   int err = text(value, &path);
@@ -444,10 +514,8 @@ int64_t host_replace(Str value, Str contents, uint8_t executable) {
   return err;
 }
 
-static int temp_path(const char *prefix, char **out) {
+static int temp_path_in(const char *dir, const char *prefix, char **out) {
   if (strchr(prefix, '/')) return EINVAL;
-  const char *dir = getenv("TMPDIR");
-  if (!dir || !*dir) dir = "/tmp";
   char *root = realpath(dir, NULL);
   if (!root) return errno;
   size_t n = strlen(root) + strlen(prefix) + sizeof "/XXXXXX";
@@ -457,12 +525,35 @@ static int temp_path(const char *prefix, char **out) {
   return *out ? 0 : ENOMEM;
 }
 
+static int temp_path(const char *prefix, char **out) {
+  const char *dir = getenv("TMPDIR");
+  if (!dir || !*dir) dir = "/tmp";
+  return temp_path_in(dir, prefix, out);
+}
+
 int64_t host_temp_dir(Str value, Str *out) {
   char *prefix, *path;
   int err = text(value, &prefix);
   if (err) return err;
   err = temp_path(prefix, &path);
   free(prefix);
+  if (err) return err;
+  if (!mkdtemp(path)) err = errno;
+  else *out = string(path);
+  free(path);
+  return err;
+}
+
+int64_t host_temp_dir_in(Str dir_val, Str prefix_val, Str *out) {
+  char *dir, *prefix, *path = NULL;
+  int err = text(dir_val, &dir);
+  if (err) return err;
+  err = text(prefix_val, &prefix);
+  if (!err) {
+    err = temp_path_in(dir, prefix, &path);
+    free(prefix);
+  }
+  free(dir);
   if (err) return err;
   if (!mkdtemp(path)) err = errno;
   else *out = string(path);

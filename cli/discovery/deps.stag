@@ -1,0 +1,533 @@
+module S = Core.String
+module L = Core.List
+module M = Core.Map
+module D = Source.Diagnostic
+module F = Source.File_id
+module P = Host.Platform
+module Path = Host.Path
+module Io = Host.Io
+module Settings = Project.Settings
+module Dep = Settings.Dep
+module Lock = Project.Lock
+
+type mode =
+  | Normal
+  | Offline
+  | Fetch
+  | Update of list[string]
+
+type resolved = {
+  name : string;
+  root : string;
+  is_path : bool;
+  settings : Settings.t;
+}
+
+type git_spec = {
+  lock_url : string;
+  fetch_url : string;
+  pin : Dep.pin;
+  subdir : option[string];
+}
+
+type spec =
+  | Spec_path of string
+  | Spec_git of git_spec
+
+type record = {
+  owner : string;
+  span : Source.Span.t;
+  spec : spec;
+  from_root : bool;
+  entry : resolved;
+}
+
+let env_offline (_ : unit) =
+  match Io.env_opt "STAG_OFFLINE" with
+  | Some "1" -> true
+  | _ -> false
+
+let env_override_key name =
+  let upper = S.uppercase name in
+  let normalized = S.map (fun c -> match c with '-' -> '_' | _ -> c) upper in
+  S.append "STAG_DEP_" normalized
+
+let env_override name =
+  let key = env_override_key name in
+  match Io.env_opt key with
+  | None -> None
+  | Some path -> Some (key, Path.canonical path)
+
+let opt_equal eq a b =
+  match a, b with
+  | None, None -> true
+  | Some x, Some y -> eq x y
+  | _ -> false
+
+let pin_equal (a : Dep.pin) (b : Dep.pin) =
+  match a, b with
+  | Dep.Default, Dep.Default -> true
+  | Dep.Ref x, Dep.Ref y -> S.equal x y
+  | Dep.Rev x, Dep.Rev y -> S.equal x y
+  | _ -> false
+
+let spec_equal a b =
+  match a, b with
+  | Spec_path p1, Spec_path p2 -> S.equal p1 p2
+  | Spec_git g1, Spec_git g2 ->
+    (match S.equal g1.fetch_url g2.fetch_url, pin_equal g1.pin g2.pin, opt_equal S.equal g1.subdir g2.subdir with
+     | true, true, true -> true
+     | _ -> false)
+  | _ -> false
+
+let describe_spec s =
+  match s with
+  | Spec_path p -> S.concat "" ["(path \""; p; "\")"]
+  | Spec_git g ->
+    let pin =
+      match g.pin with
+      | Dep.Default -> ""
+      | Dep.Ref r -> S.concat "" [" (ref \""; r; "\")"]
+      | Dep.Rev sha -> S.concat "" [" (rev \""; sha; "\")"]
+    in
+    let sub =
+      match g.subdir with
+      | None -> ""
+      | Some p -> S.concat "" [" (subdir \""; p; "\")"]
+    in
+    S.concat "" ["(git \""; g.lock_url; "\""; pin; sub; ")"]
+
+let portable_relative workspace_root target_abs =
+  let parts = Path.relative workspace_root target_abs in
+  match parts with
+  | [] -> "./."
+  | [".."] -> "../."
+  | Cons *("..", _) -> S.concat "/" parts
+  | _ -> S.append "./" (S.concat "/" parts)
+
+let is_relative_git_url url =
+  match S.starts_with "./" url with
+  | true -> true
+  | false -> S.starts_with "../" url
+
+let normalize_source workspace_root is_root_owner declaring_dir (src : Dep.source) =
+  match src with
+  | Dep.Path rel -> Spec_path (Path.canonical (Path.join declaring_dir rel))
+  | Dep.Git g ->
+    match is_relative_git_url g.url with
+    | false ->
+      Spec_git {lock_url = g.url; fetch_url = g.url; pin = g.pin; subdir = g.subdir}
+    | true ->
+      let fetch_url = Path.canonical (Path.join declaring_dir g.url) in
+      let lock_url =
+        match is_root_owner with
+        | true -> g.url
+        | false -> portable_relative workspace_root fetch_url
+      in
+      Spec_git {lock_url = lock_url; fetch_url = fetch_url; pin = g.pin; subdir = g.subdir}
+
+let lock_matches (e : Lock.Entry.t) (g : git_spec) =
+  match S.equal e.url g.lock_url, opt_equal S.equal e.subdir g.subdir with
+  | false, _ | _, false -> false
+  | true, true ->
+    match g.pin, e.ref_ with
+    | Dep.Default, None -> true
+    | Dep.Ref r, Some lr -> S.equal r lr
+    | Dep.Rev sha, None -> S.equal sha e.rev
+    | _ -> false
+
+let overlay_for overlays dir rel =
+  let target_id = F.create dir rel in
+  let target_abs = Path.join dir rel in
+  let matches pair =
+    match pair with
+    | id, _ ->
+      match F.equal id target_id with
+      | true -> true
+      | false ->
+        match F.root id with
+        | "" -> false
+        | r -> S.equal (Path.join r (F.path id)) target_abs
+  in
+  match L.find matches overlays with
+  | Some (_, text) -> Some text
+  | None -> None
+
+let read_optional_file watch overlays dir rel =
+  let full = Path.join dir rel in
+  watch full;
+  match overlay_for overlays dir rel with
+  | Some text -> Some text
+  | None ->
+    match P.kind full with
+    | Ok P.File -> Some (read_file full)
+    | Ok _ -> None
+    | Error msg -> raise (Sys_error (S.concat ": " [full; msg]))
+
+let format_cycle active_rev target =
+  let forward = L.rev active_rev in
+  let rec_drop xs =
+    match xs with
+    | [] -> [target]
+    | Cons *(x, rest) ->
+      match S.equal x target with
+      | true -> L.append (Cons (Box.make (x, rest))) [target]
+      | false -> rec_drop rest
+  in
+  S.append "Dependency cycle: " (S.concat " -> " (rec_drop forward))
+
+let dep_error span msg =
+  D.error "dependency-error" (Source.Origin.direct span) msg
+
+let dep_error_related span msg other_span other_msg =
+  D.with_related
+    (D.error "dependency-error" (Source.Origin.direct span) msg)
+    [{D.Related.span = other_span; message = other_msg}]
+
+let root_span root =
+  let file = F.create root "stag-project" in
+  let snap = Source.Snapshot.create file "" in
+  Source.Span.create snap 0 0
+
+let dir_prefix dir =
+  match S.ends_with "/" dir with
+  | true -> dir
+  | false -> S.append dir "/"
+
+let resolve_inner mode offline get_store watch on_dep_root root root_settings overlays =
+  let lock_text_opt = read_optional_file watch overlays root "stag.lock" in
+  let lock_res =
+    match lock_text_opt with
+    | None -> Ok Lock.empty
+    | Some text ->
+      let snap = Source.Snapshot.create (F.create root "stag.lock") text in
+      Lock.parse snap
+  in
+  match lock_res with
+  | Error ds -> Error ds
+  | Ok existing_lock ->
+    let root_deps = Settings.deps root_settings in
+    let root_overrides =
+      L.fold_left
+        (fun acc (d : Dep.t) ->
+           M.add S.compare acc d.name (d.span, normalize_source root true root d.source))
+        M.empty
+        root_deps
+    in
+    let resolved_map : ptr[M.t[string, record, gc]] = Ptr.make M.empty in
+    let lock_map : ptr[M.t[string, Lock.Entry.t, gc]] = Ptr.make M.empty in
+    let env_owners : ptr[M.t[string, string * Source.Span.t, gc]] = Ptr.make M.empty in
+    let used_env_override = Ptr.make false in
+    let check_env_override (d : Dep.t) =
+      match env_override d.name with
+      | None -> Ok None
+      | Some (key, dir) ->
+        used_env_override.* <- true;
+        match M.find S.compare env_owners.* key with
+        | None ->
+          env_owners.* <- M.add S.compare env_owners.* key (d.name, d.span);
+          Ok (Some (key, dir))
+        | Some (prev_name, prev_span) ->
+          match S.equal prev_name d.name with
+          | true -> Ok (Some (key, dir))
+          | false ->
+            let msg =
+              S.concat "" [
+                "Ambiguous environment override "; key; " matches both dependencies '";
+                prev_name; "' and '"; d.name; "'";
+              ]
+            in
+            Error [dep_error_related d.span msg prev_span (S.append "First dependency " prev_name)]
+    in
+    (* Check ambiguity across all root declarations upfront before resolving. *)
+    let rec_check_root pending =
+      match pending with
+      | [] -> Ok ()
+      | Cons *(d, rest) ->
+        match check_env_override d with
+        | Error ds -> Error ds
+        | Ok _ -> rec_check_root rest
+    in
+    match rec_check_root root_deps with
+    | Error ds -> Error ds
+    | Ok () ->
+      let check_update_override (_ : unit) =
+        match mode, M.to_list env_owners.* with
+        | Update _, Cons *((key, (_, span)), _) ->
+          Error [dep_error span
+            (S.concat "" ["Cannot run update while STAG_DEP_* environment overrides are active (unset "; key; " first)"])]
+        | _ -> Ok ()
+      in
+      match check_update_override () with
+      | Error ds -> Error ds
+      | Ok () ->
+      let should_update name =
+        match mode with
+        | Update [] -> true
+        | Update names -> L.mem S.equal name names
+        | Normal | Offline | Fetch -> false
+      in
+      let resolve_git span name (g : git_spec) =
+        match
+          let store = get_store () in
+          let force_update = should_update name in
+          let sha =
+            match g.pin with
+            | Dep.Rev sha -> sha
+            | Dep.Default | Dep.Ref _ ->
+              match force_update, Lock.find existing_lock name with
+              | false, Some e ->
+                (match lock_matches e g with
+                 | true -> e.rev
+                 | false -> Store.resolve_ref store g.fetch_url g.pin offline)
+              | _ -> Store.resolve_ref store g.fetch_url g.pin offline
+          in
+          let checkout_dir = Store.ensure_checkout store g.fetch_url sha offline in
+          let real_checkout = Path.canonical checkout_dir in
+          let pkg_root =
+            match g.subdir with
+            | None -> real_checkout
+            | Some sub ->
+              let joined = Path.join real_checkout sub in
+              (match P.stat_is_dir joined with
+               | Ok (Some true) -> ()
+               | _ ->
+                 raise (Sys_error (S.concat "" ["Subdirectory '"; sub; "' not found in dependency '"; name; "' at "; real_checkout])));
+              let real_pkg = Path.canonical joined in
+              match S.starts_with (dir_prefix real_checkout) real_pkg with
+              | true -> real_pkg
+              | false ->
+                raise (Sys_error (S.concat "" ["Subdirectory '"; sub; "' in dependency '"; name; "' escapes checkout root"]))
+          in
+          (match P.stat_is_dir pkg_root with
+           | Ok (Some true) -> ()
+           | _ ->
+             raise (Sys_error (S.concat "" ["Checkout directory missing for dependency '"; name; "': "; pkg_root])));
+          let ref_opt =
+            match g.pin with
+            | Dep.Ref r -> Some r
+            | Dep.Default | Dep.Rev _ -> None
+          in
+          let lock_entry = {
+            Lock.Entry.name = name;
+            url = g.lock_url;
+            rev = sha;
+            ref_ = ref_opt;
+            subdir = g.subdir;
+          } in
+          (pkg_root, lock_entry)
+        with
+        | result -> Ok result
+        | exception Sys_error msg -> Error [dep_error span msg]
+      in
+      let resolve_dep owner_label is_root_owner declaring_dir (d : Dep.t) active_names active_dirs =
+        match L.mem S.equal d.name active_names with
+        | true -> Error [dep_error d.span (format_cycle active_names d.name)]
+        | false ->
+          match check_env_override d with
+          | Error ds -> Error ds
+          | Ok env_opt ->
+            match
+              (match env_opt with
+               | Some (_, dir) -> (d.span, Spec_path dir, true)
+               | None ->
+                 match is_root_owner, M.find S.compare root_overrides d.name with
+                 | false, Some (rspan, rspec) -> (rspan, rspec, true)
+                 | _ -> (d.span, normalize_source root is_root_owner declaring_dir d.source, is_root_owner))
+            with
+            | eff_span, eff_spec, from_root ->
+              match mode, env_opt with
+              | Update _, Some (key, _) ->
+                Error [dep_error eff_span
+                  (S.concat "" ["Cannot run update while STAG_DEP_* environment overrides are active (unset "; key; " first)"])]
+              | _ ->
+              match M.find S.compare resolved_map.* d.name with
+              | Some prev ->
+                (match from_root, prev.from_root, spec_equal prev.spec eff_spec with
+                 | true, _, _ | _, true, _ | _, _, true -> Ok ()
+                 | false, false, false ->
+                   let msg =
+                     S.concat "" [
+                       "Conflicting declarations for dependency '"; d.name; "': '";
+                       prev.owner; "' requires "; describe_spec prev.spec;
+                       ", while '"; owner_label; "' requires "; describe_spec eff_spec;
+                       "; pin '"; d.name; "' in root stag-project to resolve";
+                     ]
+                   in
+                   Error [dep_error_related d.span msg prev.span (S.append "Required here by " prev.owner)])
+              | None ->
+                let located =
+                  match eff_spec with
+                  | Spec_path dir ->
+                    on_dep_root dir;
+                    (match P.stat_is_dir dir with
+                     | Ok (Some true) -> Ok (dir, true, None)
+                     | _ ->
+                       Error [dep_error eff_span
+                         (S.concat "" ["Dependency '"; d.name; "' path does not exist or is not a directory: "; dir])])
+                  | Spec_git g ->
+                    match resolve_git eff_span d.name g with
+                    | Error ds -> Error ds
+                    | Ok (pkg_root, entry) ->
+                      on_dep_root pkg_root;
+                      Ok (pkg_root, false, Some entry)
+                in
+                match located with
+                | Error ds -> Error ds
+                | Ok (pkg_root, is_path, lock_entry_opt) ->
+                  match L.mem S.equal pkg_root active_dirs with
+                  | true ->
+                    Error [dep_error eff_span (S.append "Dependency cycle involving directory " pkg_root)]
+                  | false ->
+                    let dep_settings_res =
+                      match read_optional_file watch overlays pkg_root "stag-project" with
+                      | None -> Ok Settings.empty
+                      | Some text ->
+                        let snap = Source.Snapshot.create (F.create pkg_root "stag-project") text in
+                        Settings.parse snap
+                    in
+                    match dep_settings_res with
+                    | Error ds -> Error ds
+                    | Ok dep_settings ->
+                      let next_names = Cons (Box.make (d.name, active_names)) in
+                      let next_dirs = Cons (Box.make (pkg_root, active_dirs)) in
+                      let entry = {name = d.name; root = pkg_root; is_path = is_path; settings = dep_settings} in
+                      resolved_map.* <-
+                        M.add S.compare resolved_map.* d.name
+                          {owner = owner_label; span = eff_span; spec = eff_spec; from_root = from_root; entry = entry};
+                      (match lock_entry_opt with
+                       | None -> ()
+                       | Some le -> lock_map.* <- M.add S.compare lock_map.* d.name le);
+                      let resolve_children pending =
+                        match pending with
+                        | [] -> Ok ()
+                        | Cons *(child, rest) ->
+                          match resolve_dep d.name false pkg_root child next_names next_dirs with
+                          | Error ds -> Error ds
+                          | Ok () -> resolve_children rest
+                      in
+                      resolve_children (Settings.deps dep_settings)
+      in
+      let resolve_all pending =
+        match pending with
+        | [] -> Ok ()
+        | Cons *(d, rest) ->
+          match resolve_dep "<root>" true root d [] [root] with
+          | Error ds -> Error ds
+          | Ok () -> resolve_all rest
+      in
+      match resolve_all root_deps with
+      | Error ds -> Error ds
+      | Ok () ->
+        match mode, used_env_override.* with
+        | Update _, true ->
+          Error [dep_error (root_span root) "Cannot run update while STAG_DEP_* environment overrides are active"]
+        | _ ->
+        let check_update_names (_ : unit) =
+          match mode with
+          | Update [] -> Ok ()
+          | Update names ->
+            let check name =
+              match M.find S.compare lock_map.* name with
+              | Some _ -> None
+              | None ->
+                match M.find S.compare resolved_map.* name with
+                | Some _ ->
+                  Some (dep_error (root_span root)
+                    (S.concat "" ["Dependency '"; name; "' is a local path dependency and cannot be updated"]))
+                | None ->
+                  Some (dep_error (root_span root)
+                    (S.concat "" ["Unknown dependency '"; name; "'"]))
+            in
+            (match L.filter_map check names with
+             | [] -> Ok ()
+             | ds -> Error ds)
+          | _ -> Ok ()
+        in
+        match check_update_names () with
+        | Error ds -> Error ds
+        | Ok () ->
+          let lock_entries =
+            L.map (fun pair -> match pair with _, e -> e) (M.to_list lock_map.*)
+          in
+          let new_lock = {Lock.entries = lock_entries} in
+          let should_write_lock =
+            match offline, used_env_override.*, mode with
+            | true, _, _ | _, true, _ | _, _, Offline -> false
+            | false, false, (Normal | Fetch | Update _) ->
+              match lock_entries, lock_text_opt with
+              | [], None -> false
+              | _ -> true
+          in
+          (match should_write_lock with
+           | false -> ()
+           | true ->
+             let formatted = Lock.format new_lock in
+             let unchanged =
+               match lock_text_opt with
+               | Some prev -> S.equal prev formatted
+               | None -> false
+             in
+             match unchanged with
+             | true -> ()
+             | false ->
+               let lock_path = Path.join root "stag.lock" in
+               Io.require (P.replace lock_path formatted));
+          let deps =
+            L.map (fun pair -> match pair with _, r -> r.entry) (M.to_list resolved_map.*)
+          in
+          Ok deps
+
+let resolve_tracking mode watch on_dep_root root root_settings overlays =
+  let offline =
+    match mode with
+    | Offline -> true
+    | Normal | Fetch -> env_offline ()
+    | Update _ -> env_offline ()
+  in
+  match mode, offline with
+  | Update _, true ->
+    Error [dep_error (root_span root) "Cannot run update in offline mode"]
+  | _ ->
+    let root_deps = Settings.deps root_settings in
+    let lock_exists =
+      match overlay_for overlays root "stag.lock" with
+      | Some _ -> true
+      | None -> Io.is_file (Path.join root "stag.lock")
+    in
+    match root_deps, lock_exists, mode with
+    | [], false, (Normal | Offline) ->
+      watch (Path.join root "stag.lock");
+      Ok []
+    | _ ->
+      let store_cell : ptr[option[string]] = Ptr.make None in
+      let get_store (_ : unit) =
+        match store_cell.* with
+        | Some s -> s
+        | None ->
+          let s = Store.store_dir () in
+          store_cell.* <- Some s;
+          s
+      in
+      let run (_ : unit) =
+        resolve_inner mode offline get_store watch on_dep_root root root_settings overlays
+      in
+      match offline with
+      | true -> run ()
+      | false ->
+        let has_lock_work =
+          match mode, lock_exists with
+          | (Fetch | Update _), _ | _, true -> true
+          | _ ->
+            match root_deps with
+            | [] -> false
+            | Cons _ -> true
+        in
+        match has_lock_work with
+        | false -> run ()
+        | true ->
+          let project_lock = Path.join (Path.join root "_stag") "deps.lock" in
+          Store.with_lock_file project_lock run
+
+let resolve mode watch root root_settings overlays =
+  resolve_tracking mode watch (fun _ -> ()) root root_settings overlays
