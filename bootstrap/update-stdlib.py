@@ -151,6 +151,18 @@ def generate():
     # The checker supplies box, offset, list, never and built-in exceptions.
     # Seal the token before checking the recursive syntax family. Its
     # representation must already be hidden when Expr's fields are resolved.
+    references = section("module Stag = struct\n", "  module Internal = struct")
+    path = "    let path = Intrinsic.type_ref_path"
+    if references.count(path) != 1:
+        raise ValueError("review the type reference API")
+    references = references.replace(path, path + "\n    let fingerprint = Intrinsic.type_ref_fingerprint")
+    for kind in ("type", "value", "constructor", "field"):
+        name = f"    let name = Intrinsic.{kind}_ref_name"
+        if references.count(name) != 1:
+            raise ValueError(f"review the {kind} reflection API")
+        key = f"Intrinsic.{kind}_ref_identity"
+        references = references.replace(name, name + f"\n    let equal a b = Prim.String.equal ({key} a) ({key} b)")
+
     foundation = (
         section("type option[", "type never =")
         + section("type step[", "let absurd ")
@@ -177,7 +189,7 @@ end = struct
 end
 
 """
-        + section("module Stag = struct\n", "  module Internal = struct")
+        + references
         + """  type binder = Syntax_binder.t
   module Binder = Syntax_binder
 
@@ -185,7 +197,7 @@ end
         + literals
         + expr
         + (ROOT / "bootstrap/macro_diagnostics.stag.in").read_text()
-        + (ROOT / "bootstrap/inspection.stag.in").read_text() + "\n"
+        + (ROOT / "bootstrap/typed_tree.stag.in").read_text()
         + "\n"
         + section("  module Type = struct", "  module Layout = struct")
         + section("  module Internal = struct", "  module Lit = struct")

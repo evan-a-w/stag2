@@ -1,10 +1,12 @@
-type argument = File of list[string] | Module of t
+type entry = {serial : int; value : t}
+type node = box[entry]
+type argument = File of list[string] | Module of node
 
 type scope =
   | Ordinary
   | Application of list[argument]
   | Projection of list[argument]
-  | Member of list[argument] * box[t]
+  | Member of list[argument] * node
 
 type t = {
   scope : scope;
@@ -14,28 +16,84 @@ type t = {
   name : string;
 }
 
-let compare_argument a b =
+(* A serial is only a memoisation key within this compiler process. It
+   never participates in comparison, serialisation or reflected identity. *)
+let next_node = Ptr.make 0
+
+let node value =
+  let serial = next_node.* in
+  next_node.* <- Core.Int.succ serial;
+  Box.make {serial = serial; value = value}
+
+let module_argument value = Module (node value)
+let value (n : node) = n.*.value
+
+(* Keep the common ordinary-binder comparison allocation free. Only
+   applicative scopes need a memo table for pairs of independent DAGs. *)
+let ordinary a b =
+  match Int.compare a.slot b.slot with
+  | 0 ->
+    (match Core.List.compare String.compare a.owner b.owner with
+     | 0 -> Core.List.compare String.compare a.nested b.nested
+     | order -> order)
+  | order -> order
+
+let compare_pair left right =
+  match left, right with
+  | (a, b), (c, d) -> match Int.compare a c with 0 -> Int.compare b d | order -> order
+
+let compare_node seen (x : node) (y : node) =
+  let a = x.* in
+  let b = y.* in
+  match Int.equal a.serial b.serial with
+  | true -> 0
+  | false ->
+    let key = (a.serial, b.serial) in
+    (* Cache unequal pairs too. List comparison can ask again for the
+       ordering of the first mismatch at every level of a nested key. *)
+    match Core.Map.find compare_pair seen.* key with
+    | Some order -> order
+    | None ->
+      let order = compare_in seen a.value b.value in
+      seen.* <- Core.Map.add compare_pair seen.* key order;
+      order
+
+let compare_argument seen a b =
   match (a, b) with
   | File x, File y -> Core.List.compare String.compare x y
-  | Module x, Module y -> compare x y
-  | File _, Module _ -> Int.sub 0 1
+  | Module x, Module y -> compare_node seen x y
+  | File _, Module _ -> -1
   | Module _, File _ -> 1
 
-let compare_scope x y =
-  let keys a b = Core.List.compare compare_argument a b in
+let scope_order seen x y =
+  let keys a b = Core.List.compare (compare_argument seen) a b in
   match (x, y) with
   | Ordinary, Ordinary -> 0
   | Application a, Application b | Projection a, Projection b -> keys a b
   | Member (a, p), Member (b, q) ->
-    (match keys a b with
-     | 0 -> compare p.* q.*
-     | order -> order)
-  | Ordinary, _ -> Int.sub 0 1
+    (match keys a b with 0 -> compare_node seen p q | order -> order)
+  | Ordinary, _ -> -1
   | _, Ordinary -> 1
-  | Application _, _ -> Int.sub 0 1
+  | Application _, _ -> -1
   | _, Application _ -> 1
-  | Projection _, _ -> Int.sub 0 1
+  | Projection _, _ -> -1
   | _, Projection _ -> 1
+
+let compare_in seen a b =
+  match scope_order seen a.scope b.scope with
+  | 0 ->
+    (match a.scope with
+     | Member (_, _) -> 0
+     | Application _ | Projection _ -> Int.compare a.slot b.slot
+     | Ordinary -> ordinary a b)
+  | order -> order
+
+let compare_scope x y = scope_order (Ptr.make Core.Map.empty) x y
+
+let compare a b =
+  match a.scope, b.scope with
+  | Ordinary, Ordinary -> ordinary a b
+  | _ -> compare_in (Ptr.make Core.Map.empty) a b
 
 (* A public type or nested module is identified by the corresponding
    prototype declaration even when a type path is elaborated first. *)
@@ -44,33 +102,61 @@ let member fresh original =
   | Application key | Projection key ->
     (match original.scope with
      | Member (earlier, _) ->
-       (match
-          Core.List.equal
-            (fun a b -> Int.equal (compare_argument a b) 0)
-            key
-            earlier
-        with
-        | true -> original
-        | false -> {fresh with scope = Member (key, Box.make original)})
-     | _ -> {fresh with scope = Member (key, Box.make original)})
+       (match compare_scope (Application key) (Application earlier) with
+        | 0 -> original
+        | _ -> {fresh with scope = Member (key, node original)})
+     | _ -> {fresh with scope = Member (key, node original)})
   | Ordinary | Member (_, _) -> original
 
-let compare a b =
-  match compare_scope a.scope b.scope with
-  | 0 ->
-    (match a.scope with
-     | Member (_, _) -> 0
-     | Application _ | Projection _ -> Int.compare a.slot b.slot
-     | Ordinary ->
-       match Int.compare a.slot b.slot with
-       | 0 ->
-         (match Core.List.compare String.compare a.owner b.owner with
-          | 0 -> Core.List.compare String.compare a.nested b.nested
-          | order -> order)
-       | order -> order)
-  | order -> order
-
 let equal a b = Int.equal (compare a b) 0
+
+(* Number structural identities in postorder. The first table avoids
+   revisiting shared input nodes. The second coalesces equivalent subtrees
+   even if a module was reconstructed separately from a cache. *)
+module W = Source.Binary.Writer
+
+let identity_writer output =
+  let memo = Ptr.make Core.Map.empty in
+  let nodes = Ptr.make Core.Map.empty in
+  let next = Ptr.make 0 in
+  let intern (b : t) =
+    let w = W.create () in
+    let child (n : node) =
+      let m = n.* in
+      match Core.Map.find Int.compare memo.* m.serial with
+      | Some i -> i
+      | None ->
+        let i = intern m.value in
+        memo.* <- Core.Map.add Int.compare memo.* m.serial i;
+        i
+    in
+    let argument _ arg =
+      match arg with
+      | File names -> W.u8 w 0; W.list w W.string names
+      | Module m -> W.u8 w 1; W.uvarint w (child m)
+    in
+    let args xs = W.list w argument xs in
+    (match b.scope with
+     | Ordinary ->
+       W.u8 w 0; W.i64le w b.slot; W.list w W.string b.owner; W.list w W.string b.nested
+     | Application xs -> W.u8 w 1; args xs; W.i64le w b.slot
+     | Projection xs -> W.u8 w 2; args xs; W.i64le w b.slot
+     | Member (xs, original) -> W.u8 w 3; args xs; W.uvarint w (child original));
+    let key = W.finish w in
+    match Core.Map.find String.compare nodes.* key with
+    | Some index -> index
+    | None ->
+      let index = next.* in
+      next.* <- Core.Int.succ index;
+      nodes.* <- Core.Map.add String.compare nodes.* key index;
+      W.u8 output 1;
+      W.string output key;
+      index
+  in
+  fun b ->
+    let root = intern b in
+    W.u8 output 0;
+    W.uvarint output root
 
 (* Ordinary binder slots are allocated upwards from zero. *)
 let nil =
