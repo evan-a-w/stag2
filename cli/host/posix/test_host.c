@@ -87,6 +87,50 @@ static void files(void) {
   assert(!host_temp_file(binary, &out));
   assert(!stat(chars(out), &st) && (st.st_mode & 0777) == 0600 && st.st_size == 3);
   assert(!host_remove(out));
+  int64_t lock_fd = -1;
+  assert(!host_acquire_lock(string("stable.lock"), &lock_fd) && lock_fd >= 0);
+  struct stat st_lock1, st_lock2;
+  assert(!stat("stable.lock", &st_lock1));
+  /* Verify kernel flock is actually held: another fd cannot flock(LOCK_EX|LOCK_NB). */
+  int probe = open("stable.lock", O_RDWR);
+  assert(probe >= 0);
+  assert(flock(probe, LOCK_EX | LOCK_NB) < 0 && (errno == EWOULDBLOCK || errno == EAGAIN));
+  assert(!host_release_lock(lock_fd));
+  /* Stable inode remains on disk and kernel flock is now free. */
+  assert(!stat("stable.lock", &st_lock2) && st_lock1.st_ino == st_lock2.st_ino);
+  assert(flock(probe, LOCK_EX | LOCK_NB) == 0);
+  close(probe);
+  /* SIGKILL on a child holding host_acquire_lock immediately frees the kernel flock. */
+  pid_t holder = fork();
+  assert(holder >= 0);
+  if (holder == 0) {
+    int64_t child_fd = -1;
+    if (host_acquire_lock(string("kill.lock"), &child_fd) != 0) _exit(2);
+    if (host_replace(string("kill.ready"), string("1"), 0) != 0) _exit(3);
+    for (;;) pause();
+  }
+  while (access("kill.ready", F_OK) != 0) {
+    struct timespec req = {0, 5000000L};
+    nanosleep(&req, NULL);
+  }
+  assert(kill(holder, SIGKILL) == 0);
+  int wstatus = 0;
+  assert(waitpid(holder, &wstatus, 0) == holder);
+  assert(!host_acquire_lock(string("kill.lock"), &lock_fd) && lock_fd >= 0);
+  assert(!host_release_lock(lock_fd));
+  assert(!host_remove(string("kill.ready")));
+  assert(!host_remove(string("kill.lock")));
+  assert(!host_remove(string("stable.lock")));
+  /* Missing parent directory fails immediately without spinning. */
+  assert(host_acquire_lock(string("no-such-dir/x.lock"), &lock_fd) == ENOENT);
+  assert(!host_mkdir(string("src-dir")));
+  assert(!host_rename(string("src-dir"), string("dst-dir")));
+  assert(!host_directory(string("dst-dir"), &regular) && regular);
+  assert(!host_remove_tree(string("dst-dir")));
+  assert(!host_temp_dir_in(dir, string("sib-"), &out));
+  assert(!host_directory(out, &regular) && regular);
+  assert(!host_remove_tree(out));
+  assert(host_temp_dir_in(dir, string("a/b"), &out) == EINVAL);
   assert(host_env(binary, &out) == EINVAL && host_kind(binary, &n) == EINVAL);
   assert(host_readlink(binary, &out) == EINVAL && host_remove_tree(binary) == EINVAL);
   assert(host_replace(binary, path, 0) == EINVAL && host_temp_dir(binary, &out) == EINVAL);

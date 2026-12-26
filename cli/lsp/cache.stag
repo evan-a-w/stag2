@@ -20,6 +20,7 @@ type group = {units : list[Typed.Body.t]; revision : int; inputs : list[int]; na
 type t = {
   stamps : ptr[M.t[string, M.t[string, option[string], gc], gc]];
   reverse : ptr[M.t[F.t, list[Project.Plan.t], gc]];
+  dep_roots : ptr[M.t[string, list[string], gc]];
   clock : ptr[int];
   trees : ptr[M.t[string, result[Tree.t, list[D.t]], gc]];
   files : ptr[M.t[F.t, parsed, gc]];
@@ -27,41 +28,85 @@ type t = {
 }
 
 let create (_ : unit) =
-  {stamps = Ptr.make M.empty; reverse = Ptr.make M.empty; clock = Ptr.make 0; trees = Ptr.make M.empty; files = Ptr.make M.empty; groups = Ptr.make M.empty}
+  {stamps = Ptr.make M.empty; reverse = Ptr.make M.empty; dep_roots = Ptr.make M.empty; clock = Ptr.make 0; trees = Ptr.make M.empty; files = Ptr.make M.empty; groups = Ptr.make M.empty}
 
 (* A speculative completion check shares persistent maps, never mutations. *)
 let fork (cache : t) =
   {clock = Ptr.make cache.clock.*; trees = Ptr.make cache.trees.*;
    stamps = Ptr.make cache.stamps.*; files = Ptr.make cache.files.*;
-   reverse = Ptr.make cache.reverse.*; groups = Ptr.make cache.groups.*}
+   reverse = Ptr.make cache.reverse.*; dep_roots = Ptr.make cache.dep_roots.*;
+   groups = Ptr.make cache.groups.*}
 
 let fresh (cache : t) =
   cache.clock.* <- Core.Int.succ cache.clock.*;
   cache.clock.*
 
 let manifest id =
-  match Project.Path.basename id with "stag" | "stag-project" -> true | _ -> false
+  match Project.Path.basename id with "stag" | "stag-project" | "stag.lock" -> true | _ -> false
 
 let source id =
   let path = F.path id in
   match S.ends_with ".stag" path with true -> true | false -> S.ends_with ".stagi" path
 
+let path_in_dir dir id =
+  match F.root id with
+  | "" -> false
+  | r ->
+    match S.equal r dir with
+    | true -> true
+    | false ->
+      let full = Host.Path.join r (F.path id) in
+      let prefix = match S.ends_with "/" dir with true -> dir | false -> S.append dir "/" in
+      S.starts_with prefix full
+
+let is_dep_of (cache : t) project_root id =
+  match M.find S.compare cache.dep_roots.* project_root with
+  | None -> false
+  | Some deps -> L.exists (fun dir -> path_in_dir dir id) deps
+
+let same_location a b =
+  match F.equal a b with
+  | true -> true
+  | false ->
+    match F.root a, F.root b with
+    | "", _ | _, "" -> false
+    | r1, r2 -> S.equal (Host.Path.join r1 (F.path a)) (Host.Path.join r2 (F.path b))
+
+let dependent_roots (cache : t) id =
+  M.fold
+    (fun owner deps acc ->
+       match L.exists (fun dir -> path_in_dir dir id) deps with
+       | true -> Cons (Box.make (owner, acc))
+       | false -> acc)
+    cache.dep_roots.*
+    []
+
 let invalidate (cache : t) id structure reload =
   let root = F.root id in
-  let outside file _ = Core.Bool.not (S.equal root (F.root file)) in
-  cache.files.* <- M.remove F.compare cache.files.* id;
-  cache.groups.* <- M.remove F.compare cache.groups.* id;
+  let affected_roots = Cons (Box.make (root, dependent_roots cache id)) in
+  let keep_file file _ = Core.Bool.not (same_location file id) in
+  cache.files.* <- M.filter keep_file cache.files.*;
+  cache.groups.* <- M.filter keep_file cache.groups.*;
   (match structure, manifest id, reload with
    | false, false, false -> ()
    | _ ->
-     cache.reverse.* <- M.filter outside cache.reverse.*;
-     cache.stamps.* <- M.remove S.compare cache.stamps.* root;
-     cache.trees.* <- M.remove S.compare cache.trees.* root;
-     match root with
-     | "" | "/" -> ()
-     | _ ->
-       cache.files.* <- M.filter outside cache.files.*;
-       cache.groups.* <- M.filter outside cache.groups.*)
+     let drop_root r =
+       let outside file _ = Core.Bool.not (S.equal r (F.root file)) in
+       cache.reverse.* <- M.filter outside cache.reverse.*;
+       cache.stamps.* <- M.remove S.compare cache.stamps.* r;
+       cache.trees.* <- M.remove S.compare cache.trees.* r;
+       match r with
+       | "" | "/" -> ()
+       | _ ->
+         cache.files.* <- M.filter outside cache.files.*;
+         cache.groups.* <- M.filter outside cache.groups.*
+     in
+     L.iter drop_root affected_roots)
+
+let discovery_failed (cache : t) root =
+  match M.find S.compare cache.trees.* root with
+  | Some (Error _) -> true
+  | _ -> false
 
 let stamp path =
   match Host.Platform.revision path with Ok v -> v | Error _ -> None
@@ -86,8 +131,20 @@ let discover (cache : t) root overlays =
   match M.find S.compare cache.trees.* root with
   | Some tree -> tree
   | None ->
-    let tree = Tree.load_tracking (watch cache root) root overlays in
+    let attempted = Ptr.make [] in
+    let on_dep dir = attempted.* <- Cons (Box.make (dir, attempted.*)) in
+    let tree = Tree.load_tracking_with_deps (watch cache root) on_dep root overlays in
     cache.trees.* <- M.add S.compare cache.trees.* root tree;
+    (match tree with
+     | Ok t ->
+       let roots = L.dedup S.compare (L.map (fun (d : Tree.dep) -> d.root) t.deps) in
+       cache.dep_roots.* <- M.add S.compare cache.dep_roots.* root roots
+     | Error _ ->
+       let prev = match M.find S.compare cache.dep_roots.* root with Some xs -> xs | None -> [] in
+       let merged = L.dedup S.compare (L.append attempted.* prev) in
+       match merged with
+       | [] -> ()
+       | _ -> cache.dep_roots.* <- M.add S.compare cache.dep_roots.* root merged);
     tree
 
 let parse (cache : t) id signature read =

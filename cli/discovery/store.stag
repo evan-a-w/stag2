@@ -1,0 +1,289 @@
+module S = Core.String
+module L = Core.List
+module P = Host.Platform
+module Path = Host.Path
+module Io = Host.Io
+
+let store_dir (_ : unit) =
+  match Io.env_opt "STAG_STORE" with
+  | Some dir -> Path.canonical dir
+  | None ->
+    match Io.env_opt "XDG_CACHE_HOME" with
+    | Some dir -> Path.canonical (Path.join dir "stag/store")
+    | None ->
+      match Io.env_opt "HOME" with
+      | Some dir -> Path.canonical (Path.join dir ".cache/stag/store")
+      | None ->
+        raise (Sys_error "Cannot determine Stag store directory (set STAG_STORE, XDG_CACHE_HOME or HOME)")
+
+let with_lock_file lock_path f =
+  Io.ensure_directory (Path.dirname lock_path);
+  let lock =
+    match P.acquire_lock lock_path with
+    | Ok l -> l
+    | Error msg ->
+      raise (Sys_error (S.concat "" ["Failed to acquire lock "; lock_path; ": "; msg]))
+  in
+  match f () with
+  | exception e ->
+    let _ = P.release_lock lock in
+    raise e
+  | v ->
+    (match P.release_lock lock with
+     | Ok () -> ()
+     | Error msg ->
+       raise (Sys_error (S.concat "" ["Failed to release lock "; lock_path; ": "; msg])));
+    v
+
+let with_lock store kind key f =
+  let lock_path = Path.join (Path.join store "locks") (S.concat "" [kind; "-"; key; ".lock"]) in
+  with_lock_file lock_path f
+
+type cmd_result = {code : int; stdout : string; stderr : string}
+
+let run_cmd argv =
+  Io.with_dir "stag-git-" (fun dir ->
+    let out_file = Path.join dir "stdout" in
+    let err_file = Path.join dir "stderr" in
+    match P.spawn (Array.of_list argv) 0 P.Stdio.Null (P.Stdio.File out_file) (P.Stdio.File err_file) with
+    | Error msg ->
+      let cmd = match argv with Cons *(c, _) -> c | [] -> "command" in
+      raise (Sys_error (S.concat "" ["Failed to run "; cmd; ": "; msg]))
+    | Ok (P.Exited code) ->
+      {code = code; stdout = read_file out_file; stderr = read_file err_file}
+    | Ok (P.Signaled sig_num) ->
+      let cmd = match argv with Cons *(c, _) -> c | [] -> "command" in
+      raise (Sys_error (S.concat "" [cmd; " terminated by signal "; Int.to_string sig_num]))
+    | Ok P.Timed_out ->
+      let cmd = match argv with Cons *(c, _) -> c | [] -> "command" in
+      raise (Sys_error (S.append cmd " timed out")))
+
+let trim_msg s =
+  let stripped = S.strip s in
+  match S.is_empty stripped with true -> "(no output)" | false -> stripped
+
+let run_checked label argv =
+  let res = run_cmd argv in
+  match Int.equal res.code 0 with
+  | true -> res.stdout
+  | false ->
+    let detail =
+      match S.is_empty (S.strip res.stderr) with
+      | false -> trim_msg res.stderr
+      | true -> trim_msg res.stdout
+    in
+    raise (Sys_error (S.concat "" [label; " failed (exit "; Int.to_string res.code; "): "; detail]))
+
+let is_dir path =
+  match P.stat_is_dir path with
+  | Ok (Some true) -> true
+  | _ -> false
+
+let is_complete_checkout checkout_dir sha =
+  let tree_dir = Path.join checkout_dir "tree" in
+  let marker = Path.join checkout_dir "complete" in
+  let expected = S.append sha "\n" in
+  match is_dir tree_dir, Io.is_file marker with
+  | true, true ->
+    (match Io.attempt (fun (_ : unit) -> read_file marker) with
+     | Ok recorded -> S.equal recorded expected
+     | Error _ -> false)
+  | _ -> false
+
+let clone_mirror_unlocked store url mirror_path =
+  let mirrors_dir = Path.join store "mirrors" in
+  Io.ensure_directory mirrors_dir;
+  let tmp_parent = Io.require (P.temp_dir_in mirrors_dir ".tmp-mirror-") in
+  let cleanup (_ : unit) = let _ = P.remove_tree tmp_parent in () in
+  let tmp_repo = Path.join tmp_parent "repo.git" in
+  match
+    let _ = run_checked (S.append "git clone " url) ["git"; "clone"; "--mirror"; "--"; url; tmp_repo] in
+    Io.require (P.rename tmp_repo mirror_path)
+  with
+  | exception e -> cleanup (); raise e
+  | () -> cleanup ()
+
+let ensure_mirror_unlocked store url mirror_path refresh offline =
+  match is_dir mirror_path with
+  | true ->
+    (match refresh with
+     | false -> ()
+     | true ->
+       match offline with
+       | true ->
+         raise (Sys_error (S.concat "" ["Cannot refresh git repository "; url; " in offline mode"]))
+       | false ->
+         let _ = run_checked (S.append "git fetch " url) ["git"; "--git-dir"; mirror_path; "fetch"; "--prune"; "--"; "origin"] in
+         ())
+  | false ->
+    match offline with
+    | true ->
+      raise (Sys_error (S.concat "" ["Repository "; url; " is not cached in store "; store; " and offline mode is enabled"]))
+    | false ->
+      clone_mirror_unlocked store url mirror_path
+
+let rev_parse_commit mirror_path rev =
+  let res = run_cmd ["git"; "--git-dir"; mirror_path; "rev-parse"; "--verify"; "--quiet"; S.append rev "^{commit}"] in
+  match Int.equal res.code 0 with
+  | false -> None
+  | true ->
+    let sha = S.lowercase (S.strip res.stdout) in
+    match Project.Settings.valid_sha sha with
+    | true -> Some sha
+    | false -> None
+
+let has_commit mirror_path sha =
+  let res = run_cmd ["git"; "--git-dir"; mirror_path; "cat-file"; "-e"; S.append sha "^{commit}"] in
+  Int.equal res.code 0
+
+(* Query the remote's advertised symbolic HEAD on explicit refresh and
+   propagate failures cleanly so update never uses a stale default branch. *)
+let resolve_remote_head mirror_path url =
+  let stdout =
+    run_checked
+      (S.append "git ls-remote " url)
+      ["git"; "ls-remote"; "--symref"; "--"; url; "HEAD"]
+  in
+  let lines = S.split_on_char '\n' stdout in
+  let symref = Ptr.make None in
+  let head_sha = Ptr.make None in
+  let parse_line raw =
+    let line = match S.ends_with "\r" raw with true -> S.drop_suffix raw 1 | false -> raw in
+    match S.starts_with "ref: " line, S.ends_with "\tHEAD" line with
+    | true, true ->
+      let body = S.drop_prefix line 5 in
+      let target = S.drop_suffix body 5 in
+      (match Project.Settings.valid_ref target with
+       | true -> symref.* <- Some target
+       | false ->
+         raise (Sys_error (S.concat "" ["Invalid symbolic HEAD ref '"; target; "' advertised by "; url])))
+    | false, true ->
+      let sha = S.lowercase (S.drop_suffix line 5) in
+      (match Project.Settings.valid_sha sha with
+       | true -> head_sha.* <- Some sha
+       | false -> ())
+    | _ -> ()
+  in
+  L.iter parse_line lines;
+  match symref.*, head_sha.* with
+  | Some target, _ ->
+    let _ =
+      run_checked
+        (S.append "git symbolic-ref HEAD " target)
+        ["git"; "--git-dir"; mirror_path; "symbolic-ref"; "HEAD"; target]
+    in
+    (match rev_parse_commit mirror_path target with
+     | Some sha -> sha
+     | None ->
+       raise (Sys_error (S.concat "" ["Remote default branch '"; target; "' not found in "; url])))
+  | None, Some sha ->
+    (match has_commit mirror_path sha with
+     | true -> sha
+     | false ->
+       raise (Sys_error (S.concat "" ["Advertised HEAD commit "; sha; " not found in "; url])))
+  | None, None ->
+    raise (Sys_error (S.concat "" ["Remote "; url; " did not advertise HEAD"]))
+
+let mirror_path_for store url =
+  let key = P.digest url in
+  (key, Path.join (Path.join store "mirrors") (S.append key ".git"))
+
+let resolve_ref store url (pin : Project.Settings.Dep.pin) offline =
+  match offline with
+  | true ->
+    raise (Sys_error (S.concat "" ["Cannot resolve git ref for "; url; " in offline mode (run 'stag-build fetch' first)"]))
+  | false ->
+    match mirror_path_for store url with
+    | key, mirror_path ->
+      with_lock store "mirror" key (fun (_ : unit) ->
+        ensure_mirror_unlocked store url mirror_path true false;
+        match pin with
+        | Project.Settings.Dep.Default -> resolve_remote_head mirror_path url
+        | Project.Settings.Dep.Ref r ->
+          let candidates = [S.append "refs/heads/" r; S.append "refs/tags/" r; r] in
+          let try_all rest =
+            match rest with
+            | [] ->
+              raise (Sys_error (S.concat "" ["Could not resolve ref '"; r; "' in "; url]))
+            | Cons *(cand, more) ->
+              match rev_parse_commit mirror_path cand with
+              | Some sha -> sha
+              | None -> try_all more
+          in
+          try_all candidates
+        | Project.Settings.Dep.Rev sha ->
+          match rev_parse_commit mirror_path sha with
+          | Some resolved -> resolved
+          | None -> raise (Sys_error (S.concat "" ["Could not resolve rev '"; sha; "' in "; url])))
+
+let ensure_checkout store url raw_sha offline =
+  let sha = S.lowercase raw_sha in
+  let src_dir = Path.join store "src" in
+  let checkout_dir = Path.join src_dir sha in
+  let tree_dir = Path.join checkout_dir "tree" in
+  match is_complete_checkout checkout_dir sha with
+  | true -> tree_dir
+  | false ->
+    with_lock store "src" sha (fun (_ : unit) ->
+      match is_complete_checkout checkout_dir sha with
+      | true -> tree_dir
+      | false ->
+        match mirror_path_for store url with
+        | mkey, mirror_path ->
+          with_lock store "mirror" mkey (fun (_ : unit) ->
+            ensure_mirror_unlocked store url mirror_path false offline;
+            (match has_commit mirror_path sha with
+             | true -> ()
+             | false ->
+               match offline with
+               | true ->
+                 raise (Sys_error (S.concat "" ["Commit "; sha; " ("; url; ") is not in local store "; store; " and offline mode is enabled"]))
+               | false ->
+                 let _ = run_checked (S.append "git fetch " url) ["git"; "--git-dir"; mirror_path; "fetch"; "--prune"; "--"; "origin"] in
+                 match has_commit mirror_path sha with
+                 | true -> ()
+                 | false ->
+                   let _ = run_cmd ["git"; "--git-dir"; mirror_path; "fetch"; "--"; "origin"; sha] in
+                   match has_commit mirror_path sha with
+                   | true -> ()
+                   | false ->
+                     raise (Sys_error (S.concat "" ["Commit "; sha; " not found in "; url])));
+            Io.ensure_directory src_dir;
+            let tmp_parent = Io.require (P.temp_dir_in src_dir ".tmp-src-") in
+            let cleanup (_ : unit) = let _ = P.remove_tree tmp_parent in () in
+            let tar_path = Path.join tmp_parent "archive.tar" in
+            let staging = Path.join tmp_parent "stage" in
+            let stage_tree = Path.join staging "tree" in
+            let trash = Path.join tmp_parent "old" in
+            match
+              Io.require (P.mkdir staging);
+              Io.require (P.mkdir stage_tree);
+              let _ =
+                run_checked
+                  (S.append "git archive " sha)
+                  ["git"; "--git-dir"; mirror_path; "archive"; "--format=tar"; "--output"; tar_path; sha; "--"]
+              in
+              let _ =
+                run_checked
+                  (S.append "tar extract " sha)
+                  ["tar"; "-xf"; tar_path; "-C"; stage_tree]
+              in
+              Io.require (P.replace (Path.join staging "complete") (S.append sha "\n"));
+              (* Move any incomplete/corrupt checkout aside into our temp dir before
+                 publishing the verified staging dir; if publishing still fails, the
+                 corrupt dir is discarded on cleanup so the next run rebuilds cleanly. *)
+              (match P.kind checkout_dir with
+               | Ok P.Other -> ()
+               | Ok (P.Directory | P.File) ->
+                 Io.require (P.rename checkout_dir trash)
+               | Error msg ->
+                 raise (Sys_error (S.concat "" ["Failed to inspect checkout "; checkout_dir; ": "; msg])));
+              match P.rename staging checkout_dir with
+              | Ok () -> ()
+              | Error msg ->
+                match is_complete_checkout checkout_dir sha with
+                | true -> ()
+                | false -> raise (Sys_error (S.concat "" ["Failed to publish checkout "; checkout_dir; ": "; msg]))
+            with
+            | exception e -> cleanup (); raise e
+            | () -> cleanup (); tree_dir))

@@ -599,6 +599,72 @@ def test(root):
     opened("untitled:b", "let x = 2")
     refs = query("untitled:a", "references", context=dict(includeDeclaration=True))
     assert [r["uri"] for r in refs] == ["untitled:a"], refs
+
+    # Cross-dependency LSP: (path ...) dep go-to-definition, hover, live edits,
+    # and offline diagnostic when a git dep is not yet fetched.
+    dep_workspace = root / "dep_ws"
+    dep_pkg = dep_workspace / "ext_lib"
+    dep_consumer = dep_workspace / "consumer"
+    dep_pkg.mkdir(parents=True)
+    dep_consumer.mkdir(parents=True)
+    (dep_pkg / "stag").write_text("(library (name ext_lib))\n")
+    dep_val = dep_pkg / "val.stag"
+    dep_val.write_text("let answer = 42\n")
+    (dep_consumer / "stag-project").write_text('(dep ext_lib (path "../ext_lib"))\n')
+    (dep_consumer / "stag").write_text("(executable (name app) (libraries ext_lib))\n")
+    dep_main = dep_consumer / "main.stag"
+    dep_main_text = "let total : int = Ext_lib.Val.answer\n"
+    dep_main.write_text(dep_main_text)
+    opened(dep_main.as_uri(), dep_main_text)
+    # Hover and go-to-definition across dependency root
+    hover = query(dep_main.as_uri(), "hover", line=0, col=32)
+    assert hover and "int" in hover["contents"]["value"], (hover, diagnostics)
+    defn = query(dep_main.as_uri(), "definition", line=0, col=32)
+    assert defn and defn["uri"] == dep_val.as_uri(), (defn, diagnostics)
+    assert diagnostics.get(dep_main.as_uri()) == [], diagnostics
+    # Live unsaved edit in (path ...) dependency immediately updates consumer diagnostics!
+    opened(dep_val.as_uri(), "let answer = true\n")
+    query(dep_main.as_uri(), "documentSymbol")
+    assert diagnostics.get(dep_main.as_uri()), (
+        "Expected type error in consumer after live edit in path dep", diagnostics)
+    # Fixing the path dep clears consumer diagnostics again
+    change(dep_val.as_uri(), 2, "let answer = 99\n")
+    hover2 = query(dep_main.as_uri(), "hover", line=0, col=32)
+    assert hover2 and "int" in hover2["contents"]["value"], (hover2, diagnostics)
+    assert diagnostics.get(dep_main.as_uri()) == [], diagnostics
+    # References from dependency file include consumer file
+    dep_refs = query(dep_val.as_uri(), "references", line=0, col=5,
+                     context=dict(includeDeclaration=True))
+    assert {r["uri"] for r in dep_refs} == {dep_val.as_uri(), dep_main.as_uri()}, dep_refs
+    # Breaking an external (path ...) dep's manifest and then repairing it via overlay
+    # preserves dependency tracking and clears consumer diagnostics!
+    dep_stag = dep_pkg / "stag"
+    opened(dep_stag.as_uri(), "(library (name")
+    query(dep_main.as_uri(), "documentSymbol")
+    assert diagnostics.get(dep_main.as_uri()), (
+        "Expected consumer error when dep stag manifest is broken", diagnostics)
+    change(dep_stag.as_uri(), 2, "(library (name ext_lib))\n")
+    hover3 = query(dep_main.as_uri(), "hover", line=0, col=32)
+    assert hover3 and "int" in hover3["contents"]["value"], (hover3, diagnostics)
+    assert diagnostics.get(dep_main.as_uri()) == [], diagnostics
+    close(dep_stag.as_uri())
+    close(dep_val.as_uri())
+    close(dep_main.as_uri())
+
+    # Unfetched git dep in LSP surfaces a clear offline diagnostic without blocking
+    unfetched = dep_workspace / "unfetched"
+    unfetched.mkdir()
+    (unfetched / "stag-project").write_text(
+        '(dep ghost (git "file:///nonexistent/ghost.git" (ref "main")))\n')
+    (unfetched / "stag").write_text("(executable (name ghost_app))\n")
+    ghost_main = unfetched / "main.stag"
+    ghost_main.write_text("let x = 1\n")
+    opened(ghost_main.as_uri(), "let x = 1\n")
+    query(ghost_main.as_uri(), "documentSymbol")
+    ghost_diags = diagnostics.get(ghost_main.as_uri(), [])
+    assert any("offline" in d["message"].lower() for d in ghost_diags), ghost_diags
+    close(ghost_main.as_uri())
+
     assert request("shutdown") is None
     send("exit", {})
     assert process.wait(timeout=10) == 0
