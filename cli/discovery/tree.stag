@@ -1,0 +1,185 @@
+module S = Core.String
+
+module L = Core.List
+
+module F = Source.File_id
+
+type t = {root : string; manifest : Project.Manifest.t; settings : Project.Settings.t}
+
+let join dir name =
+  match dir with
+  | "" -> name
+  | "/" -> S.append "/" name
+  | _ -> S.concat "/" [dir; name]
+
+let unwrap path value =
+  match value with
+  | Ok x -> x
+  | Error msg -> raise (Sys_error (S.concat ": " [path; msg]))
+
+let root_of dir = root_with (fun _ -> false) dir
+
+let root_with overlay dir =
+  let marker = join dir "stag-project" in
+  let kind = match overlay marker with
+    | true -> Host.Platform.File
+    | false -> unwrap marker (Host.Platform.kind marker)
+  in
+  match kind with
+  | Host.Platform.File -> Some dir
+  | _ ->
+    let parent = Host.Path.dirname dir in
+    match S.equal dir parent with true -> None | false -> root_with overlay parent
+
+let read root path = read_file (join root path)
+
+let contents root overlays path =
+  match L.assoc F.equal (F.create root path) overlays with
+  | Some text -> text
+  | None -> read root path
+
+module M = Core.Map
+module H = Host.Platform
+
+(* Index only the virtual entries. Disk traversal without overlays remains linear. *)
+let additions overlays =
+  let insert paths file kind =
+    let dir = Project.Path.directory file in
+    let name = Project.Path.basename file in
+    let children = match M.find F.compare paths dir with None -> M.empty | Some xs -> xs in
+    (match M.find S.compare children name, kind with
+     | Some H.Directory, H.File | Some H.File, H.Directory ->
+       raise (Sys_error (S.append "File and directory conflict at " (F.path file)))
+     | _ -> ());
+    let nonrec paths = M.add F.compare paths dir (M.add S.compare children name kind) in
+    match F.path dir with "" -> paths | _ -> insert paths dir H.Directory
+  in
+  let add map pair =
+    match pair with file, _ ->
+      let n = Project.Path.basename file in
+      match n, S.ends_with ".stag" n, S.ends_with ".stagi" n with
+      | "stag", _, _ | _, true, _ | _, _, true -> insert map file H.File
+      | _ -> map
+  in
+  L.fold_left add M.empty overlays
+
+let discover watch root settings overlays =
+  let virtuals = additions overlays in
+  let stanzas = [||] in
+  let sources = [||] in
+  let walk relative on_disk =
+    let directory = join root relative in
+    watch directory;
+    let disk = match on_disk with
+      | true -> unwrap directory (H.names directory)
+      | false -> []
+    in
+    let extra = match M.find F.compare virtuals (F.create root relative) with
+      | Some map -> map | None -> M.empty
+    in
+    let pending = Ptr.make extra in
+    let unsaved names special_interface n =
+      match n, S.ends_with ".stag" n, S.ends_with ".stagi" n with
+      | "stag", _, _ -> true
+      | _, true, _ -> Project.Target.valid (S.drop_suffix n 5)
+      | _, _, true ->
+        let body = S.drop_suffix n 1 in
+        (match M.mem S.compare names body, M.mem S.compare extra body with
+         | false, false -> special_interface (S.drop_suffix n 6)
+         | _ -> Project.Target.valid (S.drop_suffix n 6))
+      | _ -> false
+    in
+    let entry name virtual_kind =
+      let path = join relative name in
+      let full = join root path in
+      let source =
+        match S.ends_with ".stag" name with
+        | true -> true
+        | false -> S.ends_with ".stagi" name
+      in
+      let kind = match virtual_kind with
+        | Some k -> Ok k
+        | None ->
+          let result = H.kind full in
+          (match M.find S.compare pending.* name with
+           | None -> ()
+           | Some k ->
+             pending.* <- M.remove S.compare pending.* name;
+             match result, k with
+             | Ok H.Directory, H.File | Ok H.File, H.Directory ->
+               raise (Sys_error (S.append "File and directory conflict at " path))
+             | _ -> ());
+          result
+      in
+      match kind with
+      | Error msg ->
+        (match (name, source) with
+         | "stag", _ | _, true -> raise (Sys_error (S.concat ": " [path; msg]))
+         | _ -> ())
+      | Ok Host.Platform.Other -> ()
+      | Ok Host.Platform.Directory ->
+        (match S.get name 0 with
+         | '.' | '_' -> ()
+         | _ ->
+           match Project.Settings.ignored settings path with
+           | true -> ()
+           | false -> walk path (Core.Bool.not (Core.Option.is_some virtual_kind)))
+      | Ok Host.Platform.File ->
+        match (name, source) with
+        | "stag", _ ->
+          watch full;
+          Array.push
+            stanzas
+            (Source.Snapshot.create (F.create root path) (contents root overlays path))
+        | _, true -> Array.push sources (F.create root path)
+        | _, false ->
+          match S.ends_with ".c" name with
+          | true -> Array.push sources (F.create root path)
+          | false -> ()
+    in
+    L.iter (fun n -> entry n None) disk;
+    match M.is_empty pending.* with
+    | true -> ()
+    | false ->
+    let names = L.fold_left (fun m n -> M.add S.compare m n ()) M.empty disk in
+    let cached = Ptr.make None in
+    let stanza (_ : unit) =
+      match cached.* with
+      | Some st -> st
+      | None ->
+        let path = join relative "stag" in
+        let snap = Source.Snapshot.create (F.create root path) (contents root overlays path) in
+        let st = match Project.Stanza.parse snap with Ok st -> st | Error _ -> None in
+        cached.* <- Some st;
+        st
+    in
+    let special_interface stem =
+      match M.mem S.compare names "stag", M.mem S.compare extra "stag" with
+      | false, false -> false
+      | _ ->
+        match stanza () with
+        | Some st -> Project.Target.accepts_interface st stem
+        | None -> false
+    in
+    M.iter (fun n k ->
+      match k with
+      | H.Directory -> entry n (Some k)
+      | _ -> match unsaved names special_interface n with true -> entry n (Some k) | false -> ()) pending.*
+  in
+  walk "" true;
+  match
+    Project.Manifest.load (Array.to_list stanzas) (Array.to_list sources)
+  with
+  | Error errors -> Error errors
+  | Ok manifest -> Ok {root = root; manifest = manifest; settings = settings}
+
+let load root overlays = load_tracking (fun _ -> ()) root overlays
+
+let load_tracking watch root overlays =
+  watch (join root "stag-project");
+  let file = F.create root "stag-project" in
+  let source = Source.Snapshot.create file (contents root overlays (F.path file)) in
+  match Project.Settings.parse source with
+  | Error errors -> Error errors
+  | Ok settings -> discover watch root settings overlays
+

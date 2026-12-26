@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -175,6 +176,29 @@ int64_t host_names(Str value, Str *out) {
   err = entries(dir, &f);
   if (closedir(dir) && !err) err = errno;
   return finish(&f, err, out);
+}
+
+int64_t host_revision(Str value, Str *out) {
+  char *path;
+  int err = text(value, &path);
+  if (err) return err;
+  struct stat st;
+  if (stat(path, &st)) {
+    err = errno == ENOENT || errno == ENOTDIR ? missing : errno;
+  } else {
+#ifdef __APPLE__
+    struct timespec mt = st.st_mtimespec, ct = st.st_ctimespec;
+#else
+    struct timespec mt = st.st_mtim, ct = st.st_ctim;
+#endif
+    char stamp[160];
+    snprintf(stamp, sizeof stamp, "%ju:%ju:%jd:%jd:%ld:%jd:%ld",
+             (uintmax_t)st.st_dev, (uintmax_t)st.st_ino, (intmax_t)st.st_size,
+             (intmax_t)mt.tv_sec, mt.tv_nsec, (intmax_t)ct.tv_sec, ct.tv_nsec);
+    *out = string(stamp);
+  }
+  free(path);
+  return err;
 }
 
 int64_t host_kind(Str value, int64_t *out) {
@@ -684,6 +708,25 @@ int64_t host_spawn(Str command, int64_t timeout, int64_t *out) {
   free(argv);
   for (int i = 0; i < 3; ++i) free(streams[i].path);
   return err;
+}
+
+int64_t host_read_stdin(Str *out) {
+  uint8_t buffer[16384];
+  ssize_t n;
+  for (;;) {
+    n = read(STDIN_FILENO, buffer, sizeof buffer);
+    if (n >= 0) break;
+    if (errno == EINTR) continue;
+    if (errno != EAGAIN && errno != EWOULDBLOCK) return errno;
+    struct pollfd input = {.fd = STDIN_FILENO, .events = POLLIN};
+    if (poll(&input, 1, -1) < 0 && errno != EINTR) return errno;
+  }
+  *out = stag_str_new(buffer, (size_t)n);
+  return 0;
+}
+
+int64_t host_write_stdout(Str data) {
+  return stag_output(STDOUT_FILENO, stag_str_data(data), stag_str_len(data), 0);
 }
 
 int64_t host_stderr(Str data) {

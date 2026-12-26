@@ -1,0 +1,427 @@
+module J = Serialization.Json
+module S = Core.String
+module I = Core.Int
+module L = Core.List
+module P = Protocol
+module C = Checker
+module X = Index
+module H = Host.Platform
+
+type phase = Waiting | Active | Shutdown | Exited of int
+type analysis = {current : X.t; good : option[X.t]}
+type t = {cache : Cache.t; phase : ptr[phase]; client : ptr[J.t]; documents : ptr[list[C.document]];
+          indexes : ptr[list[string * analysis]]; send : J.t -> unit}
+
+let create send = {cache = Cache.create (); phase = Ptr.make Waiting; client = Ptr.make J.Null; documents = Ptr.make []; indexes = Ptr.make []; send = send}
+
+let capabilities =
+  let yes = J.Bool true in
+  let legend = J.Object [("tokenTypes", J.Array (L.map (fun k -> J.Text k) Features.legend));
+                         ("tokenModifiers", J.Array [])] in
+  J.Object [("capabilities", J.Object [
+    ("positionEncoding", J.Text "utf-16");
+    ("textDocumentSync", J.Object [("openClose", yes); ("change", P.number 2);
+                                    ("save", J.Object [("includeText", yes)])]);
+    ("hoverProvider", yes); ("definitionProvider", yes); ("referencesProvider", yes);
+    ("documentSymbolProvider", yes);
+    ("semanticTokensProvider", J.Object [("legend", legend); ("full", yes)]);
+    ("completionProvider", J.Object [("triggerCharacters", J.Array [J.Text "."])])])]
+
+let capability (server : t) section key =
+  P.nested server.client.* ["capabilities"; "textDocument"; section; key]
+
+let publish (server : t) docs doc ds =
+  let related = match capability server "publishDiagnostics" "relatedInformation" with
+    | Some (J.Bool true) -> true | _ -> false
+  in
+  server.send (C.diagnostics_message related docs doc ds)
+
+let marker (d : C.document) =
+  match Source.File_id.root d.file, Project.Path.basename d.file with
+  | "", _ -> None
+  | _, "stag-project" -> Some (Uri.absolute (Uri.file d.uri))
+  | _ -> None
+
+let overlay docs =
+  let markers = L.filter_map marker docs in
+  fun path -> L.mem S.equal path markers
+
+let refresh (server : t) incoming changed structure reload =
+  let roots = Ptr.make [] in
+  let nonrec reload = match reload with
+    | true -> true
+    | false -> Cache.stale server.cache (Source.File_id.root changed)
+  in
+  let assigned = match Source.File_id.root changed with
+    | "" -> incoming
+    | _ ->
+      let exists = overlay incoming in
+      let assign (d : C.document) =
+        let root = Source.File_id.root d.file in
+        match root with
+        | "" -> d
+        | _ ->
+          let id = Uri.resolve exists d.uri in
+          match Source.File_id.equal id d.file with
+          | true -> d
+          | false ->
+            Cache.invalidate server.cache d.file true false;
+            Cache.invalidate server.cache id true false;
+            roots.* <- L.append [root; Source.File_id.root id] roots.*;
+            {d with file = id}
+      in
+      L.map assign incoming
+  in
+  (* Keep every open URI. The most recently active buffer supplies the
+     overlay until another alias is edited, queried or becomes distinct. *)
+  let old = server.indexes.* in
+  let previous_docs = server.documents.* in
+  server.documents.* <- assigned;
+  let owners = Ptr.make Core.Map.empty in
+  let retain (doc : C.document) =
+    match Core.Map.mem Source.File_id.compare owners.* doc.file with
+    | true ->
+      (match L.find (fun (d : C.document) -> S.equal d.uri doc.uri) previous_docs with
+       | None -> ()
+       | Some prior ->
+         match C.lookup previous_docs prior.file with
+         | Some owner ->
+           (match S.equal owner.uri doc.uri with true -> publish server assigned doc [] | false -> ())
+         | None -> ());
+      false
+    | false ->
+      owners.* <- Core.Map.add Source.File_id.compare owners.* doc.file ();
+      true
+  in
+  let docs = L.filter retain assigned in
+  Cache.invalidate server.cache changed structure reload;
+  let check (doc : C.document) previous =
+    let attempt (_ : unit) =
+      let checked = C.cached server.cache docs doc in
+      let reuse = match previous with
+        | None -> None
+        | Some prior ->
+          let a : analysis = prior in
+          match Source.File_id.equal doc.file (X.file a.current.page) with
+          | true -> Some a.current
+          | false -> None
+      in
+      let index = X.reuse reuse checked doc.file in
+      let good = match Source.Diagnostic.partition checked.diagnostics with
+        | [], _ -> Some index
+        | _ -> match previous with Some prior -> prior.good | None -> None
+      in
+      (Some (doc.uri, {current = index; good = good}), checked.diagnostics)
+    in
+    let failed msg =
+      let snap = Source.Snapshot.create doc.file doc.text in
+      let origin = Source.Origin.direct (Source.Span.create snap 0 0) in
+      (None, [Source.Diagnostic.error "analysis" origin msg])
+    in
+    match attempt () with
+    | result -> result
+    | exception Sys_error msg -> failed msg
+    | exception Failure msg -> failed msg
+    | exception Invalid_argument msg -> failed msg
+    | exception Division_by_zero -> failed "Division by zero during analysis"
+  in
+  let update (doc : C.document) =
+    let prior = L.assoc S.equal doc.uri old in
+    let affected = match prior with
+      | None -> true
+      | Some a ->
+        let root = Source.File_id.root doc.file in
+        let dirty = match Source.File_id.equal doc.file (X.file a.current.page) with
+          | true -> Source.File_id.equal doc.file changed
+          | false -> true
+        in
+        match dirty, root, L.mem S.equal root roots.*,
+              S.equal root (Source.File_id.root changed) with
+        | true, _, _, _ -> true
+        | _, ("" | "/"), _, _ -> false
+        | _, _, true, _ -> true
+        | _, _, _, false -> false
+        | _ ->
+          match structure, reload, Cache.manifest changed with
+          | false, false, false -> L.mem Source.File_id.equal changed a.current.files
+          | _ -> true
+    in
+    match affected, prior with
+    | false, Some a -> Some (doc.uri, a)
+    | _ ->
+      match check doc prior with
+      | result, ds -> publish server docs doc ds; result
+  in
+  server.indexes.* <- L.filter_map update docs
+
+let require value = match value with Some x -> x | None -> raise P.Invalid_params
+
+let notify (server : t) method_name params =
+  match method_name with
+  | "exit" ->
+    let status = match server.phase.* with Shutdown -> 0 | _ -> 1 in
+    server.phase.* <- Exited status
+  | "workspace/didChangeWatchedFiles" ->
+    (match server.phase.* with
+     | Active ->
+       let event item = Uri.resolve (overlay server.documents.*) (P.text item "uri") in
+       let add roots change =
+         let id = event change in
+         let moved (d : C.document) =
+           match S.equal d.uri (P.text change "uri") with
+           | false -> false
+           | true -> Core.Bool.not (Source.File_id.equal d.file id)
+         in
+         match C.lookup server.documents.* id, L.exists moved server.documents.* with
+         | Some _, false -> roots
+         | _ -> Core.Map.add S.compare roots (Source.File_id.root id) id
+       in
+       let roots = L.fold_left add Core.Map.empty (P.array params "changes") in
+       Core.Map.iter (fun _ id -> refresh server server.documents.* id true true) roots
+     | _ -> ())
+  | "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didSave" | "textDocument/didClose" ->
+    (match server.phase.* with
+     | Active ->
+       let item = P.get params "textDocument" in
+       let uri = P.text item "uri" in
+       let matches (d : C.document) = S.equal d.uri uri in
+       let docs = server.documents.* in
+       let others = L.filter (fun d -> Core.Bool.not (matches d)) docs in
+       let structure id = match Cache.source id, Source.File_id.root id with
+         | true, ("" | "/") -> false
+         | true, _ -> true
+         | _ -> false
+       in
+       let update (d : C.document) =
+         refresh server (Cons (Box.make (d, others))) d.file false (S.equal method_name "textDocument/didSave")
+       in
+       (match method_name with
+        | "textDocument/didOpen" ->
+          let version = P.get item "version" in
+          let _ = P.integer version in
+          let text = P.text item "text" in
+          let file = Uri.resolve (overlay docs) uri in
+          let d = {C.uri = uri; file = file; text = text; version = version} in
+          refresh server (Cons (Box.make (d, others))) file (structure file) false
+        | _ ->
+          let d = require (L.find matches docs) in
+          match method_name with
+          | "textDocument/didClose" ->
+            publish server docs d [];
+            let root = Source.File_id.root d.file in
+            let last = Core.Bool.not (L.exists (fun (other : C.document) ->
+              S.equal root (Source.File_id.root other.file)) others) in
+            refresh server others d.file (structure d.file) last
+          | "textDocument/didChange" ->
+            let version = P.get item "version" in
+            (match I.gt (P.integer version) (P.integer d.version) with
+             | false -> ()
+             | true ->
+               let text = L.fold_left Text.change d.text (P.array params "contentChanges") in
+               update {d with text = text; version = version})
+          | _ ->
+            match P.find params "text" with None | Some J.Null -> update d | Some x -> update {d with text = P.string x})
+     | _ -> ())
+  (* Requests run to completion before the next frame is read, so a
+     cancellation can only refer to an already completed request. *)
+  | "initialized" | "$/cancelRequest" | _ -> ()
+
+let completion (server : t) (analysis : analysis) pos =
+  let index = analysis.current in
+  let doc = require (C.lookup server.documents.* (X.file index.page)) in
+  let text = doc.text in
+  let live (_ : unit) = Features.completion index pos in
+  let attempt prefix =
+    let dot = I.pred pos in
+    let first : Syntax.Token.t = L.hd_exn prefix in
+    let value (token : Syntax.Token.t) =
+      match token.kind with Syntax.Token.Kind.Lident _ -> true | _ -> false
+    in
+    let start = match L.exists value prefix with
+      | true -> dot
+      | false -> Source.Span.start first.span
+    in
+    (* Check the receiver without the trailing dot. A module path is
+       not a value expression, so substitute a same-width unit literal. *)
+    let blank = match I.equal start dot with
+      | true -> " "
+      | false -> S.append "()" (S.make (I.sub (I.sub pos start) 2) ' ')
+    in
+    let repaired = S.concat "" [S.prefix text start; blank; S.drop_prefix text pos] in
+    let reuse (prior : X.t) =
+      let same id = match Core.Map.find Source.File_id.compare prior.pages id with
+        | None -> false
+        | Some p ->
+          match Source.File_id.equal id doc.file with
+          | true -> X.equal p.source.path index.page.source.path
+          | false ->
+            match Core.Map.find Source.File_id.compare index.pages id with
+            | None -> false
+            | Some now -> I.equal p.source.revision now.source.revision
+      in
+      let old = Source.Snapshot.contents (Source.Span.snapshot prior.page.source.tree.first_span) in
+      match I.equal start dot, S.equal text (S.append old "."), I.equal pos (S.length text),
+            L.equal Source.File_id.equal index.files prior.files, L.for_all same index.files with
+      | true, true, true, true, true -> true
+      | _ -> false
+    in
+    match Core.Option.map reuse analysis.good, analysis.good with
+    | Some true, Some prior -> Features.complete index prior pos dot
+    | _ ->
+      let cache = Cache.fork server.cache in
+      Cache.invalidate cache doc.file false false;
+      let input = {doc with text = repaired} in
+      let checked = C.cached cache (Cons (Box.make (input, server.documents.*))) input in
+      let candidate = X.reuse (Some index) checked doc.file in
+      Features.complete index candidate pos start
+  in
+  match index.page.api, pos, Features.qualifier_tokens index.page.tokens pos with
+  | Some _, _, _ | _, 0, _ | _, _, [] -> live ()
+  | _, _, prefix ->
+    match S.get text (I.pred pos) with '.' -> attempt prefix | _ -> live ()
+
+let query (server : t) method_name params =
+  let uri = P.text (P.get params "textDocument") "uri" in
+  let doc = require (L.find (fun (d : C.document) -> S.equal d.uri uri) server.documents.*) in
+  let root = Source.File_id.root doc.file in
+  (match root with
+   | "" -> ()
+   | _ ->
+     let id = Uri.resolve (overlay server.documents.*) doc.uri in
+     let active = match C.lookup server.documents.* id with
+       | Some owner -> S.equal owner.uri uri
+       | None -> false
+     in
+     match Source.File_id.equal id doc.file, Cache.stale server.cache root, active with
+     | true, false, true -> ()
+     | _ ->
+       let others = L.filter (fun (d : C.document) -> Core.Bool.not (S.equal d.uri uri)) server.documents.* in
+       refresh server (Cons (Box.make (doc, others))) doc.file true true);
+  (* Refresh publishes diagnostics. Only catch filesystem errors from
+     computing the result, leaving failed transport writes fatal. *)
+  match answer server method_name params uri with
+  | result -> result
+  | exception Sys_error msg -> raise (Failure msg)
+
+let answer (server : t) method_name params uri =
+  let analysis = require (L.assoc S.equal uri server.indexes.*) in
+  let index = analysis.current in
+  let docs = server.documents.* in
+  match method_name with
+  | "textDocument/documentSymbol" ->
+    (match capability server "documentSymbol" "hierarchicalDocumentSymbolSupport" with
+     | Some (J.Bool true) -> J.Array (L.map Outline.json index.page.outline)
+     | _ ->
+       let flat depth (node : Outline.t) =
+         match depth with
+         | 0 -> []
+         | _ ->
+         let symbol = J.Object [("name", J.Text node.name); ("kind", P.number (Outline.symbol_kind node.kind));
+                               ("location", C.location docs node.selection)] in
+         Cons (Box.make (symbol, L.concat_map (flat (I.pred depth)) node.children))
+       in
+       J.Array (L.concat_map (flat 48) index.page.outline))
+  | "textDocument/semanticTokens/full" -> Features.tokens index
+  | _ ->
+    let snap = Source.Span.snapshot index.page.source.tree.first_span in
+    let pos = Text.index (Source.Snapshot.contents snap) (P.get params "position") in
+    match method_name with
+    | "textDocument/hover" ->
+      let markdown = match capability server "hover" "contentFormat" with
+        | Some (J.Array kinds) ->
+          let prefer xs = match xs with
+            | [] -> false
+            | Cons *(J.Text "plaintext", _) -> false
+            | Cons *(J.Text "markdown", _) -> true
+            | Cons *(_, rest) -> prefer rest
+          in
+          prefer kinds
+        | _ -> true
+      in
+      Features.hover_format markdown index pos
+    | "textDocument/definition" -> Features.definition docs index pos
+    | "textDocument/completion" ->
+      completion server analysis pos
+    | _ ->
+      let include_decl = match P.get (P.get params "context") "includeDeclaration" with
+        | J.Bool b -> b | _ -> raise P.Invalid_params
+      in
+      let others = match X.find index pos with
+        | None -> []
+        | Some entry ->
+          let id = C.file entry.target.symbol.selection in
+          let index_root (checked : C.t) =
+            match L.find (fun (s : C.source) -> Core.Bool.not s.dependency) checked.sources with
+            | None -> None
+            | Some s -> Some (X.create checked (C.file s.tree.first_span))
+          in
+          match X.local entry.target, entry.target.public with
+          | Some _, _ | _, false -> []
+          | None, true -> L.filter_map index_root (C.dependants server.cache docs id)
+      in
+      Features.references docs index pos include_decl (Cons (Box.make (index, others)))
+
+let request (server : t) id method_name params =
+  let success value = P.message [("id", id); ("result", value)] in
+  let invalid = P.error id (I.neg 32600) "Invalid Request" in
+  match server.phase.*, method_name with
+  | Waiting, "initialize" ->
+    (match P.get params "capabilities" with
+     | J.Object _ -> ()
+     | _ -> raise P.Invalid_params);
+    server.client.* <- params; server.phase.* <- Active; success capabilities
+  | Waiting, _ -> P.error id (I.neg 32002) "Server not initialized"
+  | Active, "shutdown" -> server.phase.* <- Shutdown; success J.Null
+  | Active, "initialize" | Shutdown, _ | Exited _, _ -> invalid
+  | Active, ("textDocument/documentSymbol" | "textDocument/semanticTokens/full"
+            | "textDocument/hover" | "textDocument/definition" | "textDocument/references"
+            | "textDocument/completion") -> success (query server method_name params)
+  | _ -> P.error id (I.neg 32601) "Method not found"
+
+let dispatch (server : t) msg =
+  let params = match P.find msg "params" with None -> J.Null | Some p -> p in
+  let invalid (_ : unit) = server.send (P.error J.Null (I.neg 32600) "Invalid Request") in
+  match P.find msg "jsonrpc", P.find msg "method", P.find msg "id" with
+  | Some (J.Text "2.0"), Some (J.Text name), None ->
+    (match notify server name params with
+     | () -> ()
+     | exception P.Invalid_params -> ()
+     | exception Invalid_argument _ -> ()
+     | exception Division_by_zero -> ()
+     | exception Failure _ -> ())
+  | Some (J.Text "2.0"), Some (J.Text name), Some id ->
+    (match P.valid_id id with
+     | true ->
+       let response = match request server id name params with
+         | reply -> reply
+         | exception P.Invalid_params -> P.error id (I.neg 32602) "Invalid params"
+         | exception Failure msg -> P.error id (I.neg 32603) msg
+         | exception Invalid_argument msg -> P.error id (I.neg 32603) msg
+         | exception Division_by_zero -> P.error id (I.neg 32603) "Internal error"
+       in
+       server.send response
+     | _ -> invalid ())
+  | _ -> invalid ()
+
+let receive (server : t) body =
+  match J.parse body with
+  | Error _ -> server.send (P.error J.Null (I.neg 32700) "Parse error")
+  | Ok msg -> dispatch server msg
+
+let run (_ : unit) =
+  let io result = match result with Ok x -> x | Error e -> raise (Sys_error e) in
+  let next = Transport.reader (fun (_ : unit) -> io (H.read_stdin ())) in
+  let server = create (fun msg -> io (H.write_stdout (Transport.frame (P.encode msg)))) in
+  let loop (_ : unit) =
+    match server.phase.* with
+    | Exited 0 -> ()
+    | Exited code -> exit code
+    | _ ->
+      match next () with
+      | None -> (match server.phase.* with Shutdown -> () | _ -> exit 1)
+      | Some body -> receive server body; loop ()
+  in
+  match loop () with
+  | () -> ()
+  | exception Transport.Invalid_frame -> exit 1
+  | exception Sys_error _ -> exit 1

@@ -1,0 +1,238 @@
+module F = Source.File_id
+module Snap = Source.Snapshot
+module Span = Source.Span
+module D = Source.Diagnostic
+module C = Session.Compiler
+module Input = Session.Input
+module Parser = Syntax.Parser
+module S = Core.String
+module L = Core.List
+module T = Project.Target
+module Plan = Project.Plan
+module Tree = Project_tree.Tree
+module J = Serialization.Json
+
+type document = {uri : string; file : F.t; text : string; version : J.t}
+type source = {revision : int; path : list[string]; tree : Parser.t; interface_file : bool; dependency : bool}
+type t = {sources : list[source]; observations : Cache.occurrences; units : list[Typed.Body.t]; diagnostics : list[D.t]}
+
+let file span = Snap.file (Span.snapshot span)
+let lookup docs id = L.find (fun (d : document) -> F.equal d.file id) docs
+let uri docs id = match lookup docs id with Some d -> d.uri | None -> Uri.uri id
+let location docs span =
+  J.Object [("uri", J.Text (uri docs (file span))); ("range", Text.range span)]
+
+let publish docs doc diagnostics = diagnostics_message true docs doc diagnostics
+
+let diagnostics_message include_related docs (doc : document) diagnostics =
+  let related (r : D.Related.t) =
+    J.Object [("location", location docs r.span); ("message", J.Text r.message)]
+  in
+  let diagnostic d =
+    let span = Source.Origin.primary (D.origin d) in
+    match F.equal doc.file (file span) with
+    | false -> None
+    | true ->
+      let severity = match D.severity d with D.Severity.Error -> 1 | D.Severity.Warning -> 2 in
+      let notes = match include_related with
+        | true -> [("relatedInformation", J.Array (L.map related (D.related d)))]
+        | false -> []
+      in
+      Some (J.Object (L.append [("range", Text.range span); ("severity", Protocol.number severity);
+                               ("source", J.Text "stag"); ("code", J.Text (D.code d));
+                               ("message", J.Text (D.message d))] notes))
+  in
+  Protocol.message [("method", J.Text "textDocument/publishDiagnostics");
+    ("params", J.Object [("uri", J.Text doc.uri); ("version", doc.version);
+                         ("diagnostics", J.Array (L.filter_map diagnostic diagnostics))])]
+
+let parse cache docs id path interface_file dependency =
+  let read (_ : unit) = match lookup docs id with
+    | Some doc -> doc.text
+    | None -> Cache.watch cache (F.root id) (Uri.absolute id); Tree.read (F.root id) (F.path id)
+  in
+  let parsed = Cache.parse cache id interface_file read in
+  {revision = parsed.revision; path = path; tree = parsed.tree; interface_file = interface_file; dependency = dependency}
+
+let result sources groups errors =
+  let checked = L.filter_map (fun (g : Cache.group) ->
+    match g.outcome with Ok x -> Some x | Error _ -> None) groups in
+  {sources = sources; units = L.concat_map (fun (g : Cache.group) -> g.units) groups;
+   observations = L.fold_left (fun map (g : Cache.group) ->
+     Cache.merge map g.observations) Cache.empty groups;
+   diagnostics = L.append errors (L.concat_map C.inspection_warnings checked)}
+
+let standalone cache docs (doc : document) =
+  let signature = S.ends_with ".stagi" (F.path doc.file) in
+  let source = parse cache docs doc.file ["Buffer"] signature false in
+  let input = match signature with
+    | true -> Input.Signature ("Buffer", source.tree)
+    | false -> Input.Body {Input.name = "Buffer"; implementation = source.tree; interface_file = None}
+  in
+  match Cache.source doc.file, F.root doc.file, Cache.manifest doc.file with
+  | _, _, true -> result [source] [] []
+  | false, "", _ | true, _, _ ->
+    let group = Cache.inspect cache [] [] [input] in
+    (match group.outcome with
+     | Ok _ -> result [source] [group] []
+     | Error ds -> result [source] [group] ds)
+  | _ -> result [source] [] []
+
+let project cache docs plan =
+  let sources = [||] in
+  let groups = Ptr.make [] in
+  let inspections = [||] in
+  let errors = [||] in
+  let target t =
+    let name = T.name t in
+    let dependency = Core.Bool.not (S.equal name (T.name (Plan.root plan))) in
+    let namespace = match (T.stanza t).kind with
+      | Project.Stanza.Kind.Library -> [S.capitalize name]
+      | _ -> []
+    in
+    let source path signature id =
+      let s = parse cache docs id path signature dependency in
+      Array.push sources s;
+      s.tree
+    in
+    let input (u : T.Unit.t) =
+      let read = source (L.append namespace [u.name]) in
+      let body = read false u.implementation in
+      let api = match u.interface_file with None -> None | Some id -> Some (read true id) in
+      Input.Body {Input.name = u.name; implementation = body; interface_file = api}
+    in
+    let inputs = match dependency, T.library_interface t with
+      | true, Some _ -> []
+      | _ -> L.map input (T.units t)
+    in
+    let deps = Plan.dependencies plan t in
+    let imports = L.filter_map (fun dep -> L.assoc S.equal (T.name dep) groups.*) deps in
+    let inspect path items =
+      match items with
+      | [] -> ()
+      | _ ->
+        let group = Cache.inspect cache path imports items in
+        Array.push inspections group;
+        match group.outcome with
+        | Error ds -> L.iter (Array.push errors) ds
+        | Ok _ -> groups.* <- Cons (Box.make ((name, group), groups.*))
+    in
+    match Core.Int.equal (L.length deps) (L.length imports), T.library_interface t with
+    | false, Some id -> let _ = source namespace true id in ()
+    | true, Some id ->
+      let signature = source namespace true id in
+      inspect [] [Input.Signature (S.capitalize name, signature)];
+      (match dependency with
+       | true -> ()
+       | false ->
+         inspect namespace inputs;
+         let warn (item : source) =
+           match item.dependency with
+           | true -> ()
+           | false ->
+             Array.push errors (D.warning "library-interface" (Source.Origin.direct item.tree.first_span)
+               "Stag checks this library signature and its implementation separately. Conformance is not checked.")
+         in
+         L.iter warn (Array.to_list sources))
+    | false, _ -> ()
+    | true, None -> inspect namespace inputs
+  in
+  L.iter target (Plan.targets plan);
+  result (Array.to_list sources) (Array.to_list inspections)
+    (Array.to_list errors)
+
+let plans cache docs id visit fallback =
+  match F.root id with
+  | "" | "/" -> fallback []
+  | root ->
+    let extra = L.filter_map (fun (d : document) ->
+      match S.equal (F.root d.file) root with true -> Some (d.file, d.text) | false -> None) docs in
+    match Cache.discover cache root extra with
+    | Error ds -> fallback ds
+    | Ok tree ->
+      let contains t = L.mem F.equal id (T.declared_files t) in
+      match L.find contains (Project.Manifest.targets tree.manifest) with
+      | None -> fallback []
+      | Some t ->
+        let label platform d =
+          let name = match platform with
+            | Project.Platform.Native_posix -> "native posix"
+            | Project.Platform.Node -> "node"
+            | Project.Platform.Browser -> "browser"
+            | Project.Platform.Interpreter -> "interpreter"
+          in
+          D.with_related (D.error (D.code d) (D.origin d)
+            (S.concat "" ["["; name; "] "; D.message d])) (D.related d)
+        in
+        let choose platforms selected failures unsupported =
+          match platforms with
+          | [] ->
+            (match selected, failures with
+             | Some (platform, p), _ -> visit tree.manifest platform p (L.rev failures)
+             | None, [] -> fallback unsupported
+             | None, _ -> fallback (L.rev failures))
+          | Cons *(platform, rest) ->
+            match Plan.classify platform tree.manifest (T.declared t).name with
+            | Plan.Supported p ->
+              (match selected, L.mem F.equal id (Plan.files p) with
+               | None, true -> choose rest (Some (platform, p)) failures unsupported
+               | _ -> choose rest selected failures unsupported)
+            | Plan.Failed ds -> choose rest selected (L.rev_append (L.map (label platform) ds) failures) unsupported
+            | Plan.Unsupported ds -> choose rest selected failures ds
+        in
+        choose [Project.Platform.Native_posix; Project.Platform.Node; Project.Platform.Browser;
+                Project.Platform.Interpreter] None [] []
+
+let check docs doc = cached (Cache.create ()) docs doc
+
+let cached cache docs (doc : document) =
+  let fallback ds =
+    let single = standalone cache docs doc in
+    {single with diagnostics = L.append ds single.diagnostics}
+  in
+  let checked = plans cache docs doc.file (fun _ _ p failures ->
+    let r = project cache docs p in
+    {r with diagnostics = L.append failures r.diagnostics}) fallback in
+  let here d = F.equal doc.file (file (Source.Origin.primary (D.origin d))) in
+  match D.partition checked.diagnostics with
+  | [], _ -> checked
+  | Cons *(first, rest), _ ->
+    match here first, L.exists here rest with
+    | false, false ->
+      let snap = Snap.create doc.file doc.text in
+      let primary = Source.Origin.direct (Span.create snap 0 0) in
+      let span = Source.Origin.primary (D.origin first) in
+      let error = D.error "project-check" primary (S.concat "" ["Checking blocked by "; F.path (file span); " — "; D.message first]) in
+      let report = D.with_related error [{D.Related.span = span; message = D.message first}] in
+      {checked with diagnostics = Cons (Box.make (report, checked.diagnostics))}
+    | _ -> checked
+
+(* Only references need the reverse dependency closure. *)
+let dependants (cache : Cache.t) docs id =
+  let collect manifest _ _ _ =
+    let dependent declaration =
+      let name = (T.declared declaration).name in
+      let seen = Ptr.make [] in
+      let candidate platform =
+        match Plan.for_platform platform manifest name with
+        | Error _ -> None
+        | Ok plan ->
+          let files = Plan.files plan in
+          match L.mem F.equal id files, L.exists (L.equal F.equal files) seen.* with
+          | true, false ->
+            seen.* <- Cons (Box.make (files, seen.*));
+            Some plan
+          | _ -> None
+      in
+      L.filter_map candidate Project.Platform.all
+    in
+    L.concat_map dependent (Project.Manifest.targets manifest)
+  in
+  let candidates = match Core.Map.find F.compare cache.reverse.* id with
+    | Some xs -> xs
+    | None ->
+      let xs = plans cache docs id collect (fun _ -> []) in
+      cache.reverse.* <- Core.Map.add F.compare cache.reverse.* id xs;
+      xs
+  in
+  L.map (project cache docs) candidates
