@@ -1,0 +1,144 @@
+module L = Core.List
+module S = Core.String
+module M = Core.Map
+module F = Source.File_id
+module Snap = Source.Snapshot
+module Parser = Syntax.Parser
+module Tree = Project_tree.Tree
+module D = Source.Diagnostic
+module C = Session.Compiler
+
+type parsed = {revision : int; tree : Parser.t}
+module B = Names.Binder
+type occurrences = {files : M.t[F.t, list[Typed.Occurrence.t], gc]; coercions : M.t[B.t, B.t, gc]}
+let empty : occurrences = {files = M.empty; coercions = M.empty}
+let merge (acc : occurrences) (events : occurrences) =
+  {files = M.fold (fun k v m -> M.add F.compare m k v) events.files acc.files;
+   coercions = M.fold (fun k v m -> M.add B.compare m k v) events.coercions acc.coercions}
+type group = {units : list[Typed.Body.t]; revision : int; inputs : list[int]; namespace : list[string];
+              outcome : result[C.inspection, list[D.t]]; observations : occurrences}
+type t = {
+  stamps : ptr[M.t[string, M.t[string, option[string], gc], gc]];
+  reverse : ptr[M.t[F.t, list[Project.Plan.t], gc]];
+  clock : ptr[int];
+  trees : ptr[M.t[string, result[Tree.t, list[D.t]], gc]];
+  files : ptr[M.t[F.t, parsed, gc]];
+  groups : ptr[M.t[F.t, group, gc]];
+}
+
+let create (_ : unit) =
+  {stamps = Ptr.make M.empty; reverse = Ptr.make M.empty; clock = Ptr.make 0; trees = Ptr.make M.empty; files = Ptr.make M.empty; groups = Ptr.make M.empty}
+
+(* A speculative completion check shares persistent maps, never mutations. *)
+let fork (cache : t) =
+  {clock = Ptr.make cache.clock.*; trees = Ptr.make cache.trees.*;
+   stamps = Ptr.make cache.stamps.*; files = Ptr.make cache.files.*;
+   reverse = Ptr.make cache.reverse.*; groups = Ptr.make cache.groups.*}
+
+let fresh (cache : t) =
+  cache.clock.* <- Core.Int.succ cache.clock.*;
+  cache.clock.*
+
+let manifest id =
+  match Project.Path.basename id with "stag" | "stag-project" -> true | _ -> false
+
+let source id =
+  let path = F.path id in
+  match S.ends_with ".stag" path with true -> true | false -> S.ends_with ".stagi" path
+
+let invalidate (cache : t) id structure reload =
+  let root = F.root id in
+  let outside file _ = Core.Bool.not (S.equal root (F.root file)) in
+  cache.files.* <- M.remove F.compare cache.files.* id;
+  cache.groups.* <- M.remove F.compare cache.groups.* id;
+  (match structure, manifest id, reload with
+   | false, false, false -> ()
+   | _ ->
+     cache.reverse.* <- M.filter outside cache.reverse.*;
+     cache.stamps.* <- M.remove S.compare cache.stamps.* root;
+     cache.trees.* <- M.remove S.compare cache.trees.* root;
+     match root with
+     | "" | "/" -> ()
+     | _ ->
+       cache.files.* <- M.filter outside cache.files.*;
+       cache.groups.* <- M.filter outside cache.groups.*)
+
+let stamp path =
+  match Host.Platform.revision path with Ok v -> v | Error _ -> None
+
+let watch (cache : t) root path =
+  let files = match M.find S.compare cache.stamps.* root with Some m -> m | None -> M.empty in
+  cache.stamps.* <- M.add S.compare cache.stamps.* root (M.add S.compare files path (stamp path))
+
+let stale (cache : t) root =
+  let changed path old dirty =
+    match dirty with
+    | true -> true
+    | false ->
+      match old, stamp path with
+      | None, None -> false
+      | Some a, Some b -> Core.Bool.not (S.equal a b)
+      | _ -> true
+  in
+  match M.find S.compare cache.stamps.* root with Some m -> M.fold changed m false | None -> false
+
+let discover (cache : t) root overlays =
+  match M.find S.compare cache.trees.* root with
+  | Some tree -> tree
+  | None ->
+    let tree = Tree.load_tracking (watch cache root) root overlays in
+    cache.trees.* <- M.add S.compare cache.trees.* root tree;
+    tree
+
+let parse (cache : t) id signature read =
+  match M.find F.compare cache.files.* id with
+  | Some p -> p
+  | None ->
+    let snap = Snap.create id (read ()) in
+    let tree = match signature with true -> Parser.parse_interface snap | false -> Parser.parse snap in
+    let p = {revision = fresh cache; tree = tree} in
+    cache.files.* <- M.add F.compare cache.files.* id p;
+    p
+
+(* Source and imported group revisions share one monotonic counter.
+   Keep only the latest result for a group's first file, including failures. *)
+let inspect (cache : t) namespace (imports : list[group]) sources =
+  let trees = L.concat_map (fun input ->
+    match Session.Input.trees input with first, None -> [first] | first, Some body -> [first; body]) sources in
+  let file (tree : Parser.t) = Snap.file (Source.Span.snapshot tree.first_span) in
+  let id = file (L.hd_exn trees) in
+  let revision tree =
+    match M.find F.compare cache.files.* (file tree) with
+    | Some p -> p.revision
+    | None -> raise (Failure "Inspection without parsed source")
+  in
+  let inputs = L.append (L.map revision trees) (L.map (fun (g : group) -> g.revision) imports) in
+  let check (_ : unit) =
+    let events = Ptr.make M.empty in
+    let coercions = Ptr.make M.empty in
+    let emit (item : Typed.Occurrence.t) =
+      match item.role with
+      | Typed.Occurrence.Coercion (wrapper, original) ->
+        coercions.* <- M.add B.compare coercions.* wrapper original
+      | _ ->
+      let key = Snap.file (Source.Span.snapshot item.name.span) in
+      let prev = match M.find F.compare events.* key with None -> [] | Some xs -> xs in
+      events.* <- M.add F.compare events.* key (Cons (Box.make (item, prev)))
+    in
+    let imported (g : group) =
+      match g.outcome with Ok group -> group | Error _ -> raise (Failure "Invalid dependency")
+    in
+    let units = Ptr.make [] in
+    let completed xs = units.* <- L.rev_append xs units.* in
+    let outcome = C.inspect_observing (Some emit) completed namespace (L.map imported imports) sources in
+    let group = {units = L.rev units.*; revision = fresh cache; inputs = inputs; namespace = namespace;
+                 outcome = outcome; observations = {files = events.*; coercions = coercions.*}} in
+    cache.groups.* <- M.add F.compare cache.groups.* id group;
+    group
+  in
+  match M.find F.compare cache.groups.* id with
+  | None -> check ()
+  | Some g ->
+    match L.equal S.equal g.namespace namespace, L.equal Core.Int.equal inputs g.inputs with
+    | true, true -> g
+    | _ -> check ()

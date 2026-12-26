@@ -1,0 +1,132 @@
+module E = Typed.Expr
+module Q = Typed.Pattern
+module T = Types.Ty
+module B = Names.Binder
+module O = Outline
+module Span = Source.Span
+module L = Core.List
+module I = Core.Int
+module K = Syntax.Token.Kind
+module Sig = Types.Signature
+
+type t = {inspection : T.identity; id : B.t; selection : Span.t; kind : O.kind; detail : unit -> string;
+          definition : bool; scope : option[Span.t]; ty : T.t}
+
+let same a b =
+  match I.equal (Span.start a) (Span.start b), I.equal (Span.stop a) (Span.stop b) with
+  | true, true -> Source.File_id.equal (Checker.file a) (Checker.file b)
+  | _ -> false
+
+let name (token : Syntax.Token.t) =
+  match token.kind with K.Lident n | K.Uident n -> Some n | _ -> None
+
+let value_kind ty = match T.view ty with T.Arrow (_, _) -> O.Function | _ -> O.Value
+
+module M = Core.Map
+module R = Typed.Occurrence
+type field = {receiver : B.t; label : Syntax.Name.t; ty : T.t}
+type local_module = {binding : Syntax.Name.t; region : Span.t; api : Sig.t}
+type table = {
+  visible : M.t[int, M.t[B.t, Sig.declaration, gc], gc];
+  local_modules : list[local_module];
+  sites : M.t[B.t, list[Span.t], gc];
+  values : M.t[int, t, gc];
+  fields : M.t[int, field, gc];
+  types : M.t[int, B.t, gc];
+  parents : M.t[int, Sig.identity, gc];
+  bindings : M.t[int, Span.t, gc];
+  modules : M.t[int, Sig.t, gc];
+  primitives : M.t[int, T.t, gc];
+}
+
+let empty = {visible = M.empty; local_modules = []; parents = M.empty; bindings = M.empty; sites = M.empty; values = M.empty; fields = M.empty; types = M.empty;
+             modules = M.empty; primitives = M.empty}
+
+let get map span = M.find I.compare map (Span.start span)
+let put map span value = M.add I.compare map (Span.start span) value
+
+(* The checker supplies exact names, resolved identifiers and instantiated
+   use types. Frozen bindings supply generalised schemes and lexical scopes.
+   Connect these by binder identity even when several names have one span. *)
+let collect observations body =
+  let inspection = T.identity (T.arena []) in
+  let sites = Ptr.make M.empty in
+  let facts = Ptr.make empty in
+  let value span id kind ty definition scope =
+    let item = {inspection = inspection; id = id; selection = span; kind = kind; ty = ty; definition = definition;
+                scope = scope; detail = (fun _ -> Display.value id.name ty)} in
+    facts.* <- {facts.* with values = put facts.*.values span item}
+  in
+  let record (item : R.t) =
+    let n = item.name in
+    let span = n.span in
+    match item.role with
+    | R.Coercion (_, _) -> ()
+    | R.Definition id ->
+      let xs = match M.find B.compare sites.* id with None -> [] | Some xs -> xs in
+      sites.* <- M.add B.compare sites.* id (Cons (Box.make (span, xs)))
+    | R.Value (id, ty, visible) ->
+      facts.* <- {facts.* with visible = put facts.*.visible span visible};
+      value span id (value_kind ty) ty false None
+    | R.Parameter (id, ty, scope) -> value span id O.Parameter ty true (Some scope)
+    | R.Constructor (id, ty) -> value span id O.Constructor ty false None
+    | R.Primitive ty -> facts.* <- {facts.* with primitives = put facts.*.primitives span ty}
+    | R.Type id -> facts.* <- {facts.* with types = put facts.*.types span id}
+    | R.Local_module (api, region) ->
+      let local = {binding = n; region = region; api = api} in
+      facts.* <- {facts.* with local_modules = Cons (Box.make (local, facts.*.local_modules))}
+    | R.Module_binding api ->
+      facts.* <- {facts.* with bindings = put facts.*.bindings span span;
+                   modules = put facts.*.modules span api}
+    | R.Member (parent, api, lexical) ->
+      (match lexical with
+       | Some site -> facts.* <- {facts.* with bindings = put facts.*.bindings span site}
+       | None -> ());
+      facts.* <- {facts.* with parents = put facts.*.parents span parent;
+                   modules = put facts.*.modules span api}
+    | R.Module api -> facts.* <- {facts.* with modules = put facts.*.modules span api}
+    | R.Field (receiver, ty) ->
+      let field = {receiver = receiver; ty = ty; label = n} in
+      facts.* <- {facts.* with fields = put facts.*.fields span field}
+  in
+  L.iter record (L.rev observations);
+  let define id kind ty scope =
+    match M.find B.compare sites.* id with
+    | None -> ()
+    | Some spans -> L.iter (fun span -> value span id kind ty true scope) spans
+  in
+  let binding scope (b : E.binding) =
+    match b.name with
+    | None -> ()
+    | Some id -> define id (value_kind b.scheme.body) b.scheme.body scope
+  in
+  let pattern scope (p : Q.t) =
+    match p.desc.* with
+    | Q.Variable (id, _) -> define id O.Parameter p.ty (Some scope)
+    | Q.Construct (_, xs) | Q.Array (xs, _) | Q.Tuple xs -> L.iter (pattern scope) xs
+    | Q.Poly_record (fs, tail) ->
+      L.iter (fun pair -> match pair with _, x -> pattern scope x) fs;
+      (match tail with Some x -> pattern scope x | None -> ())
+    | Q.Member (_, x) | Q.Deref x | Q.Poly_variant (_, x) -> pattern scope x
+    | Q.Or (a, b) -> pattern scope a; pattern scope b
+    | _ -> ()
+  in
+  let visit (e : E.t) =
+    let arm (a : E.arm) = pattern a.body.span a.pattern in
+    match e.desc.* with
+    | E.Let (b, inner) -> binding (Some inner.span) b
+    | E.Match (_, arms) -> L.iter arm arms
+    | E.Handle (_, a, b) -> L.iter arm a; L.iter arm b
+    | E.Coroutine (_, p, inner) -> pattern inner.span p
+    | _ -> ()
+  in
+  (match body with
+   | None -> ()
+   | Some unit_ ->
+     L.iter (fun (b : E.binding) -> binding None b; E.iter visit b.value) (Typed.Body.bindings unit_);
+     L.iter (fun (test : Typed.Expect_test.t) -> E.iter visit test.body) (Typed.Body.tests unit_);
+     L.iter (fun (bench : Typed.Benchmark.t) ->
+       (match bench.parameter with Some (_, args) -> L.iter (E.iter visit) args | None -> ());
+       E.iter visit bench.body) (Typed.Body.benchmarks unit_));
+  {facts.* with sites = sites.*}
+

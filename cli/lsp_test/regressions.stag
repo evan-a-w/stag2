@@ -1,0 +1,144 @@
+module J = Serialization.Json
+module P = Lsp.Protocol
+module Server = Lsp.Server
+module C = Lsp.Checker
+module I = Core.Int
+module T = Types.Ty
+
+let%expect_test "invalid bytes, encoder depth and URI NUL rejection" =
+  print_endline (P.encode (J.Text "α\255β"));
+  let nest n = match n with 0 -> J.Null | _ -> J.Array [nest (I.pred n)] in
+  let msg = P.message [("id", J.Text "id"); ("result", nest 135)] in
+  (match J.parse (P.encode msg) with
+   | Ok json -> print_endline (J.to_string (P.get (P.get json "error") "code"))
+   | Error _ -> raise (Failure "error response was not JSON"));
+  (match Lsp.Uri.file "file:///x%00.stag" with
+   | _ -> raise (Failure "accepted NUL")
+   | exception P.Invalid_params -> print_endline "invalid");
+  [%expect {|
+    "α�β"
+    -32603
+    invalid
+    |}]
+
+let doc version =
+  J.Object [("uri", J.Text "untitled:test.stag"); ("text", J.Text "let x = 1"); ("version", version)]
+
+let open_buffer server version =
+  Server.dispatch server (P.message [
+    ("method", J.Text "textDocument/didOpen");
+    ("params", J.Object [("textDocument", doc version)])])
+
+let%expect_test "invalid opens are ignored, send failures propagate exactly once" =
+  let calls = Ptr.make 0 in
+  let server = Server.create (fun _ -> calls.* <- I.succ calls.*; raise (Sys_error "pipe")) in
+  server.phase.* <- Server.Active;
+  open_buffer server J.Null;
+  print_endline (I.to_string (Core.List.length server.documents.*));
+  (match open_buffer server (P.number 1) with
+   | () -> raise (Failure "write failure swallowed")
+   | exception Sys_error _ -> print_endline (I.to_string calls.*));
+  [%expect {|
+    0
+    1
+    |}]
+
+let%expect_test "reuse analysed input and invalidate only the changed document" =
+  let cache = Lsp.Cache.create () in
+  let uri = "untitled:other.stag" in
+  let input = {C.uri = uri; file = Lsp.Uri.file uri; text = "let f x = x"; version = P.number 1} in
+  let run (_ : unit) =
+    let result = C.cached cache [input] input in
+    match result.diagnostics with [] -> () | _ -> raise (Failure "unexpected diagnostics")
+  in
+  run ();
+  let revision = cache.clock.* in
+  Lsp.Cache.invalidate cache (Lsp.Uri.file "untitled:unrelated.stag") false false;
+  run ();
+  print_endline (I.to_string (I.sub cache.clock.* revision));
+  Lsp.Cache.invalidate cache input.file false false;
+  run ();
+  print_endline (I.to_string (I.sub cache.clock.* revision));
+  [%expect {|
+    0
+    2
+    |}]
+
+let%expect_test "qualified type names and polymorphic variants" =
+  let arena = T.arena ["Test"] in
+  let id = {Names.Binder.nil with owner = ["Lib"; "M"]; nested = ["N"]; name = "entry"} in
+  let named = T.make arena (T.Named (id, [])) in
+  print_endline (Lsp.Display.ty (T.make arena (T.Variant ([("Key", named)], None))));
+  print_endline (Lsp.Display.ty (T.make arena T.Self));
+  [%expect {|
+    [ `Key of Lib.M.N.entry ]
+    self
+    |}]
+
+let%expect_test "outline caps nested symbols before reaching the JSON depth limit" =
+  let nested n =
+    match n with 0 -> "let x = 1" | _ -> Core.String.concat "" ["module A = struct "; nested (I.pred n); " end"]
+  in
+  let snap = Source.Snapshot.create (Lsp.Uri.file "untitled:deep.stag") (nested 80) in
+  let outline = Lsp.Outline.items (Syntax.Parser.parse snap).declarations in
+  let json = Lsp.Outline.json (Core.List.hd_exn outline) in
+  let _ = J.to_string json in
+  print_endline (P.text json "name");
+  [%expect {| A |}]
+
+let%expect_test "edit boundary validation precedes clamping" =
+  let point col = J.Object [("line", P.number 0); ("character", P.number col)] in
+  let reject a b =
+    let range = J.Object [("start", point a); ("end", point b)] in
+    match Lsp.Text.change "😀" (J.Object [("text", J.Text ""); ("range", range)]) with
+    | exception P.Invalid_params -> print_endline "invalid"
+    | _ -> print_endline "accepted"
+  in
+  reject 1 2;
+  reject 20 10;
+  [%expect {|
+    invalid
+    invalid
+    |}]
+
+let%expect_test "URI variants and Unicode-safe summaries" =
+  let id = Lsp.Uri.file "file:/a%20b.stag" in
+  (match Source.File_id.equal id (Lsp.Uri.file "FILE:///a%20b.stag") with
+   | true -> print_endline "same"
+   | false -> print_endline "different");
+  print_endline (Lsp.Display.shorten 6 "a😀abc");
+  [%expect {|
+    same
+    a…
+    |}]
+
+let%expect_test "integer bounds and malformed initialisation" =
+  let server = Server.create (fun msg ->
+    print_endline (J.to_string (P.get (P.get msg "error") "code"))) in
+  let call id = Server.dispatch server (P.message [("method", J.Text "initialize"); ("id", id)]) in
+  call J.Null;
+  call (J.Number "2147483648");
+  call (J.Number "-2147483649");
+  call (J.Number "1.5");
+  call (P.number 0);
+  [%expect {|
+    -32600
+    -32600
+    -32600
+    -32600
+    -32602
+    |}]
+
+let%expect_test "query refresh propagates a failed diagnostic write without retry" =
+  let calls = Ptr.make 0 in
+  let server = Server.create (fun _ -> calls.* <- I.succ calls.*; raise (Sys_error "pipe")) in
+  server.phase.* <- Server.Active;
+  (* Simulate a changed canonical identity without filesystem I/O. *)
+  server.documents.* <- [{C.uri = "untitled:test.stag"; file = Source.File_id.create "/" "old.stag";
+                          version = P.number 1; text = "let x = 1"}];
+  let request = P.message [("id", P.number 1); ("method", J.Text "textDocument/documentSymbol");
+    ("params", J.Object [("textDocument", doc (P.number 1))])] in
+  (match Server.dispatch server request with
+   | exception Sys_error _ -> print_endline (I.to_string calls.*)
+   | () -> raise (Failure "write failure swallowed"));
+  [%expect {| 1 |}]
