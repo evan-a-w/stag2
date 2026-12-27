@@ -411,6 +411,59 @@ STAG
   cmp errors-1 errors-2
 )
 
+# A large library contains both independent modules and indivisible cycles.
+# Exercise real worker transport, a cached library with an edited client,
+# and two cycles which must be rejected by the whole-component solver.
+(
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  cd "$scratch"
+  export STAG_CACHE=0 STAG_CACHE_DIR="$PWD/cache"
+  touch stag-project
+  mkdir many other app
+  echo '(library (name many))' >many/stag
+  echo '(library (name other))' >other/stag
+  echo 'let n = 1' >other/value.stag
+  echo '(executable (name components) (libraries many other))' >app/stag
+  for i in {1..16}; do
+    echo "let n = $i" >"many/input$i.stag"
+  done
+  echo 'type t = Value of int let f n = B.g (Value n)' >many/a.stag
+  echo 'type t = Value of int val f : int -> int' >many/a.stagi
+  echo 'let g (x : A.t) = match x with A.Value n -> Int.add n Input16.n' >many/b.stag
+  echo 'val g : A.t -> int' >many/b.stagi
+  echo 'let _ = print_int (Many.A.f (Int.add Other.Value.n Many.Input1.n))' >app/main.stag
+  for jobs in 1 3; do
+    run_build compile --target=js -j "$jobs" -o "components-$jobs.mjs" components
+    test "$(node "components-$jobs.mjs")" = 18
+  done
+  cmp components-1.mjs components-3.mjs
+  test ! -e "$STAG_CACHE_DIR"
+  STAG_CACHE=1 run_build compile --target=js -j 3 -o cached.mjs components
+  cmp cached.mjs components-1.mjs
+  echo 'let _ = print_int (Many.A.f Many.Input2.n)' >app/main.stag
+  STAG_CACHE=1 run_build compile --target=js -j 1 -o edited.mjs components
+  test "$(node edited.mjs)" = 18
+  check_cycle() {
+    local code=$1 jobs
+    for jobs in 1 3; do
+      reject "$code" compile --target=js -j "$jobs" components
+      cp err "errors-$jobs"
+    done
+    cmp errors-1 errors-3
+  }
+  echo 'type t' >many/a.stagi
+  echo 'type t' >many/b.stagi
+  echo 'type t = A of B.t' >many/a.stag
+  echo 'type t = B of A.t' >many/b.stag
+  check_cycle infinite-layout
+  echo 'val x : int' >many/a.stagi
+  echo 'val y : int' >many/b.stagi
+  echo 'let x = Int.add B.y 1' >many/a.stag
+  echo 'let y = Int.add A.x 1' >many/b.stag
+  check_cycle initialisation
+)
+
 # Reporting a source error must not need a runtime, even on a cache miss.
 (
   scratch=$(mktemp -d)
