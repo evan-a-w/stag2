@@ -41,7 +41,9 @@ Use `stag-build test -j 4` to run up to four test workers across selected target
 
 Use `stag-build compile -j 4 --target=native demo` to limit parallel checking, IR optimisation, LLVM emission and Clang compilation to four jobs. The default follows the host CPU count. Use `-j 1` for serial compilation. Worker processes exchange checked groups directly, including when `STAG_CACHE=0`.
 
-Native project builds default to a single LLVM module at `-O2`. To compile several modules concurrently, try `stag-build compile --target=native --codegen-units 4 demo`. This can change inlining and runtime speed. The requested unit count is an upper bound, independent of `-j`. The compiler skips empty units and caps the output at 256 object files. Add `--lto=thin` to enable ThinLTO with a compatible Clang and linker. The default is `--lto=none`.
+Native project builds default to a single LLVM module at `-O2`. Use **`stag-build compile --target=native --fast-build demo`** to keep `-O2` and compile large programs in parallel across LLVM modules. This can reduce cross-module inlining and slow the resulting binary. Add `--lto=thin` to allow cross-module optimisation at link time with a compatible Clang and linker. ThinLTO can increase build time and is off by default.
+
+At `-O0`, the compiler automatically splits large programs into up to `-j` codegen units, using the CPU count when `-j` is omitted. Small programs stay in one unit. Use `--codegen-units 1` to force a single module. To compile several modules concurrently, try `stag-build compile --target=native --codegen-units 4 demo`. The requested unit count is an upper bound, independent of `-j`. The compiler skips empty units and caps the output at 256 object files. Choose either `--fast-build` or `--codegen-units N`.
 
 For development, `nix develop` supplies Git, Make, Node.js 24, Clang 21 and the JIT worker. Run `make` in that shell to build into `_build/`. Outside Nix, set `STAG2_JIT` to the worker executable and `STAG2_CLANG` to Clang if it isn't on PATH.
 

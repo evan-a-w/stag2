@@ -259,7 +259,7 @@ test "$(driver "$@" exec --jit -O2 guest -- -O4)" = -O4
 driver "$@" compile --target=llvm -o guest.ll guest
 test -s guest.ll
 driver "$@" bench -Ofoo
-for flags in 'compile --target=native --codegen-units 0 app' 'compile --target=js --codegen-units 2 app' 'compile --target=native --lto=full app' 'compile --target=native --lto=none --lto=thin app' 'compile -j 0 --target=native app' 'compile -j 2 --jobs=3 --target=native app' 'compile --target=llvm -O2 guest' 'compile --target -O2 native app' '-O2 exec --jit app' 'compile --target=browser -O2 guest' 'test --js -O2 suite' 'test --jit -O4' 'exec --jit -O4 app' 'compile -O4 --target=native app' 'test -O1' 'exec -O0 app' 'compile --target=js -O3 app'; do
+for flags in 'compile --target=js --fast-build app' 'compile --target=native --fast-build --codegen-units 2 app' 'compile --target=native --fast-build --fast-build app' 'compile --target=native --codegen-units 0 app' 'compile --target=js --codegen-units 2 app' 'compile --target=native --lto=full app' 'compile --target=native --lto=none --lto=thin app' 'compile -j 0 --target=native app' 'compile -j 2 --jobs=3 --target=native app' 'compile --target=llvm -O2 guest' 'compile --target -O2 native app' '-O2 exec --jit app' 'compile --target=browser -O2 guest' 'test --js -O2 suite' 'test --jit -O4' 'exec --jit -O4 app' 'compile -O4 --target=native app' 'test -O1' 'exec -O0 app' 'compile --target=js -O3 app'; do
   status=0
   driver "$@" $flags 2>err || status=$?
   test "$status" = 2
@@ -337,6 +337,8 @@ for level in -O0 -O2; do
   test "$("./inline$level")" = 889
   test "$(driver "$@" exec --jit "$level" inline_app)" = 889
 done
+driver "$@" compile --target=native --fast-build -j 2 -o fast-inline inline_app
+test "$(./fast-inline)" = 889
 for jobs in 1 2; do
   STAG_CACHE=0 driver "$@" compile --target=native -O2 --codegen-units 2 -j "$jobs" -o "split-$jobs" inline_app
   test "$(./split-"$jobs")" = 889
