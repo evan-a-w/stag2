@@ -1,11 +1,12 @@
 import { spawnSync } from 'node:child_process'
-import { tmpdir, constants } from 'node:os'
+import { availableParallelism, cpus, tmpdir, constants } from 'node:os'
 import { readSync, writeSync, chmodSync, closeSync, constants as fsConstants, openSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
   readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { resolve, join } from 'node:path'
 import { createRequire, isBuiltin } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createHash, randomBytes } from 'node:crypto'
+import { MessageChannel, Worker, receiveMessageOnPort } from 'node:worker_threads'
 
 const bytes = path => Buffer.from(path, 'latin1')
 const text = path => path.toString('latin1')
@@ -350,5 +351,634 @@ export function resolve_bare_js_import_url(_node, base, spec) {
       const file = createRequire(resolve(decode(base), 'package.json')).resolve(name)
       return encode(isBuiltin(file) ? file : pathToFileURL(realpathSync.native(file)).href)
     } catch { return spec }
+  })
+}
+
+export const cpu_count = () =>
+  BigInt(Math.max(1, typeof availableParallelism === 'function' ? availableParallelism() : cpus().length))
+export const pid = () => BigInt(process.pid)
+export const process_id = id => id
+
+function fromList(xs) {
+  const out = []
+  let cur = xs
+  while (cur.$tag === 'Cons') {
+    const [head, tail] = cur._0.$box
+    out.push(head)
+    cur = tail
+  }
+  return out
+}
+
+function toStagOutcome(outcome) {
+  if (outcome.kind === 'exited') return { $tag: 'Exited', _0: BigInt(outcome.code) }
+  if (outcome.kind === 'signaled') return { $tag: 'Signaled', _0: BigInt(outcome.signal) }
+  return { $tag: 'Timed_out' }
+}
+
+const COORDINATOR_CODE = `
+'use strict';
+const loadBuiltin = m => (typeof require === 'function' ? require(m) : process.getBuiltinModule(m));
+const { workerData } = loadBuiltin('node:worker_threads');
+const { spawn } = loadBuiltin('node:child_process');
+const { open, closeSync, writeFileSync } = loadBuiltin('node:fs');
+const { constants } = loadBuiltin('node:os');
+
+const { port, sab, heartbeatMs } = workerData;
+const ctrl = new Int32Array(sab);
+const MAX_TIMEOUT_MS = 0x7fffffff;
+
+const procs = new Map();
+const procWaiters = [];
+let pendingOps = 0;
+let hbTimer = null;
+
+function stopHeartbeat() {
+  if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
+}
+
+function beginOp() {
+  pendingOps++;
+  if (!hbTimer) {
+    hbTimer = setInterval(() => { Atomics.add(ctrl, 3, 1); }, heartbeatMs);
+    hbTimer.unref();
+  }
+}
+
+function reply(msg) {
+  if (pendingOps > 0) pendingOps--;
+  if (pendingOps === 0) stopHeartbeat();
+  Atomics.add(ctrl, 3, 1);
+  port.postMessage(msg);
+  Atomics.add(ctrl, 0, 1);
+  Atomics.notify(ctrl, 0, 1);
+}
+
+function safeKillChild(entry) {
+  if (entry && entry.outcome === null && entry.child &&
+      entry.child.exitCode === null && entry.child.signalCode === null) {
+    try { entry.child.kill('SIGKILL'); } catch {}
+  }
+}
+
+let shuttingDown = false;
+
+function killAllLiveChildrenSync() {
+  stopHeartbeat();
+  for (const w of procWaiters.splice(0)) {
+    w.done = true;
+    if (w.timer) w.timer.cancel();
+  }
+  for (const entry of procs.values()) {
+    safeKillChild(entry);
+  }
+  procs.clear();
+}
+
+function fatalShutdown(err) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  stopHeartbeat();
+  for (const w of procWaiters.splice(0)) {
+    w.done = true;
+    if (w.timer) w.timer.cancel();
+  }
+  const live = [];
+  for (const entry of procs.values()) {
+    if (entry && entry.outcome === null && entry.child &&
+        entry.child.exitCode === null && entry.child.signalCode === null) {
+      live.push(entry);
+      safeKillChild(entry);
+    }
+  }
+  let finished = false;
+  const done = () => {
+    if (finished) return;
+    finished = true;
+    procs.clear();
+    if (err !== null) {
+      try {
+        port.postMessage({ ok: false, error: (err && (err.code || err.message)) || String(err) });
+      } catch {}
+    }
+    Atomics.store(ctrl, 1, 1);
+    Atomics.add(ctrl, 0, 1);
+    Atomics.notify(ctrl, 0, 1);
+    Atomics.notify(ctrl, 1, 1);
+    Atomics.notify(ctrl, 2, 1);
+    try { port.close(); } catch {}
+    process.exit(1);
+  };
+  if (live.length === 0) {
+    done();
+    return;
+  }
+  let remaining = live.length;
+  const reapTimer = setTimeout(done, 250);
+  const onReaped = () => {
+    if (--remaining <= 0) {
+      clearTimeout(reapTimer);
+      done();
+    }
+  };
+  for (const entry of live) {
+    if (entry.outcome !== null || entry.child.exitCode !== null || entry.child.signalCode !== null) {
+      onReaped();
+    } else {
+      entry.child.once('exit', onReaped);
+    }
+  }
+}
+
+process.on('uncaughtException', err => {
+  fatalShutdown(err);
+});
+
+process.on('unhandledRejection', err => {
+  fatalShutdown(err);
+});
+
+process.on('exit', () => {
+  killAllLiveChildrenSync();
+  Atomics.store(ctrl, 1, 1);
+  Atomics.add(ctrl, 0, 1);
+  Atomics.notify(ctrl, 0, 1);
+  Atomics.notify(ctrl, 1, 1);
+  Atomics.notify(ctrl, 2, 1);
+});
+
+function armDeadlineTimer(totalMs, onExpire) {
+  let timer = null;
+  let cancelled = false;
+  const deadlineNs = process.hrtime.bigint() + BigInt(Math.trunc(totalMs)) * 1_000_000n;
+  function schedule(initial) {
+    if (cancelled) return;
+    const remNs = deadlineNs - process.hrtime.bigint();
+    if (remNs <= 0n) {
+      if (initial) {
+        timer = setTimeout(() => {
+          timer = null;
+          if (!cancelled) onExpire();
+        }, 0);
+      } else {
+        timer = null;
+        onExpire();
+      }
+      return;
+    }
+    const remMs = Number((remNs + 999_999n) / 1_000_000n);
+    const step = remMs > MAX_TIMEOUT_MS ? MAX_TIMEOUT_MS : remMs;
+    timer = setTimeout(() => schedule(false), step);
+  }
+  schedule(true);
+  return {
+    cancel() {
+      cancelled = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+    }
+  };
+}
+
+function makeOutcome(code, signal) {
+  if (code !== null) return { kind: 'exited', code };
+  const sig = constants.signals[signal];
+  return { kind: 'signaled', signal: sig !== undefined ? sig : 9 };
+}
+
+function notifyProcWaiters() {
+  for (let i = procWaiters.length - 1; i >= 0; i--) {
+    const w = procWaiters[i];
+    if (w.done) continue;
+    for (const id of w.ids) {
+      const p = procs.get(id);
+      if (p && p.outcome !== null) {
+        procs.delete(id);
+        w.finish({ ok: true, found: true, id, outcome: p.outcome });
+        return;
+      }
+    }
+  }
+}
+
+function handleSpawnAsync(cmd) {
+  const opened = [];
+  const stdio = [null, null, null];
+  let finished = false;
+  const closeOpened = () => {
+    while (opened.length) {
+      const fd = opened.pop();
+      try { closeSync(fd); } catch {}
+    }
+  };
+  const fail = err => {
+    closeOpened();
+    if (!finished) {
+      finished = true;
+      reply({ ok: false, error: (err && (err.code || err.message)) || String(err) });
+    }
+  };
+  const doSpawn = () => {
+    let child;
+    try {
+      child = spawn(cmd.argv[0], cmd.argv.slice(1), { stdio });
+    } catch (err) {
+      fail(err);
+      return;
+    }
+    const id = cmd.id;
+    const entry = { id, child, outcome: null, spawned: false, lastSignalError: null };
+    procs.set(id, entry);
+    child.once('exit', (code, signal) => {
+      entry.outcome = makeOutcome(code, signal);
+      notifyProcWaiters();
+    });
+    child.on('error', err => {
+      if (!entry.spawned) {
+        procs.delete(id);
+        fail(err);
+      } else {
+        // Post-spawn signal errors (e.g. EPERM from child.kill) must NOT drop
+        // ownership of the still-running ChildProcess handle.
+        entry.lastSignalError = err;
+      }
+    });
+    child.once('spawn', () => {
+      closeOpened();
+      if (finished) {
+        safeKillChild(entry);
+        procs.delete(id);
+        return;
+      }
+      entry.spawned = true;
+      if (cmd.failAfterSpawn) {
+        if (cmd.failPidFile && typeof child.pid === 'number') {
+          writeFileSync(cmd.failPidFile, String(child.pid));
+        }
+        throw new Error('simulated post-spawn failure');
+      }
+      finished = true;
+      reply({ ok: true, id });
+    });
+  };
+  const openStep = i => {
+    if (i === 3) { doSpawn(); return; }
+    const s = cmd.stdio[i];
+    if (s.kind === 'inherit') { stdio[i] = 'inherit'; openStep(i + 1); return; }
+    if (s.kind === 'null') { stdio[i] = 'ignore'; openStep(i + 1); return; }
+    if (i === 2 && cmd.stdio[1].kind === 'file' && cmd.stdio[1].path === s.path) {
+      stdio[2] = stdio[1];
+      openStep(i + 1);
+      return;
+    }
+    try {
+      open(Buffer.from(s.path, 'latin1'), i ? 'w' : 'r', (err, fd) => {
+        if (err) { fail(err); return; }
+        opened.push(fd);
+        stdio[i] = fd;
+        openStep(i + 1);
+      });
+    } catch (err) {
+      fail(err);
+    }
+  };
+  openStep(0);
+}
+
+function handleWaitAny(cmd) {
+  const { ids, timeoutMs } = cmd;
+  if (ids.length === 0) {
+    reply({ ok: true, found: false });
+    return;
+  }
+  for (const id of ids) {
+    if (!procs.has(id)) {
+      reply({ ok: false, error: 'EINVAL' });
+      return;
+    }
+  }
+  for (const id of ids) {
+    const p = procs.get(id);
+    if (p.outcome !== null) {
+      procs.delete(id);
+      reply({ ok: true, found: true, id, outcome: p.outcome });
+      return;
+    }
+  }
+  if (timeoutMs === 0) {
+    reply({ ok: true, found: false });
+    return;
+  }
+  const waiter = { ids, timer: null, done: false, finish: null };
+  waiter.finish = res => {
+    if (waiter.done) return;
+    waiter.done = true;
+    if (waiter.timer) { waiter.timer.cancel(); waiter.timer = null; }
+    const idx = procWaiters.indexOf(waiter);
+    if (idx !== -1) procWaiters.splice(idx, 1);
+    reply(res);
+  };
+  procWaiters.push(waiter);
+  if (timeoutMs > 0) {
+    waiter.timer = armDeadlineTimer(timeoutMs, () => waiter.finish({ ok: true, found: false }));
+  }
+}
+
+function handleKillProcess(cmd) {
+  const p = procs.get(cmd.id);
+  if (!p) {
+    reply({ ok: false, error: 'ESRCH' });
+    return;
+  }
+  if (p.outcome === null && p.child.exitCode === null && p.child.signalCode === null) {
+    p.lastSignalError = null;
+    let ok = false;
+    try {
+      ok = p.child.kill('SIGKILL');
+    } catch (err) {
+      p.lastSignalError = err;
+      ok = false;
+    }
+    if (!ok && p.outcome === null && p.child.exitCode === null && p.child.signalCode === null) {
+      const err = p.lastSignalError;
+      if (!err || err.code !== 'ESRCH') {
+        reply({ ok: false, error: (err && (err.code || err.message)) || 'kill failed' });
+        return;
+      }
+    }
+  }
+  reply({ ok: true });
+}
+
+function handleTestFailNextKillEperm(cmd) {
+  const p = procs.get(cmd.id);
+  if (!p) { reply({ ok: false, error: 'ESRCH' }); return; }
+  const origKill = p.child.kill.bind(p.child);
+  p.child.kill = () => {
+    p.child.kill = origKill;
+    const err = Object.assign(new Error('EPERM'), { code: 'EPERM' });
+    p.child.emit('error', err);
+    return false;
+  };
+  reply({ ok: true });
+}
+
+port.on('message', cmd => {
+  if (cmd.op === 'abort') {
+    fatalShutdown(null);
+    return;
+  }
+  beginOp();
+  try {
+    switch (cmd.op) {
+      case 'spawn_async': handleSpawnAsync(cmd); break;
+      case 'wait_any': handleWaitAny(cmd); break;
+      case 'kill_process': handleKillProcess(cmd); break;
+      case '_test_fail_next_kill_eperm': handleTestFailNextKillEperm(cmd); break;
+      case 'shutdown':
+        for (const w of procWaiters.splice(0)) {
+          w.done = true;
+          if (w.timer) w.timer.cancel();
+        }
+        stopHeartbeat();
+        reply({ ok: true });
+        port.close();
+        break;
+      default:
+        reply({ ok: false, error: 'Unknown coordinator op' });
+    }
+  } catch (err) {
+    reply({ ok: false, error: (err && (err.code || err.message)) || String(err) });
+  }
+});
+
+Atomics.store(ctrl, 2, 1);
+Atomics.notify(ctrl, 2, 1);
+`
+
+let nextProcId = 1
+let coordinatorState = null
+let activeCoordHandles = 0
+
+function readTimingEnv(name, fallback, minVal, maxVal) {
+  const raw = process.env[name]
+  if (!raw) return fallback
+  const n = Number.parseInt(raw, 10)
+  if (!Number.isFinite(n)) return fallback
+  return Math.max(minVal, Math.min(maxVal, n))
+}
+
+// Cooperative/best-effort coordinator teardown: async I/O keeps the coordinator
+// responsive in normal operation so `{ op: 'abort' }` can kill and reap live
+// ChildProcess handles before exit. Forced `worker.terminate()` after 400ms
+// cannot run JS cleanup handlers inside a wedged worker thread.
+function resetDeadCoordinator(st) {
+  if (!st) return
+  if (coordinatorState === st) coordinatorState = null
+  activeCoordHandles = 0
+  if (Atomics.load(st.ctrl, 1) === 0) {
+    try {
+      st.port.postMessage({ op: 'abort' })
+      Atomics.wait(st.ctrl, 1, 0, 400)
+    } catch {}
+  }
+  try { st.port.close() } catch {}
+  try { st.worker.terminate() } catch {}
+}
+
+function ensureCoordinator() {
+  if (coordinatorState) return coordinatorState
+  const heartbeatMs = readTimingEnv('STAG_HOST_NODE_HEARTBEAT_MS', 500, 10, 5000)
+  const stallMs = readTimingEnv('STAG_HOST_NODE_STALL_MS', 5000, 50, 60000)
+  const sab = new SharedArrayBuffer(16)
+  const ctrl = new Int32Array(sab)
+  const { port1, port2 } = new MessageChannel()
+  const worker = new Worker(COORDINATOR_CODE, {
+    eval: true,
+    workerData: { port: port2, sab, heartbeatMs },
+    transferList: [port2],
+  })
+  worker.unref()
+  port1.unref()
+  const st = { worker, port: port1, ctrl, stopping: false, heartbeatMs, stallMs }
+  worker.on('error', () => {
+    Atomics.store(ctrl, 1, 1)
+    Atomics.add(ctrl, 0, 1)
+    Atomics.notify(ctrl, 0, 1)
+    Atomics.notify(ctrl, 1, 1)
+    Atomics.notify(ctrl, 2, 1)
+  })
+  worker.on('exit', () => {
+    if (!st.stopping) {
+      Atomics.store(ctrl, 1, 1)
+      Atomics.add(ctrl, 0, 1)
+      Atomics.notify(ctrl, 0, 1)
+      Atomics.notify(ctrl, 1, 1)
+      Atomics.notify(ctrl, 2, 1)
+    }
+  })
+  const startDeadline = process.hrtime.bigint() + 3_000_000_000n
+  while (Atomics.load(ctrl, 2) === 0) {
+    if (Atomics.load(ctrl, 1) !== 0) break
+    const remNs = startDeadline - process.hrtime.bigint()
+    if (remNs <= 0n) break
+    const waitMs = Number((remNs + 999_999n) / 1_000_000n)
+    Atomics.wait(ctrl, 2, 0, Math.min(waitMs, 50))
+  }
+  if (Atomics.load(ctrl, 2) !== 1 || Atomics.load(ctrl, 1) !== 0) {
+    resetDeadCoordinator(st)
+    throw Error('Coordinator worker failed to start')
+  }
+  coordinatorState = st
+  return coordinatorState
+}
+
+function coordCall(cmd) {
+  const st = ensureCoordinator()
+  if (Atomics.load(st.ctrl, 1) !== 0) {
+    resetDeadCoordinator(st)
+    throw Error('Coordinator worker is no longer running')
+  }
+  const seq = Atomics.load(st.ctrl, 0)
+  let lastHb = Atomics.load(st.ctrl, 3)
+  let lastHbNs = process.hrtime.bigint()
+  const stallNs = BigInt(st.stallMs) * 1_000_000n
+  const sliceMs = Math.min(1000, Math.max(25, Math.floor(st.stallMs / 2)))
+  st.port.postMessage(cmd)
+  while (Atomics.load(st.ctrl, 0) === seq) {
+    if (Atomics.load(st.ctrl, 1) !== 0) break
+    Atomics.wait(st.ctrl, 0, seq, sliceMs)
+    if (Atomics.load(st.ctrl, 0) !== seq || Atomics.load(st.ctrl, 1) !== 0) break
+    const hb = Atomics.load(st.ctrl, 3)
+    const now = process.hrtime.bigint()
+    if (hb !== lastHb) {
+      lastHb = hb
+      lastHbNs = now
+    } else if (now - lastHbNs > stallNs) {
+      resetDeadCoordinator(st)
+      throw Error('Coordinator worker stopped responding')
+    }
+  }
+  const msg = receiveMessageOnPort(st.port)
+  if (Atomics.load(st.ctrl, 1) !== 0) {
+    resetDeadCoordinator(st)
+    if (msg && msg.message && msg.message.ok === false) throw Error(msg.message.error)
+    throw Error('Coordinator worker terminated unexpectedly')
+  }
+  if (!msg) throw Error('Coordinator channel closed unexpectedly')
+  return msg.message
+}
+
+function maybeStopCoordinator() {
+  if (activeCoordHandles <= 0 && coordinatorState) {
+    activeCoordHandles = 0
+    const st = coordinatorState
+    st.stopping = true
+    try {
+      if (Atomics.load(st.ctrl, 1) === 0) {
+        const seq = Atomics.load(st.ctrl, 0)
+        st.port.postMessage({ op: 'shutdown' })
+        Atomics.wait(st.ctrl, 0, seq, 1000)
+        receiveMessageOnPort(st.port)
+      }
+    } catch {}
+    try { st.port.close() } catch {}
+    st.worker.terminate()
+    coordinatorState = null
+  }
+}
+
+function clampTimeoutMs(timeoutMs) {
+  if (timeoutMs < 0n) return -1
+  if (timeoutMs === 0n) return 0
+  const maxSafe = BigInt(Number.MAX_SAFE_INTEGER)
+  return Number(timeoutMs > maxSafe ? maxSafe : timeoutMs)
+}
+
+function encodeStdioSpec(stream) {
+  if (stream.$tag === 'Inherit') return { kind: 'inherit' }
+  if (stream.$tag === 'Null') return { kind: 'null' }
+  return { kind: 'file', path: stream._0 }
+}
+
+export function spawn_async(args, input, output, error) {
+  return attempt(() => {
+    const rawArgs = args.$buf.slice(0, args.$len)
+    if (!rawArgs.length || !rawArgs[0]) throw Error('Expected a non-empty command')
+    for (const a of rawArgs) {
+      if (a.includes('\0')) throw Error('EINVAL')
+    }
+    const argv = rawArgs.map(decode)
+    for (const s of [input, output, error]) {
+      if (s.$tag === 'File' && s._0.includes('\0')) throw Error('EINVAL')
+    }
+    const id = nextProcId++
+    const res = coordCall({
+      op: 'spawn_async',
+      id,
+      argv,
+      stdio: [encodeStdioSpec(input), encodeStdioSpec(output), encodeStdioSpec(error)],
+    })
+    if (!res.ok) {
+      maybeStopCoordinator()
+      throw Error(res.error)
+    }
+    activeCoordHandles++
+    return BigInt(res.id)
+  })
+}
+
+export function wait_any(procs, timeoutMs) {
+  return attempt(() => {
+    const ids = fromList(procs).map(id => Number(id))
+    if (ids.length === 0) return { $tag: 'None' }
+    if (!coordinatorState) throw Error('EINVAL')
+    const res = coordCall({ op: 'wait_any', ids, timeoutMs: clampTimeoutMs(timeoutMs) })
+    if (!res.ok) throw Error(res.error)
+    if (!res.found) return { $tag: 'None' }
+    activeCoordHandles--
+    maybeStopCoordinator()
+    return { $tag: 'Some', _0: [BigInt(res.id), toStagOutcome(res.outcome)] }
+  })
+}
+
+export function kill_process(id) {
+  return attempt(() => {
+    if (!coordinatorState) throw Error('ESRCH')
+    const res = coordCall({ op: 'kill_process', id: Number(id) })
+    if (!res.ok) throw Error(res.error)
+  })
+}
+
+export function _testAbortCoordinator() {
+  resetDeadCoordinator(coordinatorState)
+}
+
+export function _testSpawnFailAfterSpawn(args, input, output, error, failPidFile) {
+  return attempt(() => {
+    const rawArgs = args.$buf.slice(0, args.$len)
+    const argv = rawArgs.map(decode)
+    const id = nextProcId++
+    const res = coordCall({
+      op: 'spawn_async',
+      id,
+      argv,
+      stdio: [encodeStdioSpec(input), encodeStdioSpec(output), encodeStdioSpec(error)],
+      failAfterSpawn: true,
+      failPidFile,
+    })
+    if (!res.ok) {
+      maybeStopCoordinator()
+      throw Error(res.error)
+    }
+    activeCoordHandles++
+    return BigInt(res.id)
+  })
+}
+
+export function _testFailNextKillEperm(id) {
+  return attempt(() => {
+    if (!coordinatorState) throw Error('ESRCH')
+    const res = coordCall({ op: '_test_fail_next_kill_eperm', id: Number(id) })
+    if (!res.ok) throw Error(res.error)
   })
 }

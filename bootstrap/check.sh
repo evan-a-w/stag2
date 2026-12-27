@@ -106,6 +106,8 @@ bash backends/js_test/run.sh "$out/stag2.mjs" "$out/js_test" "$build_js"
 for script in test.sh test_coroutines.sh test-n4b.sh; do
   STAG2_BUILD="$build_js" STAG2="$out/stag2.mjs" bash "backends/native_mono_test/$script"
 done
+# Run both manual math targets here until they support JS.
+"$host" "$build_js" test --jit math math_test
 "$host" "$build_js" test --jit language_tests core_tests core_derive_sexp_tests semantics_tests
 echo 'All adopted language, Core, and semantic parity test suites passed under --jit'
 if [[ -n ${STAG_ROOT:-} ]]; then
