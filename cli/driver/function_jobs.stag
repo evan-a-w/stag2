@@ -44,14 +44,60 @@ include .~(W.derive (type Native_llvm.Text.fragment))
 include .~(W.derive (type Opt.preparation))
 include .~(W.derive (type Opt.finalisation))
 
-let prepare = Pool.task "Native_ir.Opt.prepare" Opt.prepare_batch
-let finish = Pool.task "Native_ir.Opt.finish" Opt.finish_batch
-let emit = Pool.task "Native_llvm.Emit.batch" Emit.batch
+(* The instruction count balances ordinary batches but cannot bound a
+   switch table, a sparse descriptor or the LLVM text generated for one
+   function. Encode once, then admit by byte size in both directions.
+   These passes are pure, so an oversized result can be computed locally. *)
+let bounded {A : W.S} {B : W.S} name (apply : A.t -> B.t) =
+  let unpack {T : W.S} bytes =
+    match W.decode {T} bytes with
+    | Ok result -> result
+    | Error message -> raise (Failure message)
+  in
+  let worker bytes =
+    let result = W.encode {B} (apply (unpack {A} bytes)) in
+    match I.gt (String.length result) Workers.input_budget with
+    | true -> None
+    | false -> Some result
+  in
+  let task = Pool.task name worker in
+  let distribute pool inputs =
+    let finish input reply =
+      match reply with
+      | Error err -> Workers.fail err
+      | Ok None -> apply input
+      | Ok (Some bytes) -> unpack {B} bytes
+    in
+    let flush acc batch =
+      match batch with
+      | [] -> acc
+      | _ ->
+        let items = L.rev batch in
+        let replies = Pool.map pool task (L.map (fun pair -> match pair with _,bytes -> bytes) items) in
+        let resolve pair reply = match pair with input,_ -> finish input reply in
+        L.rev_append (L.map2_exn resolve items replies) acc
+    in
+    let loop acc batch room rest =
+      match rest with
+      | [] -> L.rev (flush acc batch)
+      | Cons *(input, tail) ->
+        let bytes = W.encode {A} input in
+        let size = String.length bytes in
+        let item = (input, bytes) in
+        match I.le size room, I.le size Workers.input_budget with
+        | true, _ -> loop acc (Cons (Box.make (item, batch))) (I.sub room size) tail
+        | false, true -> loop (flush acc batch) [item] (I.sub Workers.input_budget size) tail
+        | false, false ->
+          let previous = flush acc batch in
+          loop (Cons (Box.make (apply input, previous))) [] Workers.input_budget tail
+    in
+    loop [] [] Workers.input_budget inputs
+  in
+  distribute
 
-let distribute pool task inputs =
-  match Pool.map_ok pool task inputs with
-  | Error failure -> Workers.fail failure
-  | Ok results -> results
+let prepare = bounded "Native_ir.Opt.prepare" Opt.prepare_batch
+let finish = bounded "Native_ir.Opt.finish" Opt.finish_batch
+let emit = bounded "Native_llvm.Emit.batch" Emit.batch
 
 (* Contiguous batches preserve the stable program order. Give each worker
    several batches to distribute unusually large functions, while amortising
@@ -75,9 +121,9 @@ let split limit functions =
 let parallel pool batches enabled (p : Native_ir.Program.t) =
   let ir = match enabled with
     | false -> Opt.run false p
-    | true -> Opt.run_with batches (distribute pool prepare) (distribute pool finish) p
+    | true -> Opt.run_with batches (prepare pool) (finish pool) p
   in
-  let render fs = L.concat (distribute pool emit (batches fs)) in
+  let render fs = L.concat (emit pool (batches fs)) in
   (ir, render)
 
 let compile jobs count source enabled (p : Native_ir.Program.t) =
@@ -99,6 +145,6 @@ let compile jobs count source enabled (p : Native_ir.Program.t) =
   | true, _, true ->
     let batches = split (I.div size (I.mul 4 workers)) in
     let ir = Pool.with_pool workers (fun pool ->
-      Opt.run_with batches (distribute pool prepare) (distribute pool finish) p)
+      Opt.run_with batches (prepare pool) (finish pool) p)
     in
     output ir

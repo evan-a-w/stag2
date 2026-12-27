@@ -342,17 +342,23 @@ for jobs in 1 2; do
   test "$(./split-"$jobs")" = 889
 done
 cmp split-1 split-2
+split_binaries=(split-2)
 # ThinLTO requires a linker with the LLVM plugin or native bitcode support.
 if ! "$packaged" && printf 'int main(void) { return 0; }\n' |
     "${STAG2_CLANG:-clang}" -x c - -flto=thin -flto-jobs=2 -o thin-probe 2>/dev/null; then
   driver "$@" compile --target=native -O2 --codegen-units 2 --lto=thin -j 2 -o split-thin inline_app
   test "$(./split-thin)" = 889
+  split_binaries+=(split-thin)
+else
+  echo 'Skipping ThinLTO inlining check (packaged test or unsupported linker)' >&2
 fi
-objdump -d split-2 > split.dis
-if grep -Eq '(callq?|bl)[[:space:]].*(stag_inline_probe_add|stag_rt_ffi_enter)' split.dis; then
-  echo "Expected split -O2 to inline the noalloc helper without an FFI transition" >&2
-  exit 1
-fi
+for binary in "${split_binaries[@]}"; do
+  objdump -d "$binary" > "$binary.dis"
+  if grep -Eq '(callq?|bl)[[:space:]].*(stag_inline_probe_add|stag_rt_ffi_enter)' "$binary.dis"; then
+    echo "Expected $binary to inline the noalloc helper without an FFI transition" >&2
+    exit 1
+  fi
+done
 # Verify cross-module C inlining in AOT -O2 (vs direct call at -O0) and absence of ffi_enter.
 objdump -d inline-O0 > inline-O0.dis
 objdump -d inline-O2 > inline-O2.dis
