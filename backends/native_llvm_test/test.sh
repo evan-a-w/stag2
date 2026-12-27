@@ -8,6 +8,7 @@ trap 'rm -rf "$work"' EXIT
 driver=(bootstrap/node _build/stag2_build.mjs)
 "${driver[@]}" compile --target=js -o "$work/gen.mjs" native_llvm_gen
 bootstrap/node "$work/gen.mjs" "$work/plain.ll" "$work/optimised.ll"
+bootstrap/node "$work/gen.mjs" "$work"
 runtime=backends/native/runtime
 runs=0
 for opt in -O0 -O2 -O3; do
@@ -25,6 +26,8 @@ for opt in -O0 -O2 -O3; do
   clang "${flags[@]}" -emit-llvm -c backends/native_llvm_test/fixture.c -o "$work/fixture.c.bc"
   inputs=(--runtime-bitcode "$work/rt.bc" --bitcode "$work/fixture.c.bc")
   ar rcs "$work/rt.a" "$work"/*.o
+  clang -Wno-unused-command-line-argument -Wno-override-module "$opt" "$work"/unit-*.ll "$work/rt.a" -o "$work/split"
+  STAG_GC_DEBUG=1 "$work/split"
   for ir in "$work"/{plain,optimised}.ll; do
     clang -Wno-unused-command-line-argument -Wno-override-module "$opt" "$ir" "$work/rt.a" -o "$work/probe"
     for debug in 0 1; do
@@ -50,7 +53,7 @@ define i64 @probe_add(i64 %a, i64 %b) #0 {
 attributes #0 = { nounwind "target-cpu"="apple-m1" }
 EOF
 llvm-as "$work/probe_arm64.ll" -o "$work/probe_arm64.bc"
-for ir in "$work"/{plain,optimised}.ll; do
+for ir in "$work"/{plain,optimised}.ll "$work"/unit-*.ll; do
   _build/stag-jit --link-bitcode "$work/linked.bc" "$ir" "$work/probe_arm64.bc"
   for candidate in "$ir" "$work/linked.bc"; do
     opt -mtriple=arm64-apple-macos -passes="default<O3>" -S "$candidate" -o "$work/o3.ll"

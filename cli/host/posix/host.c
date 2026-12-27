@@ -892,7 +892,10 @@ int64_t host_spawn_async(Str command, int64_t *id_out) {
       sigaddset(&mask, SIGINT);
       sigaddset(&mask, SIGPIPE);
       if (!err) err = posix_spawnattr_setsigdefault(&attr, &mask);
-      if (!err) err = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+      if (!err) err = posix_spawnattr_setpgroup(&attr, 0);
+      if (!err) err = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK |
+                                                  POSIX_SPAWN_SETSIGDEF |
+                                                  POSIX_SPAWN_SETPGROUP);
       struct deadline none = {0};
       if (!err) err = launch(&child, argv, &attr, streams, &none);
       posix_spawnattr_destroy(&attr);
@@ -997,7 +1000,8 @@ int64_t host_wait_any(Str ids_bytes, int64_t timeout_ms, int64_t *out_id, int64_
 int64_t host_kill_process(int64_t id) {
   size_t idx;
   if (!find_async_proc(id, &idx)) return ESRCH;
-  if (kill(async_procs[idx].pid, SIGKILL) < 0 && errno != ESRCH) return errno;
+  /* Only signal groups whose leader we still own and have not reaped. */
+  if (kill(-async_procs[idx].pid, SIGKILL) < 0 && errno != ESRCH) return errno;
   return 0;
 }
 

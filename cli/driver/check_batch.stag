@@ -1,0 +1,286 @@
+module C = Session.Compiler
+module F = Workspace.Files
+module H = Core.Hashtbl
+module L = Core.List
+module Pool = Parallel.Pool
+module W = Parallel.Wire
+module Id = Source.File_id
+module Snap = Source.Snapshot
+module Key = Workspace.Cache_key
+
+(* A pool serves one immutable project snapshot. Group ids are scoped to
+   that snapshot. Send the transitive closure in canonical dependency order
+   because the pool may dispatch to any worker, including a replacement. *)
+type file = {root : string; path : string; contents : string}
+include .~(W.derive (type file))
+type source = {name : string; implementation : file; api : option[file]}
+include .~(W.derive (type source))
+type group = {
+  id : int;
+  deps : list[int];
+  namespace : list[string];
+  sources : list[source];
+}
+include .~(W.derive (type group))
+type request = {workspace : string; imports : list[group * string]; target : group}
+include .~(W.derive (type request))
+
+let digest = Host.Platform.digest
+
+(* Upper bound without first allocating a second copy of the wire payload.
+   Each integer or collection length takes at most ten bytes. *)
+let group_bytes (g : group) =
+  let add n s = Int.add n (Workers.string_bytes s) in
+  let file n (f : file) = add (add (add n f.root) f.path) f.contents in
+  let unit_ n (u : source) =
+    let base = file (add (Int.add n 10) u.name) u.implementation in
+    match u.api with None -> base | Some f -> file base f
+  in
+  let base = Int.add 40 (Int.mul 10 (L.length g.deps)) in
+  L.fold_left unit_ (L.fold_left add base g.namespace) g.sources
+let paths (g : group) =
+  L.map (fun (u : source) -> L.append g.namespace [u.name]) g.sources
+
+(* Process-local bodies share the worker's type identities, core and mode
+   owners. Reconstruct each body against those exact dependencies once. *)
+let decoded : H.t[int,C.group] = H.create 16
+let snapshots : H.t[Id.t,Snap.t] = H.create 64
+
+let snapshot (file : file) =
+  let id = Id.create file.root file.path in
+  H.find_or_add snapshots id (fun _ -> Snap.create id file.contents)
+
+let check_sources snapshot deps (target : group) =
+  let parse (u : source) = {
+    Session.Input.name = u.name;
+    implementation = Syntax.Parser.parse (snapshot u.implementation);
+    interface_file = Core.Option.map (fun f -> Syntax.Parser.parse_interface (snapshot f)) u.api;
+  } in
+  C.check_group target.namespace deps (L.map parse target.sources)
+
+let check (r : request) =
+  let resolve id = H.find snapshots (Key.resolve_id r.workspace id) in
+  let dependencies (g : group) = L.map (H.find_exn decoded) g.deps in
+  let load pair = match pair with item, bytes ->
+    let g = (item : group) in
+    match H.mem decoded g.id with
+    | true -> ()
+    | false ->
+      let register (u : source) =
+        let _ = snapshot u.implementation in
+        let _ = Core.Option.map snapshot u.api in ()
+      in
+      L.iter register g.sources;
+      match C.decode_group digest resolve (dependencies g) (paths g) bytes with
+      | Error message -> raise (Failure message)
+      | Ok body -> H.set decoded g.id body
+  in
+  L.iter load r.imports;
+  let deps = dependencies r.target in
+  match check_sources snapshot deps r.target with
+  | Error _ -> None
+  | Ok body ->
+    H.set decoded r.target.id body;
+    let bytes = C.encode_group_for r.workspace digest deps body in
+    (* Let the parent use its ordinary checker for an oversized reply. *)
+    match Int.gt (String.length bytes) Workers.reply_limit with
+    | true -> None
+    | false -> Some bytes
+
+let task = Pool.task "Session.Compiler.check_group" check
+
+type completed = {group : group; bytes : ptr[option[string]]; body : C.group}
+type running = {entry : F.batch_group; target : group; size : int; handle : Pool.handle[option[string]]}
+
+(* A chain can occupy at most one worker. Greedily extend chains in
+   topological order to bound the number of useful processes, even on
+   hosts with many CPUs. Dependencies are transitively closed. *)
+let width entries =
+  let extend tips (e : F.batch_group) =
+    let rest = match L.find (fun tip -> L.mem Int.equal tip e.deps) tips with
+      | None -> tips
+      | Some tip -> L.filter (fun i -> Core.Bool.not (Int.equal i tip)) tips
+    in
+    Cons (Box.make (e.id, rest))
+  in
+  L.length (L.fold_left extend [] entries)
+
+(* Rank ready groups by the longest remaining dependency path, using
+   source bytes as an estimate of checking cost. Positive weights keep
+   this a topological order. Publication still uses the original plan. *)
+let prioritise weight entries =
+  let costs : H.t[int,int] = H.create 32 in
+  let cost id = match H.find costs id with None -> 0 | Some n -> n in
+  let visit (e : F.batch_group) =
+    let n = Int.add (cost e.id) (Core.Int.max 1 (weight e)) in
+    H.set costs e.id n;
+    L.iter (fun id -> H.set costs id (Core.Int.max (cost id) n)) e.deps
+  in
+  L.iter visit (L.rev entries);
+  L.sort (fun (a : F.batch_group) (b : F.batch_group) ->
+    Int.compare (cost b.id) (cost a.id)) entries
+
+let run jobs workspace (store : F.Store.t) read entries =
+  let completed : H.t[int,completed] = H.create 32 in
+  let snapshots : H.t[Id.t,Snap.t] = H.create 64 in
+  let resolve id = H.find snapshots (Key.resolve_id workspace id) in
+  let file id =
+    let snap = H.find_or_add snapshots id (fun _ -> Snap.create id (read id)) in
+    {root = Id.root id; path = Id.path id; contents = Snap.contents snap}
+  in
+  let describe (entry : F.batch_group) =
+    let unit_source (u : Project.Target.Unit.t) =
+      {name = u.name; implementation = file u.implementation;
+       api = Core.Option.map file u.interface_file}
+    in
+    {id = entry.id; namespace = entry.namespace; sources = L.map unit_source entry.units; deps = entry.deps}
+  in
+  let dependencies (g : group) = L.map (fun id -> (H.find_exn completed id).body) g.deps in
+  let encoded (item : completed) =
+    match item.bytes.* with
+    | Some bytes -> bytes
+    | None ->
+      let bytes = C.encode_group_for workspace digest (dependencies item.group) item.body in
+      item.bytes.* <- Some bytes;
+      bytes
+  in
+  let local_check (entry : F.batch_group) (target : group) =
+    let get (f : file) = H.find_exn snapshots (Id.create f.root f.path) in
+    match check_sources get (dependencies target) target with
+    | Error _ -> false
+    | Ok body ->
+      let item = {group = target; bytes = Ptr.make None; body = body} in
+      H.set completed target.id item;
+      (match entry.key with None -> () | Some key -> store.write key (encoded item));
+      true
+  in
+  let accept (g : group) bytes =
+    let deps = dependencies g in
+    match C.decode_group digest resolve deps (paths g) bytes with
+    | Error _ -> false
+    | Ok body -> H.set completed g.id {group = g; bytes = Ptr.make (Some bytes); body = body}; true
+  in
+  let cached (entry : F.batch_group) g =
+    match entry.key with
+    | None -> false
+    | Some key ->
+      match store.read key with None -> false | Some bytes -> accept g bytes
+  in
+  let ready (entry : F.batch_group) = L.for_all (H.mem completed) entry.deps in
+  let assemble (e : F.batch_group) = (e.name, (H.find_exn completed e.id).body) in
+  let finish (_ : unit) = Some (C.assemble_project (L.map assemble entries)) in
+  let dispatch pool active (entry : F.batch_group) target =
+    let import id =
+      let result = H.find_exn completed id in
+      (result.group, encoded result)
+    in
+    let req = {workspace = workspace; imports = L.map import entry.deps; target = target} in
+    let charge n pair = match pair with g,s ->
+      Int.add n (Int.add (group_bytes g) (Workers.string_bytes s))
+    in
+    let base = Int.add 32 (Int.add (Workers.string_bytes workspace) (group_bytes target)) in
+    let size = L.fold_left charge base req.imports in
+    let total = L.fold_left (fun n (r : running) -> Int.add n r.size) size active in
+    match Int.le total Workers.input_budget with
+    | false -> None
+    | true -> Some {entry = entry; target = target; size = size; handle = Pool.submit pool task req}
+  in
+  let publish (entry : F.batch_group) target bytes =
+    match accept target bytes with
+    | false -> raise (Sys_error "Compiler worker returned an invalid typed group")
+    | true -> match entry.key with None -> () | Some key -> store.write key bytes
+  in
+  let collect pool active =
+    match Pool.wait_any pool (L.map (fun (r : running) -> r.handle) active) with
+    | Some (index, Ok (Some bytes)) ->
+      let r = L.nth_exn active index in
+      let rest = L.append (L.take index active) (L.drop (Core.Int.succ index) active) in
+      Some (r.entry, r.target, bytes, rest)
+    (* Replay source errors through the normal observer to preserve
+       diagnostic order, origins, prior warnings and correction ownership. *)
+    | Some (_, Ok None) -> None
+    | Some (_, Error failure) -> Workers.fail failure
+    | None -> raise (Sys_error "Compiler worker lost an active check")
+  in
+  (* During fanout only workers check groups. Keep the parent draining
+     completions so an occupied slot can be reused as soon as possible.
+     A lone ready group runs locally with no round trip. *)
+  let schedule pool limit pending active =
+    let next = match Int.lt (L.length active) limit with
+      | true -> L.find ready pending
+      | false -> None
+    in
+    match next, active with
+    | Some entry, _ ->
+      let rest = L.filter (fun (e : F.batch_group) -> Core.Bool.not (Int.equal e.id entry.id)) pending in
+      let tail = match active with [] -> Int.equal (width pending) 1 | _ -> false in
+      (match tail with
+       | true -> Some (pending, None)
+       | false ->
+         let target = describe entry in
+         match cached entry target with
+         | true -> schedule pool limit rest active
+         | false ->
+           let remote = match active with
+             | [] ->
+               (match L.find ready rest with
+                | None -> None
+                | Some _ -> dispatch pool active entry target)
+             | Cons _ -> dispatch pool active entry target
+           in
+           match remote, active with
+           | Some job, _ -> schedule pool limit rest (Cons (Box.make (job, active)))
+           | None, Cons _ ->
+             (match collect pool active with
+              | None -> None
+              | Some (item, group, bytes, jobs) -> publish item group bytes; schedule pool limit pending jobs)
+           | None, [] ->
+             match local_check entry target with
+             | false -> None
+             | true -> schedule pool limit rest active)
+    | None, [] -> (match pending with [] -> Some ([], None) | _ -> None)
+    | None, _ ->
+      match collect pool active with
+      | None -> None
+      (* At a dependency bottleneck every worker is idle. Release their
+         heaps before decoding the final reply into the parent heap. *)
+      | Some (item, group, bytes, []) -> Some (pending, Some (item, group, bytes))
+      | Some (item, group, bytes, jobs) -> publish item group bytes; schedule pool limit pending jobs
+  in
+  (* Release worker heaps before processing the serial tail. In particular
+     the root executable can use all dependency bodies directly. *)
+  let serial pending =
+    match pending with
+    | [] -> finish ()
+    | Cons *(entry, rest) ->
+      let target = describe entry in
+      match cached entry target with
+      | true -> serial rest
+      | false ->
+        match local_check entry target with
+        | false -> None
+        | true -> serial rest
+  in
+  let resume pending =
+    match Core.Int.min jobs (width pending) with
+    | 0 | 1 -> serial pending
+    | n ->
+      let workers = Core.Int.min n Workers.reply_slots in
+      match Pool.with_pool workers (fun pool -> schedule pool workers pending []) with
+      | None -> None
+      | Some (tail, None) -> serial tail
+      | Some (rest, Some (item, group, bytes)) -> publish item group bytes; resume rest
+  in
+  (* Avoid starting workers on a fully cached project. *)
+  let start pending =
+    match pending with
+    | [] -> finish ()
+    | Cons *(entry, rest) ->
+      match cached entry (describe entry) with
+      | true -> start rest
+      | false ->
+        match Core.Int.min jobs (width pending) with
+        | 0 | 1 -> None
+        | _ -> resume (prioritise (fun e -> group_bytes (describe e)) pending)
+  in
+  start entries

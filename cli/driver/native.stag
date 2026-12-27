@@ -97,16 +97,40 @@ let compiler_key dir (inputs : Native_inputs.t) =
 let compile_bitcode dir compiler (inputs : Native_inputs.t) =
   let common = [Opt_level.flag inputs.opt; Linker.quiet; "-pthread"; "-fPIC"] in
   let options = L.append common ["-x"; "cpp-output"; "-c"; "-emit-llvm"; "-"] in
-  let bitcode file =
+  let files = Array.to_list inputs.c_sources in
+  let path i suffix = Path.join dir (S.append (Int.to_string i) suffix) in
+  let preprocess i file =
     let args = concat [common; preprocessing inputs.opt; ["-I"; A.include_dir (); "-E"; source file]] in
-    let bytes = Linker.compile dir args "" in
-    let hash = key (concat [[compiler]; options; [bytes]]) in
-    let build output =
-      let _ = Linker.compile dir (L.append options ["-o"; output]) bytes in ()
-    in
-    artefact P.replace dir inputs.cache_dir (S.append hash ".bc") build
+    {Clang_jobs.args = args; input = D.Null; output = D.File (path i ".i")}
   in
-  L.map bitcode (Array.to_list inputs.c_sources)
+  Clang_jobs.run dir inputs.jobs (L.mapi preprocess files);
+  let bitcode i _file =
+    let input = path i ".i" in
+    let output = path i ".bc" in
+    let cached =
+      match inputs.cache_dir with
+      | None | Some "" -> None
+      | Some base ->
+        let hash = key (concat [[compiler]; options; [read_file input]]) in
+        Some (Path.join (Path.absolute base) (S.append hash ".bc"))
+    in
+    let compile (_ : unit) =
+      let cmd = {Clang_jobs.args = L.append options ["-o"; output];
+                 input = D.File input; output = D.Null} in
+      (Some cmd, fun (_ : unit) ->
+        match cached with
+        | None -> output
+        | Some target ->
+          match Io.write_cache target (read_file output) with true -> target | false -> output)
+    in
+    match cached with
+    | Some target ->
+      (match Io.is_file target with true -> (None, fun (_ : unit) -> target) | false -> compile ())
+    | None -> compile ()
+  in
+  let plans = L.mapi bitcode files in
+  Clang_jobs.run dir inputs.jobs (L.filter_map (fun plan -> match plan with cmd, _ -> cmd) plans);
+  L.map (fun plan -> match plan with _, finish -> finish ()) plans
 
 let c_inputs dir (inputs : Native_inputs.t) =
   match Array.length inputs.c_sources, Array.length inputs.c_libraries with
@@ -134,32 +158,60 @@ let run_jit bytes args timeout inputs =
     write_file file bytes;
     invoke (concat [[A.jit (); "--exec"]; jit_inputs dir inputs; [file]; args]) timeout))
 
-let link_native output bytes (inputs : Native_inputs.t) =
+let compile_objects dir (inputs : Native_inputs.t) =
+  let compile i file =
+    let output = Path.join dir (S.concat "" ["source-"; Int.to_string i; ".o"]) in
+    let args = concat [[Opt_level.flag inputs.opt; Linker.quiet; "-pthread"];
+                       preprocessing inputs.opt;
+                       ["-I"; A.include_dir (); "-c"; source file; "-o"; output]] in
+    ({Clang_jobs.args = args; input = D.Null; output = D.Null}, output)
+  in
+  let plans = L.mapi compile (Array.to_list inputs.c_sources) in
+  Clang_jobs.run dir inputs.jobs (L.map (fun plan -> match plan with cmd, _ -> cmd) plans);
+  L.map (fun plan -> match plan with _, path -> path) plans
+
+let link_units output units lto (inputs : Native_inputs.t) =
   Io.attempt (fun _ -> Io.with_dir "stag-link-" (fun dir ->
-    let file = Path.join dir "program.ll" in
-    write_file file bytes;
+    let level = Opt_level.flag inputs.opt in
+    let path i suffix = Path.join dir (S.concat "" ["unit-"; Int.to_string i; suffix]) in
+    let write i bytes =
+      let file = match i with 0 -> Path.join dir "program.ll" | _ -> path i ".ll" in
+      write_file file bytes;
+      file
+    in
+    let files = L.mapi write units in
     let names = Array.to_list inputs.c_libraries in
     let runtime = match Linker.resolve dir names with _, paths -> paths in
     let tail = concat [Linker.flags (); runtime; L.map Linker.library names; Linker.runtime_args (); ["-o"; source output]] in
+    let flags = match lto with Native_inputs.No_lto -> [] | Native_inputs.Thin -> ["-flto=thin"] in
+    let link_flags = match lto with
+      | Native_inputs.No_lto -> []
+      | Native_inputs.Thin -> ["-flto=thin"; S.append "-flto-jobs=" (Int.to_string inputs.jobs)]
+    in
+    let link first objects =
+      let code = match L.tl_exn files, lto with
+        | [], Native_inputs.No_lto -> [first]
+        | rest, _ ->
+          let compile i file =
+            let obj = path i ".o" in
+            let args = concat [[level; Linker.quiet; "-Wno-override-module"; "-pthread"];
+                               flags; ["-c"; file; "-o"; obj]] in
+            {Clang_jobs.args = args; input = D.Null; output = D.Null}
+          in
+          Clang_jobs.run dir inputs.jobs (L.mapi compile (Cons (Box.make (first, rest))));
+          L.mapi (fun i _ -> path i ".o") files
+      in
+      invoke (concat [[A.clang (); level; Linker.quiet; "-Wno-override-module"]; link_flags;
+                      code; ["-pthread"]; objects; tail]) 0
+    in
+    let file = L.hd_exn files in
     match Opt_level.optimise inputs.opt, Int.gt (Array.length inputs.c_sources) 0 with
     | true, true ->
       let compiler = compiler_key dir inputs in
       let bitcodes = compile_bitcode dir compiler inputs in
       let linked = Path.join dir "linked.bc" in
       let status = invoke (concat [[A.jit (); "--link-bitcode"; linked; file]; bitcodes]) 0 in
-      (match Int.equal status 0 with
-       | false -> status
-       | true ->
-         invoke (concat [
-           [A.clang (); Opt_level.flag inputs.opt; Linker.quiet; "-Wno-override-module";
-            linked; "-pthread"];
-           tail
-         ]) 0)
-    | _ ->
-      invoke (concat [
-        [A.clang (); Opt_level.flag inputs.opt]; preprocessing inputs.opt;
-        [Linker.quiet; "-Wno-override-module"; file;
-         "-pthread"; "-I"; A.include_dir ()];
-        L.map source (Array.to_list inputs.c_sources);
-        tail
-      ]) 0))
+      (match status with 0 -> link linked [] | _ -> status)
+    | _ -> link file (compile_objects dir inputs)))
+
+let link_native output bytes inputs = link_units output [bytes] Native_inputs.No_lto inputs

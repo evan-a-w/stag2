@@ -37,6 +37,14 @@ Both drivers accept one of `-O0`, `-O1`, `-O2` or `-O3` for native compilation a
 
 For a project executable named `demo`, use `stag-build exec --jit demo` or `stag-build compile --target=native -o ./demo demo`. Without `-o`, native project builds write to `_build/demo` under the project root. Use `--target=llvm` for textual LLVM IR. Native compilation targets the local 64-bit host. Use trusted programs only. Native executables support guest arguments, binary files and standard streams. When linking emitted LLVM IR manually, include `_build/libstag_rt.a -pthread -lm` for POSIX I/O. The packaged linker and worker supply this adapter automatically.
 
+Use `stag-build test -j 4` to run up to four test workers across selected targets. The interpreter, `--js` and `--jit` default to one job. The driver reports results in target and file order and checks for conflicting corrections before writing them.
+
+Use `stag-build compile -j 4 --target=native demo` to limit parallel checking, IR optimisation, LLVM emission and Clang compilation to four jobs. The default follows the host CPU count. Use `-j 1` for serial compilation. Worker processes exchange checked groups directly, including when `STAG_CACHE=0`.
+
+Native project builds default to a single LLVM module at `-O2`. Use **`stag-build compile --target=native --fast-build demo`** to keep `-O2` and compile large programs in parallel across LLVM modules. This can reduce cross-module inlining and slow the resulting binary. Add `--lto=thin` to allow cross-module optimisation at link time with a compatible Clang and linker. ThinLTO can increase build time and is off by default.
+
+At `-O0`, the compiler automatically splits large programs into up to `-j` codegen units, using the CPU count when `-j` is omitted. Small programs stay in one unit. Use `--codegen-units 1` to force a single module. To compile several modules concurrently, try `stag-build compile --target=native --codegen-units 4 demo`. The requested unit count is an upper bound, independent of `-j`. The compiler skips empty units and caps the output at 256 object files. Choose either `--fast-build` or `--codegen-units N`.
+
 For development, `nix develop` supplies Git, Make, Node.js 24, Clang 21 and the JIT worker. Run `make` in that shell to build into `_build/`. Outside Nix, set `STAG2_JIT` to the worker executable and `STAG2_CLANG` to Clang if it isn't on PATH.
 
 ## Running the compiler
@@ -64,7 +72,7 @@ A recursive group cannot force an uninitialised value. The `initialisation` diag
 
 `make stag2_build` builds the native project driver, worker and runtime. `make stag2` also builds the native compiler. `make clean` removes both native and JS tools, the worker, archive and bitcode, preserving the project cache and other build outputs.
 
-Run the freshly built project driver `_build/stag2_build` from a directory in a Stag project. It accepts `build`, `bench [--interpreter] [FILTER ...]`, `test [--js [-j N]|--jit|-fuel N] [NAME ...]`, `promote`, `exec NAME [-- ARG...]`, `exec --jit NAME [-- ARG...]` and `compile --target=js|--target=browser|--target=llvm|--target=native -o OUT NAME`. The host library selects Node for bootstrap builds and POSIX for native tools. `build` checks every supported platform of a target with platform selections, including transitive ones. `bench` uses the native JIT by default. Executable builds support per-file interfaces. Whole-library interfaces are available for separate checking only. JS compilation links `[@@js]` declarations using `js_externals` from the target and its dependencies. See the [standard library notes](bootstrap/stdlib.md) for Core coverage.
+Run the freshly built project driver `_build/stag2_build` from a directory in a Stag project. It accepts `build`, `bench [--interpreter] [FILTER ...]`, `test [--js|--jit|-fuel N] [-j N] [NAME ...]`, `promote`, `exec NAME [-- ARG...]`, `exec --jit NAME [-- ARG...]` and `compile [-j N] --target=js|--target=browser|--target=llvm|--target=native [-o OUT] NAME`. The host library selects Node for bootstrap builds and POSIX for native tools. `build` checks every supported platform of a target with platform selections, including transitive ones. `bench` uses the native JIT by default. Executable builds support per-file interfaces. Whole-library interfaces are available for separate checking only. JS compilation links `[@@js]` declarations using `js_externals` from the target and its dependencies. See the [standard library notes](bootstrap/stdlib.md) for Core coverage.
 
 Run `test` without names for all libraries and test targets except those listed in `manual_tests`, or give specific target names. Each file starts with fresh globals. Tests in that file share state in source order. Use `-fuel N` to limit interpreter steps separately for initialisation and each test. A mismatch writes a proposed source file under `_stag/` with the suffix `.corrected`. Review the changes before running `promote`, which verifies both the original source and the proposed correction against their saved digests before replacing each file. Rerunning tests replaces old proposals for completed files. Skipped tests retain their proposals while their source is unchanged.
 
@@ -271,7 +279,7 @@ _build/stag2_build test --jit
 _build/stag2_build exec --jit my_executable
 ```
 
-Use these commands in a project containing supported Stag 2 sources. The project driver emits LLVM IR and batches test files within a target. Each file gets its own globals and the same expectation checks and promotion workflow as interpreted tests. JIT tests use the project's test timeout for each target batch. The worker limit for `exec --jit` is two minutes. The C11 runtime uses precise pointer maps, a non-moving mark-and-sweep collector and lexical regions. Use it only for trusted code.
+Use these commands in a project containing supported Stag 2 sources. The project driver shares each target’s C inputs and runs one JIT process per test file. Each file gets its own globals and the same expectation checks and promotion workflow as interpreted tests. Each JIT test file has its own timeout and 64 MiB output limit. A timeout preserves corrections from other files. The worker limit for `exec --jit` is two minutes. The C11 runtime uses precise pointer maps, a non-moving mark-and-sweep collector and lexical regions. Use it only for trusted code.
 
 The [reference JIT fixture suite](backends/native/jit/README.md) uses Stag 1 to emit IR. It checks both runtime archives and repeats programs in reverse order. Add `--aot` with Clang on PATH to compare against linked executables and time both paths.
 
@@ -371,7 +379,7 @@ Tests default to five minutes. Set limits in the root `stag-project` with `(test
 
 The closest ancestor of the target's `stag` directory wins, including that directory itself. Use `.` for the root. At the same directory, `js`, `jit` or `interpreter` overrides `all`. Duplicate rules for the same directory and backend are errors. Use a positive whole number followed by `ms`, `s` or `m`, up to 2147483647 milliseconds.
 
-JS and interpreter limits apply per test file including setup. The interpreter checks elapsed time cooperatively between instructions, independently of `-fuel`. The JIT worker runs a target's files as one batch, so its limit covers compilation and execution of that batch.
+JS and interpreter limits apply per test file including setup. The interpreter checks elapsed time cooperatively between instructions, independently of `-fuel`. Each JIT worker’s timeout covers compilation and execution of one test file.
 
 ## Updating dependencies
 

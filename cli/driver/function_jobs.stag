@@ -1,0 +1,193 @@
+module W = Parallel.Wire
+module Bits = Native_layout.Bitmap
+module X = Native_ir.Instr
+module E = Native_ir.Terminator
+module F = Native_ir.Func
+
+(* Preserve sparse masks without expanding gaps up to the highest bit. *)
+implicit module Bitmap_wire : W.S with type t = Bits.t = struct
+  type t = Bits.t
+  let write (w : W.Writer.t @ local) (bits : t) = W.write w (Bits.indices bits)
+  let read (r : W.Reader.t @ local) : t =
+    let add bits i = Bits.or_ bits (Bits.shift i Bits.single_ptr) in
+    Core.List.fold_left add Bits.empty (W.read r)
+end
+
+include .~(W.derive (type Native_ir.Ty.addr_space))
+include .~(W.derive (type Native_ir.Ty.t))
+include .~(W.derive (type X.binop))
+include .~(W.derive (type X.fbinop))
+include .~(W.derive (type X.icmp))
+include .~(W.derive (type X.fcmp))
+include .~(W.derive (type X.cast))
+include .~(W.derive (type X.abi))
+include .~(W.derive (type X.c_sig))
+include .~(W.derive (type X.runtime))
+include .~(W.derive (type X.descriptor))
+include .~(W.derive (type X.op))
+include .~(W.derive (type X.t))
+include .~(W.derive (type E.edge))
+include .~(W.derive (type E.callee))
+include .~(W.derive (type E.t))
+include .~(W.derive (type Native_ir.Block.t))
+include .~(W.derive (type Native_ir.Stack_slot.t))
+include .~(W.derive (type Native_ir.Exn_slot.t))
+include .~(W.derive (type F.t))
+
+module L = Core.List
+module I = Core.Int
+module Pool = Parallel.Pool
+module Opt = Native_ir.Opt
+module Emit = Native_llvm.Emit
+include .~(W.derive (type Native_llvm.Text.reference))
+include .~(W.derive (type Native_llvm.Text.fragment))
+include .~(W.derive (type Opt.preparation))
+include .~(W.derive (type Opt.finalisation))
+
+(* Bind a concrete task at module initialisation. A function-valued
+   dispatcher can be specialised at its first use, after Pool.main has
+   frozen the registry in both the parent and its workers. *)
+type batch['a,'b] = {
+  task : Pool.task[int * string,option[string]];
+  apply : 'a -> 'b;
+}
+
+let unpack {T : W.S} bytes =
+  match W.decode {T} bytes with
+  | Ok result -> result
+  | Error message -> raise (Failure message)
+
+(* The instruction count balances ordinary batches but cannot bound a
+   switch table, a sparse descriptor or the LLVM text generated for one
+   function. Encode once, then admit by byte size in both directions.
+   These passes are pure, so an oversized result can be computed locally. *)
+let bounded {A : W.S} {B : W.S} name (apply : A.t -> B.t) =
+  let worker request =
+    match request with limit,bytes ->
+    let result = W.encode {B} (apply (unpack {A} bytes)) in
+    match I.gt (String.length result) limit with
+    | true -> None
+    | false -> Some result
+  in
+  {task = Pool.task name worker; apply = apply}
+
+let distribute {A : W.S} {B : W.S} (batch : batch[A.t,B.t]) pool inputs =
+  let apply = batch.apply in
+  let task = batch.task in
+  let finish input reply =
+    match reply with
+    | Error err -> Workers.fail err
+    | Ok None -> apply input
+    | Ok (Some bytes) -> unpack {B} bytes
+  in
+  let flush acc batch =
+    match batch with
+    | [] -> acc
+    | _ ->
+      let items = L.rev batch in
+      let limit = I.min Workers.reply_limit (I.div Workers.reply_budget (L.length items)) in
+      let request pair = match pair with _,bytes -> (limit, bytes) in
+      let replies = Pool.map pool task (L.map request items) in
+      let resolve pair reply = match pair with input,_ -> finish input reply in
+      L.rev_append (L.map2_exn resolve items replies) acc
+  in
+  let loop acc batch room rest =
+    match rest with
+    | [] -> L.rev (flush acc batch)
+    | Cons *(input, tail) ->
+      let bytes = W.encode {A} input in
+      let size = String.length bytes in
+      let item = (input, bytes) in
+      match I.le size room, I.le size Workers.input_budget with
+      | true, _ -> loop acc (Cons (Box.make (item, batch))) (I.sub room size) tail
+      | false, true -> loop (flush acc batch) [item] (I.sub Workers.input_budget size) tail
+      | false, false ->
+        let previous = flush acc batch in
+        loop (Cons (Box.make (apply input, previous))) [] Workers.input_budget tail
+  in
+  loop [] [] Workers.input_budget inputs
+
+let prepare_task = bounded "Native_ir.Opt.prepare" Opt.prepare_batch
+let finish_task = bounded "Native_ir.Opt.finish" Opt.finish_batch
+let emit_task = bounded "Native_llvm.Emit.batch" Emit.batch
+let export_task = bounded "Native_llvm.Emit.export_batch" Emit.export_batch
+
+let prepare pool inputs = distribute prepare_task pool inputs
+let finish pool inputs = distribute finish_task pool inputs
+let emit pool inputs = distribute emit_task pool inputs
+let exports pool inputs = distribute export_task pool inputs
+
+type request = Fast_build | Exact of int
+type units = Fixed of int | Automatic of int
+
+let policy jobs opt requested =
+  match requested, opt with
+  | Some (Exact n), _ -> Fixed n
+  | Some Fast_build, _ | None, Opt_level.O0 -> Automatic (I.min Native_llvm.Units.max_units jobs)
+  | None, _ -> Fixed 1
+
+let limit policy = match policy with Fixed n | Automatic n -> n
+
+(* Use the emission threshold for automatic object-file fanout too. *)
+let capacity size = I.max 1 (I.div size 8192)
+
+let unit_count policy size =
+  match policy with
+  | Fixed n -> n
+  | Automatic n -> I.min n (capacity size)
+
+(* Contiguous batches preserve the stable program order. Give each worker
+   several batches to distribute unusually large functions, while amortising
+   serialisation and process startup on small programs. *)
+let weight (f : F.t) =
+  L.fold_left (fun n (b : Native_ir.Block.t) -> I.add n (I.succ (L.length b.body))) 1 f.blocks
+
+let split limit functions =
+  let collect size chunk chunks rest =
+    match rest with
+    | [] -> L.rev (match chunk with [] -> chunks | _ -> Cons (Box.make (L.rev chunk, chunks)))
+    | Cons *(f, tail) ->
+      let next = I.add size (weight f) in
+      let full = Cons (Box.make (f, chunk)) in
+      match I.ge next limit with
+      | true -> collect 0 [] (Cons (Box.make (L.rev full, chunks))) tail
+      | false -> collect next full chunks tail
+  in
+  collect 0 [] [] functions
+
+let parallel pool batches enabled (p : Native_ir.Program.t) =
+  let ir = match enabled with
+    | false -> Opt.run false p
+    | true -> Opt.run_with batches (prepare pool) (finish pool) p
+  in
+  let render fs = L.concat (emit pool (batches fs)) in
+  (ir, render)
+
+let compile jobs policy source enabled (p : Native_ir.Program.t) =
+  let size = L.fold_left (fun n f -> I.add n (weight f)) 0 p.functions in
+  let workers = I.min jobs (capacity size) in
+  let count = unit_count policy size in
+  let output ir =
+    match count with
+    | 1 -> [Emit.program ir]
+    | _ -> Emit.units_with enabled None count source ir
+  in
+  match I.gt workers 1, count, enabled with
+  | false, _, _ -> output (Opt.run enabled p)
+  | true, 1, _ ->
+    let batches = split (I.div size (I.mul 4 workers)) in
+    Pool.with_pool workers (fun pool ->
+      match parallel pool batches enabled p with ir, render ->
+      [Emit.program_with render ir])
+  | true, _, false ->
+    let ir = Opt.run false p in
+    let batches = split (I.div size (I.mul 4 workers)) in
+    Pool.with_pool workers (fun pool ->
+      let render fs = L.concat (exports pool (batches fs)) in
+      Emit.units_with false (Some render) count source ir)
+  | true, _, true ->
+    let batches = split (I.div size (I.mul 4 workers)) in
+    let ir = Pool.with_pool workers (fun pool ->
+      Opt.run_with batches (prepare pool) (finish pool) p)
+    in
+    output ir

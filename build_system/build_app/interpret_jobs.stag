@@ -1,0 +1,234 @@
+module L = Core.List
+module H = Core.Hashtbl
+module I = Interpreter.Run
+module C = Executable.Codec
+module P = Executable.Program
+module R = Expect_runner.Run
+module Pool = Parallel.Pool
+module W = Parallel.Wire
+module Id = Source.File_id
+module Snap = Source.Snapshot
+
+type request = {
+  suites : string;
+  sources : list[string * string * string];
+  fuel : option[int];
+  timeout : int;
+}
+include .~(W.derive (type request))
+include .~(W.derive (type I.issue))
+include .~(W.derive (type I.completion))
+
+(* The interpreter can stop between cases. Retain the actual completion
+   and hit order and let the parent apply the ordinary live-suite rules. *)
+type event = Output of string | Hit of string | End of option[I.issue]
+include .~(W.derive (type event))
+type trace = {setup : string; events : list[event]; outcome : I.completion}
+include .~(W.derive (type trace))
+
+let deadline timeout =
+  let end_ns = Int.add (Host.Platform.monotonic_ns ()) (Int.mul timeout 1000000) in
+  fun (_ : unit) -> Int.ge (Host.Platform.monotonic_ns ()) end_ns
+
+(* Bound the retained trace while it is being recorded. Reserve space for
+   the event tag and length before retaining each payload. Never restart
+   a suite after executing it, even if its output is too large. *)
+exception Trace_limit
+let trace_limit = Int.div Driver.Workers.reply_limit 2
+
+let record remaining fuel timeout suite =
+  let charge n =
+    remaining.* <- Int.sub remaining.* (Int.add n 32);
+    match Int.lt remaining.* 0 with
+    | true -> raise Trace_limit
+    | false -> ()
+  in
+  let issue_size issue = match issue with I.Failed msg -> String.length msg | _ -> 0 in
+  charge 0;
+  let setup = Core.Buffer.create () in
+  let events = [||] in
+  let append event =
+    (match event with
+     | Hit s | Output s -> charge (String.length s)
+     | End None -> charge 0
+     | End (Some issue) -> charge (issue_size issue));
+    Array.push events event
+  in
+  (* Output writes between markers form a single logical event. *)
+  let pending = Core.Buffer.create () in
+  let write buffer text =
+    remaining.* <- Int.sub remaining.* (String.length text);
+    match Int.lt remaining.* 0 with
+    | true -> raise Trace_limit
+    | false -> Core.Buffer.add_string buffer text
+  in
+  let flush (_ : unit) =
+    let text = Core.Buffer.contents pending in
+    match String.length text with
+    | 0 -> ()
+    | _ ->
+      charge 0;
+      Array.push events (Output text);
+      Core.Buffer.clear pending
+  in
+  let expect (m : Syntax.Expectation.t) =
+    flush ();
+    let w = Source.Binary.Writer.create () in
+    Source.Binary.Writer.string w m.text;
+    C.encode_span w m.payload;
+    C.encode_span w m.span;
+    append (Hit (Source.Binary.Writer.finish w))
+  in
+  let begin_test _ = {
+    I.write = write pending;
+    expect = expect;
+    finish = (fun issue -> flush (); append (End issue));
+  } in
+  let outcome = I.tests_streaming fuel (deadline timeout) (write setup) suite begin_test in
+  (match outcome with
+   | I.Setup_failed I.Timed_out -> Core.Buffer.clear setup
+   | I.Setup_failed issue -> charge (issue_size issue)
+   | _ -> ());
+  {setup = Core.Buffer.contents setup; events = Array.to_list events; outcome = outcome}
+
+let capture remaining fuel timeout suite =
+  match record remaining fuel timeout suite with
+  | trace -> Ok trace
+  | exception Trace_limit -> Error "Interpreter event stream exceeds 64 MiB"
+
+let interpret (r : request) =
+  let files : H.t[Id.t,Snap.t] = H.create 16 in
+  L.iter (fun entry -> match entry with root,path,bytes ->
+    let id = Id.create root path in
+    H.set files id (Snap.create id bytes)) r.sources;
+  let resolver = Session.Compiler.snapshot_resolver (H.find files) in
+  match C.decode_suites Host.Platform.digest resolver r.suites with
+  | Error msg -> raise (Failure msg)
+  | Ok None -> []
+  | Ok (Some (_, suites)) ->
+    (* Reserve the same maximum trace size for every suite. Once the
+       response is half full, leave unstarted suites to the parent. *)
+    let limit = trace_limit in
+    let loop room rest acc =
+      match rest, Int.lt room limit with
+      | [], _ | _, true -> L.rev acc
+      | Cons *(suite, tail), false ->
+        let available = Ptr.make limit in
+        let trace = capture available r.fuel r.timeout suite in
+        let used = Int.sub limit available.* in
+        loop (Int.sub room used) tail (Cons (Box.make (trace, acc)))
+    in
+    loop Driver.Workers.reply_limit suites []
+
+let task = Pool.task "Interpreter.Run.tests_timed" interpret
+
+let replay resolver suite (trace : trace) =
+  R.interpreted (fun output start ->
+    (match output with Some print -> print trace.setup | None -> ());
+    let rec_cases cases events =
+      match events, cases with
+      | [], _ -> trace.outcome
+      | _, [] -> raise (Failure "Extra interpreter events")
+      | _, Cons *(test, tail) ->
+        let sink : I.sink = start test in
+        let next pending =
+          match pending with
+          | [] -> raise (Failure "Missing interpreter completion")
+          | Cons *(Output text, rest) -> sink.write text; next rest
+          | Cons *(Hit bytes, rest) ->
+            let r = Source.Binary.Reader.create bytes in
+            let text = Source.Binary.Reader.string r in
+            let payload = C.decode_span resolver r in
+            let span = C.decode_span resolver r in
+            Source.Binary.Reader.check_eof r;
+            sink.expect {Syntax.Expectation.text = text; payload = payload; span = span};
+            next rest
+          | Cons *(End issue, rest) -> sink.finish issue; rec_cases tail rest
+        in
+        next events
+    in
+    rec_cases (P.cases suite) trace.events)
+
+type item = {
+  input : request;
+  result : ptr[option[result[list[result[trace,string]],Pool.error]]];
+}
+type t = {items : array[item]; remaining : ptr[int]; refill : ptr[int -> unit]}
+let create (_ : unit) = {
+  items = [||]; remaining = Ptr.make Driver.Workers.input_budget;
+  refill = Ptr.make (fun _ -> raise (Failure "Interpreter jobs have not started"));
+}
+
+(* Materialise a bounded window only when its first result is requested.
+   Each collector releases its slot on consumption. *)
+let execute jobs (queue : t) replay_actions =
+  match Array.length queue.items with
+  | 0 -> replay_actions ()
+  | count ->
+    let width = Core.Int.min Driver.Workers.reply_slots (Core.Int.min jobs count) in
+    Pool.with_pool width (fun pool ->
+      let refill index =
+        let size = Core.Int.min width (Int.sub count index) in
+        let window = L.init size (fun i -> queue.items.[Int.add index i]) in
+        let replies = Pool.map pool task (L.map (fun (x : item) -> x.input) window) in
+        let _ = L.map2_exn (fun (x : item) reply -> x.result.* <- Some reply) window replies in
+        ()
+      in
+      queue.refill.* <- refill;
+      replay_actions ())
+
+let schedule (queue : t) cache parallel jobs fuel timeout first suites =
+  let source id = (Id.root id, Id.path id, Cache.read_source cache id) in
+  let charge n s = Int.add n (Driver.Workers.string_bytes s) in
+  let source_size n triple = match triple with root,path,bytes ->
+    charge (charge (charge n root) path) bytes
+  in
+  let runner suite result = match result with
+    | Ok trace -> Ok (replay (Cache.snaps_resolver cache) suite trace)
+    | Error message -> Error message
+  in
+  let local_runner suite (_ : unit) = runner suite (capture (Ptr.make trace_limit) fuel timeout suite) in
+  let chunk group =
+    match C.encode_suite_request Host.Platform.digest (Some (first, group)) with bytes,ids ->
+    let sources = L.map source ids in
+    let size = L.fold_left source_size (charge 64 bytes) sources in
+    match Int.gt size queue.remaining.* with
+    | true -> L.map local_runner group
+    | false ->
+      queue.remaining.* <- Int.sub queue.remaining.* size;
+      let input = {suites = bytes; sources = sources; fuel = fuel; timeout = timeout} in
+      let item = {input = input; result = Ptr.make None} in
+      let index = Array.length queue.items in
+      Array.push queue.items item;
+      let next suite (_ : unit) =
+        (match item.result.* with None -> queue.refill.* index | Some _ -> ());
+        match item.result.* with
+        | None -> raise (Failure "Missing interpreter reply")
+        | Some (Error failure) -> Error (Driver.Workers.message failure)
+        | Some (Ok []) -> local_runner suite ()
+        | Some (Ok (Cons *(trace, rest))) ->
+          item.result.* <- Some (Ok rest);
+          runner suite trace
+      in
+      L.map next group
+  in
+  let start = Array.length queue.items in
+  let pending = match parallel with
+    | true -> L.concat_map chunk (Build_host.partition jobs suites)
+    | false -> L.map local_runner suites
+  in
+  let stop = Array.length queue.items in
+  (* A failed setup can skip the remaining suites in this target. Release
+     even prefetched replies whose collectors were never called. *)
+  let discard i =
+    match Int.lt i stop with
+    | false -> ()
+    | true ->
+      let item = queue.items.[i] in
+      item.result.* <- None;
+      discard (Int.add i 1)
+  in
+  fun (_ : unit) ->
+    match R.run_independent_suites pending print_string first suites with
+    | report -> discard start; report
+    | exception e -> discard start; raise e

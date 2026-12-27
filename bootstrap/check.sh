@@ -48,6 +48,10 @@ else
 fi
 echo 'Self-hosted stag2_build fixed point passed'
 
+"$host" "$build_js" compile --target=js -o "$out/process_batch_test.mjs" process_batch_test
+"$host" "$out/process_batch_test.mjs" "$(command -v node)"
+"$host" "$build_js" compile --target=js -o "$out/parallel_ir_test.mjs" parallel_ir_test
+"$host" "$out/parallel_ir_test.mjs"
 "$host" "$build_js" compile --target=js -o "$out/layers.mjs" check_layers
 # Audit the compiler source trees even if excluded by local project settings.
 find frontend backends build_system cli sink/sink \
@@ -88,6 +92,9 @@ echo 'Default Stag 2 library and test suites passed under --js'
 
 # The project tests exercise native benchmarks and JIT execution too.
 make native-assets
+# Exercise native task initialisation before the parent and workers enter Pool.main.
+"$host" "$build_js" compile --target=native -O0 -j 2 -o "$out/parallel_ir_test" parallel_ir_test
+"$out/parallel_ir_test"
 bash cli/app/test.sh "$out/stag2.mjs" "$out/cli-project"
 bash build_system/build_app/test.sh "$build_js" "$out/build-project"
 bash build_system/build_app/test-platform.sh "$build_js"

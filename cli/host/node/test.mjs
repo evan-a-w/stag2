@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { closeSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { createServer } from 'node:net'
+import { once } from 'node:events'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import * as host from './platform.mjs'
@@ -210,6 +213,62 @@ try {
     const [doneId, outcome] = res._0
     assert.deepEqual(outcome, { $tag: 'Exited', _0: 0n })
     assert.ok(remainingProcs.delete(doneId))
+  }
+
+  // A TERM-ignoring grandchild keeps a socket open. Closing it shows we
+  // cancelled the whole group without relying on zombie reaping latency.
+  if (process.platform !== 'win32') {
+    const socket = join(dir, 'tree.sock')
+    const server = createServer()
+    server.listen(socket)
+    await once(server, 'listening')
+    try {
+      const guest = `
+        process.on('SIGTERM', () => {})
+        require('node:net').connect(${JSON.stringify(socket)})
+        setTimeout(() => process.exit(1), 5000)
+      `
+      const leader = `
+        require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(guest)}])
+      `
+      const tree = ok(host.spawn_async(mkArray([process.execPath, '-e', leader].map(encode)),
+        { $tag: 'Null' }, { $tag: 'Null' }, { $tag: 'Null' }))
+      const [peer] = await once(server, 'connection', {signal: AbortSignal.timeout(5000)})
+      const closed = once(peer, 'close', {signal: AbortSignal.timeout(2000)})
+      ok(host.kill_process(tree))
+      const result = ok(host.wait_any(mkList([tree]), 2000n))
+      assert.equal(result.$tag, 'Some')
+      assert.equal(result._0[1].$tag, 'Signaled')
+      await closed
+
+      // An inner suite timeout must reap the worker's child as well.
+      const app = fileURLToPath(new URL('../../../build_system/build_app/', import.meta.url))
+      const bundle = join(dir, 'hang.mjs')
+      const spec = join(dir, 'spec.json')
+      const errors = join(dir, 'coord.err')
+      writeFileSync(bundle, `
+        import { spawn } from 'node:child_process'
+        export default function run() {
+          spawn(process.execPath, ['-e', ${JSON.stringify(guest)}])
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000)
+        }
+      `)
+      writeFileSync(spec, JSON.stringify({
+        execPath: process.execPath, stackFlags: [], worker: join(app, 'js_test_worker.mjs'),
+        bundle, tasks: [{idx: 0, out: join(dir, 'result.json')}],
+        workerCount: 1, isolate: false, suiteTimeoutMs: 1500
+      }))
+      const cmd = mkArray([process.execPath, join(app, 'js_test_coord.mjs'), spec].map(encode))
+      const coord = ok(host.spawn_async(cmd, { $tag: 'Null' }, { $tag: 'Null' },
+        { $tag: 'File', _0: encode(errors) }))
+      const [descendant] = await once(server, 'connection', {signal: AbortSignal.timeout(4000)})
+      const gone = once(descendant, 'close', {signal: AbortSignal.timeout(3500)})
+      assert.equal(ok(host.wait_any(mkList([coord]), 3000n)).$tag, 'Some')
+      assert.match(readFileSync(errors, 'utf8'), /timed out \(suite 0\)/)
+      await gone
+    } finally {
+      server.close()
+    }
   }
 
   // Kill p3 and verify Signaled 9 (SIGKILL)

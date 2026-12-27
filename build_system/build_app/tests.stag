@@ -31,17 +31,13 @@ let parse args =
   let loop opt rest names backend_opt jobs_opt =
     match rest with
     | [] ->
-      (match opt, backend_opt, jobs_opt with
-       | Some _, (None | Some (Executable _)), _ -> Error None
-       (* Accept -j for CLI parity with --js. ORC runs one synchronous
-          batch in suite order regardless of the concurrency limit. *)
-       | _, Some (Jit _), limit ->
-         let level = Driver.Opt_level.default Driver.Opt_level.O0 opt in
-         Ok {names = L.rev names; backend = Jit level; jobs = (match limit with None -> 1 | Some n -> n)}
-       | None, Some (Executable Js), Some n -> Ok {names = L.rev names; backend = Executable Js; jobs = n}
-       | None, Some b, None -> Ok {names = L.rev names; backend = b; jobs = 1}
-       | None, None, None -> Ok {names = L.rev names; backend = Executable (Interpret None); jobs = 1}
-       | _ -> Error (Some "-j/--jobs is only supported with --js or --jit"))
+      let jobs = match jobs_opt with None -> 1 | Some n -> n in
+      let finish backend = Ok {names = L.rev names; backend = backend; jobs = jobs} in
+      (match opt, backend_opt with
+       | _, Some (Jit _) -> finish (Jit (Driver.Opt_level.default Driver.Opt_level.O0 opt))
+       | None, Some b -> finish b
+       | None, None -> finish (Executable (Interpret None))
+       | Some _, _ -> Error None)
     | Cons *("--js", tail) | Cons *("-js", tail) ->
       (match backend_opt with
        | Some _ -> Error None
@@ -243,102 +239,114 @@ let run (project : Discovery.t) cache files make_plan options =
     | Executable (Interpret _) -> false
     | Jit _ | Executable Js -> true
   in
-  let execute_suites backend target p suite_key_opt res =
-    let timeout backend = Project.Settings.timeout_ms project.settings backend (T.directory target) in
-    match res with
-    | None -> clear_tests target
-    | Some (first, suites) ->
-      let problem =
-        match backend with
-        | Js -> Executable.Program.suites_dependency Executable.Program.Javascript suites
-        | Interpret _ -> Executable.Program.suites_dependency Executable.Program.Interpreter suites
-      in
-      match problem with
-      | Some d -> errors [d]
-      | None ->
-      match backend with
-      | Js ->
-        (match Discovery.resolve_js_externals project.root Host.Js_import.js_import_url p with
-         | Error d -> errors [d]
-         | Ok urls ->
-           let prepare =
-             Js_test.prepare_cached cache suite_key_opt urls options.jobs (timeout Project.Settings.Js)
-           in
-           report_result target (R.run_suites prepare print_string first suites))
-      | Interpret fuel ->
-        let start (_ : unit) =
-          let limit = Int.mul (timeout Project.Settings.Interpreter) 1000000 in
-          let deadline = Int.add (Host.Platform.monotonic_ns ()) limit in
-          fun (_ : unit) -> Int.ge (Host.Platform.monotonic_ns ()) deadline
+  (* All targets share one queue. Replay checks and results in selection order
+     so that diagnostics and correction conflicts are independent of timing. *)
+  Build_host.with_batch options.jobs (fun batch ->
+    let actions : array[unit -> unit] = [||] in
+    let defer action = Array.push actions action in
+    let work = Interpret_jobs.create () in
+    let share = Core.Int.max 1 (Int.div options.jobs (Core.Int.max 1 (L.length selected))) in
+    let execute_suites backend target p suite_key_opt res =
+      let timeout backend = Project.Settings.timeout_ms project.settings backend (T.directory target) in
+      match res with
+      | None -> defer (fun _ -> clear_tests target)
+      | Some (first, suites) ->
+        let problem =
+          match backend with
+          | Js -> Executable.Program.suites_dependency Executable.Program.Javascript suites
+          | Interpret _ -> Executable.Program.suites_dependency Executable.Program.Interpreter suites
         in
-        report_result target (R.run_suites (R.interpret_timed fuel start) print_string first suites)
-  in
-  let run_target pair =
-    match pair with
-    | target, p ->
-      let units = T.units target in
-      let files_sel = L.map (fun (u : T.Unit.t) -> u.implementation) units in
-      let pkey_opt = Cache.plan_key cache p in
-      let suite_key_opt =
-        Core.Option.map (fun pkey -> Cache.suites_key cache pkey files_sel) pkey_opt
-      in
-      let with_program use =
-        ensure_loaded p;
-        let sub = F.project_report files p in
-        Cli.settle files;
-        match Cli.current sub with
-        | Error (warnings, failures) ->
-          report_warnings warnings;
-          checked p failures;
-          L.iter report_failure failures
-        | Ok program ->
-          checked p [];
-          let warnings = Session.Compiler.warning_groups program in
-          report_warnings warnings;
-          use program warnings
-      in
-      let hit warnings = checked p []; report_warnings warnings in
-      match options.backend with
-      | Jit opt ->
-        let key = Core.Option.map (fun k -> Cache.jit_suite_key cache k opt) suite_key_opt in
-        let run result = match result with
-          | None -> clear_tests target
-          | Some (first,bundles) ->
-            let inputs = Discovery.native_inputs opt project.root (Cache.native_dir cache) p in
-            let timeout = Project.Settings.timeout_ms project.settings Project.Settings.Jit (T.directory target) in
-            report_result target (Jit.run inputs timeout first bundles) in
-        (match (match key with Some k -> Cache.read_jit cache k | None -> None) with
-         | Some item -> hit item.warnings; run item.value
-         | None -> with_program (fun program warnings ->
-           match Jit.lower opt program files_sel with
-           | Error d -> errors [d]
-           | Ok res ->
-             (match key with None -> () | Some k -> Cache.write_jit cache k {Executable.Codec.value = res; warnings = warnings});
-             run res))
-      | Executable backend ->
-        let cached = match pkey_opt with
-          | Some pkey -> Cache.read_suites cache pkey files_sel
-          | None -> None in
-        match cached with
-        | Some item -> hit item.warnings; execute_suites backend target p suite_key_opt item.value
-        | None -> with_program (fun program warnings ->
-          match Session.Compiler.tests program files_sel with
-            | Error d -> errors [d]
-            | Ok res ->
-              (match pkey_opt with
-               | None -> ()
-               | Some pkey -> Cache.write_suites cache pkey files_sel {Executable.Codec.value = res; warnings = warnings});
-              execute_suites backend target p suite_key_opt res)
-  in
-  let plan target =
-    let stanza = T.declared target in
-    match stanza.compiled_only, is_compiled with
-    | true, false -> print_endline (S.append stanza.name.text ": tests skipped (compiled_only)")
-    | _ ->
-      match make_plan stanza.name with
-      | Error ds -> errors ds
-      | Ok p -> run_target (P.root p, p)
-  in
-  L.iter (attempt plan) selected;
-  Core.Map.iter (fun file proposal -> attempt (save file) proposal) corrections.*;
-  Core.Bool.not failed.*
+        match problem with
+        | Some d -> defer (fun _ -> errors [d])
+        | None ->
+        match backend with
+        | Js ->
+          (match Discovery.resolve_js_externals project.root Host.Js_import.js_import_url p with
+           | Error d -> defer (fun _ -> errors [d])
+           | Ok urls ->
+             let collect = Js_test.schedule batch cache suite_key_opt urls share (timeout Project.Settings.Js) suites in
+             defer (fun _ -> report_result target (R.run_suites (fun _ -> collect ()) print_string first suites)))
+        | Interpret fuel ->
+          let limit = timeout Project.Settings.Interpreter in
+          let collect = Interpret_jobs.schedule work cache (Int.gt options.jobs 1) share fuel limit first suites in
+          defer (fun _ -> report_result target (collect ()))
+    in
+    let run_target pair =
+      match pair with
+      | target, p ->
+        let units = T.units target in
+        let files_sel = L.map (fun (u : T.Unit.t) -> u.implementation) units in
+        let pkey_opt = Cache.plan_key cache p in
+        let suite_key_opt =
+          Core.Option.map (fun pkey -> Cache.suites_key cache pkey files_sel) pkey_opt
+        in
+        let with_program use =
+          ensure_loaded p;
+          let sub = F.project_report files p in
+          Cli.settle files;
+          match Cli.current sub with
+          | Error (warnings, failures) ->
+            defer (fun _ ->
+              report_warnings warnings;
+              checked p failures;
+              L.iter report_failure failures)
+          | Ok program ->
+            let warnings = Session.Compiler.warning_groups program in
+            defer (fun _ -> checked p []; report_warnings warnings);
+            use program warnings
+        in
+        let hit warnings = defer (fun _ -> checked p []; report_warnings warnings) in
+        match options.backend with
+        | Jit opt ->
+          let key = Core.Option.map (fun k -> Cache.jit_suite_key cache k opt) suite_key_opt in
+          let run result = match result with
+            | None -> defer (fun _ -> clear_tests target)
+            | Some (first,bundles) ->
+              let inputs = Discovery.native_inputs opt project.root (Cache.native_dir cache) p in
+              let timeout = Project.Settings.timeout_ms project.settings Project.Settings.Jit (T.directory target) in
+              let collect = Jit.schedule batch inputs timeout first bundles in
+              defer (fun _ -> report_result target (collect ())) in
+          (match (match key with Some k -> Cache.read_jit cache k | None -> None) with
+           | Some item -> hit item.warnings; run item.value
+           | None -> with_program (fun program warnings ->
+             match Jit.lower opt program files_sel with
+             | Error d -> defer (fun _ -> errors [d])
+             | Ok res ->
+               (match key with None -> () | Some k -> Cache.write_jit cache k {Executable.Codec.value = res; warnings = warnings});
+               run res))
+        | Executable backend ->
+          let cached = match pkey_opt with
+            | Some pkey -> Cache.read_suites cache pkey files_sel
+            | None -> None in
+          match cached with
+          | Some item -> hit item.warnings; execute_suites backend target p suite_key_opt item.value
+          | None -> with_program (fun program warnings ->
+            match Session.Compiler.tests program files_sel with
+              | Error d -> defer (fun _ -> errors [d])
+              | Ok res ->
+                (match pkey_opt with
+                 | None -> ()
+                 | Some pkey -> Cache.write_suites cache pkey files_sel {Executable.Codec.value = res; warnings = warnings});
+                execute_suites backend target p suite_key_opt res)
+    in
+    let plan target =
+      let stanza = T.declared target in
+      match stanza.compiled_only, is_compiled with
+      | true, false -> defer (fun _ -> print_endline (S.append stanza.name.text ": tests skipped (compiled_only)"))
+      | _ ->
+        match make_plan stanza.name with
+        | Error ds -> defer (fun _ -> errors ds)
+        | Ok p -> run_target (P.root p, p)
+    in
+    let schedule target =
+      match plan target with
+      | () -> ()
+      | exception Sys_error message -> defer (fun _ -> fail message)
+    in
+    L.iter schedule selected;
+    Build_host.execute batch;
+    Interpret_jobs.execute options.jobs work (fun _ ->
+      Array.iter (fun action -> attempt action ()) actions);
+    Core.Map.iter (fun file proposal -> attempt (save file) proposal) corrections.*;
+    Core.Bool.not failed.*
+)

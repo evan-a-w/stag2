@@ -8,13 +8,15 @@ if ! command -v node >/dev/null; then
   echo 'Install Node.js 24 and put node on PATH.' >&2
   exit 1
 fi
-if ! node --input-type=module -e 'import "./cli/host/node/platform.mjs"'; then
-  echo 'Cannot load the bootstrap host module. Check the checkout and use Node.js 24.' >&2
-  exit 1
-fi
-
 if [[ ! -f sink/sink/stag || ! -f stag-stdlib/stdlib/prelude/prelude.stag ]]; then
   echo 'Missing dependency sources. Run git submodule update --init --recursive' >&2
+  exit 1
+fi
+if ! node --input-type=module -e '
+  import { bootstrapModules } from "./cli/host/node/platform.mjs"
+  for (const url of bootstrapModules) await import(url)
+'; then
+  echo 'Cannot load the bootstrap modules. Check the checkout and submodules and use Node.js 24.' >&2
   exit 1
 fi
 if [[ -e .git ]]; then

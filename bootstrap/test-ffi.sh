@@ -240,7 +240,7 @@ grep -q 'checkpoint 999 999' suite.err
 (
   export STAG_CACHE_DIR="$PWD/levels" STAG_CACHE=1
   for level in -O0 -O2; do
-    driver "$@" compile --target=native "$level" -o run app
+    driver "$@" compile --target=native -j 2 "$level" -o run app
     test "$(./run)" = 42
     test "$(driver "$@" exec --jit "$level" app)" = 42
     driver "$@" test --jit "$level" suite
@@ -259,7 +259,7 @@ test "$(driver "$@" exec --jit -O2 guest -- -O4)" = -O4
 driver "$@" compile --target=llvm -o guest.ll guest
 test -s guest.ll
 driver "$@" bench -Ofoo
-for flags in 'compile --target=llvm -O2 guest' 'compile --target -O2 native app' '-O2 exec --jit app' 'compile --target=browser -O2 guest' 'test --js -O2 suite' 'test --jit -O4' 'exec --jit -O4 app' 'compile -O4 --target=native app' 'test -O1' 'exec -O0 app' 'compile --target=js -O3 app'; do
+for flags in 'compile --target=js --fast-build app' 'compile --target=native --fast-build --codegen-units 2 app' 'compile --target=native --fast-build --fast-build app' 'compile --target=native --codegen-units 0 app' 'compile --target=js --codegen-units 2 app' 'compile --target=native --lto=full app' 'compile --target=native --lto=none --lto=thin app' 'compile -j 0 --target=native app' 'compile -j 2 --jobs=3 --target=native app' 'compile --target=llvm -O2 guest' 'compile --target -O2 native app' '-O2 exec --jit app' 'compile --target=browser -O2 guest' 'test --js -O2 suite' 'test --jit -O4' 'exec --jit -O4 app' 'compile -O4 --target=native app' 'test -O1' 'exec -O0 app' 'compile --target=js -O3 app'; do
   status=0
   driver "$@" $flags 2>err || status=$?
   test "$status" = 2
@@ -337,6 +337,30 @@ for level in -O0 -O2; do
   test "$("./inline$level")" = 889
   test "$(driver "$@" exec --jit "$level" inline_app)" = 889
 done
+driver "$@" compile --target=native --fast-build -j 2 -o fast-inline inline_app
+test "$(./fast-inline)" = 889
+for jobs in 1 2; do
+  STAG_CACHE=0 driver "$@" compile --target=native -O2 --codegen-units 2 -j "$jobs" -o "split-$jobs" inline_app
+  test "$(./split-"$jobs")" = 889
+done
+cmp split-1 split-2
+split_binaries=(split-2)
+# ThinLTO requires a linker with the LLVM plugin or native bitcode support.
+if ! "$packaged" && printf 'int main(void) { return 0; }\n' |
+    "${STAG2_CLANG:-clang}" -x c - -flto=thin -flto-jobs=2 -o thin-probe 2>/dev/null; then
+  driver "$@" compile --target=native -O2 --codegen-units 2 --lto=thin -j 2 -o split-thin inline_app
+  test "$(./split-thin)" = 889
+  split_binaries+=(split-thin)
+else
+  echo 'Skipping ThinLTO inlining check (packaged test or unsupported linker)' >&2
+fi
+for binary in "${split_binaries[@]}"; do
+  objdump -d "$binary" > "$binary.dis"
+  if grep -Eq '(callq?|bl)[[:space:]].*(stag_inline_probe_add|stag_rt_ffi_enter)' "$binary.dis"; then
+    echo "Expected $binary to inline the noalloc helper without an FFI transition" >&2
+    exit 1
+  fi
+done
 # Verify cross-module C inlining in AOT -O2 (vs direct call at -O0) and absence of ffi_enter.
 objdump -d inline-O0 > inline-O0.dis
 objdump -d inline-O2 > inline-O2.dis
@@ -362,6 +386,59 @@ if [[ -n ${STAG2_JIT:-} ]] && command -v opt >/dev/null 2>&1; then
     echo "Unexpected stag_rt_ffi_enter call in linked IR for [@@noalloc] program" >&2
     exit 1
   fi
+fi
+
+# Cross the automatic split threshold with live calls to a noalloc C function.
+# The recorder counts LLVM object compilations, excluding the C object and link.
+if ! "$packaged"; then
+  (
+    steps=256
+    calls=64
+    mkdir split_app
+    echo '(executable (name split_app) (libraries inline_lib))' > split_app/stag
+    {
+      echo 'let step0 x = x'
+      for ((i=1; i<=steps; i++)); do
+        echo "let step$i x ="
+        for ((j=0; j<calls; j++)); do
+          echo '  let nonrec x = Inline_lib.Api.probe_add 0 x in'
+        done
+        echo "  step$((i-1)) x"
+      done
+      echo "let _ = print_int (step$steps 0)"
+    } > split_app/main.stag
+    export REAL_CLANG="${STAG2_CLANG:-clang}" LLVM_OBJECTS="$PWD/objects"
+    export STAG2_CLANG="$PWD/record-clang" STAG_CACHE_DIR="$PWD/split-cache"
+    cat > record-clang <<'EOF'
+#!/bin/sh
+for arg do
+  if [ "$arg" = -c ]; then
+    for file do
+      case "$file" in *.ll) echo object >> "$LLVM_OBJECTS"; break;; esac
+    done
+    break
+  fi
+done
+exec "$REAL_CLANG" "$@"
+EOF
+    chmod +x record-clang
+    check_split() {
+      local name=$1
+      shift
+      : > "$LLVM_OBJECTS"
+      driver "$@"
+      local objects
+      objects=$(wc -l < "$LLVM_OBJECTS")
+      echo "$name compiled $objects LLVM objects"
+      test "$objects" -eq 2
+      test "$(./"$name")" = "$((3 * steps * calls))"
+    }
+    STAG_CACHE=0 check_split auto "$@" compile --target=native -O0 -j 2 -o auto split_app
+    for jobs in 1 2; do
+      STAG_CACHE=1 check_split fixed "$@" compile --target=native -O0 --codegen-units 2 -j "$jobs" -o fixed split_app
+      cmp auto fixed
+    done
+  )
 fi
 
 # Cached -O2 AOT with c_sources must not depend on STAG2_RUNTIME_BC.
