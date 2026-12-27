@@ -48,6 +48,8 @@ else
 fi
 echo 'Self-hosted stag2_build fixed point passed'
 
+"$host" "$build_js" compile --target=js -o "$out/process_batch_test.mjs" process_batch_test
+"$host" "$out/process_batch_test.mjs" "$(command -v node)"
 "$host" "$build_js" compile --target=js -o "$out/parallel_ir_test.mjs" parallel_ir_test
 "$host" "$out/parallel_ir_test.mjs"
 "$host" "$build_js" compile --target=js -o "$out/layers.mjs" check_layers

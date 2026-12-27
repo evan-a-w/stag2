@@ -21,9 +21,6 @@ let failed = false
 let nextTask = 0
 
 function killChild(child) {
-  if (child.pid) {
-    try { process.kill(-child.pid, 'SIGKILL') } catch {}
-  }
   try { child.kill('SIGKILL') } catch {}
 }
 
@@ -71,8 +68,9 @@ function runWorkerOnce(initialTask) {
   return new Promise(resolveWorker => {
     let deadline = performance.now() + suiteTimeoutMs
     const child = spawn(execPath, [...stackFlags, worker, bundle], {
-      stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
-      detached: true
+      // Stay in the coordinator's process group so outer cancellation
+      // reaches every worker even when the coordinator is unresponsive.
+      stdio: ['ignore', 'ignore', 'pipe', 'ipc']
     })
     children.add(child)
     let stderrTail = Buffer.alloc(0)

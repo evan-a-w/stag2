@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { closeSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
+import { once } from 'node:events'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import * as host from './platform.mjs'
@@ -212,26 +214,34 @@ try {
     assert.ok(remainingProcs.delete(doneId))
   }
 
-  // The leader handles TERM and can only finish once its child has exited.
+  // A TERM-ignoring grandchild keeps a socket open. Closing it shows we
+  // cancelled the whole group without relying on zombie reaping latency.
   if (process.platform !== 'win32') {
-    const ready = join(dir, 'tree.ready')
-    const leader = `
-      process.on('SIGTERM', () => {})
-      const child = require('node:child_process').spawn(process.execPath,
-        ['-e', 'setTimeout(() => process.exit(1), 5000)'])
-      child.on('spawn', () => require('node:fs').writeFileSync(${JSON.stringify(ready)}, ''))
-      child.on('exit', (_, signal) => process.exit(signal === 'SIGTERM' ? 0 : 1))
-    `
-    const tree = ok(host.spawn_async(mkArray([process.execPath, '-e', leader].map(encode)),
-      { $tag: 'Null' }, { $tag: 'Null' }, { $tag: 'Null' }))
-    for (let tries = 0; !existsSync(ready); tries++) {
-      assert.ok(tries < 200)
-      assert.equal(ok(host.wait_any(mkList([tree]), 10n)).$tag, 'None')
+    const socket = join(dir, 'tree.sock')
+    const server = createServer()
+    server.listen(socket)
+    await once(server, 'listening')
+    try {
+      const guest = `
+        process.on('SIGTERM', () => {})
+        require('node:net').connect(${JSON.stringify(socket)})
+        setTimeout(() => process.exit(1), 5000)
+      `
+      const leader = `
+        require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(guest)}])
+      `
+      const tree = ok(host.spawn_async(mkArray([process.execPath, '-e', leader].map(encode)),
+        { $tag: 'Null' }, { $tag: 'Null' }, { $tag: 'Null' }))
+      const [peer] = await once(server, 'connection', {signal: AbortSignal.timeout(5000)})
+      const closed = once(peer, 'close', {signal: AbortSignal.timeout(2000)})
+      ok(host.kill_process(tree))
+      const result = ok(host.wait_any(mkList([tree]), 2000n))
+      assert.equal(result.$tag, 'Some')
+      assert.equal(result._0[1].$tag, 'Signaled')
+      await closed
+    } finally {
+      server.close()
     }
-    ok(host.terminate_process(tree))
-    const result = ok(host.wait_any(mkList([tree]), 2000n))
-    assert.equal(result.$tag, 'Some')
-    assert.deepEqual(result._0[1], { $tag: 'Exited', _0: 0n })
   }
 
   // Kill p3 and verify Signaled 9 (SIGKILL)

@@ -703,7 +703,7 @@ function handleKillProcess(cmd) {
     p.lastSignalError = null;
     let ok = false;
     try {
-      ok = p.signal(cmd.graceful ? 'SIGTERM' : 'SIGKILL');
+      ok = p.signal('SIGKILL');
     } catch (err) {
       p.lastSignalError = err;
       ok = false;
@@ -951,13 +951,10 @@ export function wait_any(procs, timeoutMs) {
   })
 }
 
-export const terminate_process = id => signalProcess(id, true)
-export const kill_process = id => signalProcess(id, false)
-
-function signalProcess(id, graceful) {
+export function kill_process(id) {
   return attempt(() => {
     if (!coordinatorState) throw Error('ESRCH')
-    const res = coordCall({ op: 'kill_process', id: Number(id), graceful })
+    const res = coordCall({ op: 'kill_process', id: Number(id) })
     if (!res.ok) throw Error(res.error)
   })
 }

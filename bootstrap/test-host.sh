@@ -22,6 +22,8 @@ trap 'rm -rf "$work"' EXIT
 "${STAG2_NODE:-node}" cli/host/node/test.mjs
 compiler=$root/_build/stag2
 builder=$root/_build/stag2_build
+"$builder" compile --target=native -O0 -o "$work/process-batch" process_batch_test
+"$work/process-batch" "${STAG2_NODE:-$(command -v node)}"
 mkdir "$work/app" "$work/checks"
 touch "$work/stag-project"
 echo '(executable (name demo))' > "$work/app/stag"

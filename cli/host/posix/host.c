@@ -997,16 +997,13 @@ int64_t host_wait_any(Str ids_bytes, int64_t timeout_ms, int64_t *out_id, int64_
   }
 }
 
-static int64_t signal_async_group(int64_t id, int sig) {
+int64_t host_kill_process(int64_t id) {
   size_t idx;
   if (!find_async_proc(id, &idx)) return ESRCH;
   /* Only signal groups whose leader we still own and have not reaped. */
-  if (kill(-async_procs[idx].pid, sig) < 0 && errno != ESRCH) return errno;
+  if (kill(-async_procs[idx].pid, SIGKILL) < 0 && errno != ESRCH) return errno;
   return 0;
 }
-
-int64_t host_terminate_process(int64_t id) { return signal_async_group(id, SIGTERM); }
-int64_t host_kill_process(int64_t id) { return signal_async_group(id, SIGKILL); }
 
 
 int64_t host_read_stdin(Str *out) {
