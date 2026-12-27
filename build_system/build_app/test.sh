@@ -385,12 +385,21 @@ STAG
   echo '(library (name base))' >base/stag
   echo 'type t = Value of int' >base/data.stag
   echo '(library (name left) (libraries base))' >left/stag
-  echo 'let x = Base.Data.Value 42' >left/source.stag
+  echo 'let x = Base.Data.Value 21' >left/source.stag
   echo 'val x : Base.Data.t' >left/source.stagi
   echo '(library (name right) (libraries base))' >right/stag
   echo 'let read x = match x with Base.Data.Value n -> n' >right/sink.stag
-  echo '(executable (name diamond) (libraries left right))' >app/stag
-  echo 'let _ = print_int (Right.Sink.read Left.Source.x)' >app/main.stag
+  # A second fork after the join forces the scheduler to rebuild a pool
+  # with the checked dependencies from the first pool.
+  mkdir bridge east west
+  echo '(library (name bridge) (libraries left right))' >bridge/stag
+  echo 'let n = Right.Sink.read Left.Source.x' >bridge/result.stag
+  for side in east west; do
+    echo "(library (name $side) (libraries bridge))" >"$side/stag"
+    echo 'let n = Bridge.Result.n' >"$side/result.stag"
+  done
+  echo '(executable (name diamond) (libraries east west))' >app/stag
+  echo 'let _ = print_int (Int.add East.Result.n West.Result.n)' >app/main.stag
   for jobs in 1 2; do
     run_build compile --target=js -j "$jobs" -o "diamond-$jobs.mjs" diamond
     test "$(node "diamond-$jobs.mjs")" = 42
@@ -399,7 +408,7 @@ STAG
   test ! -e "$STAG_CACHE_DIR"
   STAG_CACHE=1 run_build compile --target=js -j 2 -o cached.mjs diamond
   cmp cached.mjs diamond-1.mjs
-  echo 'let _ = print_int (Int.add 1 (Right.Sink.read Left.Source.x))' >app/main.stag
+  echo 'let n = Int.add 1 Bridge.Result.n' >east/result.stag
   STAG_CACHE=1 run_build compile --target=js -j 2 -o edited.mjs diamond
   test "$(node edited.mjs)" = 43
   echo 'let x = missing_left' >left/source.stag

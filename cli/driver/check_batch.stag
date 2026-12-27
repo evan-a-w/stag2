@@ -83,7 +83,7 @@ let check (r : request) =
     H.set decoded r.target.id body;
     let bytes = C.encode_group_for r.workspace digest deps body in
     (* Let the parent use its ordinary checker for an oversized reply. *)
-    match Int.gt (String.length bytes) Workers.input_budget with
+    match Int.gt (String.length bytes) Workers.reply_limit with
     | true -> None
     | false -> Some bytes
 
@@ -185,16 +185,17 @@ let run jobs workspace (store : F.Store.t) read entries =
     | false -> None
     | true -> Some {entry = entry; target = target; size = size; handle = Pool.submit pool task req}
   in
+  let publish (entry : F.batch_group) target bytes =
+    match accept target bytes with
+    | false -> raise (Sys_error "Compiler worker returned an invalid typed group")
+    | true -> match entry.key with None -> () | Some key -> store.write key bytes
+  in
   let collect pool active =
     match Pool.wait_any pool (L.map (fun (r : running) -> r.handle) active) with
     | Some (index, Ok (Some bytes)) ->
       let r = L.nth_exn active index in
-      (match accept r.target bytes with
-       | false -> raise (Sys_error "Compiler worker returned an invalid typed group")
-       | true ->
-         (match r.entry.key with None -> () | Some key -> store.write key bytes);
-         let rest = L.append (L.take index active) (L.drop (Core.Int.succ index) active) in
-         Some rest)
+      let rest = L.append (L.take index active) (L.drop (Core.Int.succ index) active) in
+      Some (r.entry, r.target, bytes, rest)
     (* Replay source errors through the normal observer to preserve
        diagnostic order, origins, prior warnings and correction ownership. *)
     | Some (_, Ok None) -> None
@@ -214,7 +215,7 @@ let run jobs workspace (store : F.Store.t) read entries =
       let rest = L.filter (fun (e : F.batch_group) -> Core.Bool.not (Int.equal e.id entry.id)) pending in
       let tail = match active with [] -> Int.equal (width pending) 1 | _ -> false in
       (match tail with
-       | true -> Some pending
+       | true -> Some (pending, None)
        | false ->
          let target = describe entry in
          match cached entry target with
@@ -232,16 +233,19 @@ let run jobs workspace (store : F.Store.t) read entries =
            | None, Cons _ ->
              (match collect pool active with
               | None -> None
-              | Some jobs -> schedule pool limit pending jobs)
+              | Some (item, group, bytes, jobs) -> publish item group bytes; schedule pool limit pending jobs)
            | None, [] ->
              match local_check entry target with
              | false -> None
              | true -> schedule pool limit rest active)
-    | None, [] -> (match pending with [] -> Some [] | _ -> None)
+    | None, [] -> (match pending with [] -> Some ([], None) | _ -> None)
     | None, _ ->
       match collect pool active with
       | None -> None
-      | Some jobs -> schedule pool limit pending jobs
+      (* At a dependency bottleneck every worker is idle. Release their
+         heaps before decoding the final reply into the parent heap. *)
+      | Some (item, group, bytes, []) -> Some (pending, Some (item, group, bytes))
+      | Some (item, group, bytes, jobs) -> publish item group bytes; schedule pool limit pending jobs
   in
   (* Release worker heaps before processing the serial tail. In particular
      the root executable can use all dependency bodies directly. *)
@@ -257,6 +261,16 @@ let run jobs workspace (store : F.Store.t) read entries =
         | false -> None
         | true -> serial rest
   in
+  let resume pending =
+    match Core.Int.min jobs (width pending) with
+    | 0 | 1 -> serial pending
+    | n ->
+      let workers = Core.Int.min n Workers.reply_slots in
+      match Pool.with_pool workers (fun pool -> schedule pool workers pending []) with
+      | None -> None
+      | Some (tail, None) -> serial tail
+      | Some (rest, Some (item, group, bytes)) -> publish item group bytes; resume rest
+  in
   (* Avoid starting workers on a fully cached project. *)
   let start pending =
     match pending with
@@ -267,11 +281,6 @@ let run jobs workspace (store : F.Store.t) read entries =
       | false ->
         match Core.Int.min jobs (width pending) with
         | 0 | 1 -> None
-        | n ->
-          let workers = Core.Int.min n (Int.div Workers.reply_budget Workers.input_budget) in
-          let ranked = prioritise (fun e -> group_bytes (describe e)) pending in
-          match Pool.with_pool workers (fun pool -> schedule pool workers ranked []) with
-          | None -> None
-          | Some tail -> serial tail
+        | _ -> resume (prioritise (fun e -> group_bytes (describe e)) pending)
   in
   start entries
