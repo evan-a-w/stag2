@@ -41,7 +41,7 @@ Use `stag-build test -j 4` to run up to four test workers across selected target
 
 Use `stag-build compile -j 4 --target=native demo` to limit parallel checking, IR optimisation, LLVM emission and Clang compilation to four jobs. The default follows the host CPU count. Use `-j 1` for serial compilation. Worker processes exchange checked groups directly, including when `STAG_CACHE=0`.
 
-Native project builds default to a single LLVM module at `-O2`. To compile several modules concurrently, try `stag-build compile --target=native --codegen-units 4 demo`. This can change inlining and runtime speed. The requested unit count is independent of `-j`. Add `--lto=thin` to enable ThinLTO with a compatible Clang and linker. The default is `--lto=none`.
+Native project builds default to a single LLVM module at `-O2`. To compile several modules concurrently, try `stag-build compile --target=native --codegen-units 4 demo`. This can change inlining and runtime speed. The requested unit count is an upper bound, independent of `-j`. The compiler skips empty units and caps the output at 256 object files. Add `--lto=thin` to enable ThinLTO with a compatible Clang and linker. The default is `--lto=none`.
 
 For development, `nix develop` supplies Git, Make, Node.js 24, Clang 21 and the JIT worker. Run `make` in that shell to build into `_build/`. Outside Nix, set `STAG2_JIT` to the worker executable and `STAG2_CLANG` to Clang if it isn't on PATH.
 

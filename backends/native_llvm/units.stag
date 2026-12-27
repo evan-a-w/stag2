@@ -9,15 +9,28 @@ module P = Native_ir.Program
 
 type linkage = Definition | Inline | Declaration
 
-type info = {fn : F.t; weight : int; calls : list[int]; addresses : list[int]; foreign : bool}
+type info = {
+  fn : F.t; weight : int; calls : list[int]; addresses : list[int];
+  globals : list[int]; statics : list[int]; foreign : bool;
+}
+
+type shard = {
+  functions : list[linkage * F.t];
+  globals : list[P.global];
+  statics : list[int * P.static_data];
+}
 
 let describe (fn : F.t) =
   let calls = Ptr.make [] in
   let addresses = Ptr.make [] in
+  let globals = Ptr.make [] in
+  let statics = Ptr.make [] in
   let foreign = Ptr.make false in
   let call id = calls.* <- Cons (Box.make (id, calls.*)) in
   let instruction (i : X.t) =
     match i.op with
+    | X.Global_addr id -> globals.* <- Cons (Box.make (id, globals.*))
+    | X.Static_addr id -> statics.* <- Cons (Box.make (id, statics.*))
     | X.Fn_addr id -> addresses.* <- Cons (Box.make (id, addresses.*))
     | X.Direct_call (id, _, _) -> call id
     | X.Extern_c_call (_, _, _) -> foreign.* <- true
@@ -29,7 +42,8 @@ let describe (fn : F.t) =
     I.add total (I.succ (L.length b.body))
   in
   let weight = L.fold_left block 1 fn.blocks in
-  {fn = fn; weight = weight; calls = L.rev calls.*; addresses = addresses.*; foreign = foreign.*}
+  {fn = fn; weight = weight; calls = L.rev calls.*; addresses = addresses.*;
+   globals = globals.*; statics = statics.*; foreign = foreign.*}
 
 (* Pack whole source modules, splitting oversized modules along direct call
    chains. Neither placement nor the order of definitions depends on job count.
@@ -39,7 +53,9 @@ let partition requested source (p : P.t) =
   (match I.gt requested 0 with
    | true -> ()
    | false -> raise (Invalid_argument "codegen unit count must be positive"));
-  let count = I.min requested (L.length items) in
+  (* Bound object-file fanout and linker argument size independently of
+     the number of worker processes or cores on the build host. *)
+  let count = I.min 256 (I.min requested (L.length items)) in
   let total = L.fold_left (fun n (x : info) -> I.add n x.weight) 0 items in
   let capacity = I.succ (I.div (I.pred total) count) in
   let loads = Array.init count (fun _ -> 0) in
@@ -97,34 +113,53 @@ let partition requested source (p : P.t) =
       L.iter (fun (x : info) -> visit (lightest ()) [x.fn.id]) xs
   in
   L.iter assign (L.sort compare (L.map cluster (H.to_list modules)));
-  let unit_at i =
-    let own (x : info) = I.equal (H.find_exn owners x.fn.id) i in
-    let called : H.t[int,unit] = H.create 64 in
-    L.iter (fun (x : info) -> match own x with
-      | true -> L.iter (fun id -> H.set called id ()) x.calls
-      | false -> ()) items;
-    let referenced : H.t[int,unit] = H.create 64 in
-    let reference id = H.set referenced id () in
+  let owned = Array.init count (fun _ -> []) in
+  L.iter (fun (x : info) ->
+    let i = H.find_exn owners x.fn.id in
+    owned.[i] <- Cons (Box.make (x, owned.[i]))) items;
+  let globals = H.create 64 in
+  let statics = H.create 64 in
+  L.iter (fun (g : P.global) -> H.set globals g.id g) p.globals;
+  L.iter (fun pair -> match pair with id,value -> H.set statics id value) p.statics;
+  let ordered table =
+    L.sort (fun a b -> match a,b with (i,_),(j,_) -> I.compare i j) (H.to_list table)
+  in
+  let build i definitions =
+    let functions : H.t[int,linkage] = H.create 64 in
+    let data = H.create 16 in
+    let storage = H.create 16 in
+    let reference id =
+      match H.mem functions id with
+      | true -> ()
+      | false -> H.set functions id Declaration
+    in
+    let scan (x : info) =
+      L.iter reference x.calls;
+      L.iter reference x.addresses;
+      L.iter (fun id -> H.set data id (H.find_exn statics id)) x.statics;
+      L.iter (fun id -> H.set storage id (H.find_exn globals id)) x.globals
+    in
+    L.iter (fun (x : info) -> H.set functions x.fn.id Definition) definitions;
     (match i with
-     | 0 ->
-       L.iter (fun pair -> match pair with
+     | 0 -> L.iter (fun pair -> match pair with
          | _, P.Closure id -> reference id
          | _, P.Bytes _ -> ()) p.statics
      | _ -> ());
-    (* Inlining candidates are direct callees only. Their own call sites
-       and function pointers still require declarations. *)
-    let definition (x : info) =
-      match own x, x.foreign, I.le x.weight 26, H.mem called x.fn.id with
-      | true, _, _, _ -> Some Definition
-      | false, false, true, true -> Some Inline
-      | _ -> None
+    (* Copy only direct callees of real definitions. Copies add references
+       but never trigger another round of copying. *)
+    let candidate id =
+      let x = H.find_exn index id in
+      match H.find functions id, x.foreign, I.le x.weight 26 with
+      | Some Declaration, false, true -> H.set functions id Inline; scan x
+      | _ -> ()
     in
-    L.iter (fun (x : info) -> match definition x with
-      | None -> ()
-      | Some _ -> L.iter reference x.calls; L.iter reference x.addresses) items;
-    L.filter_map (fun (x : info) -> match definition x, H.mem referenced x.fn.id with
-      | Some kind, _ -> Some (kind, x.fn)
-      | None, true -> Some (Declaration, x.fn)
-      | _ -> None) items
+    L.iter (fun (x : info) -> scan x; L.iter candidate x.calls) definitions;
+    let entry pair = match pair with id,kind -> (kind, (H.find_exn index id).fn) in
+    {functions = L.map entry (ordered functions);
+     globals = L.map (fun pair -> match pair with _,g -> g) (ordered storage);
+     statics = ordered data}
   in
-  L.init count unit_at
+  let unit_at i =
+    match owned.[i] with [] -> None | xs -> Some (build i xs)
+  in
+  L.filter_map unit_at (L.init count (fun i -> i))

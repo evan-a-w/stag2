@@ -342,6 +342,12 @@ for jobs in 1 2; do
   test "$(./split-"$jobs")" = 889
 done
 cmp split-1 split-2
+# ThinLTO requires a linker with the LLVM plugin or native bitcode support.
+if ! "$packaged" && printf 'int main(void) { return 0; }\n' |
+    "${STAG2_CLANG:-clang}" -x c - -flto=thin -flto-jobs=2 -o thin-probe 2>/dev/null; then
+  driver "$@" compile --target=native -O2 --codegen-units 2 --lto=thin -j 2 -o split-thin inline_app
+  test "$(./split-thin)" = 889
+fi
 objdump -d split-2 > split.dis
 if grep -Eq '(callq?|bl)[[:space:]].*(stag_inline_probe_add|stag_rt_ffi_enter)' split.dis; then
   echo "Expected split -O2 to inline the noalloc helper without an FFI transition" >&2
