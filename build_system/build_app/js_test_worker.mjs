@@ -27,7 +27,9 @@ try {
 process.on('message', task => {
   if (task === null) process.exit(0)
   try {
-    writeFileSync(task.out, JSON.stringify(run(task.idx)), 'utf8')
+    const result = JSON.stringify(run(task.idx))
+    if (Buffer.byteLength(result) > 64 * 1024 * 1024) die('JS test output exceeds 64 MiB')
+    writeFileSync(task.out, result, 'utf8')
     send({ done: task.idx })
   } catch (err) {
     die(err)

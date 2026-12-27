@@ -31,8 +31,14 @@ function killAll() {
 function fail(message, exitCode = 1) {
   if (failed) return
   failed = true
-  killAll()
   try { writeSync(2, message + '\n') } catch {}
+  // The async host made this coordinator the group leader. Signal the
+  // group before exiting, while the id still belongs to us. This also
+  // reaches subprocesses created by a guest inside a wedged worker.
+  if (process.platform !== 'win32') {
+    try { process.kill(-process.pid, 'SIGKILL') } catch {}
+  }
+  killAll()
   process.exit(exitCode)
 }
 

@@ -51,7 +51,12 @@ let remaining now deadline =
 let stop (r : running) reason =
   let result = match P.kill_process r.child with
     | Ok () -> reason
-    | Error msg -> Error (Core.String.append "Process cancellation failed: " msg)
+    | Error msg ->
+      (* A transient signal failure must not strand a live child. Keep
+         the original error if the retry also fails. *)
+      match P.kill_process r.child with
+      | Ok () -> reason
+      | Error _ -> Error (Core.String.append "Process cancellation failed: " msg)
   in
   {r with stopping = Some result; deadline = Some (I.add (P.monotonic_ns ()) 1000000000)}
 
@@ -67,6 +72,7 @@ let abort children =
 
 let run batch =
   let active : ptr[list[running]] = Ptr.make [] in
+  let blocked = Ptr.make None in
   let start (job : job) =
     let deadline = match I.gt job.timeout 0 with
       | false -> None
@@ -113,8 +119,18 @@ let run batch =
   in
   let advance now (r : running) =
     match r.stopping, expired now r with
-    | Some _, true ->
-      r.job.result.* <- Some (Error "Timed out reaping cancelled process");
+    | Some outcome, true ->
+      (* A sibling may have won the last wait_any just as this child
+         exited. Never recycle the slot without confirming exit. *)
+      (match P.wait_any [r.child] 0 with
+       | Ok (Some _) -> r.job.result.* <- Some outcome
+       | failure ->
+         let cause = match outcome, failure with
+           | Error message, _ | _, Error message -> message
+           | _ -> "Timed out reaping cancelled process"
+         in
+         r.job.result.* <- Some (Error cause);
+         blocked.* <- Some cause);
       None
     | Some _, false -> Some r
     | None, true -> Some (stop r (Ok P.Timed_out))
@@ -133,10 +149,15 @@ let run batch =
     | [], [] -> ()
     | [], _ -> wait (); schedule []
     | Cons *(job, rest), _ ->
-      let available = I.sub batch.limit (L.fold_left used 0 active.*) in
-      match I.le job.slots available with
-      | true -> start job; schedule rest
-      | false -> wait (); schedule pending
+      match blocked.* with
+      | Some cause ->
+        job.result.* <- Some (Error (Core.String.append "Batch stopped: " cause));
+        schedule rest
+      | None ->
+        let available = I.sub batch.limit (L.fold_left used 0 active.*) in
+        match I.le job.slots available with
+        | true -> start job; schedule rest
+        | false -> wait (); schedule pending
   in
   match schedule (Array.to_list batch.pending) with
   | exception e -> abort active.*; raise e
