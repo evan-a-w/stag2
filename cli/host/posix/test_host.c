@@ -247,6 +247,19 @@ static void async_processes(void) {
   int64_t bad_p = 0;
   assert(host_spawn_async(redirected("no-such-binary-xyz", "", "input", "output", "errors"), &bad_p) == ENOENT);
 
+  /* A group leader handles TERM and waits for its child. A pid-only signal
+     leaves the grandchild running and the leader cannot report success. */
+  int64_t tree;
+  assert(!host_spawn_async(redirected(chars(exe), "tree", "/dev/null", "/dev/null", "/dev/null"), &tree));
+  for (int tries = 0; access("tree.ready", F_OK); ++tries) {
+    assert(tries < 200);
+    assert(host_wait_any(encode_ids(&tree, 1), 10, &out_id, &out_status) == missing);
+  }
+  assert(!host_terminate_process(tree));
+  assert(!host_wait_any(encode_ids(&tree, 1), 2000, &out_id, &out_status));
+  assert(out_id == tree && out_status == 0);
+  assert(host_terminate_process(tree) == ESRCH);
+
   /* Parallel spawn_async + wait_any + non-blocking poll + bounded timeout + kill_process. */
   int64_t p1 = 0, p2 = 0, p3 = 0;
   assert(!host_spawn_async(redirected(chars(exe), "sleep80", "/dev/null", "/dev/null", "/dev/null"), &p1));
@@ -299,6 +312,16 @@ int main(int argc, char **argv) {
       for (int i = 0; i < 3; ++i)
         if (isatty(i)) return tcgetpgrp(i) != getpgrp();
       return 1;
+    }
+    if (!strcmp(argv[1], "tree")) {
+      pid_t child = fork();
+      assert(child >= 0);
+      if (!child) { alarm(5); for (;;) pause(); }
+      assert(signal(SIGTERM, SIG_IGN) != SIG_ERR);
+      assert(!close(open("tree.ready", O_CREAT | O_WRONLY, 0600)));
+      int status;
+      assert(waitpid(child, &status, 0) == child);
+      return !(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
     }
     if (!strcmp(argv[1], "block")) { alarm(5); for (;;) pause(); }
     if (!strcmp(argv[1], "sleep80")) {

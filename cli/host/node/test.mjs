@@ -212,6 +212,28 @@ try {
     assert.ok(remainingProcs.delete(doneId))
   }
 
+  // The leader handles TERM and can only finish once its child has exited.
+  if (process.platform !== 'win32') {
+    const ready = join(dir, 'tree.ready')
+    const leader = `
+      process.on('SIGTERM', () => {})
+      const child = require('node:child_process').spawn(process.execPath,
+        ['-e', 'setTimeout(() => process.exit(1), 5000)'])
+      child.on('spawn', () => require('node:fs').writeFileSync(${JSON.stringify(ready)}, ''))
+      child.on('exit', (_, signal) => process.exit(signal === 'SIGTERM' ? 0 : 1))
+    `
+    const tree = ok(host.spawn_async(mkArray([process.execPath, '-e', leader].map(encode)),
+      { $tag: 'Null' }, { $tag: 'Null' }, { $tag: 'Null' }))
+    for (let tries = 0; !existsSync(ready); tries++) {
+      assert.ok(tries < 200)
+      assert.equal(ok(host.wait_any(mkList([tree]), 10n)).$tag, 'None')
+    }
+    ok(host.terminate_process(tree))
+    const result = ok(host.wait_any(mkList([tree]), 2000n))
+    assert.equal(result.$tag, 'Some')
+    assert.deepEqual(result._0[1], { $tag: 'Exited', _0: 0n })
+  }
+
   // Kill p3 and verify Signaled 9 (SIGKILL)
   ok(host.kill_process(p3))
   const killed = ok(host.wait_any(mkList([p3]), 5000n))

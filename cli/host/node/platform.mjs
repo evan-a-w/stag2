@@ -272,7 +272,13 @@ export function environment() {
 }
 
 export const is_darwin = () => process.platform === 'darwin'
-export const host_js_files = () => list([encode(fileURLToPath(import.meta.url))])
+// The bootstrap driver loads both host bindings. Use this same list for
+// preflight checks, relocatable seed verification and compiler cache keys.
+export const bootstrapModules = Object.freeze([
+  import.meta.url,
+  new URL('../../../stag-stdlib/parallel/node/parallel_node.mjs', import.meta.url).href
+])
+export const host_js_files = () => list(bootstrapModules.map(url => encode(fileURLToPath(url))))
 export const default_node = () => encode(process.execPath)
 export const node_flags = () => list(collectStackFlags())
 export const executable_path = () => attempt(() => encode(realpathSync.native(process.argv[1])))
@@ -417,7 +423,7 @@ function reply(msg) {
 function safeKillChild(entry) {
   if (entry && entry.outcome === null && entry.child &&
       entry.child.exitCode === null && entry.child.signalCode === null) {
-    try { entry.child.kill('SIGKILL'); } catch {}
+    try { entry.signal('SIGKILL'); } catch {}
   }
 }
 
@@ -580,13 +586,17 @@ function handleSpawnAsync(cmd) {
   const doSpawn = () => {
     let child;
     try {
-      child = spawn(cmd.argv[0], cmd.argv.slice(1), { stdio });
+      child = spawn(cmd.argv[0], cmd.argv.slice(1), { stdio, detached: process.platform !== 'win32' });
     } catch (err) {
       fail(err);
       return;
     }
     const id = cmd.id;
-    const entry = { id, child, outcome: null, spawned: false, lastSignalError: null };
+    // Keep signalling inside the coordinator while libuv owns the live child.
+    const signal = process.platform === 'win32'
+      ? sig => child.kill(sig)
+      : sig => process.kill(-child.pid, sig);
+    const entry = { id, child, signal, outcome: null, spawned: false, lastSignalError: null };
     procs.set(id, entry);
     child.once('exit', (code, signal) => {
       entry.outcome = makeOutcome(code, signal);
@@ -693,7 +703,7 @@ function handleKillProcess(cmd) {
     p.lastSignalError = null;
     let ok = false;
     try {
-      ok = p.child.kill('SIGKILL');
+      ok = p.signal(cmd.graceful ? 'SIGTERM' : 'SIGKILL');
     } catch (err) {
       p.lastSignalError = err;
       ok = false;
@@ -712,9 +722,9 @@ function handleKillProcess(cmd) {
 function handleTestFailNextKillEperm(cmd) {
   const p = procs.get(cmd.id);
   if (!p) { reply({ ok: false, error: 'ESRCH' }); return; }
-  const origKill = p.child.kill.bind(p.child);
-  p.child.kill = () => {
-    p.child.kill = origKill;
+  const origKill = p.signal;
+  p.signal = () => {
+    p.signal = origKill;
     const err = Object.assign(new Error('EPERM'), { code: 'EPERM' });
     p.child.emit('error', err);
     return false;
@@ -941,10 +951,13 @@ export function wait_any(procs, timeoutMs) {
   })
 }
 
-export function kill_process(id) {
+export const terminate_process = id => signalProcess(id, true)
+export const kill_process = id => signalProcess(id, false)
+
+function signalProcess(id, graceful) {
   return attempt(() => {
     if (!coordinatorState) throw Error('ESRCH')
-    const res = coordCall({ op: 'kill_process', id: Number(id) })
+    const res = coordCall({ op: 'kill_process', id: Number(id), graceful })
     if (!res.ok) throw Error(res.error)
   })
 }

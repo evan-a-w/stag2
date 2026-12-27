@@ -34,8 +34,19 @@ fi
 STAG_CACHE=0 "$host" "$fixed" compile --target=js -o "$verify1" stag2_build
 STAG_CACHE=0 "$host" "$verify1" compile --target=js -o "$verify2" stag2_build
 cmp "$verify1" "$verify2"
-grep -Fq '"../../cli/host/node/platform.mjs"' "$verify1"
-grep -Fq '"../../stag-stdlib/parallel/node/parallel_node.mjs"' "$verify1"
+node --experimental-vm-modules --input-type=module - "$verify1" <<'JS'
+import { readFileSync } from 'node:fs'
+import { dirname, relative, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { SourceTextModule } from 'node:vm'
+import { bootstrapModules } from './cli/host/node/platform.mjs'
+const seed = process.argv[2]
+const imports = new SourceTextModule(readFileSync(seed, 'utf8')).dependencySpecifiers
+for (const url of bootstrapModules) {
+  const spec = relative(dirname(seed), fileURLToPath(url)).split(sep).join('/')
+  if (!imports.includes(spec)) throw new Error(`Missing relocatable seed import ${spec}`)
+}
+JS
 
 chmod 644 "$verify1"
 mv "$verify1" "$target"

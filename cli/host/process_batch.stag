@@ -34,9 +34,35 @@ let submit batch slots timeout argv input output errors =
       | None -> raise (Invalid_argument "process result requested before execution"))
   | _ -> raise (Invalid_argument "invalid process slot count")
 
-let cancel (r : running) =
-  let _ = P.kill_process r.child in
-  let _ = P.wait_any [r.child] (-1) in ()
+let expired now (r : running) =
+  match r.deadline with None -> false | Some deadline -> I.ge now deadline
+
+let remaining now deadline =
+  let ns = I.max 0 (I.sub deadline now) in
+  I.div (I.add ns 999999) 1000000
+
+(* Signal the entire set first so one slow coordinator cannot delay the
+   others. Both grace periods are shared across the set, even on errors. *)
+let cancel children =
+  let failure = Ptr.make None in
+  let record message = failure.* <- Some message in
+  let signal send (r : running) =
+    match send r.child with Ok () -> () | Error message -> record message
+  in
+  let reap until (r : running) =
+    match P.wait_any [r.child] (remaining (P.monotonic_ns ()) until) with
+    | Ok (Some _) -> false
+    | Ok None -> true
+    | Error message -> record message; true
+  in
+  L.iter (signal P.terminate_process) children;
+  let pending = L.filter (reap (I.add (P.monotonic_ns ()) 500000000)) children in
+  L.iter (signal P.kill_process) pending;
+  let stuck = L.filter (reap (I.add (P.monotonic_ns ()) 1000000000)) pending in
+  match failure.*, stuck with
+  | Some msg, _ -> raise (Sys_error (Core.String.append "Process cancellation failed: " msg))
+  | None, [] -> ()
+  | None, _ -> raise (Sys_error "Timed out reaping cancelled processes")
 
 let run batch =
   let active : ptr[list[running]] = Ptr.make [] in
@@ -51,37 +77,42 @@ let run batch =
   in
   let wait (_ : unit) =
     let now = P.monotonic_ns () in
-    let remaining ms (r : running) =
+    let nearest ms (r : running) =
       match r.deadline with
       | None -> ms
       | Some end_ns ->
-        let ns = I.max 0 (I.sub end_ns now) in
-        let next = I.div (I.add ns 999999) 1000000 in
+        let next = remaining now end_ns in
         match ms with -1 -> next | _ -> I.min ms next
     in
-    let limit = L.fold_left remaining (-1) active.* in
+    let limit = L.fold_left nearest (-1) active.* in
     let children = L.map (fun (r : running) -> r.child) active.* in
     let completed = Io.require (P.wait_any children limit) in
-    let after = P.monotonic_ns () in
-    let keep (r : running) =
-      let finish outcome = r.job.result.* <- Some (Ok outcome); false in
-      match completed with
-      | Some (child, outcome) ->
-        (match I.equal (P.process_id child) (P.process_id r.child) with
-         | true -> finish outcome
-         | false -> true)
-      | None ->
-        match r.deadline with
-        | None -> true
-        | Some end_ns ->
-          match I.ge after end_ns with
-          | false -> true
-          | true -> cancel r; finish P.Timed_out
-    in
-    active.* <- L.filter keep active.*
+    match completed with
+    | None -> ()
+    | Some (child, outcome) ->
+      let now = P.monotonic_ns () in
+      let keep (r : running) =
+        match I.equal (P.process_id child) (P.process_id r.child) with
+        | false -> true
+        | true ->
+          let result = match expired now r with true -> P.Timed_out | false -> outcome in
+          r.job.result.* <- Some (Ok result);
+          false
+      in
+      active.* <- L.filter keep active.*
+  in
+  let expire (_ : unit) =
+    match L.partition (expired (P.monotonic_ns ())) active.* with
+    | [], _ -> ()
+    | overdue, live ->
+      active.* <- live;
+      cancel overdue;
+      L.iter (fun (r : running) -> r.job.result.* <- Some (Ok P.Timed_out)) overdue;
+      expire ()
   in
   let used acc (r : running) = I.add acc r.job.slots in
   let schedule pending =
+    expire ();
     match pending, active.* with
     | [], [] -> ()
     | [], _ -> wait (); schedule []
@@ -92,5 +123,5 @@ let run batch =
       | false -> wait (); schedule pending
   in
   match schedule (Array.to_list batch.pending) with
-  | exception e -> L.iter cancel active.*; raise e
+  | exception e -> cancel active.*; raise e
   | () -> Array.clear batch.pending
