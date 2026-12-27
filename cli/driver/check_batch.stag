@@ -50,15 +50,15 @@ let snapshot (file : file) =
   let id = Id.create file.root file.path in
   H.find_or_add snapshots id (fun _ -> Snap.create id file.contents)
 
-let parse_sources snapshot (target : group) =
+let check_sources snapshot deps (target : group) =
   let parse (u : source) = {
     Session.Input.name = u.name;
     implementation = Syntax.Parser.parse (snapshot u.implementation);
     interface_file = Core.Option.map (fun f -> Syntax.Parser.parse_interface (snapshot f)) u.api;
   } in
-  L.map parse target.sources
+  C.check_group target.namespace deps (L.map parse target.sources)
 
-let load_dependencies (r : request) =
+let check (r : request) =
   let resolve id = H.find snapshots (Key.resolve_id r.workspace id) in
   let dependencies (g : group) = L.map (H.find_exn decoded) g.deps in
   let load pair = match pair with item, bytes ->
@@ -76,11 +76,8 @@ let load_dependencies (r : request) =
       | Ok body -> H.set decoded g.id body
   in
   L.iter load r.imports;
-  dependencies r.target
-
-let check (r : request) =
-  let deps = load_dependencies r in
-  match C.check_group r.target.namespace deps (parse_sources snapshot r.target) with
+  let deps = dependencies r.target in
+  match check_sources snapshot deps r.target with
   | Error _ -> None
   | Ok body ->
     H.set decoded r.target.id body;
@@ -91,39 +88,6 @@ let check (r : request) =
     | false -> Some bytes
 
 let task = Pool.task "Session.Compiler.check_group" check
-
-(* Partial solves never enter the cache or the worker's dependency table. *)
-type half = {
-  request : request;
-  prefix : string;
-  prior : list[list[string]];
-  names : list[string];
-}
-include .~(W.derive (type half))
-
-let check_half (h : half) =
-  let r = h.request in
-  let deps = load_dependencies r in
-  let resolve id = H.find snapshots (Key.resolve_id r.workspace id) in
-  let inputs = parse_sources snapshot r.target in
-  match C.decode_group digest resolve deps h.prior h.prefix with
-  | Error _ -> None
-  | Ok prefix ->
-    let select name =
-      match L.find (fun (u : Session.Input.t) -> String.equal u.name name) inputs with
-      | Some u -> u
-      | None -> raise (Failure "Missing recursive component input")
-    in
-    match C.check_half r.target.namespace deps prefix (L.map select h.names) true with
-    | None -> None
-    | Some part ->
-      let imports = Cons (Box.make (prefix,deps)) in
-      let bytes = C.encode_group_for r.workspace digest imports part in
-      match Int.gt (String.length bytes) Workers.input_budget with
-      | true -> None
-      | false -> Some bytes
-
-let half_task = Pool.task "Session.Compiler.check_half" check_half
 
 type completed = {group : group; bytes : ptr[option[string]]; body : C.group}
 type running = {entry : F.batch_group; target : group; size : int; handle : Pool.handle[option[string]]}
@@ -165,15 +129,9 @@ let run jobs workspace (store : F.Store.t) read entries =
       item.bytes.* <- Some bytes;
       bytes
   in
-  let local_check submit (entry : F.batch_group) (target : group) =
+  let local_check (entry : F.batch_group) (target : group) =
     let get (f : file) = H.find_exn snapshots (Id.create f.root f.path) in
-    let inputs = parse_sources get target in
-    let deps = dependencies target in
-    let result = match submit with
-      | None -> C.check_group target.namespace deps inputs
-      | Some send -> C.check_divided target.namespace deps inputs send
-    in
-    match result with
+    match check_sources get (dependencies target) target with
     | Error _ -> false
     | Ok body ->
       let item = {group = target; bytes = Ptr.make None; body = body} in
@@ -196,7 +154,7 @@ let run jobs workspace (store : F.Store.t) read entries =
   let ready (entry : F.batch_group) = L.for_all (H.mem completed) entry.deps in
   let assemble (e : F.batch_group) = (e.name, (H.find_exn completed e.id).body) in
   let finish (_ : unit) = Some (C.assemble_project (L.map assemble entries)) in
-  let request active (entry : F.batch_group) target =
+  let dispatch pool active (entry : F.batch_group) target =
     let import id =
       let result = H.find_exn completed id in
       (result.group, encoded result)
@@ -208,56 +166,9 @@ let run jobs workspace (store : F.Store.t) read entries =
     let base = Int.add 32 (Int.add (Workers.string_bytes workspace) (group_bytes target)) in
     let size = L.fold_left charge base req.imports in
     let total = L.fold_left (fun n (r : running) -> Int.add n r.size) size active in
-    (req,size,total)
-  in
-  let dispatch pool active entry target =
-    match request active entry target with req,size,total ->
     match Int.le total Workers.input_budget with
     | false -> None
     | true -> Some {entry = entry; target = target; size = size; handle = Pool.submit pool task req}
-  in
-  let send_half pool active entry target prefix prior names =
-    match request active entry target with req,_,total ->
-    let deps = dependencies target in
-    let bytes = C.encode_group_for workspace digest deps prefix in
-    let strings n xs =
-      L.fold_left (fun acc s -> Int.add acc (Workers.string_bytes s)) (Int.add n 10) xs
-    in
-    let base = Int.add (Int.add total 10) (Workers.string_bytes bytes) in
-    let size = L.fold_left strings (strings base names) prior in
-    match Int.le size Workers.input_budget with
-    | false -> None
-    | true ->
-      let h = {request = req; prefix = bytes; prior = prior; names = names} in
-      let job = Pool.submit pool half_task h in
-      let collect (_ : unit) =
-        match Pool.await pool job with
-        | Error e -> Workers.fail e
-        | Ok None -> None
-        | Ok (Some reply) ->
-          let imports = Cons (Box.make (prefix,deps)) in
-          let expected = L.map (fun name -> L.append target.namespace [name]) names in
-          match C.decode_group digest resolve imports expected reply with
-          | Error _ -> None
-          | Ok bodies -> Some bodies
-      in
-      Some collect
-  in
-  (* Checking every header twice is worthwhile only when enough independent
-     implementation work remains to cover the extra solve and transport. *)
-  let substantial count bytes = match Int.ge count 8 with
-    | true -> Int.ge bytes 262144
-    | false -> false
-  in
-  let submit pool active entry target prefix prior inputs =
-    let add n (u : Session.Input.t) =
-      Int.add n (Snap.length (Source.Span.snapshot u.implementation.first_span))
-    in
-    match substantial (L.length inputs) (L.fold_left add 0 inputs) with
-    | false -> None
-    | true ->
-      let names = L.map (fun (u : Session.Input.t) -> u.name) inputs in
-      send_half pool active entry target prefix prior names
   in
   (* Count the coordinator towards -j. Keep one ready group here when the
      worker slots are occupied. Local results need no serialisation until
@@ -274,19 +185,14 @@ let run jobs workspace (store : F.Store.t) read entries =
          match cached entry target with
          | true -> schedule pool limit rest active
          | false ->
-           let large = substantial (L.length target.sources) (group_bytes target) in
-           let remote = match large,Int.lt (L.length active) limit with
-             | false,true -> dispatch pool active entry target
-             | _ -> None
+           let remote = match Int.lt (L.length active) limit with
+             | true -> dispatch pool active entry target
+             | false -> None
            in
            match remote with
            | Some job -> schedule pool limit rest (Cons (Box.make (job, active)))
            | None ->
-             let send = match large with
-               | true -> Some (submit pool active entry target)
-               | false -> None
-             in
-             match local_check send entry target with
+             match local_check entry target with
              | false -> None
              | true -> schedule pool limit rest active)
     | None, [] -> (match pending with [] -> Some [] | _ -> None)
@@ -316,7 +222,7 @@ let run jobs workspace (store : F.Store.t) read entries =
       match cached entry target with
       | true -> serial rest
       | false ->
-        match local_check None entry target with
+        match local_check entry target with
         | false -> None
         | true -> serial rest
   in
