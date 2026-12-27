@@ -11,7 +11,7 @@ stag_tool "$STAG2_BUILD" compile --target=js -o "$d/gen.mjs" native_mono_gen
 generate() { bootstrap/node "$d/gen.mjs" "$@"; }
 generate "$t/ffi.stag.in" "$d/plain.ll" "$d/optimised.ll"
 for name in suite setup; do generate --suite "$t/$name.stag.in" "$d/$name.ll"; done
-fixtures=(cell redirect delayed code resume wrappers)
+fixtures=(cell redirect delayed code resume wrappers sealed-roundtrip)
 for fixture in "${fixtures[@]}"; do generate "--$fixture" "$d/$fixture.ll"; done
 generate --bench "$t/bench.stag.in" "$d/bench.ll"
 "$STAG2_CLANG" -std=c11 -O2 -fPIC -Ibackends/native/include -emit-llvm -c "$t/ffi.c" -o "$d/ffi.bc"
