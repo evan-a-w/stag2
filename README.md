@@ -379,7 +379,7 @@ Tests default to five minutes. Set limits in the root `stag-project` with `(test
 
 The closest ancestor of the target's `stag` directory wins, including that directory itself. Use `.` for the root. At the same directory, `js`, `jit` or `interpreter` overrides `all`. Duplicate rules for the same directory and backend are errors. Use a positive whole number followed by `ms`, `s` or `m`, up to 2147483647 milliseconds.
 
-JS and interpreter limits apply per test file including setup. The interpreter checks elapsed time cooperatively between instructions, independently of `-fuel`. The JIT worker runs a target's files as one batch, so its limit covers compilation and execution of that batch.
+JS and interpreter limits apply per test file including setup. The interpreter checks elapsed time cooperatively between instructions, independently of `-fuel`. Each JIT worker’s timeout covers compilation and execution of one test file.
 
 ## Updating dependencies
 
