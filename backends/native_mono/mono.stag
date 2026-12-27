@@ -49,6 +49,76 @@ type state = {
 }
 type env = {scope : Co.scope; live : list[int]; ports : list[Regions.place]; marks : list[int]; caller_mark : option[int]; state : state; b : B.t; subst : K.subst; locals : locals; templates : list[N.t * template]}
 type tail = {join : bool; loop : int; out : option[int]; ret : C.t}
+type residual_constraint =
+  | Context_eq of T.t * T.t
+  | Context_tail_upper of T.t * list[string] * T.t
+  | Presence_eq of T.t * T.t
+type raw_binding =
+  | Raw_literal of Syntax.Literal.t * T.t
+  | Raw_child of box[raw_plan]
+type raw_code_plan = {
+  raw_published : bool;
+  raw_vars : list[int * T.t];
+  raw_bindings : list[E.binding * raw_binding];
+  raw_code : E.t;
+  raw_binder : N.t;
+  raw_template : Typed.Template.t[E.t];
+  raw_syntax : E.t;
+  raw_ty : T.t;
+}
+type raw_expr_plan = {
+  raw_expr_published : bool;
+  raw_expr_vars : list[int * T.t];
+  raw_expr : E.t;
+  raw_expr_ty : T.t;
+}
+type raw_plan =
+  | Raw_code of raw_code_plan
+  | Raw_expr of raw_expr_plan
+type residual_binding_plan =
+  | Bind_literal of Syntax.Literal.t * T.t * list[Regions.place]
+  | Bind_child of box[residual_plan] * option[list[Regions.place]]
+type residual_code_plan = {
+  plan_published : bool;
+  plan_bindings : list[E.binding * residual_binding_plan];
+  plan_code : E.t;
+  plan_binder : N.t;
+  plan_template : Typed.Template.t[E.t];
+  plan_syntax : E.t;
+  plan_here : env;
+  plan_ports : list[Regions.place];
+  plan_witness : list[Regions.place];
+  plan_ty : T.t;
+}
+type residual_expr_plan = {
+  expr_node : E.t;
+  expr_here : env;
+  expr_ty : T.t;
+}
+type port_state = {has_current : bool; has_caller : bool}
+type port_node_binding =
+  | PBind_literal of Syntax.Literal.t * T.t * list[Regions.place]
+  | PBind_child of box[port_node] * ptr[list[port_state]]
+type port_code_node = {
+  pn_published : bool;
+  pn_bindings : list[E.binding * port_node_binding];
+  pn_code : E.t;
+  pn_binder : N.t;
+  pn_template : Typed.Template.t[E.t];
+  pn_syntax : E.t;
+  pn_here : env;
+  pn_ty : T.t;
+  pn_res_ty : option[T.t];
+  pn_own : ptr[list[port_state]];
+  pn_c_ports : ptr[list[port_state]];
+  pn_witness : ptr[list[port_state]];
+}
+type port_node =
+  | PNode_code of port_code_node
+  | PNode_expr of residual_expr_plan
+type residual_plan =
+  | Plan_code of residual_code_plan
+  | Plan_expr of residual_expr_plan
 let context (e : env) = e.b.w.types
 let concrete e ty = K.concrete (context e) e.subst ty
 let type_of e (x : E.t) = concrete e x.ty
@@ -123,6 +193,22 @@ let specialise e outer (b : E.binding) args =
 let template_subst e (t : template) =
   {t.outer with names = K.merge_names t.outer.names e.subst.names}
 let same_ports a b = L.equal (fun x y -> I.equal (Regions.compare x y) 0) a b
+let var_ports ports (c : E.t) =
+  match c.desc.* with
+  | E.D.Var (_,args) ->
+    (match args.mode_args with
+     | [] -> Regions.defaults c.ty
+     | xs -> L.map (Regions.resolve ports) xs)
+  | _ -> Regions.defaults c.ty
+
+let code_ports ports (e : E.t) (q : Typed.Template.t[E.t]) =
+  let own = match e.fun_results with
+    | [] -> Regions.defaults e.ty
+    | ws -> L.map (Regions.resolve ports) ws in
+  let child (c : E.t) = var_ports ports c in
+  let capture (c : E.t) = B.cons (Regions.resolve ports c.placement) (var_ports ports c) in
+  L.append own (L.append (L.concat_map child q.children) (L.concat_map capture q.captures))
+
 let port_dependent base defaults prefix (x : E.t) =
   match same_ports defaults prefix with
   | true -> false
@@ -142,21 +228,37 @@ let port_dependent base defaults prefix (x : E.t) =
         match hit.* with
         | true -> ()
         | false ->
-          match differs a b e.placement,L.exists (differs a b) e.fun_results with
-          | true,_ | _,true -> hit.* <- true
-          | false,false ->
-            match e.desc.* with
-            | E.D.Extension (E.X.Residual _) -> ()
-            | E.D.Var (_,inst) | E.D.Extension (E.X.Readonly_cell (_,inst)) ->
-              (match L.exists (differs a b) inst.mode_args with true -> hit.* <- true | false -> ())
-            | E.D.Let (bind,rest) ->
-              let extra = Regions.defaults bind.scheme.body in
-              let a' = L.append extra a in
-              let b' = L.append extra b in
-              (match differs a' b' bind.binding_placement with true -> hit.* <- true | false -> ());
-              visit a' b' bind.value;
-              visit a b rest
-            | _ -> E.iter_children (visit a b) e in
+          match e.desc.* with
+          | E.D.Extension (E.X.Residual v) ->
+            (match differs a b e.placement,L.exists (differs a b) e.fun_results with
+             | true,_ | _,true -> hit.* <- true
+             | false,false -> E.iter_residual_locals (visit a b) v)
+          | E.D.Extension (E.X.Code (_,q,syntax)) ->
+            (match differs a b e.placement,L.exists (differs a b) e.fun_results with
+             | true,_ | _,true -> hit.* <- true
+             | false,false ->
+               match q.slot,q.thunk with
+               | Typed.Template.Published _,Some fn ->
+                 let a' = code_ports a e q in
+                 let b' = code_ports b e q in
+                 visit a' b' fn;
+                 visit a' b' syntax
+               | _ -> E.iter_children (visit a b) e)
+          | _ ->
+            match differs a b e.placement,L.exists (differs a b) e.fun_results with
+            | true,_ | _,true -> hit.* <- true
+            | false,false ->
+              match e.desc.* with
+              | E.D.Var (_,inst) | E.D.Extension (E.X.Readonly_cell (_,inst)) ->
+                (match L.exists (differs a b) inst.mode_args with true -> hit.* <- true | false -> ())
+              | E.D.Let (bind,rest) ->
+                let extra = Regions.defaults bind.scheme.body in
+                let a' = L.append extra a in
+                let b' = L.append extra b in
+                (match differs a' b' bind.binding_placement with true -> hit.* <- true | false -> ());
+                visit a' b' bind.value;
+                visit a b rest
+              | _ -> E.iter_children (visit a b) e in
       visit (L.append defaults base) (L.append prefix base) x;
       hit.*
 let snapshotted_template e id =
@@ -191,6 +293,1438 @@ let follow_binding base outer_of base_ports name (binding : E.binding) uses visi
       visit {child with ports = L.append prefix base_ports} (B.cons (name,follow) uses) binding.value in
   follow
 
+let flatten_row_with expand t =
+  let go acc tail = match tail with
+    | None -> (acc,None)
+    | Some r ->
+      let cur = expand r in
+      match T.view cur with
+      | T.Row (fs,next) -> go (L.append acc fs) next
+      | _ -> (acc,Some cur) in
+  match T.view t with
+  | T.Row (fs,tl) | T.Poly_record (fs,tl) | T.Variant (fs,tl) -> go fs tl
+  | _ -> ([],Some t)
+
+(* Consume-once, order-preserving field correspondence shared between
+   residual type unification and locality-port alignment so shadowed labels
+   match positionally rather than collapsing onto the first occurrence. *)
+let match_row_fields on_pair left right =
+  let consume acc pair = match acc,pair with (extra,rest),(label,t) ->
+    let remove items = match items with
+      | [] -> (false,[])
+      | Cons *(item,more) -> match item with name,ty ->
+        match String.equal label name with
+        | true -> on_pair t ty; (true,more)
+        | false -> match remove more with hit,tail -> (hit,Cons (Box.make (item,tail))) in
+    match remove rest with
+    | true,rem -> (extra,rem)
+    | false,rem -> (Cons (Box.make (pair,extra)),rem) in
+  match L.fold_left consume ([],right) left with rev_extra,missing ->
+  (L.rev rev_extra,missing)
+
+(* Shared structural child correspondence for compound type constructors
+   visited by Ty.iter. Returns true if the constructor pair was handled. *)
+let match_structural_children on_pair on_mismatch x y =
+  let pairs xs ys =
+    match I.equal (L.length xs) (L.length ys) with
+    | true -> L.iter (fun pair -> match pair with p,q -> on_pair p q) (L.zip_exn xs ys)
+    | false -> on_mismatch "arity" in
+  match T.view x,T.view y with
+  | T.List p,T.List q | T.Array p,T.Array q | T.Box p,T.Box q | T.Ptr (p,_),T.Ptr (q,_) ->
+    on_pair p q; true
+  | T.Offset (a1,a2,_),T.Offset (b1,b2,_) ->
+    on_pair a1 b1; on_pair a2 b2; true
+  | T.Tuple xs,T.Tuple ys -> pairs xs ys; true
+  | T.Arrow (p1,_),T.Arrow (p2,_) ->
+    (match p1.*,p2.* with (a1,b1),(a2,b2) -> on_pair a1 a2; on_pair b1 b2); true
+  | T.Named (i,xs),T.Named (j,ys) | T.Evidence (i,xs),T.Evidence (j,ys) ->
+    (match N.equal i j with true -> pairs xs ys | false -> on_mismatch "named"); true
+  | T.Frame (i,f1),T.Frame (j,f2) ->
+    (match N.equal i j with true -> pairs (T.frame_types f1) (T.frame_types f2) | false -> on_mismatch "frame"); true
+  | T.Sealed_frame f1,T.Sealed_frame f2 ->
+    (match N.equal f1.id f2.id with true -> pairs f1.sealed_args f2.sealed_args | false -> on_mismatch "sealed frame"); true
+  | T.Coroutine c1,T.Coroutine c2 ->
+    pairs (T.channels c1) (T.channels c2); true
+  | _ -> false
+
+let index_locality_ports ty witness =
+  let entries = Ptr.make [] in
+  let cursor = Ptr.make witness in
+  let take3 _ =
+    match cursor.* with
+    | Cons *(a,Cons *(b,Cons *(c,rest))) -> cursor.* <- rest; [a;b;c]
+    | _ -> raise (K.Unsupported "truncated locality witness") in
+  T.iter (fun t -> match T.view t with
+    | T.Arrow (_,_) | T.Coroutine _ -> entries.* <- B.cons (t,take3 ()) entries.*
+    | _ -> ()) ty;
+  entries.*
+
+(* Four-element boolean product lattice ({false, true} x {false, true}) matching
+   Regions.resolve: has_current (Current) and has_caller (Caller) grow
+   monotonically via pointwise OR, then map to Regions.place only after
+   convergence so Current (has_current = true) always takes precedence over
+   Caller (has_caller = true), identical to Regions.resolve. *)
+let state_heap = {has_current = false; has_caller = false}
+
+let place_to_state p = match p with
+  | Regions.Heap -> state_heap
+  | Regions.Current -> {has_current = true; has_caller = false}
+  | Regions.Caller -> {has_current = false; has_caller = true}
+
+let state_to_place (s : port_state) = match s.has_current,s.has_caller with
+  | true,_ -> Regions.Current
+  | false,true -> Regions.Caller
+  | false,false -> Regions.Heap
+
+let state_is_local (s : port_state) =
+  match s.has_current with true -> true | false -> s.has_caller
+
+let same_port_state (a : port_state) (b : port_state) =
+  match Core.Bool.equal a.has_current b.has_current with
+  | true -> Core.Bool.equal a.has_caller b.has_caller
+  | false -> false
+
+let same_state_list a b = L.equal same_port_state a b
+
+let state_join (a : port_state) (b : port_state) =
+  {has_current = (match a.has_current with true -> true | false -> b.has_current);
+   has_caller = (match a.has_caller with true -> true | false -> b.has_caller)}
+
+let join_state_lists xs ys =
+  L.map (fun pair -> match pair with a,b -> state_join a b) (L.zip_exn xs ys)
+
+let default_states ty = L.map place_to_state (Regions.defaults ty)
+
+let resolve_state states p =
+  let active i = state_is_local (L.nth_exn states i) in
+  match p with
+  | Typed.Placement.Heap -> state_heap
+  | Typed.Placement.Stack | Typed.Placement.Region -> {has_current = true; has_caller = false}
+  | Typed.Placement.Caller_region -> {has_current = false; has_caller = true}
+  | Typed.Placement.Follows (current,caller) ->
+    {has_current = L.exists active current; has_caller = L.exists active caller}
+
+let strict_merge_ports prev ps =
+  match same_ports prev ps with
+  | true -> prev
+  | false -> raise (K.Unsupported "conflicting locality witness")
+
+let expand_port_alias ctx t =
+  match T.view t with
+  | T.Named (_,_) -> K.head ctx t
+  | _ -> t
+
+let is_actual_context_absent ctx actual_subst ty =
+  match T.view (expand_port_alias ctx ty) with
+  | T.Maybe_present (flag,_) ->
+    let resolved = K.concrete ctx actual_subst flag in
+    (match T.view (K.head ctx resolved) with T.Presence false -> true | _ -> false)
+  | _ -> false
+
+let collect_port_context_info ctx root =
+  let out = Ptr.make [] in
+  let has_open_var = Ptr.make false in
+  let rec_collect visited t =
+    let cur = expand_port_alias ctx t in
+    match L.exists (T.same_node cur) visited with
+    | true -> ()
+    | false ->
+      let visited' = B.cons cur visited in
+      match T.view cur with
+      | T.Var _ -> has_open_var.* <- true
+      | T.Row (_,_) | T.Poly_record (_,_) | T.Variant (_,_) ->
+        (match flatten_row_with (expand_port_alias ctx) cur with fs,tl ->
+          out.* <- L.append out.* fs;
+          match tl with Some r -> rec_collect visited' r | None -> ())
+      | T.Context_join terms -> L.iter (rec_collect visited') terms
+      | _ -> () in
+  rec_collect [] root;
+  (out.*,has_open_var.*)
+
+let bind_formal_port merge formal_map f_node ps =
+  match L.assoc T.same_node f_node formal_map.* with
+  | Some prev ->
+    let next = merge prev ps in
+    formal_map.* <- L.map (fun p -> match p with k,_ ->
+      match T.same_node k f_node with true -> (k,next) | false -> p) formal_map.*
+  | None -> formal_map.* <- B.cons (f_node,ps) formal_map.*
+
+let default_port_subtree zero merge formal_map root =
+  T.iter (fun t -> match T.view t with
+    | T.Arrow (_,_) | T.Coroutine _ -> bind_formal_port merge formal_map t [zero;zero;zero]
+    | _ -> ()) root
+
+let materialize_formal_ports formal formal_map =
+  let result = Ptr.make [] in
+  T.iter (fun t -> match T.view t with
+    | T.Arrow (_,_) | T.Coroutine _ ->
+      (match L.assoc T.same_node t formal_map with
+       | Some ps -> result.* <- L.append result.* ps
+       | None -> raise (K.Unsupported "missing aligned locality witness"))
+    | _ -> ()) formal;
+  result.*
+
+(* Map a child quotation's full locality witness (matching Solver.locality_ports
+   across all Ty.iter-visited constructors: nested arrows, context callbacks,
+   packages, frames, sealed frames, rows, context joins, Fix, and coroutines)
+   onto a target formal type into formal_map. *)
+let align_into_map ctx zero merge formal_map formal actual actual_subst actual_map =
+  let seen = Ptr.make [] in
+  let expand_alias = expand_port_alias ctx in
+  let is_actual_absent = is_actual_context_absent ctx actual_subst in
+  let collect_context_info = collect_port_context_info ctx in
+  let bind_formal = bind_formal_port merge formal_map in
+  let default_subtree = default_port_subtree zero merge formal_map in
+  let record f_node a_node =
+    match L.assoc T.same_node a_node actual_map with
+    | Some ps -> bind_formal f_node ps
+    | None -> default_subtree f_node in
+  let resolve_self env t =
+    match T.view t with
+    | T.Self -> (match L.assoc T.same_node t env with Some fix_node -> fix_node | None -> t)
+    | _ -> t in
+  let align f_fix a_fix f a =
+    let f0 = resolve_self f_fix f in
+    let a0 = resolve_self a_fix a in
+    let fa = expand_alias f0 in
+    let aa = expand_alias a0 in
+    let seen_pair pair = match pair with p,q -> match T.same_node p fa,T.same_node q aa with true,true -> true | _ -> false in
+    match L.exists seen_pair seen.* with
+    | true -> ()
+    | false ->
+      seen.* <- B.cons (fa,aa) seen.*;
+      let recur = align f_fix a_fix in
+      let record_port_node orig_f orig_a exp_f exp_a =
+        match T.same_node orig_a exp_a with
+        | true ->
+          (match L.assoc T.same_node orig_a actual_map with
+           | Some ps ->
+             bind_formal orig_f ps;
+             (match T.same_node orig_f exp_f with false -> bind_formal exp_f ps | true -> ())
+           | None -> raise (K.Unsupported "missing actual locality witness"))
+        | false ->
+          record orig_f orig_a;
+          (match T.same_node orig_f exp_f with false -> record exp_f exp_a | true -> ()) in
+      let live_actual_context label actual_fields =
+        L.filter (fun pair -> match pair with k,ty ->
+          match String.equal k label with
+          | true -> Core.Bool.not (is_actual_absent ty)
+          | false -> false) actual_fields in
+      let align_context_fields f_fields a_fields a_open =
+        L.iter (fun pair -> match pair with label,f_ty ->
+          let live = live_actual_context label a_fields in
+          match live with
+          | [] ->
+            (match T.view (expand_alias f_ty),a_open with
+             | T.Maybe_present (_,_),_ | _,true -> default_subtree f_ty
+             | _ -> ())
+          | _ ->
+            L.iter (fun item -> match item with _,a_ty -> recur f_ty a_ty) live) f_fields in
+      let align_context_row fd ad =
+        match collect_context_info (resolve_self f_fix fd),collect_context_info (resolve_self a_fix ad) with
+        | (f_fields,_),(a_fields,a_open) -> align_context_fields f_fields a_fields a_open in
+      let align_context_tail t1 fs2 tl2 =
+        match (match tl2 with
+          | Some r ->
+            (match collect_context_info r with tail_fs,tail_open -> (L.append fs2 tail_fs,tail_open))
+          | None -> (fs2,false)) with a_fields,a_open ->
+        match collect_context_info (resolve_self f_fix t1) with f_fields,_ ->
+        align_context_fields f_fields a_fields a_open in
+      match T.view fa,T.view aa with
+      | T.Var _,_ -> ()
+      | _,T.Var _ -> default_subtree f0
+      | T.Fix (fb,fx),T.Fix (ab,ax) ->
+        align (B.cons (fb,fa) f_fix) (B.cons (ab,aa) a_fix) fx ax
+      | T.Fix (fb,fx),_ ->
+        align (B.cons (fb,fa) f_fix) a_fix fx a0
+      | _,T.Fix (ab,ax) ->
+        align f_fix (B.cons (ab,aa) a_fix) f0 ax
+      | T.Arrow (fp,_),T.Arrow (ap,_) ->
+        record_port_node f0 a0 fa aa;
+        (match fp.*,ap.* with (fd,fr),(ad,ar) -> recur fd ad; recur fr ar)
+      | T.Coroutine fc,T.Coroutine ac ->
+        record_port_node f0 a0 fa aa;
+        L.iter (fun pair -> match pair with x,y -> recur x y) (L.zip_exn (T.channels fc) (T.channels ac))
+      | T.Code x,T.Code y ->
+        let x0 = resolve_self f_fix x in
+        let y0 = resolve_self a_fix y in
+        let fx = expand_alias x0 in
+        let ay = expand_alias y0 in
+        (match T.view fx,T.view ay with
+         | T.Arrow (fp,_),T.Arrow (ap,_) ->
+           record_port_node x0 y0 fx ay;
+           (match fp.*,ap.* with (fd,fr),(ad,ar) -> align_context_row fd ad; recur fr ar)
+         | _ -> recur x y)
+      | T.Maybe_present (x1,x2),T.Maybe_present (y1,y2) -> recur x1 y1; recur x2 y2
+      | T.Maybe_present (_,x),_ -> recur x a0
+      | _,T.Maybe_present (_,y) -> recur f0 y
+      | T.Package (i,xs),T.Package (j,ys) ->
+        (match N.equal i j with
+         | true -> let _ = match_row_fields recur xs ys in ()
+         | false -> ())
+      | T.Context_join _,_ -> align_context_tail fa [] (Some aa)
+      | (T.Row (_,_) | T.Poly_record (_,_) | T.Variant (_,_)),
+        (T.Row (_,_) | T.Poly_record (_,_) | T.Variant (_,_)) ->
+        (match flatten_row_with expand_alias fa,flatten_row_with expand_alias aa with
+         | (fs1,tl1),(fs2,tl2) ->
+           match match_row_fields recur fs1 fs2 with extra1,extra2 ->
+           match (match tl2 with
+             | Some r -> collect_context_info r
+             | None -> ([],false)) with tail_fs,tail_open ->
+           L.iter (fun pair -> match pair with label,ty ->
+             let live = live_actual_context label tail_fs in
+             match live with
+             | [] ->
+               (match T.view (expand_alias ty),tail_open with
+                | T.Maybe_present (_,_),_ | _,true -> default_subtree ty
+                | _ -> ())
+             | _ ->
+               L.iter (fun item -> match item with _,a_ty -> recur ty a_ty) live) extra1;
+           match tl1 with
+           | None -> ()
+           | Some t1 ->
+             match T.view (expand_alias t1) with
+             | T.Context_join _ -> align_context_tail t1 fs2 tl2
+             | _ ->
+               match tl2 with
+               | Some t2 -> recur t1 t2
+               | None ->
+                 match T.view (expand_alias t1) with
+                 | T.Row (_,_) | T.Poly_record (_,_) | T.Variant (_,_) ->
+                   (match flatten_row_with expand_alias t1 with tfs,_ ->
+                     let _ = match_row_fields recur tfs extra2 in ())
+                 | _ -> ())
+      | _ ->
+        (match match_structural_children recur (fun _ -> ()) fa aa with
+         | true -> ()
+         | false ->
+           match T.view aa with
+           | T.Named (_,[]) -> default_subtree f0
+           | _ -> ()) in
+  align [] [] formal actual
+
+let align_code_ports ctx zero merge formal actual actual_subst witness =
+  let actual_map = index_locality_ports actual witness in
+  let formal_map = Ptr.make [] in
+  align_into_map ctx zero merge formal_map formal actual actual_subst actual_map;
+  materialize_formal_ports formal formal_map.*
+
+let extract_code_context ctx zero code_ty actual_subst witness =
+  let actual_map = index_locality_ports code_ty witness in
+  match T.view (expand_port_alias ctx code_ty) with
+  | T.Code fn ->
+    let fn_exp = expand_port_alias ctx fn in
+    (match T.view fn_exp with
+     | T.Arrow (pair,_) ->
+       let dom_loc = match L.assoc T.same_node fn actual_map with
+         | Some (Cons *(d,_)) -> d
+         | _ -> match L.assoc T.same_node fn_exp actual_map with
+           | Some (Cons *(d,_)) -> d
+           | _ -> zero in
+       (match pair.* with dom,res ->
+         match collect_port_context_info ctx dom with fs,is_open ->
+         let live = L.filter (fun pair -> match pair with _,ty ->
+           Core.Bool.not (is_actual_context_absent ctx actual_subst ty)) fs in
+         let entries = L.map (fun pair -> match pair with k,ty -> (k,(ty,actual_subst,actual_map))) live in
+         (dom_loc,entries,is_open,Some (res,actual_subst,actual_map)))
+     | _ -> (zero,[],false,None))
+  | _ -> (zero,[],false,None)
+
+let align_own_ports ctx zero merge formal_code_ty dom_loc ctx_env res_opt =
+  let formal_map = Ptr.make [] in
+  (match T.view (expand_port_alias ctx formal_code_ty) with
+   | T.Code fn ->
+     let fn_exp = expand_port_alias ctx fn in
+     (match T.view fn_exp with
+      | T.Arrow (pair,_) ->
+        bind_formal_port merge formal_map fn [dom_loc;zero;zero];
+        (match T.same_node fn fn_exp with
+         | false -> bind_formal_port merge formal_map fn_exp [dom_loc;zero;zero]
+         | true -> ());
+        (match pair.* with f_dom,f_res ->
+          (match collect_port_context_info ctx f_dom with f_fields,_ ->
+            L.iter (fun pair -> match pair with label,f_ty ->
+              let matches = L.filter (fun entry -> match entry with k,_ -> String.equal k label) ctx_env in
+              match matches with
+              | [] -> default_port_subtree zero merge formal_map f_ty
+              | _ ->
+                L.iter (fun entry -> match entry with _,(a_ty,a_subst,a_map) ->
+                  align_into_map ctx zero merge formal_map f_ty a_ty a_subst a_map) matches) f_fields);
+          match res_opt with
+          | Some (r_ty,r_subst,r_map) -> align_into_map ctx zero merge formal_map f_res r_ty r_subst r_map
+          | None -> default_port_subtree zero merge formal_map f_res)
+      | _ -> default_port_subtree zero merge formal_map formal_code_ty)
+   | _ -> default_port_subtree zero merge formal_map formal_code_ty);
+  materialize_formal_ports formal_code_ty formal_map.*
+
+(* Walk a published quotation's thunk tracking the exact lexical let-binding
+   port prefixes created by Freeze.binding_scope (and call-site instantiations
+   for template bindings), resolving every reference to child target_id in its
+   active lexical port basis. *)
+let resolve_thunk_child_modes (q : Typed.Template.t[E.t]) base_states target_id =
+  let found = Ptr.make [] in
+  let resolve_list states ps = L.map (resolve_state states) ps in
+  (match q.thunk with
+   | None -> ()
+   | Some fn ->
+     let walk states env (x : E.t) =
+       match x.desc.* with
+       | E.D.Var (vid,args) | E.D.Extension (E.X.Readonly_cell (vid,args)) ->
+         (match N.equal vid target_id,args.mode_args with
+          | true,Cons _ -> found.* <- B.cons (x.ty,resolve_list states args.mode_args) found.*
+          | _ -> ());
+         (match L.assoc N.equal vid env with
+          | None -> ()
+          | Some follow -> follow states args)
+       | E.D.Extension (E.X.Code (_,_,_)) | E.D.Extension (E.X.Residual _) -> ()
+       | E.D.Extension (E.X.Suspension (_,E.X.Suspend_forward (child,arg,resume))) ->
+         let touch id = match L.assoc N.equal id env with None -> () | Some follow -> follow states E.mono in
+         touch child;
+         (match resume with None -> () | Some r -> touch r);
+         walk states env arg
+       | E.D.Let (bind,body) ->
+         (match bind.name,is_template bind with
+          | Some name,true ->
+            let used = Ptr.make false in
+            let seen = Ptr.make [] in
+            let follow caller_states (args : E.instantiation) =
+              used.* <- true;
+              let prefix = match args.mode_args with
+                | [] -> default_states bind.scheme.body
+                | xs -> resolve_list caller_states xs in
+              match L.exists (same_state_list prefix) seen.* with
+              | true -> ()
+              | false ->
+                seen.* <- B.cons prefix seen.*;
+                walk (L.append prefix states) (B.cons (name,follow) env) bind.value in
+            walk states (B.cons (name,follow) env) body;
+            (match used.* with
+             | true -> ()
+             | false -> walk (L.append (default_states bind.scheme.body) states) env bind.value)
+          | _ ->
+            let rhs_states = L.append (default_states bind.scheme.body) states in
+            walk rhs_states env bind.value;
+            walk states env body)
+       | _ -> E.iter_children (walk states env) x in
+     walk base_states [] fn);
+  found.*
+
+let code_result_ty ctx code_ty =
+  match T.view (expand_port_alias ctx code_ty) with
+  | T.Code fn ->
+    (match T.view (expand_port_alias ctx fn) with
+     | T.Arrow (pair,_) -> (match pair.* with _,res -> Some res)
+     | _ -> None)
+  | _ -> None
+
+let literal_ty ctx (lit : Syntax.Literal.t) =
+  K.make ctx (match lit with
+    | Syntax.Literal.Int _ -> T.Int
+    | Syntax.Literal.Scalar (k,_) -> T.Scalar k
+    | Syntax.Literal.Bool _ -> T.Bool
+    | Syntax.Literal.String _ -> T.String
+    | Syntax.Literal.Char _ -> T.Char
+    | Syntax.Literal.Unit -> T.Unit)
+
+(* Two-pass whole-tree constraint solver for E.X.Residual.
+   Pass 1 isolates every expansion's type variables into a fresh unifier arena,
+   collects and solves all parent/child/capture/expected constraints across
+   the entire tree before any defaulting (with coinductive Fix pair tracking
+   and representation-independent Context_join / Presence_join settlement),
+   then defaults only genuinely unconstrained variables and validates every
+   constraint loudly.
+   Pass 2 materialises concrete types, deduplicated code-context domains,
+   and full locality port witnesses for both walk_uses and emission. *)
+let plan_residual outer expected root_witness (root_expr : E.t) =
+  let ctx = context outer in
+  let u_arena = T.arena ["Residual"] in
+  let next_u = Ptr.make 0 in
+  let cells = Ptr.make M.empty in
+  let names = Ptr.make outer.subst.names in
+  let deferred = Ptr.make [] in
+  let progress = Ptr.make 0 in
+  let bump _ = progress.* <- I.succ progress.* in
+  let defer c = deferred.* <- B.cons c deferred.* in
+  let conflict msg = raise (K.Unsupported (String.append "residual type conflict: " msg)) in
+  let u_make d = T.make u_arena d in
+  let fresh_u _ =
+    let id = next_u.* in
+    next_u.* <- I.succ id;
+    u_make (T.Var id) in
+  let deref t =
+    match T.view t with
+    | T.Var i ->
+      (match M.find I.compare cells.* i with
+       | Some next -> deref next
+       | None -> t)
+    | _ -> t in
+  let resolve_all t =
+    T.rewrite u_arena (fun _ -> None) (fun i ->
+      match M.find I.compare cells.* i with
+      | Some v -> Some (resolve_all v)
+      | None -> None) (fun _ _ -> None) t in
+  (* Eliminate only direct self-references T.Var i inside Context_join / row tails
+     or Presence_join while preserving compound terms like {x : int; ..i}. *)
+  let strip_self_context i root =
+    let rec_strip node =
+      match T.view node with
+      | T.Var j -> (match I.equal i j with true -> None | false -> Some node)
+      | T.Context_join ts ->
+        (match L.filter_map rec_strip ts with
+         | [] -> None
+         | [one] -> Some one
+         | many -> Some (T.context_join u_arena many))
+      | T.Row (fs,tl) ->
+        (match tl with
+         | None -> Some node
+         | Some r ->
+           let tl' = rec_strip r in
+           match fs,tl' with
+           | [],None -> None
+           | [],Some r' -> Some r'
+           | _ -> Some (u_make (T.Row (fs,tl'))))
+      | T.Poly_record (fs,tl) ->
+        (match tl with
+         | None -> Some node
+         | Some r -> Some (u_make (T.Poly_record (fs,rec_strip r))))
+      | _ -> Some node in
+    match rec_strip root with
+    | None -> u_make (T.Row ([],None))
+    | Some cleaned -> cleaned in
+  let strip_self_presence i root =
+    let rec_strip node =
+      match T.view node with
+      | T.Var j -> (match I.equal i j with true -> None | false -> Some node)
+      | T.Presence_join ts ->
+        (match L.filter_map rec_strip ts with
+         | [] -> None
+         | [one] -> Some one
+         | many -> Some (T.presence_join u_arena many))
+      | _ -> Some node in
+    match rec_strip root with
+    | None -> u_make (T.Presence false)
+    | Some cleaned -> cleaned in
+  let bind_var i t =
+    let target = resolve_all t in
+    let cleaned = match T.view target with
+      | T.Context_join _ -> strip_self_context i target
+      | T.Presence_join _ -> strip_self_presence i target
+      | _ -> target in
+    match T.view cleaned with
+    | T.Var j ->
+      (match I.equal i j with
+       | true -> ()
+       | false -> cells.* <- M.add I.compare cells.* i cleaned; bump ())
+    | _ ->
+      (match L.mem I.equal i (T.variables cleaned) with
+       | true -> conflict "occurs check"
+       | false -> cells.* <- M.add I.compare cells.* i cleaned; bump ()) in
+  let is_abstract id =
+    match M.find N.compare ctx.table.layout_declarations id with
+    | Some d -> (match d.definition with Types.Signature.Abstract | Types.Signature.Unsized -> true | _ -> false)
+    | None -> false in
+  let expand_u t =
+    let expanded = K.expand ctx (deref t) in
+    deref expanded in
+  let row_of fs tl = match fs,tl with [],Some r -> r | _ -> u_make (T.Row (fs,tl)) in
+  (* Match Solver.merge_context_fields: unify payloads of duplicate context
+     labels and OR their presence flags rather than equating whole Maybe_present. *)
+  let split_presence ty =
+    match T.view (expand_u ty) with
+    | T.Maybe_present (flag,payload) -> (flag,payload)
+    | _ -> (u_make (T.Presence true),ty) in
+  let presence_or p q =
+    let p' = expand_u p in
+    let q' = expand_u q in
+    match T.view p',T.view q' with
+    | T.Presence true,_ | _,T.Presence true -> u_make (T.Presence true)
+    | T.Presence false,_ -> q'
+    | _,T.Presence false -> p'
+    | _ -> T.presence_join u_arena [p';q'] in
+  let combine_context_field unify_fn a b =
+    match split_presence a,split_presence b with
+    | (p,x),(q,y) ->
+      unify_fn x y;
+      let flag = presence_or p q in
+      match T.view (expand_u flag) with
+      | T.Presence true -> x
+      | _ -> u_make (T.Maybe_present (flag,x)) in
+  let dedup_fields unify_fn fs =
+    let add map pair =
+      match pair with label,ty ->
+      let value = match M.find String.compare map label with
+        | None -> ty
+        | Some prev -> combine_context_field unify_fn prev ty in
+      M.add String.compare map label value in
+    M.to_list (L.fold_left add M.empty fs) in
+  let flatten_context unify_fn t =
+    let cur = expand_u t in
+    match T.view cur with
+    | T.Row (_,_) | T.Poly_record (_,_) ->
+      (match flatten_row_with expand_u cur with raw_fs,rest ->
+        (dedup_fields unify_fn raw_fs,rest))
+    | T.Context_join _ -> ([],Some cur)
+    | _ -> ([],Some cur) in
+  let flatten_join_context unify_fn root =
+    let fs_acc = Ptr.make [] in
+    let vars_acc = Ptr.make [] in
+    let rec_collect t =
+      let cur = expand_u t in
+      match T.view cur with
+      | T.Var i ->
+        (match L.mem I.equal i vars_acc.* with
+         | true -> ()
+         | false -> vars_acc.* <- B.cons i vars_acc.*)
+      | T.Context_join terms -> L.iter rec_collect terms
+      | T.Row (_,_) | T.Poly_record (_,_) ->
+        (match flatten_row_with expand_u cur with raw_fs,rest ->
+          fs_acc.* <- L.append fs_acc.* raw_fs;
+          match rest with Some r -> rec_collect r | None -> ())
+      | _ -> conflict "context row" in
+    rec_collect root;
+    (dedup_fields unify_fn fs_acc.*,L.rev vars_acc.*) in
+  let mark_absent unify_fn pair =
+    match pair with _,ty ->
+    match T.view (expand_u ty) with
+    | T.Maybe_present (p,_) -> unify_fn p (u_make (T.Presence false))
+    | _ -> conflict "missing required field" in
+  let unify_context unify_fn a b =
+    match flatten_context unify_fn a,flatten_context unify_fn b with
+    | (fs1,tl1),(fs2,tl2) ->
+      let match_shared left right =
+        L.iter (fun pair -> match pair with k,t1 ->
+          match L.assoc String.equal k right with Some t2 -> unify_fn t1 t2 | None -> ()) left in
+      let only_in left right =
+        L.filter (fun pair -> match pair with k,_ ->
+          match L.assoc String.equal k right with None -> true | Some _ -> false) left in
+      match_shared fs1 fs2;
+      let extra1 = only_in fs1 fs2 in
+      let extra2 = only_in fs2 fs1 in
+      match tl1,tl2 with
+      | None,None ->
+        L.iter (mark_absent unify_fn) extra1;
+        L.iter (mark_absent unify_fn) extra2
+      | Some t1,None ->
+        L.iter (mark_absent unify_fn) extra1;
+        (match T.view t1,fs2 with
+         | T.Context_join terms,[] ->
+           let empty = u_make (T.Row ([],None)) in
+           L.iter (fun term -> unify_fn term empty) terms
+         | T.Context_join _,_ ->
+           defer (Context_eq (row_of fs1 (Some t1),row_of fs2 None))
+         | T.Var i,[] -> bind_var i (u_make (T.Row ([],None)))
+         | T.Var i,_ ->
+           (match fs1 with
+            | [] -> bind_var i (row_of fs2 None)
+            | _ ->
+              let own = L.map (fun pair -> match pair with k,_ -> k) fs1 in
+              defer (Context_tail_upper (t1,own,row_of fs2 None)))
+         | _ -> unify_fn t1 (row_of extra2 None))
+      | None,Some t2 ->
+        L.iter (mark_absent unify_fn) extra2;
+        (match T.view t2,fs1 with
+         | T.Context_join terms,[] ->
+           let empty = u_make (T.Row ([],None)) in
+           L.iter (fun term -> unify_fn term empty) terms
+         | T.Context_join _,_ ->
+           defer (Context_eq (row_of fs1 None,row_of fs2 (Some t2)))
+         | T.Var i,[] -> bind_var i (u_make (T.Row ([],None)))
+         | T.Var i,_ ->
+           (match fs2 with
+            | [] -> bind_var i (row_of fs1 None)
+            | _ ->
+              let own = L.map (fun pair -> match pair with k,_ -> k) fs2 in
+              defer (Context_tail_upper (t2,own,row_of fs1 None)))
+         | _ -> unify_fn (row_of extra1 None) t2)
+      | Some t1,Some t2 ->
+        (match T.view t1,T.view t2 with
+         | T.Var i,_ ->
+           (match fs1 with
+            | [] -> bind_var i (row_of fs2 (Some t2))
+            | _ ->
+              match T.view t2 with
+              | T.Var j ->
+                (match I.equal i j with
+                 | true ->
+                   L.iter (mark_absent unify_fn) extra1;
+                   L.iter (mark_absent unify_fn) extra2
+                 | false ->
+                   let tail = Some (fresh_u ()) in
+                   bind_var i (row_of extra2 tail);
+                   bind_var j (row_of extra1 tail))
+              | T.Context_join _ ->
+                defer (Context_eq (row_of fs1 (Some t1),row_of fs2 (Some t2)))
+              | _ -> conflict "open context tail")
+         | _,T.Var j ->
+           (match fs2 with
+            | [] -> bind_var j (row_of fs1 (Some t1))
+            | _ ->
+              match T.view t1 with
+              | T.Context_join _ ->
+                defer (Context_eq (row_of fs1 (Some t1),row_of fs2 (Some t2)))
+              | _ -> conflict "open context tail")
+         | T.Context_join _,T.Context_join _ ->
+           defer (Context_eq (row_of fs1 (Some t1),row_of fs2 (Some t2)))
+         | _ -> unify_fn t1 t2) in
+  let unify_seen seen a b =
+    let x = expand_u a in
+    let y = expand_u b in
+    let already pair = match pair with p,q -> match T.same_node p x,T.same_node q y with true,true -> true | _ -> false in
+    match T.same_node x y,L.exists already seen.* with
+    | true,_ | _,true -> ()
+    | false,false ->
+      seen.* <- B.cons (x,y) seen.*;
+      let recur = unify_seen seen in
+      let bind_abstract id other =
+        let resolved = resolve_all other in
+        match T.variables resolved with
+        | [] ->
+          (match L.assoc N.equal id names.* with
+           | Some prev -> recur prev resolved
+           | None ->
+             match T.view resolved with
+             | T.Named (other_id,[]) ->
+               (match N.equal id other_id with
+                | true -> ()
+                | false -> names.* <- B.cons (id,resolved) names.*; bump ())
+             | _ -> names.* <- B.cons (id,resolved) names.*; bump ())
+        | _ -> () in
+      match T.view x,T.view y with
+      | T.Var i,T.Var j -> (match I.equal i j with true -> () | false -> bind_var i y)
+      | T.Var i,_ -> bind_var i y
+      | _,T.Var j -> bind_var j x
+      | T.Fix (_,_),T.Fix (_,_) -> recur (T.unfold u_arena x) (T.unfold u_arena y)
+      | T.Fix (_,_),_ -> recur (T.unfold u_arena x) y
+      | _,T.Fix (_,_) -> recur x (T.unfold u_arena y)
+      | T.Named (id,[]),_ ->
+        (match is_abstract id with
+         | true -> bind_abstract id y
+         | false ->
+           match T.view y with
+           | T.Named (other,[]) -> (match N.equal id other with true -> () | false -> conflict "nominal")
+           | _ -> conflict "nominal")
+      | _,T.Named (id,[]) ->
+        (match is_abstract id with
+         | true -> bind_abstract id x
+         | false -> conflict "nominal")
+      | T.Int,T.Int | T.String,T.String | T.Bool,T.Bool | T.Char,T.Char
+      | T.Unit,T.Unit | T.Exn,T.Exn -> ()
+      | T.Scalar p,T.Scalar q ->
+        (match Source.Scalar.equal p q with true -> () | false -> conflict "scalar")
+      | T.Presence p,T.Presence q ->
+        (match Core.Bool.equal p q with true -> () | false -> conflict "presence")
+      | T.Presence_join xs,T.Presence false ->
+        L.iter (fun term -> recur term (u_make (T.Presence false))) xs
+      | T.Presence false,T.Presence_join xs ->
+        L.iter (fun term -> recur term (u_make (T.Presence false))) xs
+      | T.Presence_join _,T.Presence true | T.Presence true,T.Presence_join _
+      | T.Presence_join _,T.Presence_join _ ->
+        defer (Presence_eq (x,y))
+      | T.Maybe_present (p1,v1),T.Maybe_present (p2,v2) -> recur p1 p2; recur v1 v2
+      | T.Maybe_present (p,v),_ -> recur p (u_make (T.Presence true)); recur v y
+      | _,T.Maybe_present (p,v) -> recur p (u_make (T.Presence true)); recur x v
+      | T.Code f1,T.Code f2 ->
+        (match T.view (expand_u f1),T.view (expand_u f2) with
+         | T.Arrow (p1,_),T.Arrow (p2,_) ->
+           (match p1.*,p2.* with (d1,r1),(d2,r2) -> unify_context recur d1 d2; recur r1 r2)
+         | _ -> recur f1 f2)
+      | T.Package (i,xs),T.Package (j,ys) ->
+        (match N.equal i j with
+         | false -> conflict "package"
+         | true ->
+           match match_row_fields recur xs ys with
+           | [],[] -> ()
+           | _ -> conflict "package field")
+      | T.Context_join _,T.Context_join _ ->
+        defer (Context_eq (x,y))
+      | T.Context_join xs,(T.Row (_,_) | T.Poly_record (_,_)) ->
+        (match T.view y with
+         | T.Row ([],None) | T.Poly_record ([],None) ->
+           let empty = u_make (T.Row ([],None)) in
+           L.iter (fun term -> recur term empty) xs
+         | _ -> defer (Context_eq (x,y)))
+      | (T.Row (_,_) | T.Poly_record (_,_)),T.Context_join ys ->
+        (match T.view x with
+         | T.Row ([],None) | T.Poly_record ([],None) ->
+           let empty = u_make (T.Row ([],None)) in
+           L.iter (fun term -> recur term empty) ys
+         | _ -> defer (Context_eq (x,y)))
+      | T.Row (_,_),T.Row (_,_) | T.Poly_record (_,_),T.Poly_record (_,_)
+      | T.Variant (_,_),T.Variant (_,_) ->
+        (match flatten_row_with expand_u x,flatten_row_with expand_u y with (left,u),(right,v) ->
+          match match_row_fields recur left right with extra,missing ->
+          match u,v with
+          | None,None ->
+            L.iter (mark_absent recur) extra;
+            L.iter (mark_absent recur) missing
+          | Some l,None ->
+            L.iter (mark_absent recur) extra;
+            recur l (row_of missing None)
+          | None,Some r ->
+            L.iter (mark_absent recur) missing;
+            recur (row_of extra None) r
+          | Some l,Some r ->
+            (match T.view l,T.view r with
+             | T.Var i,T.Var j ->
+               (match I.equal i j with
+                | true ->
+                  L.iter (mark_absent recur) extra;
+                  L.iter (mark_absent recur) missing
+                | false ->
+                  let tail = Some (fresh_u ()) in
+                  bind_var i (row_of missing tail);
+                  bind_var j (row_of extra tail))
+             | _ -> recur l (row_of missing (Some r))))
+      | _ ->
+        (match match_structural_children recur conflict x y with
+         | true -> ()
+         | false -> conflict "shape mismatch") in
+  let unify a b = unify_seen (Ptr.make []) a b in
+  let make_lifter is_published =
+    let node_vars = Ptr.make [] in
+    let lift ty =
+      T.rewrite u_arena (fun _ -> None) (fun i ->
+        match is_published with
+        | false ->
+          (match L.assoc I.equal i outer.subst.vars with
+           | Some concrete_ty -> Some concrete_ty
+           | None ->
+             match L.assoc I.equal i node_vars.* with
+             | Some u -> Some u
+             | None -> let u = fresh_u () in node_vars.* <- B.cons (i,u) node_vars.*; Some u)
+        | true ->
+          match L.assoc I.equal i node_vars.* with
+          | Some u -> Some u
+          | None -> let u = fresh_u () in node_vars.* <- B.cons (i,u) node_vars.*; Some u)
+        (fun _ _ -> None) ty in
+    (node_vars,lift) in
+  let raw_ty p = match p with Raw_code c -> c.raw_ty | Raw_expr e -> e.raw_expr_ty in
+  let lifted_tys = Ptr.make [] in
+  let track_ty t = lifted_tys.* <- B.cons t lifted_tys.*; t in
+  let collect is_published (node : E.t) =
+    match E.peel_residual node with
+    | Some r ->
+      (match r.template.slot,r.template.thunk with
+       | Typed.Template.Published _,Some _ ->
+         (match make_lifter is_published with node_vars,lift ->
+          let lifted_ty = track_ty (lift r.code.ty) in
+          let step (pair : E.binding * E.residual_child) = match pair with binding,kind ->
+            let b_ty = track_ty (lift binding.scheme.body) in
+            match kind with
+            | E.Residual_literal lit ->
+              let lt = literal_ty ctx lit in
+              unify b_ty lt;
+              (binding,Raw_literal (lit,lt))
+            | E.Residual_published child ->
+              let cp = collect true child in
+              unify b_ty (raw_ty cp);
+              (binding,Raw_child (Box.make cp))
+            | E.Residual_local child ->
+              let cp = collect false child in
+              unify b_ty (raw_ty cp);
+              (binding,Raw_child (Box.make cp)) in
+          let raw_bindings = L.map step r.bindings in
+          Raw_code {raw_published = is_published; raw_vars = node_vars.*; raw_bindings = raw_bindings;
+                    raw_code = r.code; raw_binder = r.binder; raw_template = r.template;
+                    raw_syntax = r.syntax; raw_ty = lifted_ty})
+       | _ -> raise (K.Unsupported "compile-time template"))
+    | None ->
+      (match make_lifter is_published with node_vars,lift ->
+       let lifted_ty = lift node.ty in
+       Raw_expr {raw_expr_published = is_published; raw_expr_vars = node_vars.*;
+                 raw_expr = node; raw_expr_ty = lifted_ty}) in
+  let root_raw = collect true root_expr in
+  (match expected with Some exp -> unify (raw_ty root_raw) exp | None -> ());
+  (* Pass 1b: representation-independent fixpoint solver for deferred
+     Context_eq, Presence_eq, and Context_tail_upper constraints. *)
+  let eval_presence t =
+    let has_true = Ptr.make false in
+    let vars = Ptr.make [] in
+    let rec_eval node =
+      let cur = expand_u node in
+      match T.view cur with
+      | T.Presence true -> has_true.* <- true
+      | T.Presence false -> ()
+      | T.Presence_join ts -> L.iter rec_eval ts
+      | T.Var i ->
+        (match L.exists (fun v -> match T.view v with T.Var j -> I.equal i j | _ -> false) vars.* with
+         | true -> ()
+         | false -> vars.* <- B.cons cur vars.*)
+      | _ -> conflict "presence" in
+    rec_eval t;
+    (has_true.*,L.rev vars.*) in
+  let only_in left right =
+    L.filter (fun pair -> match pair with k,_ ->
+      match L.assoc String.equal k right with None -> true | Some _ -> false) left in
+  let bind_upper i remaining bound_tl =
+    let target = row_of remaining bound_tl in
+    match L.mem I.equal i (T.variables target) with
+    | true -> ()
+    | false -> bind_var i target in
+  let step_presence allow_guess a b =
+    match eval_presence (resolve_all a),eval_presence (resolve_all b) with
+    | (true,_),(true,_) -> true
+    | (true,_),(false,[]) | (false,[]),(true,_) -> conflict "presence"
+    | (true,_),(false,[v]) | (false,[v]),(true,_) ->
+      unify v (u_make (T.Presence true)); true
+    | (true,_),(false,Cons *(v,_)) | (false,Cons *(v,_)),(true,_) ->
+      (match allow_guess with
+       | true -> unify v (u_make (T.Presence true)); true
+       | false -> false)
+    | (false,[]),(false,[]) -> true
+    | (false,[]),(false,vs) | (false,vs),(false,[]) ->
+      L.iter (fun v -> unify v (u_make (T.Presence false))) vs; true
+    | (false,[v1]),(false,[v2]) -> unify v1 v2; true
+    | (false,_),(false,_) -> false in
+  let step_context_eq allow_guess a b =
+    let ra = resolve_all a in
+    let rb = resolve_all b in
+    match flatten_join_context unify ra,flatten_join_context unify rb with
+    | (fs1,vs1),(fs2,vs2) ->
+      L.iter (fun pair -> match pair with k,t1 ->
+        match L.assoc String.equal k fs2 with Some t2 -> unify t1 t2 | None -> ()) fs1;
+      let extra1 = only_in fs1 fs2 in
+      let extra2 = only_in fs2 fs1 in
+      match vs1,vs2 with
+      | [],[] ->
+        L.iter (mark_absent unify) extra1;
+        L.iter (mark_absent unify) extra2;
+        true
+      | [],[j] ->
+        L.iter (mark_absent unify) extra2;
+        bind_var j (row_of extra1 None);
+        true
+      | [i],[] ->
+        L.iter (mark_absent unify) extra1;
+        bind_var i (row_of extra2 None);
+        true
+      | [],Cons *(_,_) ->
+        L.iter (mark_absent unify) extra2;
+        (match fs1 with
+         | [] ->
+           let empty = u_make (T.Row ([],None)) in
+           L.iter (fun id -> bind_var id empty) vs2; true
+         | _ -> false)
+      | Cons *(_,_),[] ->
+        L.iter (mark_absent unify) extra1;
+        (match fs2 with
+         | [] ->
+           let empty = u_make (T.Row ([],None)) in
+           L.iter (fun id -> bind_var id empty) vs1; true
+         | _ -> false)
+      | [i],[j] ->
+        (match I.equal i j with
+         | true ->
+           L.iter (mark_absent unify) extra1;
+           L.iter (mark_absent unify) extra2;
+           true
+         | false ->
+           match extra1,extra2 with
+           | [],[] -> bind_var i (u_make (T.Var j)); true
+           | _ ->
+             let tail = Some (fresh_u ()) in
+             bind_var i (row_of extra2 tail);
+             bind_var j (row_of extra1 tail);
+             true)
+      | [i],Cons *(_,_) ->
+        (match extra2 with
+         | [] -> false
+         | _ -> bind_var i (row_of extra2 (Some (fresh_u ()))); false)
+      | Cons *(_,_),[j] ->
+        (match extra1 with
+         | [] -> false
+         | _ -> bind_var j (row_of extra1 (Some (fresh_u ()))); false)
+      | Cons *(_,_),Cons *(_,_) ->
+        (* Never invent speculative variables for multi-tail open Context_eq;
+           leave pending for post-convergence row defaulting and closed validation. *)
+        false in
+  let step_bound allow_guess term own_labels bound =
+    let resolved_bound = resolve_all bound in
+    match flatten_context unify resolved_bound with bound_fs,bound_tl ->
+    let bound_open = match bound_tl with Some _ -> true | None -> false in
+    let still_open = Ptr.make false in
+    let check_one t =
+      let cur = resolve_all t in
+      match T.view cur with
+      | T.Context_join nested -> L.iter check_one nested
+      | T.Var i ->
+        (match bound_fs,bound_tl with
+         | [],None -> bind_var i (u_make (T.Row ([],None)))
+         | _ ->
+           match allow_guess with
+           | true ->
+             let remaining = L.filter (fun pair -> match pair with k,_ -> Core.Bool.not (L.mem String.equal k own_labels)) bound_fs in
+             bind_upper i remaining bound_tl
+           | false -> still_open.* <- true)
+      | T.Row (_,_) | T.Poly_record (_,_) ->
+        (match flatten_context unify cur with fs,tl ->
+          L.iter (fun pair -> match pair with k,ty ->
+            match L.assoc String.equal k bound_fs with
+            | Some bt -> unify ty bt
+            | None -> match bound_open with true -> still_open.* <- true | false -> mark_absent unify pair) fs;
+          match tl with
+          | None -> ()
+          | Some rest ->
+            match T.view rest with
+            | T.Var i ->
+              (match bound_fs,bound_tl with
+               | [],None -> bind_var i (u_make (T.Row ([],None)))
+               | _ ->
+                 match allow_guess with
+                 | true ->
+                   let remaining = L.filter (fun pair -> match pair with k,_ ->
+                     match L.assoc String.equal k fs with None -> true | Some _ -> false) bound_fs in
+                   bind_upper i remaining bound_tl
+                 | false -> still_open.* <- true)
+            | T.Context_join nested -> L.iter check_one nested
+            | _ -> ())
+      | _ -> () in
+    check_one term;
+    Core.Bool.not still_open.* in
+  let settle allow_guess =
+    let run _ =
+      let before = progress.* in
+      let pending = L.rev deferred.* in
+      deferred.* <- [];
+      let keep = Ptr.make [] in
+      let process c =
+        let done_ = match c with
+          | Presence_eq (a,b) -> step_presence allow_guess a b
+          | Context_eq (a,b) -> step_context_eq allow_guess a b
+          | Context_tail_upper (tail,own_labels,bound) ->
+            step_bound allow_guess tail own_labels bound in
+        match done_ with true -> () | false -> keep.* <- B.cons c keep.* in
+      L.iter process pending;
+      deferred.* <- L.append deferred.* keep.*;
+      match I.equal progress.* before with true -> () | false -> run () in
+    run () in
+  let settle_full _ =
+    settle false;
+    match deferred.* with
+    | [] -> ()
+    | _ ->
+      let before = progress.* in
+      settle true;
+      match I.equal progress.* before with true -> () | false -> settle_full () in
+  settle_full ();
+  (* Before defaulting unconstrained row variables to {}, satisfy concrete
+     missing-label requirements on still-pending multi-tail Context_eqs via
+     order-independent finite backtracking over candidate open tails:
+     1) Intersect closed-bound allowed label domains per open tail variable.
+     2) Charge search_budget on every visited search node (reporting budget
+        exhaustion distinctly from type conflicts).
+     3) Filter candidates by allowed domain and payload compatibility, fail
+        immediately on 0-viable demands, unit-propagate 1-viable demands, and
+        otherwise branch on minimum remaining viable candidates (MRV). *)
+  let snapshot _ = (cells.*,names.*,deferred.*,progress.*,next_u.*) in
+  let restore snap = match snap with c,n,d,p,nu ->
+    cells.* <- c; names.* <- n; deferred.* <- d; progress.* <- p; next_u.* <- nu in
+  let search_budget = Ptr.make 1024 in
+  let budget_hit = Ptr.make false in
+  let close_pending_context_eqs _ =
+    let only_present fs =
+      L.filter (fun pair -> match pair with _,ty ->
+        match T.view (expand_u ty) with
+        | T.Maybe_present (flag,_) ->
+          (match T.view (expand_u flag) with T.Presence false -> false | _ -> true)
+        | _ -> true) fs in
+    let allowed = Ptr.make M.empty in
+    let restrict_labels vs fs =
+      let ks = L.map (fun pair -> match pair with k,_ -> k) (only_present fs) in
+      L.iter (fun v ->
+        let next = match M.find I.compare allowed.* v with
+          | None -> ks
+          | Some prev -> L.filter (fun k -> L.mem String.equal k ks) prev in
+        allowed.* <- M.add I.compare allowed.* v next) vs in
+    let is_allowed v label =
+      match M.find I.compare allowed.* v with
+      | None -> true
+      | Some ks -> L.mem String.equal label ks in
+    let demands = Ptr.make [] in
+    L.iter (fun c -> match c with
+      | Context_eq (a,b) ->
+        (match flatten_join_context unify (resolve_all a),flatten_join_context unify (resolve_all b) with
+         | (fs1,vs1),(fs2,vs2) ->
+           (match vs2 with [] -> restrict_labels vs1 fs2 | Cons _ -> ());
+           (match vs1 with [] -> restrict_labels vs2 fs1 | Cons _ -> ());
+           let need_right = only_present (only_in fs1 fs2) in
+           let need_left = only_present (only_in fs2 fs1) in
+           (match need_right,vs2 with
+            | Cons _,[] -> conflict "missing required field"
+            | Cons _,_ ->
+              L.iter (fun f -> demands.* <- B.cons (f,vs2) demands.*) need_right
+            | [],_ -> ());
+           (match need_left,vs1 with
+            | Cons _,[] -> conflict "missing required field"
+            | Cons _,_ ->
+              L.iter (fun f -> demands.* <- B.cons (f,vs1) demands.*) need_left
+            | [],_ -> ()))
+      | Context_tail_upper (tail,_,bound) ->
+        (match flatten_context unify (resolve_all bound) with
+         | bound_fs,None ->
+           (match flatten_join_context unify (resolve_all tail) with _,tail_vs ->
+             restrict_labels tail_vs bound_fs)
+         | _,Some _ -> ())
+      | _ -> ()) deferred.*;
+    match L.rev demands.* with
+    | [] -> ()
+    | todo ->
+      let last_err = Ptr.make None in
+      let can_add assign v field =
+        match field with label,ty ->
+        let prev = match M.find I.compare assign v with Some xs -> xs | None -> [] in
+        let ok = L.for_all (fun p -> match p with k,prev_ty ->
+          match String.equal k label with
+          | false -> true
+          | true ->
+            let snap = snapshot () in
+            match combine_context_field unify prev_ty ty with
+            | _ -> restore snap; true
+            | exception K.Unsupported msg ->
+              last_err.* <- Some msg;
+              restore snap;
+              false) prev in
+        match ok with
+        | true -> Some (M.add I.compare assign v (B.cons field prev))
+        | false -> None in
+      let pick_mrv assign items =
+        let viable_for item = match item with field,candidates ->
+          match field with label,_ ->
+          L.filter_map (fun v ->
+            match is_allowed v label with
+            | false -> None
+            | true ->
+              match can_add assign v field with
+              | None -> None
+              | Some next -> Some (v,next)) candidates in
+        let scan best seen xs = match xs with
+          | [] ->
+            (match best with
+             | None -> None
+             | Some (_,opts,rem) -> Some (opts,rem))
+          | Cons *(item,more) ->
+            let opts = viable_for item in
+            match opts with
+            | [] -> None
+            | _ ->
+              let count = L.length opts in
+              let next_best = match best with
+                | None -> Some (count,opts,L.append (L.rev seen) more)
+                | Some (bc,_,_) ->
+                  match I.lt count bc with
+                  | true -> Some (count,opts,L.append (L.rev seen) more)
+                  | false -> best in
+              scan next_best (B.cons item seen) more in
+        scan None [] items in
+      let search assign rest =
+        match I.le search_budget.* 0 with
+        | true -> budget_hit.* <- true; false
+        | false ->
+          search_budget.* <- I.pred search_budget.*;
+          match rest with
+          | [] ->
+            let snap = snapshot () in
+            (match
+              L.iter (fun pair -> match pair with v,fs ->
+                let deduped = dedup_fields unify fs in
+                bind_var v (u_make (T.Row (deduped,None)))) (M.to_list assign);
+              settle_full ();
+              close_pending_context_eqs ()
+             with
+             | () -> true
+             | exception K.Unsupported msg ->
+               last_err.* <- Some msg;
+               restore snap;
+               false)
+          | Cons _ ->
+            match pick_mrv assign rest with
+            | None -> false
+            | Some (opts,rem) ->
+              let try_opts cs = match cs with
+                | [] -> false
+                | Cons *((_,next),tail) ->
+                  match search next rem with
+                  | true -> true
+                  | false ->
+                    match budget_hit.* with
+                    | true -> false
+                    | false -> try_opts tail in
+              try_opts opts in
+      match search M.empty todo with
+      | true -> ()
+      | false ->
+        match budget_hit.* with
+        | true -> raise (K.Unsupported "residual context-join search budget exceeded")
+        | false ->
+          match last_err.* with
+          | Some msg -> raise (K.Unsupported msg)
+          | None -> conflict "unsatisfiable context join" in
+  close_pending_context_eqs ();
+  (* Pass 1c: default only genuinely unconstrained remaining variables using
+     their kind across the whole resolved tree, then validate all remaining
+     constraints loudly. *)
+  let kind_defaults = Ptr.make [] in
+  let free_u = Ptr.make [] in
+  let note_kind i default_ty =
+    kind_defaults.* <- B.cons (i,default_ty) kind_defaults.* in
+  let inspect_ty t =
+    let resolved = resolve_all t in
+    let ks = K.default_kinds ctx resolved in
+    kind_defaults.* <- L.append ks kind_defaults.*;
+    L.iter (fun i ->
+      match L.mem I.equal i free_u.* with
+      | true -> ()
+      | false -> free_u.* <- B.cons i free_u.*) (T.variables resolved) in
+  let inspect_row_ty t =
+    let resolved = resolve_all t in
+    inspect_ty resolved;
+    match T.view resolved with
+    | T.Var i -> note_kind i (K.make ctx (T.Row ([],None)))
+    | _ -> () in
+  let inspect_presence_ty t =
+    let resolved = resolve_all t in
+    inspect_ty resolved;
+    match T.view resolved with
+    | T.Var i -> note_kind i (K.make ctx (T.Presence false))
+    | _ -> () in
+  let inspect_raw p = match p with
+    | Raw_expr e ->
+      inspect_ty e.raw_expr_ty;
+      L.iter (fun pair -> match pair with _,u -> inspect_ty u) e.raw_expr_vars
+    | Raw_code c ->
+      inspect_ty c.raw_ty;
+      L.iter (fun pair -> match pair with _,u -> inspect_ty u) c.raw_vars;
+      L.iter (fun pair -> match pair with _,Raw_child child -> inspect_raw child.* | _,Raw_literal (_,_) -> ()) c.raw_bindings in
+  L.iter inspect_ty lifted_tys.*;
+  L.iter (fun c -> match c with
+    | Context_eq (a,b) -> inspect_row_ty a; inspect_row_ty b
+    | Context_tail_upper (tail,_,bound) -> inspect_row_ty tail; inspect_row_ty bound
+    | Presence_eq (a,b) -> inspect_presence_ty a; inspect_presence_ty b) deferred.*;
+  inspect_raw root_raw;
+  L.iter (fun i ->
+    match M.find I.compare cells.* i with
+    | Some _ -> ()
+    | None ->
+      let default_ty = match L.assoc I.equal i kind_defaults.* with
+        | Some d -> d
+        | None -> K.make ctx T.Unit in
+      cells.* <- M.add I.compare cells.* i default_ty;
+      bump ()) free_u.*;
+  settle false;
+  (match deferred.* with
+   | [] -> ()
+   | _ -> conflict "unresolved residual constraint");
+  (* Pass 2: materialise concrete types, deduplicated code-context domains,
+     and full locality port witnesses bottom-up. *)
+  let finalize t =
+    let resolved = resolve_all t in
+    K.concrete ctx {K.vars = []; names = names.*; contexts = outer.subst.contexts} resolved in
+  let dedup_context_entry subst (code_ty : T.t) =
+    match T.view (K.expand ctx code_ty) with
+    | T.Code fn ->
+      (match T.view (K.expand ctx fn) with
+       | T.Arrow (pair,_) ->
+         (match pair.* with orig_dom,_ ->
+           let inst_dom = K.concrete ctx subst orig_dom in
+           match T.view (K.head ctx inst_dom) with
+           | T.Poly_record (fs,None) ->
+             let is_absent ty = match T.view (K.head ctx ty) with
+               | T.Maybe_present (flag,_) -> (match T.view (K.head ctx flag) with T.Presence false -> true | _ -> false)
+               | _ -> false in
+             let unique = M.to_list (L.fold_left (fun map p -> match p with k,v ->
+               match M.find String.compare map k with
+               | None -> M.add String.compare map k v
+               | Some prev ->
+                 match is_absent prev,is_absent v with
+                 | true,false -> M.add String.compare map k v
+                 | _ -> map) M.empty fs) in
+             (match I.equal (L.length unique) (L.length fs) with
+              | true -> []
+              | false -> [(K.expand ctx orig_dom,K.make ctx (T.Poly_record (unique,None)))])
+           | _ -> [])
+       | _ -> [])
+    | _ -> [] in
+  let build_port_node p = match p with
+    | Raw_expr e ->
+      let mapped = L.map (fun pair -> match pair with i,u -> (i,finalize u)) e.raw_expr_vars in
+      let vars = match e.raw_expr_published with true -> mapped | false -> L.append mapped outer.subst.vars in
+      let base_locals = match e.raw_expr_published with true -> [] | false -> outer.locals in
+      let base_templates = match e.raw_expr_published with true -> [] | false -> outer.templates in
+      let base_ports = match e.raw_expr_published with true -> [] | false -> outer.ports in
+      let subst = {K.vars = vars; names = names.*; contexts = outer.subst.contexts} in
+      let here = {outer with subst = subst; locals = base_locals; templates = base_templates; ports = base_ports} in
+      PNode_expr {expr_node = e.raw_expr; expr_here = here; expr_ty = concrete here e.raw_expr.ty}
+    | Raw_code c ->
+      let mapped = L.map (fun pair -> match pair with i,u -> (i,finalize u)) c.raw_vars in
+      let vars = match c.raw_published with true -> mapped | false -> L.append mapped outer.subst.vars in
+      let base_locals = match c.raw_published with true -> [] | false -> outer.locals in
+      let base_templates = match c.raw_published with true -> [] | false -> outer.templates in
+      let base_ports = match c.raw_published with true -> [] | false -> outer.ports in
+      let base_subst = {K.vars = vars; names = names.*; contexts = outer.subst.contexts} in
+      let extra_ctx = dedup_context_entry base_subst c.raw_code.ty in
+      let subst = {base_subst with contexts = L.append extra_ctx base_subst.contexts} in
+      let here = {outer with subst = subst; locals = base_locals; templates = base_templates; ports = base_ports} in
+      let step (pair : E.binding * raw_binding) = match pair with binding,rb ->
+        match rb with
+        | Raw_literal (lit,lt) ->
+          let ps = B.cons Regions.Heap (Regions.defaults binding.scheme.body) in
+          (binding,PBind_literal (lit,lt,ps))
+        | Raw_child child ->
+          let cp = build_port_node child.* in
+          (binding,PBind_child (Box.make cp,Ptr.make (default_states binding.scheme.body))) in
+      let pn_bindings = L.map step c.raw_bindings in
+      let own_default = default_states c.raw_code.ty in
+      let actual_ty = concrete here c.raw_code.ty in
+      PNode_code {pn_published = c.raw_published; pn_bindings = pn_bindings;
+                  pn_code = c.raw_code; pn_binder = c.raw_binder; pn_template = c.raw_template;
+                  pn_syntax = c.raw_syntax; pn_here = here; pn_ty = actual_ty;
+                  pn_res_ty = code_result_ty ctx c.raw_code.ty;
+                  pn_own = Ptr.make own_default; pn_c_ports = Ptr.make own_default;
+                  pn_witness = Ptr.make own_default} in
+  let root_pnode = build_port_node root_raw in
+  match (match root_witness with
+    | None -> (state_heap,[],None)
+    | Some (r_ty,r_ws) ->
+      let r_states = L.map place_to_state r_ws in
+      (match extract_code_context ctx state_heap r_ty outer.subst r_states with d,env,_,r -> (d,env,r))) with
+  | root_dom_loc,root_ctx_env,root_res_opt ->
+  let compute_node_c_ports (pn : port_code_node) =
+    let bound_ports = Ptr.make [] in
+    L.iter (fun (pair : E.binding * port_node_binding) -> match pair with binding,pb ->
+      match binding.name,pb with
+      | Some id,PBind_literal (_,_,ps) -> bound_ports.* <- B.cons (id,L.map place_to_state ps) bound_ports.*
+      | Some id,PBind_child (child,aligned) ->
+        (match child.* with
+         | PNode_code _ -> bound_ports.* <- B.cons (id,aligned.*) bound_ports.*
+         | PNode_expr _ -> ())
+      | _ -> ()) pn.pn_bindings;
+    let base_ports = pn.pn_here.ports in
+    let lookup_ports (node : E.t) fallback =
+      match node.desc.* with
+      | E.D.Var (name,_) ->
+        (match L.assoc N.equal name bound_ports.* with Some ps -> ps | None -> fallback ())
+      | _ -> fallback () in
+    let child_p (node : E.t) = lookup_ports node (fun _ -> L.map place_to_state (var_ports base_ports node)) in
+    let cap_p (node : E.t) =
+      lookup_ports node (fun _ -> B.cons (place_to_state (Regions.resolve base_ports node.placement)) (L.map place_to_state (var_ports base_ports node))) in
+    L.append pn.pn_own.* (L.append (L.concat_map child_p pn.pn_template.children) (L.concat_map cap_p pn.pn_template.captures)) in
+  (* Monotone fixpoint over the 4-element boolean product lattice (has_current,
+     has_caller) propagating context/result ports top-down (tracking lexical
+     let scopes inside thunks) and child witnesses bottom-up. Strict conflict
+     checking runs once after convergence so intermediate states never raise
+     spurious conflicts and Current always dominates Caller identically to
+     Regions.resolve. *)
+  let port_changed = Ptr.make true in
+  let update_states cell next =
+    let joined = join_state_lists cell.* next in
+    match same_state_list cell.* joined with
+    | true -> ()
+    | false -> cell.* <- joined; port_changed.* <- true in
+  let child_env_for zero join_dom to_val (pn : port_code_node) cur_c_states dom_loc ctx_env res_opt binding =
+    let resolved_uses = match binding.E.name with
+      | Some id -> resolve_thunk_child_modes pn.pn_template cur_c_states id
+      | None -> [] in
+    match resolved_uses with
+    | [] -> (dom_loc,ctx_env,None)
+    | Cons *((ref_ty,first_states),rest_states) ->
+      let combined = L.fold_left (fun acc pair -> match pair with _,ws ->
+        join_state_lists acc ws) first_states rest_states in
+      let vals = L.map to_val combined in
+      match extract_code_context ctx zero ref_ty pn.pn_here.subst vals with
+      | d,c_fields,c_open,c_res ->
+        let base_env = match c_open with true -> ctx_env | false -> [] in
+        let shadowed k = L.exists (fun p -> match p with k',_ -> String.equal k k') c_fields in
+        let kept = L.filter (fun p -> match p with k,_ -> Core.Bool.not (shadowed k)) base_env in
+        let next_env = L.append c_fields kept in
+        let next_dom = match c_open with true -> join_dom d dom_loc | false -> d in
+        let next_res = match c_res with
+          | Some (cr,_,_) ->
+            (match T.view (expand_port_alias ctx cr),pn.pn_res_ty with
+             | T.Var ci,Some pr ->
+               (match T.view (expand_port_alias ctx pr) with
+                | T.Var pi -> (match I.equal ci pi with true -> res_opt | false -> c_res)
+                | _ -> c_res)
+             | _ -> c_res)
+          | None -> None in
+        (next_dom,next_env,next_res) in
+  let sweep_ports dom_loc ctx_env res_opt node =
+    match node with
+    | PNode_expr _ -> ()
+    | PNode_code pn ->
+      let top_own = align_own_ports ctx state_heap join_state_lists pn.pn_code.ty dom_loc ctx_env res_opt in
+      update_states pn.pn_own top_own;
+      let cur_c_states = compute_node_c_ports pn in
+      pn.pn_c_ports.* <- cur_c_states;
+      let step_child (pair : E.binding * port_node_binding) = match pair with binding,pb ->
+        match pb with
+        | PBind_literal (_,_,_) -> ()
+        | PBind_child (child,aligned_cell) ->
+          match child_env_for state_heap state_join (fun s -> s) pn cur_c_states dom_loc ctx_env res_opt binding with
+          | c_dom_loc,c_ctx_env,c_res_opt ->
+          sweep_ports c_dom_loc c_ctx_env c_res_opt child.*;
+          match child.* with
+          | PNode_code sub ->
+            let aligned = align_code_ports ctx state_heap join_state_lists binding.scheme.body sub.pn_code.ty sub.pn_here.subst sub.pn_witness.* in
+            update_states aligned_cell aligned
+          | PNode_expr _ -> () in
+      L.iter step_child pn.pn_bindings;
+      let next_c_states = compute_node_c_ports pn in
+      pn.pn_c_ports.* <- next_c_states;
+      let next_witness = match pn.pn_template.witness with
+        | [] -> default_states pn.pn_code.ty
+        | ws -> L.map (resolve_state next_c_states) ws in
+      update_states pn.pn_witness next_witness;
+      update_states pn.pn_own next_witness in
+  let run_port_fixpoint _ =
+    match port_changed.* with
+    | false -> ()
+    | true ->
+      port_changed.* <- false;
+      sweep_ports root_dom_loc root_ctx_env root_res_opt root_pnode;
+      run_port_fixpoint () in
+  run_port_fixpoint ();
+  (* Post-convergence strict validation on final Regions.place witnesses. *)
+  match (match root_witness with
+    | None -> (Regions.Heap,[],None)
+    | Some (r_ty,r_ws) ->
+      (match extract_code_context ctx Regions.Heap r_ty outer.subst r_ws with d,env,_,r -> (d,env,r))) with
+  | val_root_dom,val_root_env,val_root_res ->
+  let join_place_dom a b = state_to_place (state_join (place_to_state a) (place_to_state b)) in
+  let validate_ports dom_loc ctx_env res_opt node =
+    match node with
+    | PNode_expr _ -> ()
+    | PNode_code pn ->
+      let _ = align_own_ports ctx Regions.Heap strict_merge_ports pn.pn_code.ty dom_loc ctx_env res_opt in
+      let step_child (pair : E.binding * port_node_binding) = match pair with binding,pb ->
+        match pb with
+        | PBind_literal (_,_,_) -> ()
+        | PBind_child (child,_) ->
+          match child_env_for Regions.Heap join_place_dom state_to_place pn pn.pn_c_ports.* dom_loc ctx_env res_opt binding with
+          | c_dom_loc,c_ctx_env,c_res_opt ->
+          validate_ports c_dom_loc c_ctx_env c_res_opt child.*;
+          match child.* with
+          | PNode_code sub ->
+            let _ = align_code_ports ctx Regions.Heap strict_merge_ports binding.scheme.body sub.pn_code.ty sub.pn_here.subst (L.map state_to_place sub.pn_witness.*) in
+            ()
+          | PNode_expr _ -> () in
+      L.iter step_child pn.pn_bindings in
+  validate_ports val_root_dom val_root_env val_root_res root_pnode;
+  let finalize_pnode node = match node with
+    | PNode_expr ep -> Plan_expr ep
+    | PNode_code pn ->
+      let final_bindings = L.map (fun pair -> match pair with binding,pb ->
+        match pb with
+        | PBind_literal (lit,lt,ps) -> (binding,Bind_literal (lit,lt,ps))
+        | PBind_child (child,aligned) ->
+          let cp = finalize_pnode child.* in
+          let ps_opt = match cp with Plan_code _ -> Some (L.map state_to_place aligned.*) | Plan_expr _ -> None in
+          (binding,Bind_child (Box.make cp,ps_opt))) pn.pn_bindings in
+      Plan_code {plan_published = pn.pn_published; plan_bindings = final_bindings;
+                 plan_code = pn.pn_code; plan_binder = pn.pn_binder; plan_template = pn.pn_template;
+                 plan_syntax = pn.pn_syntax; plan_here = pn.pn_here; plan_ports = L.map state_to_place pn.pn_c_ports.*;
+                 plan_witness = L.map state_to_place pn.pn_witness.*; plan_ty = pn.pn_ty} in
+  finalize_pnode root_pnode
+
 let walk_uses root uses body =
   let visit env uses (x : E.t) = match x.desc.* with
     | E.D.Var (name,args) | E.D.Extension (E.X.Readonly_cell (name,args)) ->
@@ -204,6 +1738,31 @@ let walk_uses root uses body =
          match L.for_all resolved args.mode_args with
          | true -> use env args
          | false -> raise (K.Unsupported "open polymorphic snapshot"))
+    | E.D.Extension (E.X.Code (_,q,syntax)) ->
+      (match q.slot,q.thunk with
+       | Typed.Template.Published _,Some fn ->
+         let inner = {env with ports = code_ports env.ports x q} in
+         visit inner uses fn;
+         visit inner uses syntax
+       | _ -> E.iter_children (visit env uses) x)
+    | E.D.Extension (E.X.Residual v) ->
+      let rw = match x.fun_results with
+        | [] -> None
+        | ws -> Some (x.ty,L.map (Regions.resolve env.ports) ws) in
+      let plan = plan_residual env (Some (type_of env x)) rw v in
+      let walk_plan p = match p with
+        | Plan_expr ep -> visit ep.expr_here uses ep.expr_node
+        | Plan_code cp ->
+          L.iter (fun pair -> match pair with
+            | _,Bind_child (child,_) -> walk_plan child.*
+            | _,Bind_literal (_,_,_) -> ()) cp.plan_bindings;
+          match cp.plan_published,cp.plan_template.thunk with
+          | false,Some fn ->
+            let inner = {cp.plan_here with ports = cp.plan_ports} in
+            visit inner uses fn;
+            visit inner uses cp.plan_syntax
+          | _ -> () in
+      walk_plan plan
     | E.D.Extension (E.X.Suspension (_,E.X.Suspend_forward (child,arg,resume))) ->
       let touch id = match L.assoc N.equal id uses with
         | None -> ()
@@ -716,7 +2275,7 @@ let force e value = match value with
     let p = B.heap (B.placed e.b place) l in
     L.iteri (fun i v -> B.put e.b p (B.field l i) (force e v)) xs; Some p
 
-let record e ty base shape fields =
+let record e orig_ty ty base shape fields =
   let ctx = context e in
   let l = layout e ty in
   let items = L.map (fun field -> match field with _,x -> x) fields in
@@ -732,19 +2291,44 @@ let record e ty base shape fields =
   match evaluated with old,updates ->
   let indices = Ptr.make (match shape with
     | E.Shape.Structural _ -> Patterns.indexed (K.row ctx ty) | _ -> []) in
-  let patch = L.map2_exn (fun field v -> match field with k,_ ->
-    let i = match k with
-      | Types.Step.Index i -> i
-      | Types.Step.Label name -> match Patterns.consume indices.* name with i,rest ->
-        indices.* <- rest; i in
-    (i,v)) fields updates in
+  (* An optional Maybe_present context-record candidate whose presence flag
+     resolved to false is dropped from the concrete struct layout while still
+     evaluating its RHS in left-to-right order. *)
+  let absent_optional name =
+    match collect_port_context_info ctx orig_ty with fs,_ ->
+    L.exists (fun pair -> match pair with k,fty ->
+      match String.equal k name with
+      | true -> is_actual_context_absent ctx e.subst fty
+      | false -> false) fs in
+  let patch = L.filter_map (fun pair -> match pair with (k,_),v ->
+    match k with
+    | Types.Step.Index i -> Some (i,v)
+    | Types.Step.Label name ->
+      match L.exists (fun p -> match p with lbl,_ -> String.equal lbl name) indices.* with
+      | true ->
+        (match Patterns.consume indices.* name with i,rest ->
+          indices.* <- rest; Some (i,v))
+      | false ->
+        match absent_optional name with
+        | true -> None
+        | false -> raise (K.Unsupported "unknown field or constructor")) (L.zip_exn fields updates) in
   let sources = match old,shape with
     | Some (src,_),E.Shape.Structural removed ->
       let indexed = L.mapi (fun i pair -> match pair with k,_ -> (k,i)) (Patterns.row ctx src) in
       let keep = Patterns.remainder indexed removed in
+      let target = Patterns.row ctx ty in
       let gaps = L.filter (fun i -> match L.assoc I.equal i patch with None -> true | _ -> false)
-        (L.init (L.length (Patterns.row ctx ty)) (fun i -> i)) in
-      L.zip_exn gaps (L.map (fun pair -> match pair with _,i -> i) keep)
+        (L.init (L.length target) (fun i -> i)) in
+      (match I.equal (L.length gaps) (L.length keep) with
+       | true -> L.zip_exn gaps (L.map (fun pair -> match pair with _,i -> i) keep)
+       | false ->
+         (* A code context projection forwards a subset of its enclosing
+            dictionary without listing dropped outer bindings in removed. *)
+         let pool = Ptr.make keep in
+         L.map (fun i ->
+           match L.nth_exn target i with name,_ ->
+           match Patterns.consume pool.* name with j,rest ->
+             pool.* <- rest; (i,j)) gaps)
     | _ -> [] in
   let copy i = match L.assoc I.equal i patch with
     | Some v -> v
@@ -772,20 +2356,36 @@ let project_method ctx ty value = match value with
                        result = result; subst = subst},prefix))
   | _ -> value
 
-(* Residual.code restores a tree of quotations from independent solvers.
-   Its outer type and each child's binding scheme are the only types
-   checked in the caller. Reconstruct each thunk's context separately. *)
-let residual e dest expected (x : E.t) =
-  let subst = K.match_types (context e) [x.ty] [expected] in
-  let here = {e with subst = {vars = L.append subst.vars e.subst.vars;
-                              names = K.merge_names subst.names e.subst.names}} in
-  match x.desc.* with
-  | E.D.Let (binding,body) ->
-    let t = concrete here binding.scheme.body in
-    let v = residual here None t binding.value in
-    let child = match binding.name with None -> here | Some id -> local here id t v in
-    residual child dest expected body
-  | _ -> eval here dest x
+let emit_residual outer dest p =
+  match p with
+  | Plan_expr ep -> eval ep.expr_here dest ep.expr_node
+  | Plan_code cp ->
+    let locals = Ptr.make cp.plan_here.locals in
+    let step (pair : E.binding * residual_binding_plan) = match pair with binding,bp ->
+      match bp with
+      | Bind_literal (lit,t,_) ->
+        let v = Data (Prim.literal outer.b lit) in
+        (match binding.name with None -> () | Some id -> locals.* <- B.cons (id,(t,[],v)) locals.*)
+      | Bind_child (child,_) ->
+        let child_ty = match child.* with Plan_code sub -> sub.plan_ty | Plan_expr sub -> sub.expr_ty in
+        let v = emit_residual outer None child.* in
+        (match binding.name with None -> () | Some id -> locals.* <- B.cons (id,(child_ty,[],v)) locals.*) in
+    L.iter step cp.plan_bindings;
+    match cp.plan_template.thunk with
+    | Some fn ->
+      let here = {cp.plan_here with locals = locals.*} in
+      let inner = {here with ports = cp.plan_ports} in
+      let thunk = get inner fn in
+      let child = local inner cp.plan_binder cp.plan_ty (Data thunk) in
+      let b = B.placed outer.b (target here cp.plan_code.placement) in
+      Data (B.code_value b thunk (get child cp.plan_syntax))
+    | None -> raise (K.Unsupported "compile-time template")
+
+let residual outer dest expected (root_node : E.t) (x : E.t) =
+  let rw = match root_node.fun_results with
+    | [] -> None
+    | ws -> Some (root_node.ty,L.map (Regions.resolve outer.ports) ws) in
+  emit_residual outer dest (plan_residual outer (Some expected) rw x)
 
 let dictionary_fields e ty xs =
   let ctx = context e in
@@ -852,7 +2452,7 @@ let eval e dest (x : E.t) =
     | T.Ptr (v,_) | T.Box v -> v | _ -> raise (K.Unsupported "expected cell") in
   match x.desc.* with
   | E.D.Extension (E.X.Reference (_,v)) -> recur v
-  | E.D.Extension (E.X.Residual v) -> residual e dest ty v
+  | E.D.Extension (E.X.Residual v) -> residual e dest ty x v
   | E.D.Extension (E.X.Region v) ->
     (* A region expression has its own return boundary. Its enclosing
        region is the caller for an exclave returning to this join. *)
@@ -873,8 +2473,9 @@ let eval e dest (x : E.t) =
   | E.D.Extension (E.X.Code (id,q,syntax)) ->
     (match q.slot,q.thunk with
      | Typed.Template.Published _,Some fn ->
-       let thunk = sub fn in
-       let child = local e id ty (Data thunk) in
+       let inner = {e with ports = code_ports e.ports x q} in
+       let thunk = get inner fn in
+       let child = local inner id ty (Data thunk) in
        Data (B.code_value b thunk (get child syntax))
      | _ -> raise (K.Unsupported "compile-time template"))
   | E.D.Fun (_,_) | E.D.Extension (E.X.Primitive (_,_)) | E.D.Extension (E.X.Size_of) | E.D.Extension (E.X.Describe) | E.D.Extension (E.X.Foreign _) ->
@@ -946,7 +2547,7 @@ let eval e dest (x : E.t) =
   | E.D.Poly_variant (name,v) ->
     let i = K.label name (Patterns.row ctx ty) in
     Data (B.poly b (layout e ty) i (layout e (type_of e v)) (sub v))
-  | E.D.Record (base,shape,fields) -> Data (record e ty base shape fields)
+  | E.D.Record (base,shape,fields) -> Data (record e x.ty ty base shape fields)
   | E.D.Field (v,k) ->
     let src = type_of e v in
     (match head e src with
