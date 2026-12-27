@@ -38,6 +38,14 @@ let snapshot (file : file) =
   let id = Id.create file.root file.path in
   H.find_or_add snapshots id (fun _ -> Snap.create id file.contents)
 
+let check_sources snapshot deps (target : group) =
+  let parse (u : source) = {
+    Session.Input.name = u.name;
+    implementation = Syntax.Parser.parse (snapshot u.implementation);
+    interface_file = Core.Option.map (fun f -> Syntax.Parser.parse_interface (snapshot f)) u.api;
+  } in
+  C.check_group target.namespace deps (L.map parse target.sources)
+
 let check (r : request) =
   let resolve id = H.find snapshots (Key.resolve_id r.workspace id) in
   let dependencies (g : group) = L.map (H.find_exn decoded) g.deps in
@@ -56,13 +64,8 @@ let check (r : request) =
       | Ok body -> H.set decoded g.id body
   in
   L.iter load r.imports;
-  let parse (u : source) = {
-    Session.Input.name = u.name;
-    implementation = Syntax.Parser.parse (snapshot u.implementation);
-    interface_file = Core.Option.map (fun f -> Syntax.Parser.parse_interface (snapshot f)) u.api;
-  } in
   let deps = dependencies r.target in
-  match C.check_group r.target.namespace deps (L.map parse r.target.sources) with
+  match check_sources snapshot deps r.target with
   | Error _ -> None
   | Ok body ->
     H.set decoded r.target.id body;
@@ -70,7 +73,7 @@ let check (r : request) =
 
 let task = Pool.task "Session.Compiler.check_group" check
 
-type completed = {group : group; bytes : string; body : C.group}
+type completed = {group : group; bytes : ptr[option[string]]; body : C.group}
 type running = {entry : F.batch_group; target : group; handle : Pool.handle[option[string]]}
 
 (* A chain can occupy at most one worker. Greedily extend chains in
@@ -101,11 +104,30 @@ let run jobs workspace (store : F.Store.t) read entries =
     in
     {id = entry.id; namespace = entry.namespace; sources = L.map unit_source entry.units; deps = entry.deps}
   in
+  let dependencies (g : group) = L.map (fun id -> (H.find_exn completed id).body) g.deps in
+  let encoded (item : completed) =
+    match item.bytes.* with
+    | Some bytes -> bytes
+    | None ->
+      let bytes = C.encode_group_for workspace digest (dependencies item.group) item.body in
+      item.bytes.* <- Some bytes;
+      bytes
+  in
+  let local_check (entry : F.batch_group) (target : group) =
+    let get (f : file) = H.find_exn snapshots (Id.create f.root f.path) in
+    match check_sources get (dependencies target) target with
+    | Error _ -> false
+    | Ok body ->
+      let item = {group = target; bytes = Ptr.make None; body = body} in
+      H.set completed target.id item;
+      (match entry.key with None -> () | Some key -> store.write key (encoded item));
+      true
+  in
   let accept (g : group) bytes =
-    let deps = L.map (fun id -> (H.find_exn completed id).body) g.deps in
+    let deps = dependencies g in
     match C.decode_group digest resolve deps (paths g) bytes with
     | Error _ -> false
-    | Ok body -> H.set completed g.id {group = g; bytes = bytes; body = body}; true
+    | Ok body -> H.set completed g.id {group = g; bytes = Ptr.make (Some bytes); body = body}; true
   in
   let cached (entry : F.batch_group) g =
     match entry.key with
@@ -119,24 +141,31 @@ let run jobs workspace (store : F.Store.t) read entries =
   let dispatch pool (entry : F.batch_group) target =
     let import id =
       let result = H.find_exn completed id in
-      (result.group, result.bytes)
+      (result.group, encoded result)
     in
     let req = {workspace = workspace; imports = L.map import entry.deps; target = target} in
     {entry = entry; target = target; handle = Pool.submit pool task req}
   in
+  (* Count the coordinator towards -j. Keep one ready group here when the
+     worker slots are occupied. Local results need no serialisation until
+     another process requests them or persistence is enabled. *)
   let schedule pool limit pending active =
-    let next = match Int.lt (L.length active) limit with
-      | true -> L.find ready pending
-      | false -> None
-    in
-    match next, active with
+    match L.find ready pending, active with
     | Some entry, _ ->
       let rest = L.filter (fun (e : F.batch_group) -> Core.Bool.not (Int.equal e.id entry.id)) pending in
-      let target = describe entry in
-      (match cached entry target with
-       | true -> schedule pool limit rest active
-       | false -> schedule pool limit rest (Cons (Box.make (dispatch pool entry target, active))))
-    | None, [] -> (match pending with [] -> finish () | _ -> None)
+      let tail = match active with [] -> Int.equal (width pending) 1 | _ -> false in
+      (match tail with
+       | true -> Some pending
+       | false ->
+         let target = describe entry in
+         match cached entry target, Int.lt (L.length active) limit with
+         | true, _ -> schedule pool limit rest active
+         | false, true -> schedule pool limit rest (Cons (Box.make (dispatch pool entry target, active)))
+         | false, false ->
+           match local_check entry target with
+           | false -> None
+           | true -> schedule pool limit rest active)
+    | None, [] -> (match pending with [] -> Some [] | _ -> None)
     | None, _ ->
       match Pool.wait_any pool (L.map (fun (r : running) -> r.handle) active) with
       | Some (index, Ok (Some bytes)) ->
@@ -153,6 +182,20 @@ let run jobs workspace (store : F.Store.t) read entries =
       | Some (_, Error failure) -> Workers.fail failure
       | None -> raise (Sys_error "Compiler worker lost an active check")
   in
+  (* Release worker heaps before processing the serial tail. In particular
+     the root executable can use all dependency bodies directly. *)
+  let serial pending =
+    match pending with
+    | [] -> finish ()
+    | Cons *(entry, rest) ->
+      let target = describe entry in
+      match cached entry target with
+      | true -> serial rest
+      | false ->
+        match local_check entry target with
+        | false -> None
+        | true -> serial rest
+  in
   (* Avoid starting workers on a fully cached project. *)
   let start pending =
     match pending with
@@ -163,6 +206,10 @@ let run jobs workspace (store : F.Store.t) read entries =
       | false ->
         match Core.Int.min jobs (width pending) with
         | 0 | 1 -> None
-        | n -> Pool.with_pool n (fun pool -> schedule pool n pending [])
+        | n ->
+          let workers = Core.Int.pred n in
+          match Pool.with_pool workers (fun pool -> schedule pool workers pending []) with
+          | None -> None
+          | Some tail -> serial tail
   in
   start entries

@@ -397,6 +397,11 @@ STAG
   done
   cmp diamond-1.mjs diamond-2.mjs
   test ! -e "$STAG_CACHE_DIR"
+  STAG_CACHE=1 run_build compile --target=js -j 2 -o cached.mjs diamond
+  cmp cached.mjs diamond-1.mjs
+  echo 'let _ = print_int (Int.add 1 (Right.Sink.read Left.Source.x))' >app/main.stag
+  STAG_CACHE=1 run_build compile --target=js -j 2 -o edited.mjs diamond
+  test "$(node edited.mjs)" = 43
   echo 'let x = missing_left' >left/source.stag
   echo 'let read x = missing_right' >right/sink.stag
   for jobs in 1 2; do
