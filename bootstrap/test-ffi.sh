@@ -388,6 +388,59 @@ if [[ -n ${STAG2_JIT:-} ]] && command -v opt >/dev/null 2>&1; then
   fi
 fi
 
+# Cross the automatic split threshold with live calls to a noalloc C function.
+# The recorder counts LLVM object compilations, excluding the C object and link.
+if ! "$packaged"; then
+  (
+    steps=256
+    calls=64
+    mkdir split_app
+    echo '(executable (name split_app) (libraries inline_lib))' > split_app/stag
+    {
+      echo 'let step0 x = x'
+      for ((i=1; i<=steps; i++)); do
+        echo "let step$i x ="
+        for ((j=0; j<calls; j++)); do
+          echo '  let nonrec x = Inline_lib.Api.probe_add 0 x in'
+        done
+        echo "  step$((i-1)) x"
+      done
+      echo "let _ = print_int (step$steps 0)"
+    } > split_app/main.stag
+    export REAL_CLANG="${STAG2_CLANG:-clang}" LLVM_OBJECTS="$PWD/objects"
+    export STAG2_CLANG="$PWD/record-clang" STAG_CACHE_DIR="$PWD/split-cache"
+    cat > record-clang <<'EOF'
+#!/bin/sh
+for arg do
+  if [ "$arg" = -c ]; then
+    for file do
+      case "$file" in *.ll) echo object >> "$LLVM_OBJECTS"; break;; esac
+    done
+    break
+  fi
+done
+exec "$REAL_CLANG" "$@"
+EOF
+    chmod +x record-clang
+    check_split() {
+      local name=$1
+      shift
+      : > "$LLVM_OBJECTS"
+      driver "$@"
+      local objects
+      objects=$(wc -l < "$LLVM_OBJECTS")
+      echo "$name compiled $objects LLVM objects"
+      test "$objects" -eq 2
+      test "$(./"$name")" = "$((3 * steps * calls))"
+    }
+    STAG_CACHE=0 check_split auto "$@" compile --target=native -O0 -j 2 -o auto split_app
+    for jobs in 1 2; do
+      STAG_CACHE=1 check_split fixed "$@" compile --target=native -O0 --codegen-units 2 -j "$jobs" -o fixed split_app
+      cmp auto fixed
+    done
+  )
+fi
+
 # Cached -O2 AOT with c_sources must not depend on STAG2_RUNTIME_BC.
 if ! "$packaged"; then
   (
