@@ -17,6 +17,10 @@ if [[ ! -f sink/sink/stag || ! -f stag-stdlib/stdlib/prelude/prelude.stag ]]; th
   echo 'Missing dependency sources. Run git submodule update --init --recursive' >&2
   exit 1
 fi
+if ! node --input-type=module -e 'import "./stag-stdlib/parallel/node/parallel_node.mjs"'; then
+  echo 'Cannot load the bootstrap worker module. Check the stag-stdlib submodule and use Node.js 24.' >&2
+  exit 1
+fi
 if [[ -e .git ]]; then
   # Compare with the index so staged dependency updates can be tested before commit.
   for dep in sink stag-stdlib; do

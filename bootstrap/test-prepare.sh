@@ -5,7 +5,8 @@ cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 tmp=$(cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp"/{bootstrap,cli/host/node}
+mkdir -p "$tmp"/{bootstrap,cli/host/node,stag-stdlib/parallel/node}
+cp stag-stdlib/parallel/node/parallel_node.mjs "$tmp/stag-stdlib/parallel/node/"
 cp bootstrap/prepare.sh "$tmp/bootstrap/"
 cp cli/host/node/platform.mjs "$tmp/cli/host/node/"
 cd "$tmp"

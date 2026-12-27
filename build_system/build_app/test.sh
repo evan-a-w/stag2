@@ -373,6 +373,39 @@ STAG
   run_build test --js checks
 )
 
+# Parallel and serial checking must agree on type identity across a
+# diamond, diagnostic order, and emitted bytes without a shared disk cache.
+(
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  cd "$scratch"
+  export STAG_CACHE=0 STAG_CACHE_DIR="$PWD/cache"
+  touch stag-project
+  mkdir base left right app
+  echo '(library (name base))' >base/stag
+  echo 'type t = Value of int' >base/data.stag
+  echo '(library (name left) (libraries base))' >left/stag
+  echo 'let x = Base.Data.Value 42' >left/source.stag
+  echo 'val x : Base.Data.t' >left/source.stagi
+  echo '(library (name right) (libraries base))' >right/stag
+  echo 'let read x = match x with Base.Data.Value n -> n' >right/sink.stag
+  echo '(executable (name diamond) (libraries left right))' >app/stag
+  echo 'let _ = print_int (Right.Sink.read Left.Source.x)' >app/main.stag
+  for jobs in 1 2; do
+    run_build compile --target=js -j "$jobs" -o "diamond-$jobs.mjs" diamond
+    test "$(node "diamond-$jobs.mjs")" = 42
+  done
+  cmp diamond-1.mjs diamond-2.mjs
+  test ! -e "$STAG_CACHE_DIR"
+  echo 'let x = missing_left' >left/source.stag
+  echo 'let read x = missing_right' >right/sink.stag
+  for jobs in 1 2; do
+    reject 'unbound-value' compile --target=js --jobs="$jobs" diamond
+    cp err "errors-$jobs"
+  done
+  cmp errors-1 errors-2
+)
+
 # Reporting a source error must not need a runtime, even on a cache miss.
 (
   scratch=$(mktemp -d)
@@ -408,6 +441,45 @@ STAG
   entries=("$STAG_CACHE_DIR"/v1/t3/*/*.s2bc)
   test "${#entries[@]}" -eq 1
   test "${entries[0]}" -ef original
+)
+
+# Multiple targets share the same job budget. Setup output must stay in
+# selection order, including when a target is split across several workers.
+(
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  cd "$scratch"
+  export STAG_CACHE=0
+  touch stag-project
+  for target in early late; do
+    mkdir "$target"
+    echo "(test (name $target))" > "$target/stag"
+    echo "let _ = print_endline \"$target\"" > "$target/a.stag"
+    echo 'let%expect_test "a" = print_int 1; [%expect {| 1 |}]' >> "$target/a.stag"
+    echo 'let%expect_test "b" = print_int 2; [%expect {| 2 |}]' > "$target/b.stag"
+  done
+  printf 'late\nearly\n' > expected
+  for backend in '' --js --jit; do
+    for jobs in 2 4; do
+      run_build test $backend -j "$jobs" late early >actual
+      cmp expected actual
+    done
+  done
+  # A failed case in each target must yield the same ordered diagnostics
+  # and byte-for-byte corrections when running interpreter suites in workers.
+  for target in early late; do
+    echo 'let%expect_test "mismatch" = print_int 7; [%expect {| 0 |}]' > "$target/b.stag"
+  done
+  reject expect-mismatch test -j 1 late early
+  cp err serial-errors
+  for target in early late; do
+    mv "_stag/$target/b.stag.corrected" "$target/serial"
+  done
+  reject expect-mismatch test -j 4 late early
+  cmp serial-errors err
+  for target in early late; do
+    cmp "$target/serial" "_stag/$target/b.stag.corrected"
+  done
 )
 
 # A native cache hit replays both files with one visible setup, even
@@ -948,16 +1020,14 @@ STAG
   cd "$js_proj"
   printf 'A\000B\377' > expected_setup
   # Invalid flag combinations exit 2
-  for bad in "--js --jit" "--js -fuel 10" "--js -j 0" "--js -j -1" "--js --js" "--js -js" "-j 2" "--jobs=2"; do
+  for bad in "--js --jit" "--js -fuel 10" "--js -j 0" "--js -j -1" "--js --js" "--js -js" "-j 0" "--jobs=-1" "-j 2 --jobs=3"; do
     st=0
     # shellcheck disable=SC2086
     run_build test $bad suite >/dev/null 2>bad.err || st=$?
     test "$st" -eq 2
   done
-  st=0
-  run_build test -j 2 suite >/dev/null 2>jobs.err || st=$?
-  test "$st" -eq 2
-  grep -Fq -- '-j/--jobs is only supported with --js' jobs.err
+  run_build test -j 2 pure
+  run_build test --jobs=2 -fuel 100000 pure
 
   # prerr_endline parity between interpreter and --js
   run_build test pure

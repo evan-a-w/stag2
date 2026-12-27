@@ -1,0 +1,99 @@
+module W = Parallel.Wire
+module Bits = Native_layout.Bitmap
+module X = Native_ir.Instr
+module E = Native_ir.Terminator
+module F = Native_ir.Func
+
+(* Preserve sparse masks without expanding gaps up to the highest bit. *)
+implicit module Bitmap_wire : W.S with type t = Bits.t = struct
+  type t = Bits.t
+  let write (w : W.Writer.t @ local) (bits : t) = W.write w (Bits.indices bits)
+  let read (r : W.Reader.t @ local) : t =
+    let add bits i = Bits.or_ bits (Bits.shift i Bits.single_ptr) in
+    Core.List.fold_left add Bits.empty (W.read r)
+end
+
+include .~(W.derive (type Native_ir.Ty.addr_space))
+include .~(W.derive (type Native_ir.Ty.t))
+include .~(W.derive (type X.binop))
+include .~(W.derive (type X.fbinop))
+include .~(W.derive (type X.icmp))
+include .~(W.derive (type X.fcmp))
+include .~(W.derive (type X.cast))
+include .~(W.derive (type X.abi))
+include .~(W.derive (type X.c_sig))
+include .~(W.derive (type X.runtime))
+include .~(W.derive (type X.descriptor))
+include .~(W.derive (type X.op))
+include .~(W.derive (type X.t))
+include .~(W.derive (type E.edge))
+include .~(W.derive (type E.callee))
+include .~(W.derive (type E.t))
+include .~(W.derive (type Native_ir.Block.t))
+include .~(W.derive (type Native_ir.Stack_slot.t))
+include .~(W.derive (type Native_ir.Exn_slot.t))
+include .~(W.derive (type F.t))
+
+module L = Core.List
+module I = Core.Int
+module Pool = Parallel.Pool
+module Opt = Native_ir.Opt
+module Emit = Native_llvm.Emit
+include .~(W.derive (type Native_llvm.Text.reference))
+include .~(W.derive (type Native_llvm.Text.fragment))
+include .~(W.derive (type Opt.preparation))
+include .~(W.derive (type Opt.finalisation))
+
+let prepare = Pool.task "Native_ir.Opt.prepare" Opt.prepare_batch
+let finish = Pool.task "Native_ir.Opt.finish" Opt.finish_batch
+let emit = Pool.task "Native_llvm.Emit.batch" Emit.batch
+
+let distribute pool task inputs =
+  match Pool.map_ok pool task inputs with
+  | Error failure -> Workers.fail failure
+  | Ok results -> results
+
+(* Contiguous batches preserve the stable program order. Give each worker
+   several batches to distribute unusually large functions, while amortising
+   serialisation and process startup on small programs. *)
+let weight (f : F.t) =
+  L.fold_left (fun n (b : Native_ir.Block.t) -> I.add n (I.succ (L.length b.body))) 1 f.blocks
+
+let split limit functions =
+  let collect size chunk chunks rest =
+    match rest with
+    | [] -> L.rev (match chunk with [] -> chunks | _ -> Cons (Box.make (L.rev chunk, chunks)))
+    | Cons *(f, tail) ->
+      let next = I.add size (weight f) in
+      let full = Cons (Box.make (f, chunk)) in
+      match I.ge next limit with
+      | true -> collect 0 [] (Cons (Box.make (L.rev full, chunks))) tail
+      | false -> collect next full chunks tail
+  in
+  collect 0 [] [] functions
+
+let parallel pool batches enabled (p : Native_ir.Program.t) =
+  let ir = match enabled with
+    | false -> p
+    | true -> Opt.run_with batches (distribute pool prepare) (distribute pool finish) p
+  in
+  let render fs = L.concat (distribute pool emit (batches fs)) in
+  (ir, render)
+
+let compile jobs count source enabled (p : Native_ir.Program.t) =
+  let size = L.fold_left (fun n f -> I.add n (weight f)) 0 p.functions in
+  let workers = I.min jobs (I.div size 8192) in
+  let output ir =
+    match count with
+    | 1 -> [Emit.program ir]
+    | _ -> Emit.units count source ir
+  in
+  match I.gt workers 1 with
+  | false -> output (Opt.run enabled p)
+  | true ->
+    let batches = split (I.div size (I.mul 4 workers)) in
+    Pool.with_pool workers (fun pool ->
+      match parallel pool batches enabled p with ir, render ->
+      match count with
+      | 1 -> [Emit.program_with render ir]
+      | _ -> output ir)

@@ -165,10 +165,9 @@ let devirtualise fn data (f : F.t) =
     match get targets.* x with
     | None -> None
     | Some k ->
-      let g : F.t = fn k in
-      let result = match g.ret_ty,ret with
+      match fn k with params, result_ty ->
+      let result = match result_ty,ret with
         | None,None -> true | Some a,Some b -> T.equal a b | _ -> false in
-      let params = F.params g in
       match result, I.equal (L.length args) (L.length params) with
       | true,true ->
         (match L.for_all identity (L.map2_exn matches args params) with true -> Some k | false -> None)
@@ -214,6 +213,17 @@ let devirtualise fn data (f : F.t) =
 
 (* Inline straight-line leaf functions without introducing a frame or
    duplicating control flow. All cloned definitions receive fresh IDs. *)
+let leaf (callee : F.t) =
+  let eligible (i : X.t) =
+    match i.op with X.Direct_call (_, _, _) | X.Indirect_call (_, _, _) | X.Exn_setjmp _ -> false | _ -> true
+  in
+  match callee.slots, callee.exceptions, callee.blocks with
+  | [], [], [b] ->
+    (match b.term, I.le (L.length b.body) 24, L.for_all eligible b.body with
+     | E.Return _, true, true -> Some callee
+     | _ -> None)
+  | _ -> None
+
 let inline_small fn (f : F.t) =
   (* Inlining must not introduce a new local provenance path through a
      call result, even an integer later used as a pointer offset. *)
@@ -230,17 +240,15 @@ let inline_small fn (f : F.t) =
   in
   let fresh = fresh_ids f in
   let copies = Ptr.make M.empty in
-  let eligible (i : X.t) =
-    match i.op with X.Direct_call (_, _, _) | X.Indirect_call (_, _, _) | X.Exn_setjmp _ -> false | _ -> true
-  in
   let change (i : X.t) =
     match i.op with
     | X.Direct_call (id, args, _) ->
-      let callee : F.t = fn id in
-      (match callee.slots, callee.exceptions, callee.blocks with
-       | [], [], [b] ->
-         (match b.term, I.le (L.length b.body) 24, L.for_all eligible b.body with
-          | E.Return result, true, true ->
+      (match fn id with
+       | None -> [i]
+       | Some callee ->
+         let b = L.hd_exn (callee : F.t).blocks in
+         match b.term with
+         | E.Return result ->
             let bindings = L.zip_exn (L.map (fun pair -> match pair with v, _ -> v) b.params) args in
             (match forwards_local callee bindings result with
              | true -> [i]
@@ -257,8 +265,7 @@ let inline_small fn (f : F.t) =
                 | Some (v, _), Some r -> copies.* <- M.add I.compare copies.* v (rename r)
                 | _ -> ());
                body)
-          | _ -> [i])
-       | _ -> [i])
+         | _ -> raise (Invalid_argument "inliner expected a leaf"))
     | _ -> [i]
   in
   let blocks = L.map (fun (b : B.t) -> {b with body = L.concat (L.map change b.body)}) f.blocks in
@@ -416,21 +423,93 @@ let dce (f : F.t) =
   let keep i = match removable i with None -> true | Some v -> M.mem I.compare live.* v in
   {f with blocks = L.map (fun (b : B.t) -> {b with body = L.filter keep b.body}) f.blocks}
 
+type preparation = {
+  inputs : list[Func.t];
+  signatures : list[int * (list[Ty.t] * option[Ty.t])];
+  closures : list[int * int];
+}
+type finalisation = {
+  prepared : list[Func.t];
+  leaves : list[Func.t];
+  effects : list[int];
+}
+let prepare_one signature data f =
+  devirtualise signature data (simplify (promote (prune f)))
+
+let finish_one leaf effects f =
+  let body = inline_small leaf f in
+  dce (thread (simplify (fold (regions effects body))))
+
+let prepare_batch (batch : preparation) =
+  let signatures = M.of_list I.compare batch.signatures in
+  let signature k = match get signatures k with
+    | Some s -> s
+    | None -> raise (Invalid_argument "missing devirtualisation signature")
+  in
+  let data = M.of_list I.compare (L.map (fun pair -> match pair with id, k -> (id, P.Closure k)) batch.closures) in
+  L.map (prepare_one signature data) batch.inputs
+
+let finish_batch (batch : finalisation) =
+  let leaves = M.of_list I.compare (L.map (fun (f : F.t) -> (f.id, f)) batch.leaves) in
+  let effects = M.of_list I.compare (L.map (fun id -> (id, ())) batch.effects) in
+  L.map (finish_one (get leaves) effects) batch.prepared
+
+let signature_of (f : F.t) = (F.params f, f.ret_ty)
+
+let iter_ops visit functions =
+  L.iter (fun (f : F.t) ->
+    L.iter (fun (b : B.t) -> L.iter (fun (i : X.t) -> visit i.op) b.body) f.blocks) functions
+
+(* Send only referenced signatures and static closures. The pre-pass
+   rewrites existing addresses, and never creates new function addresses. *)
+let preparation fn data inputs =
+  let signatures = Ptr.make M.empty in
+  let closures = Ptr.make M.empty in
+  let add id = signatures.* <- M.add I.compare signatures.* id (signature_of (fn id)) in
+  let scan op = match op with
+    | X.Fn_addr id -> add id
+    | X.Static_addr id ->
+      (match get data id with
+       | Some (P.Closure k) -> add k; closures.* <- M.add I.compare closures.* id k
+       | _ -> ())
+    | _ -> ()
+  in
+  iter_ops scan inputs;
+  {inputs = inputs; signatures = M.to_list signatures.*; closures = M.to_list closures.*}
+
+let finalisation fn effects prepared =
+  let calls = Ptr.make M.empty in
+  iter_ops (fun op -> match op with
+    | X.Direct_call (id, _, _) -> calls.* <- M.add I.compare calls.* id ()
+    | _ -> ()) prepared;
+  let ids = L.map (fun pair -> match pair with id, _ -> id) (M.to_list calls.*) in
+  {prepared = prepared; leaves = L.filter_map (fun id -> leaf (fn id)) ids;
+   effects = L.filter (M.mem I.compare effects) ids}
+
+let optimise workers (p : P.t) =
+  let fn = P.fn p in
+  let data = M.of_list I.compare p.statics in
+  let first = match workers with
+    | None -> L.map (prepare_one (fun id -> signature_of (fn id)) data) p.functions
+    | Some (split, prepare, _) ->
+      L.concat (prepare (L.map (preparation fn data) (split p.functions)))
+  in
+  let prepared = {p with functions = first} in
+  let prepared_fn = P.fn prepared in
+  let effects = region_effects prepared in
+  let last = match workers with
+    | None -> L.map (finish_one (fun id -> leaf (prepared_fn id)) effects) first
+    | Some (split, _, finish) ->
+      L.concat (finish (L.map (finalisation prepared_fn effects) (split first)))
+  in
+  let result = {p with functions = last} in
+  Verify.verify result;
+  result
+
 let run enabled (p : P.t) =
   Verify.verify p;
-  match enabled with
-  | false -> p
-  | true ->
-    let fn = P.fn p in
-    let data = M.of_list I.compare p.statics in
-    let prepare f = devirtualise fn data (simplify (promote (prune f))) in
-    let prepared = {p with functions = L.map prepare p.functions} in
-    let prepared_fn = P.fn prepared in
-    let effects = region_effects prepared in
-    let finish f =
-      let body = inline_small prepared_fn f in
-      dce (thread (simplify (fold (regions effects body))))
-    in
-    let result = {p with functions = L.map finish prepared.functions} in
-    Verify.verify result;
-    result
+  match enabled with false -> p | true -> optimise None p
+
+let run_with split prepare finish p =
+  Verify.verify p;
+  optimise (Some (split, prepare, finish)) p

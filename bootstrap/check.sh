@@ -48,6 +48,8 @@ else
 fi
 echo 'Self-hosted stag2_build fixed point passed'
 
+"$host" "$build_js" compile --target=js -o "$out/parallel_ir_test.mjs" parallel_ir_test
+"$host" "$out/parallel_ir_test.mjs"
 "$host" "$build_js" compile --target=js -o "$out/layers.mjs" check_layers
 # Audit the compiler source trees even if excluded by local project settings.
 find frontend backends build_system cli sink/sink \

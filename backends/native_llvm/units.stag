@@ -1,0 +1,130 @@
+module I = Core.Int
+module L = Core.List
+module H = Core.Hashtbl
+module X = Native_ir.Instr
+module B = Native_ir.Block
+module E = Native_ir.Terminator
+module F = Native_ir.Func
+module P = Native_ir.Program
+
+type linkage = Definition | Inline | Declaration
+
+type info = {fn : F.t; weight : int; calls : list[int]; addresses : list[int]; foreign : bool}
+
+let describe (fn : F.t) =
+  let calls = Ptr.make [] in
+  let addresses = Ptr.make [] in
+  let foreign = Ptr.make false in
+  let call id = calls.* <- Cons (Box.make (id, calls.*)) in
+  let instruction (i : X.t) =
+    match i.op with
+    | X.Fn_addr id -> addresses.* <- Cons (Box.make (id, addresses.*))
+    | X.Direct_call (id, _, _) -> call id
+    | X.Extern_c_call (_, _, _) -> foreign.* <- true
+    | _ -> ()
+  in
+  let block total (b : B.t) =
+    L.iter instruction b.body;
+    (match b.term with E.Tail_call (E.Direct id, _) -> call id | _ -> ());
+    I.add total (I.succ (L.length b.body))
+  in
+  let weight = L.fold_left block 1 fn.blocks in
+  {fn = fn; weight = weight; calls = L.rev calls.*; addresses = addresses.*; foreign = foreign.*}
+
+(* Pack whole source modules, splitting oversized modules along direct call
+   chains. Neither placement nor the order of definitions depends on job count.
+   The entry point and foreign calls stay with the linked C bitcode. *)
+let partition requested source (p : P.t) =
+  let items = L.map describe p.functions in
+  (match I.gt requested 0 with
+   | true -> ()
+   | false -> raise (Invalid_argument "codegen unit count must be positive"));
+  let count = I.min requested (L.length items) in
+  let total = L.fold_left (fun n (x : info) -> I.add n x.weight) 0 items in
+  let capacity = I.succ (I.div (I.pred total) count) in
+  let loads = Array.init count (fun _ -> 0) in
+  let owners : H.t[int,int] = H.create 64 in
+  let index : H.t[int,info] = H.create 64 in
+  let place unit_id (x : info) =
+    H.set owners x.fn.id unit_id;
+    loads.[unit_id] <- I.add loads.[unit_id] x.weight
+  in
+  let modules : H.t[int,list[info]] = H.create 64 in
+  let collect (x : info) =
+    H.set index x.fn.id x;
+    match I.equal p.entry x.fn.id, x.foreign with
+    | true, _ | _, true -> place 0 x
+    | _ ->
+      let key = source x.fn.id in
+      let rest = match H.find modules key with None -> [] | Some xs -> xs in
+      H.set modules key (Cons (Box.make (x, rest)))
+  in
+  L.iter collect items;
+  let lightest (_ : unit) =
+    let loop best i =
+      match I.lt i count with
+      | false -> best
+      | true ->
+        let next = match I.lt loads.[i] loads.[best] with true -> i | false -> best in
+        loop next (I.succ i)
+    in
+    loop 0 1
+  in
+  let cluster pair = match pair with key, xs ->
+    let size = L.fold_left (fun n (x : info) -> I.add n x.weight) 0 xs in
+    (size,key,L.rev xs)
+  in
+  let compare a b = match a,b with (w,i,_),(v,j,_) ->
+    match I.compare v w with 0 -> I.compare i j | order -> order
+  in
+  let assign group = match group with size,key,xs ->
+    match I.le size capacity with
+    | true -> L.iter (place (lightest ())) xs
+    | false ->
+      let visit target pending =
+        match pending with
+        | [] -> ()
+        | Cons *(id, rest) ->
+          match H.mem owners id, I.equal (source id) key with
+          | false, true ->
+            let x = H.find_exn index id in
+            let next = match I.gt (I.add loads.[target] x.weight) capacity with
+              | true -> lightest () | false -> target in
+            place next x;
+            visit next (L.append x.calls rest)
+          | _ -> visit target rest
+      in
+      L.iter (fun (x : info) -> visit (lightest ()) [x.fn.id]) xs
+  in
+  L.iter assign (L.sort compare (L.map cluster (H.to_list modules)));
+  let unit_at i =
+    let own (x : info) = I.equal (H.find_exn owners x.fn.id) i in
+    let called : H.t[int,unit] = H.create 64 in
+    L.iter (fun (x : info) -> match own x with
+      | true -> L.iter (fun id -> H.set called id ()) x.calls
+      | false -> ()) items;
+    let referenced : H.t[int,unit] = H.create 64 in
+    let reference id = H.set referenced id () in
+    (match i with
+     | 0 ->
+       L.iter (fun pair -> match pair with
+         | _, P.Closure id -> reference id
+         | _, P.Bytes _ -> ()) p.statics
+     | _ -> ());
+    (* Inlining candidates are direct callees only. Their own call sites
+       and function pointers still require declarations. *)
+    let definition (x : info) =
+      match own x, x.foreign, I.le x.weight 26, H.mem called x.fn.id with
+      | true, _, _, _ -> Some Definition
+      | false, false, true, true -> Some Inline
+      | _ -> None
+    in
+    L.iter (fun (x : info) -> match definition x with
+      | None -> ()
+      | Some _ -> L.iter reference x.calls; L.iter reference x.addresses) items;
+    L.filter_map (fun (x : info) -> match definition x, H.mem referenced x.fn.id with
+      | Some kind, _ -> Some (kind, x.fn)
+      | None, true -> Some (Declaration, x.fn)
+      | _ -> None) items
+  in
+  L.init count unit_at

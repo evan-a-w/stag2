@@ -1,0 +1,126 @@
+module L = Core.List
+module H = Core.Hashtbl
+module I = Interpreter.Run
+module C = Executable.Codec
+module P = Executable.Program
+module R = Expect_runner.Run
+module Pool = Parallel.Pool
+module W = Parallel.Wire
+module Id = Source.File_id
+module Snap = Source.Snapshot
+
+type request = {
+  suites : string;
+  sources : list[string * string * string];
+  fuel : option[int];
+  timeout : int;
+}
+include .~(W.derive (type request))
+include .~(W.derive (type I.issue))
+include .~(W.derive (type I.completion))
+
+(* The interpreter can stop between cases. Retain the actual completion
+   and hit order and let the parent apply the ordinary live-suite rules. *)
+type event = Output of string | Hit of string | End of option[I.issue]
+include .~(W.derive (type event))
+type trace = {setup : string; events : list[event]; outcome : I.completion}
+include .~(W.derive (type trace))
+
+let deadline timeout =
+  let end_ns = Int.add (Host.Platform.monotonic_ns ()) (Int.mul timeout 1000000) in
+  fun (_ : unit) -> Int.ge (Host.Platform.monotonic_ns ()) end_ns
+
+let record fuel timeout suite =
+  let setup = Core.Buffer.create () in
+  let events = [||] in
+  let append = Array.push events in
+  let expect (m : Syntax.Expectation.t) =
+    let w = Source.Binary.Writer.create () in
+    Source.Binary.Writer.string w m.text;
+    C.encode_span w m.payload;
+    C.encode_span w m.span;
+    append (Hit (Source.Binary.Writer.finish w))
+  in
+  let begin_test _ = {
+    I.write = (fun s -> append (Output s));
+    expect = expect;
+    finish = (fun issue -> append (End issue));
+  } in
+  let outcome = I.tests_timed fuel (deadline timeout) (Some (Core.Buffer.add_string setup)) suite begin_test in
+  {setup = Core.Buffer.contents setup; events = Array.to_list events; outcome = outcome}
+
+let interpret (r : request) =
+  let files : H.t[Id.t,Snap.t] = H.create 16 in
+  L.iter (fun entry -> match entry with root,path,bytes ->
+    let id = Id.create root path in
+    H.set files id (Snap.create id bytes)) r.sources;
+  let resolver = Session.Compiler.snapshot_resolver (H.find files) in
+  match C.decode_suites Host.Platform.digest resolver r.suites with
+  | Error msg -> raise (Failure msg)
+  | Ok None -> []
+  | Ok (Some (_, suites)) -> L.map (record r.fuel r.timeout) suites
+
+let task = Pool.task "Interpreter.Run.tests_timed" interpret
+
+let replay resolver suite (trace : trace) =
+  R.interpreted (fun output start ->
+    (match output with Some print -> print trace.setup | None -> ());
+    let rec_cases cases events =
+      match events, cases with
+      | [], _ -> trace.outcome
+      | _, [] -> raise (Failure "Extra interpreter events")
+      | _, Cons *(test, tail) ->
+        let sink : I.sink = start test in
+        let next pending =
+          match pending with
+          | [] -> raise (Failure "Missing interpreter completion")
+          | Cons *(Output text, rest) -> sink.write text; next rest
+          | Cons *(Hit bytes, rest) ->
+            let r = Source.Binary.Reader.create bytes in
+            let text = Source.Binary.Reader.string r in
+            let payload = C.decode_span resolver r in
+            let span = C.decode_span resolver r in
+            Source.Binary.Reader.check_eof r;
+            sink.expect {Syntax.Expectation.text = text; payload = payload; span = span};
+            next rest
+          | Cons *(End issue, rest) -> sink.finish issue; rec_cases tail rest
+        in
+        next events
+    in
+    rec_cases (P.cases suite) trace.events)
+
+type item = {input : request; result : ptr[option[result[list[trace],Pool.error]]]}
+type t = array[item]
+
+let execute jobs (items : t) =
+  match Array.length items with
+  | 0 -> ()
+  | count ->
+    Pool.with_pool (Core.Int.min jobs count) (fun pool ->
+      let pending = Array.to_list items in
+      let replies = Pool.map pool task (L.map (fun (x : item) -> x.input) pending) in
+      let _ = L.map2_exn (fun (x : item) reply -> x.result.* <- Some reply) pending replies in
+      ())
+
+let schedule (items : t) cache plan jobs fuel timeout first suites =
+  let files = Project.Plan.files plan in
+  let source id = (Id.root id, Id.path id, Cache.read_source cache id) in
+  let sources = L.map source files in
+  let chunk group =
+    let bytes = C.encode_suites Host.Platform.digest (Some (first, group)) in
+    let input = {suites = bytes; sources = sources; fuel = fuel; timeout = timeout} in
+    let item = {input = input; result = Ptr.make None} in
+    Array.push items item;
+    item
+  in
+  let pending = L.map chunk (Build_host.partition jobs suites) in
+  let collect (x : item) =
+    match x.result.* with
+    | None -> raise (Failure "Interpreter jobs have not run")
+    | Some (Error failure) -> Driver.Workers.fail failure
+    | Some (Ok traces) -> traces
+  in
+  fun (_ : unit) ->
+    let traces = L.concat_map collect pending in
+    let prepare group = Ok (L.map2_exn (replay (Cache.snaps_resolver cache)) group traces) in
+    R.run_suites prepare print_string first suites
