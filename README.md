@@ -277,7 +277,7 @@ _build/stag2_build test --jit
 _build/stag2_build exec --jit my_executable
 ```
 
-Use these commands in a project containing supported Stag 2 sources. The project driver emits LLVM IR and batches test files within a target. Each file gets its own globals and the same expectation checks and promotion workflow as interpreted tests. JIT tests use the project's test timeout for each target batch. The worker limit for `exec --jit` is two minutes. The C11 runtime uses precise pointer maps, a non-moving mark-and-sweep collector and lexical regions. Use it only for trusted code.
+Use these commands in a project containing supported Stag 2 sources. The project driver shares each target’s C inputs and runs one JIT process per test file. Each file gets its own globals and the same expectation checks and promotion workflow as interpreted tests. Each JIT test file has its own timeout and 64 MiB output limit. A timeout preserves corrections from other files. The worker limit for `exec --jit` is two minutes. The C11 runtime uses precise pointer maps, a non-moving mark-and-sweep collector and lexical regions. Use it only for trusted code.
 
 The [reference JIT fixture suite](backends/native/jit/README.md) uses Stag 1 to emit IR. It checks both runtime archives and repeats programs in reverse order. Add `--aot` with Clang on PATH to compare against linked executables and time both paths.
 

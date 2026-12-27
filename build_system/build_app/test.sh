@@ -487,6 +487,36 @@ STAG
   done
 )
 
+# A failed suite must not suppress the next file's corrections or change
+# the timeout when a different job limit is selected.
+(
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  cd "$scratch"
+  mkdir deadlines delay
+  echo '(test_timeout deadlines jit 2s)' >stag-project
+  echo '(library (name delay) (c_sources delay.c))' >delay/stag
+  echo '(test (name deadlines) (libraries delay))' >deadlines/stag
+  cat >delay/delay.c <<'C'
+#include <stdint.h>
+#include <poll.h>
+int64_t finite_delay(int64_t milliseconds) {
+  return poll(0, 0, (int)milliseconds);
+}
+C
+  echo 'external finite_delay : int -> int = "finite_delay" [@@noalloc]' >delay/api.stag
+  cat >deadlines/a.stag <<'STAG'
+let%expect_test "bounded" = print_int (Delay.Api.finite_delay 5000); [%expect {| 0 |}]
+STAG
+  echo 'let%expect_test "mismatch" = print_int 7; [%expect {| 0 |}]' >deadlines/b.stag
+  for jobs in 1 2; do
+    reject 'timed out' test --jit -j "$jobs" deadlines
+    grep -q 'expect-mismatch' err
+    mv _stag/deadlines/b.stag.corrected "correction-$jobs"
+  done
+  cmp correction-1 correction-2
+)
+
 # A native cache hit replays both files with one visible setup, even
 # without an executable program or interpreter suite in the cache.
 (
