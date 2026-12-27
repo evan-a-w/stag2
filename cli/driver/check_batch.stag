@@ -105,6 +105,21 @@ let width entries =
   in
   L.length (L.fold_left extend [] entries)
 
+(* Rank ready groups by the longest remaining dependency path, using
+   source bytes as an estimate of checking cost. Positive weights keep
+   this a topological order. Publication still uses the original plan. *)
+let prioritise weight entries =
+  let costs : H.t[int,int] = H.create 32 in
+  let cost id = match H.find costs id with None -> 0 | Some n -> n in
+  let visit (e : F.batch_group) =
+    let n = Int.add (cost e.id) (Core.Int.max 1 (weight e)) in
+    H.set costs e.id n;
+    L.iter (fun id -> H.set costs id (Core.Int.max (cost id) n)) e.deps
+  in
+  L.iter visit (L.rev entries);
+  L.sort (fun (a : F.batch_group) (b : F.batch_group) ->
+    Int.compare (cost b.id) (cost a.id)) entries
+
 let run jobs workspace (store : F.Store.t) read entries =
   let completed : H.t[int,completed] = H.create 32 in
   let snapshots : H.t[Id.t,Snap.t] = H.create 64 in
@@ -170,11 +185,31 @@ let run jobs workspace (store : F.Store.t) read entries =
     | false -> None
     | true -> Some {entry = entry; target = target; size = size; handle = Pool.submit pool task req}
   in
-  (* Count the coordinator towards -j. Keep one ready group here when the
-     worker slots are occupied. Local results need no serialisation until
-     another process requests them or persistence is enabled. *)
+  let collect pool active =
+    match Pool.wait_any pool (L.map (fun (r : running) -> r.handle) active) with
+    | Some (index, Ok (Some bytes)) ->
+      let r = L.nth_exn active index in
+      (match accept r.target bytes with
+       | false -> raise (Sys_error "Compiler worker returned an invalid typed group")
+       | true ->
+         (match r.entry.key with None -> () | Some key -> store.write key bytes);
+         let rest = L.append (L.take index active) (L.drop (Core.Int.succ index) active) in
+         Some rest)
+    (* Replay source errors through the normal observer to preserve
+       diagnostic order, origins, prior warnings and correction ownership. *)
+    | Some (_, Ok None) -> None
+    | Some (_, Error failure) -> Workers.fail failure
+    | None -> raise (Sys_error "Compiler worker lost an active check")
+  in
+  (* During fanout only workers check groups. Keep the parent draining
+     completions so an occupied slot can be reused as soon as possible.
+     A lone ready group runs locally with no round trip. *)
   let schedule pool limit pending active =
-    match L.find ready pending, active with
+    let next = match Int.lt (L.length active) limit with
+      | true -> L.find ready pending
+      | false -> None
+    in
+    match next, active with
     | Some entry, _ ->
       let rest = L.filter (fun (e : F.batch_group) -> Core.Bool.not (Int.equal e.id entry.id)) pending in
       let tail = match active with [] -> Int.equal (width pending) 1 | _ -> false in
@@ -185,32 +220,28 @@ let run jobs workspace (store : F.Store.t) read entries =
          match cached entry target with
          | true -> schedule pool limit rest active
          | false ->
-           let remote = match Int.lt (L.length active) limit with
-             | true -> dispatch pool active entry target
-             | false -> None
+           let remote = match active with
+             | [] ->
+               (match L.find ready rest with
+                | None -> None
+                | Some _ -> dispatch pool active entry target)
+             | Cons _ -> dispatch pool active entry target
            in
-           match remote with
-           | Some job -> schedule pool limit rest (Cons (Box.make (job, active)))
-           | None ->
+           match remote, active with
+           | Some job, _ -> schedule pool limit rest (Cons (Box.make (job, active)))
+           | None, Cons _ ->
+             (match collect pool active with
+              | None -> None
+              | Some jobs -> schedule pool limit pending jobs)
+           | None, [] ->
              match local_check entry target with
              | false -> None
              | true -> schedule pool limit rest active)
     | None, [] -> (match pending with [] -> Some [] | _ -> None)
     | None, _ ->
-      match Pool.wait_any pool (L.map (fun (r : running) -> r.handle) active) with
-      | Some (index, Ok (Some bytes)) ->
-        let r = L.nth_exn active index in
-        (match accept r.target bytes with
-         | false -> raise (Sys_error "Compiler worker returned an invalid typed group")
-         | true ->
-           (match r.entry.key with None -> () | Some key -> store.write key bytes);
-           let rest = L.append (L.take index active) (L.drop (Core.Int.succ index) active) in
-           schedule pool limit pending rest)
-      (* Replay source errors through the normal observer to preserve
-         diagnostic order, origins, prior warnings and correction ownership. *)
-      | Some (_, Ok None) -> None
-      | Some (_, Error failure) -> Workers.fail failure
-      | None -> raise (Sys_error "Compiler worker lost an active check")
+      match collect pool active with
+      | None -> None
+      | Some jobs -> schedule pool limit pending jobs
   in
   (* Release worker heaps before processing the serial tail. In particular
      the root executable can use all dependency bodies directly. *)
@@ -237,8 +268,9 @@ let run jobs workspace (store : F.Store.t) read entries =
         match Core.Int.min jobs (width pending) with
         | 0 | 1 -> None
         | n ->
-          let workers = Core.Int.pred n in
-          match Pool.with_pool workers (fun pool -> schedule pool workers pending []) with
+          let workers = Core.Int.min n (Int.div Workers.reply_budget Workers.input_budget) in
+          let ranked = prioritise (fun e -> group_bytes (describe e)) pending in
+          match Pool.with_pool workers (fun pool -> schedule pool workers ranked []) with
           | None -> None
           | Some tail -> serial tail
   in
