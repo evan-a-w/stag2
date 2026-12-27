@@ -61,6 +61,22 @@ let root = {invoked = []; caller = false; parameters = []; layouts = []}
 
 let locality mode = Mode.Value.component mode A.Locality
 
+let input_sources body =
+  let sources = Ptr.make [] in
+  let add mode domain =
+    sources.* <- Cons (Box.make (locality mode,
+      List.append (Solver.locality_ports domain) sources.*))
+  in
+  let collect ty =
+    match Types.Ty.view ty with
+    | Types.Ty.Arrow (pair, modes) ->
+      (match pair.* with domain, _ -> add modes.domain domain)
+    | Types.Ty.Coroutine c -> add c.arg_mode c.arg_ty
+    | _ -> ()
+  in
+  Types.Ty.iter collect body;
+  sources.*
+
 let binding_scope graph scope (scheme : Types.Scheme.t) =
   let layout (p : Types.Scheme.parameter) =
     match p.pointer_free, p.guards with
@@ -77,21 +93,9 @@ let binding_scope graph scope (scheme : Types.Scheme.t) =
      binding owns a fresh prefix, then captures its parent's port vector. *)
   let ports = Solver.locality_ports scheme.body in
   let width = List.length ports in
-  let sources = Ptr.make [] in
-  let add mode domain =
-    sources.* <- Cons (Box.make (locality mode,
-      List.append (Solver.locality_ports domain) sources.*))
-  in
-  let collect ty =
-    match Types.Ty.view ty with
-    | Types.Ty.Arrow (pair, modes) ->
-      (match pair.* with domain, _ -> add modes.domain domain)
-    | Types.Ty.Coroutine c -> add c.arg_mode c.arg_ty
-    | _ -> ()
-  in
-  Types.Ty.iter collect scheme.body;
+  let sources = input_sources scheme.body in
   let index i port =
-    match G.owns graph port, List.mem G.same port sources.* with
+    match G.owns graph port, List.mem G.same port sources with
     | true, true -> Some (i, port)
     | _ -> None
   in
@@ -100,6 +104,42 @@ let binding_scope graph scope (scheme : Types.Scheme.t) =
   {scope with
    layouts = List.append (List.filter_map layout scheme.quantified) scope.layouts;
    parameters = List.append own (List.map shift scope.parameters)}
+
+(* A published quotation's thunk, syntax, and self-contained witness depend
+   only on its own input ports (context variables, callbacks, and returned
+   function parameters), its children, and its captured values—never on the
+   arbitrary port vector of enclosing stage-0 generators. *)
+let code_scope s scope ty (q : Typed.Template.t[E.t]) =
+  let graph = Solver.graph s in
+  let own_ty = Solver.apply s ty in
+  let own_ports = Solver.locality_ports own_ty in
+  let own_sources = input_sources own_ty in
+  let own_width = List.length own_ports in
+  let child_ports (c : E.t) = Solver.locality_ports (Solver.apply s c.ty) in
+  let capture_ports (c : E.t) =
+    Cons (Box.make (locality c.mode, Solver.locality_ports (Solver.apply s c.ty)))
+  in
+  let tail_ports =
+    List.append
+      (List.concat_map child_ports q.children)
+      (List.concat_map capture_ports q.captures)
+  in
+  let index_own i port =
+    match G.owns graph port, List.mem G.same port own_sources with
+    | true, true -> Some (i, port)
+    | _ -> None
+  in
+  let index_tail i port =
+    match G.owns graph port with
+    | true -> Some (Int.add i own_width, port)
+    | false -> None
+  in
+  {root with
+   layouts = scope.layouts;
+   parameters =
+     List.append
+       (List.filter_map (fun x -> x) (List.mapi index_own own_ports))
+       (List.filter_map (fun x -> x) (List.mapi index_tail tail_ports))}
 
 let enter scope = {scope with caller = false; invoked = []}
 
@@ -321,8 +361,34 @@ let visit pass in_residual scope (e : E.t) =
     | E.D.Extension (E.X.Reference (id, x)) -> E.D.Extension (E.X.Reference (id, visit pass in_residual scope x))
     | E.D.Extension (E.X.Describe) -> E.D.Extension (E.X.Describe)
     | E.D.Extension (E.X.Size_of) -> E.D.Extension (E.X.Size_of)
-    | E.D.Extension (E.X.Residual inner) -> E.D.Extension (E.X.Residual (visit pass true root inner))
-    | E.D.Extension (E.X.Code (id, q, syntax)) -> E.D.Extension (E.X.Code (id, Typed.Template.map recur q, recur syntax))
+    | E.D.Extension (E.X.Residual inner) ->
+      (match pass with
+       | Fill _ -> E.D.Extension (E.X.Residual (visit pass true root inner))
+       | Publish s ->
+         (* Published nodes inside Residual.code are already frozen under their
+            defining binding's layouts and code_scope, even when the sealed
+            module lives in the same solver. Only Local children replayed by
+            Code_context.replay need freezing here. *)
+         E.D.Extension (E.X.Residual (E.map_residual_locals (visit (Publish s) false (enter scope)) inner)))
+    | E.D.Extension (E.X.Code (id, q, syntax)) ->
+      (match publishing, q.slot, q.thunk with
+       | Some s, Typed.Template.Published _, Some fn ->
+         let children = List.map recur q.children in
+         let captures = List.map recur q.captures in
+         let inner = code_scope s scope e.ty q in
+         let frozen_fn = visit pass in_residual inner fn in
+         let frozen_syntax = visit pass in_residual inner syntax in
+         let graph = Solver.graph s in
+         let place_inner (port : E.port) =
+           destination graph {inner with caller = port.returns} port.node
+         in
+         let code_witness = List.map place_inner (Solver.ports (Solver.apply s e.ty)) in
+         E.D.Extension
+           (E.X.Code
+              (id,
+               {q with children = children; captures = captures; thunk = Some frozen_fn; witness = code_witness},
+               frozen_syntax))
+       | _ -> E.D.Extension (E.X.Code (id, Typed.Template.map recur q, recur syntax)))
     | E.D.Coroutine (id, pat, body) ->
       let p =
         match pass with
@@ -407,6 +473,24 @@ let visit pass in_residual scope (e : E.t) =
   in
   let frozen = {e with ty = ty; desc = Box.make desc; placement = place} in
   let fun_results = match publishing,desc with
+    | Some s,E.D.Extension (E.X.Code (_,q,_)) ->
+      (match q.slot,q.thunk with
+       | Typed.Template.Published _,Some _ ->
+         (* Record the enclosing-scope port witness on the expression itself so
+            direct runtime evaluation and port_dependent resolve own_ports from
+            the enclosing generator's port vector. *)
+         let graph = Solver.graph s in
+         let place (port : E.port) =
+           destination graph {scope with caller = port.returns} port.node
+         in
+         List.map place (Solver.ports (Solver.apply s e.ty))
+       | _ -> e.fun_results)
+    | Some s,E.D.Extension (E.X.Residual _) ->
+      let graph = Solver.graph s in
+      let place (port : E.port) =
+        destination graph {scope with caller = port.returns} port.node
+      in
+      List.map place (Solver.ports (Solver.apply s e.ty))
     | Some s,(E.D.Fun (_,_) | E.D.Extension (E.X.Foreign _) | E.D.Extension (E.X.Primitive (_,_)) | E.D.Extension (E.X.Size_of) | E.D.Extension (E.X.Describe)) ->
       let arity = match desc with
         | E.D.Extension (E.X.Foreign f) -> (match f.shape with

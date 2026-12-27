@@ -42,3 +42,721 @@ let%expect_test "runtime quotes require both publication and a callable" =
     compile-time template
     compile-time template
   |}]
+
+let%expect_test "Context_join resolves, canonicalises, and matches in native_layout and mono_key" =
+  let module T = Types.Ty in
+  let ctx = K.create [] in
+  let ty d = K.make ctx d in
+  let r1 = ty (T.Var 1) in
+  let r2 = ty (T.Var 2) in
+  let join_open = ty (T.Poly_record ([],Some (ty (T.Context_join [r1;r2])))) in
+  (* Defaulting unconstrained Context_join row variables produces an empty row, not unit. *)
+  let closed_empty = K.concrete ctx K.empty join_open in
+  (match (K.layout ctx closed_empty).size with
+   | 0 -> ()
+   | _ -> raise (Failure "expected empty concrete context layout"));
+  let row_x = ty (T.Row ([("x",ty T.Int)],None)) in
+  let row_y = ty (T.Row ([("y",ty T.String)],None)) in
+  let row_xy = ty (T.Row ([("x",ty T.Int);("y",ty T.String)],None)) in
+  let join_xy = ty (T.Poly_record ([],Some (ty (T.Context_join [row_x;row_y])))) in
+  let join_dup = ty (T.Poly_record ([("x",ty T.Int)],Some (ty (T.Context_join [row_x;row_y])))) in
+  let direct_xy = ty (T.Poly_record ([("x",ty T.Int);("y",ty T.String)],None)) in
+  (match K.same_type ctx join_xy direct_xy,K.same_type ctx join_dup direct_xy with
+   | true,true -> ()
+   | _ -> raise (Failure "Context_join canonicalisation mismatch"));
+  (match Core.Int.equal (K.layout ctx join_xy).size (K.layout ctx direct_xy).size,
+         Core.Int.equal (K.layout ctx join_dup).size (K.layout ctx direct_xy).size with
+   | true,true -> ()
+   | _ -> raise (Failure "Context_join layout mismatch"));
+  let matched = K.match_types ctx [join_open] [direct_xy] in
+  (match K.same_type ctx (Core.List.assoc_exn Core.Int.equal 1 matched.vars) row_xy,
+         K.same_type ctx (Core.List.assoc_exn Core.Int.equal 2 matched.vars) row_xy with
+   | true,true -> ()
+   | _ -> raise (Failure "Context_join match_types mismatch"));
+  (* Substituting identical rows into {x; ..join(r1, r2)} deduplicates x,
+     while ordinary structural row extension {x; ..r1} preserves shadowing. *)
+  let join_same = ty (T.Poly_record ([("x",ty T.Int)],Some (ty (T.Context_join [r1;r2])))) in
+  let single_x = ty (T.Poly_record ([("x",ty T.Int)],None)) in
+  let inst_join = K.concrete ctx {K.empty with vars = [(1,row_x);(2,row_x)]} join_same in
+  (match K.same_type ctx inst_join single_x,
+         Core.Int.equal (K.layout ctx inst_join).size (K.layout ctx single_x).size with
+   | true,true -> ()
+   | _ -> raise (Failure "Context_join substitution failed to deduplicate shared label"));
+  let shadow_open = ty (T.Poly_record ([("x",ty T.Int)],Some r1)) in
+  let row_x_str = ty (T.Row ([("x",ty T.String)],None)) in
+  let shadow_both = ty (T.Poly_record ([("x",ty T.Int);("x",ty T.String)],None)) in
+  let inst_shadow = K.concrete ctx {K.empty with vars = [(1,row_x_str)]} shadow_open in
+  (match Core.Int.equal (K.layout ctx inst_shadow).size (K.layout ctx shadow_both).size,
+         Core.Int.gt (K.layout ctx inst_shadow).size (K.layout ctx single_x).size with
+   | true,true -> ()
+   | _ -> raise (Failure "ordinary structural row shadowing was unexpectedly deduplicated"));
+  [%expect {| |}]
+
+let%expect_test "sealed cross-module quotation lowers cleanly cold and cached" =
+  let prod_src = {|
+    let embed (s : string @ portable) = .< s >.
+    let multi (a : string @ portable) (b : int @ portable) (c : bool @ portable) = .< (a, b, c) >.
+  |} in
+  let prod_intf_src = {|
+    val embed : string @ portable -> <string>{} @@ const
+    val multi : string @ portable -> int @ portable -> bool @ portable -> <string * int * bool>{} @@ const
+  |} in
+  let prod_snap = Source.Snapshot.create (Source.File_id.create "." "Producer.stag") prod_src in
+  let prod_intf_snap = Source.Snapshot.create (Source.File_id.create "." "Producer.stagi") prod_intf_src in
+  let prod_intf = Syntax.Parser.parse_interface prod_intf_snap in
+  let prod =
+    match Check.Checker.check ["Producer"] [] (Syntax.Parser.parse prod_snap) (Some prod_intf) with
+    | Ok body -> body
+    | Error ds -> raise (Failure (Core.String.concat "\n" (Core.List.map Source.Diagnostic.message ds))) in
+  (* Evaluate stage-0 splices for real via Executable + Interpreter rather than
+     fabricating expansion trees. *)
+  let evaluate (request : Typed.Splice.t) =
+    match Executable.Lower.fragment request.layouts request.bindings request.templates request.expression with
+    | Error msg -> Error msg
+    | Ok (block, tag, lower) ->
+      let describe id = lower (request.describe id) in
+      let cache = Ptr.make Core.Map.empty in
+      let constructor modules id =
+        let compare = Core.List.compare String.compare in
+        let table =
+          match Core.Map.find compare cache.* modules with
+          | Some table -> table
+          | None ->
+            let register acc (binder : Names.Binder.t) =
+              Core.Map.add Int.compare acc (tag binder) binder.name in
+            let table = Core.List.fold_left register Core.Map.empty (request.constructors modules) in
+            cache.* <- Core.Map.add compare cache.* modules table;
+            table in
+        Core.Map.find Int.compare table id in
+      Interpreter.Run.splice 1000000 request.target request.span constructor describe block in
+  let consumer_src = {|
+      let message = .~(Producer.embed "test")
+      let triple = .~(Producer.multi "hi" 7 true)
+      let _ =
+        print_endline message;
+        match triple with a, b, _ -> print_endline a; print_int b
+    |} in
+  let consumer_snap = Source.Snapshot.create (Source.File_id.create "." "Consumer.stag") consumer_src in
+  let lower_pair label producer consumer =
+    (match Executable.Lower.program [producer;consumer] with
+     | Error msg -> raise (Failure (Core.String.append label (Core.String.append " exec: " msg)))
+     | Ok prog ->
+       let rep = Interpreter.Run.execute prog in
+       match rep.error with
+       | Some msg -> raise (Failure (Core.String.append label (Core.String.append " interp: " msg)))
+       | None ->
+         match Core.String.equal rep.output "test\nhi\n7" with
+         | true -> ()
+         | false -> raise (Failure (Core.String.append label (Core.String.append " output: " rep.output))));
+    let ir =
+      match Native_mono.Mono.program [producer;consumer] with
+      | exception K.Unsupported msg -> raise (Failure (Core.String.append label (Core.String.append ": " msg)))
+      | ir -> ir in
+    Native_ir.Verify.verify ir;
+    let _ = Sample.emit false ir in
+    let _ = Sample.emit true ir in
+    () in
+  let check_consumer producer =
+    match Check.Checker.check_with evaluate ["Consumer"] [producer] (Syntax.Parser.parse consumer_snap) None with
+    | Ok body -> body
+    | Error ds -> raise (Failure (Core.String.concat "\n" (Core.List.map Source.Diagnostic.message ds))) in
+  let cold_consumer = check_consumer prod in
+  lower_pair "cold" prod cold_consumer;
+  let digest _ = Core.String.make 64 '0' in
+  let resolve_snap (fid : Source.File_id.t) =
+    match Source.File_id.path fid with
+    | "Producer.stag" -> Some prod_snap
+    | "Producer.stagi" -> Some prod_intf_snap
+    | "Consumer.stag" -> Some consumer_snap
+    | _ -> None in
+  let make_env deps = {
+    Typed.Codec.digest = digest;
+    prelude = (fun _ -> Some (Check.Checker.prelude ()));
+    core = Check.Checker.ensure_core_component;
+    deps = deps;
+    snapshots = Check.Checker.snapshot_resolver resolve_snap;
+  } in
+  let prod_bytes = Typed.Codec.encode_group digest [] [prod] in
+  let restored_prod =
+    match Typed.Codec.decode_group (make_env []) [["Producer"]] prod_bytes with
+    | Ok [restored] -> restored
+    | Ok _ -> raise (Failure "expected one decoded producer unit")
+    | Error msg -> raise (Failure msg) in
+  let cached_consumer = check_consumer restored_prod in
+  lower_pair "cached-prod" restored_prod cached_consumer;
+  let cons_bytes = Typed.Codec.encode_group digest [restored_prod] [cached_consumer] in
+  let restored_cons =
+    match Typed.Codec.decode_group (make_env [restored_prod]) [["Consumer"]] cons_bytes with
+    | Ok [restored] -> restored
+    | Ok _ -> raise (Failure "expected one decoded consumer unit")
+    | Error msg -> raise (Failure msg) in
+  lower_pair "cached-both" restored_prod restored_cons;
+  (* Whole-tree unification must reject genuine structural type conflicts loudly. *)
+  let mismatch_cons =
+    let module T = Types.Ty in
+    let arena = T.arena ["Conflict"] in
+    let int_ty = T.make arena T.Int in
+    let hit = Ptr.make false in
+    let rec_corrupt (e : E.t) =
+      match e.desc.* with
+      | E.D.Extension (E.X.Residual _) -> hit.* <- true; {e with ty = int_ty}
+      | E.D.Apply (fn,arg) -> {e with desc = Box.make (E.D.Apply (rec_corrupt fn,rec_corrupt arg))}
+      | E.D.Field (inner,slot) -> {e with desc = Box.make (E.D.Field (rec_corrupt inner,slot))}
+      | E.D.Let (b,body) -> {e with desc = Box.make (E.D.Let ({b with value = rec_corrupt b.value},rec_corrupt body))}
+      | E.D.Extension (E.X.Reference (id,inner)) -> {e with desc = Box.make (E.D.Extension (E.X.Reference (id,rec_corrupt inner)))}
+      | E.D.Extension (E.X.Exclave inner) -> {e with desc = Box.make (E.D.Extension (E.X.Exclave (rec_corrupt inner)))}
+      | E.D.Extension (E.X.Region inner) -> {e with desc = Box.make (E.D.Extension (E.X.Region (rec_corrupt inner)))}
+      | _ -> e in
+    let corrupt pair = match pair with origin,b ->
+      let nonrec b : E.binding = b in
+      (origin,{b with value = rec_corrupt b.value}) in
+    let bindings = Core.List.map corrupt (Body.Codec.scoped_bindings restored_cons) in
+    (match hit.* with true -> () | false -> raise (Failure "did not find Residual node to corrupt"));
+    Body.Codec.restore (Body.public_root restored_cons) (Body.Codec.layouts restored_cons)
+      (Core.Option.map Box.make (Body.Codec.prelude restored_cons)) (Body.Codec.libraries restored_cons)
+      (Body.identity restored_cons) (Body.mode_owner restored_cons) (Body.Codec.dependencies restored_cons)
+      bindings (Body.tests restored_cons) (Body.benchmarks restored_cons)
+      (Body.exports restored_cons) (Body.functors restored_cons) (Body.declaration_modes restored_cons) in
+  (match Native_mono.Mono.program [restored_prod;mismatch_cons] with
+   | exception K.Unsupported msg -> print_endline msg
+   | _ -> raise (Failure "expected residual type conflict"));
+  [%expect {| residual type conflict: shape mismatch |}]
+
+let%expect_test "recursive Fix types unify coinductively across decoded producer/consumer and reject payload mismatches" =
+  let prod_src = {|
+    type rec_v = [`Leaf of int | `Node of box[rec_v]]
+    let make_rec (_ : unit) = .< `Node (Box.make (`Leaf 41)) >.
+  |} in
+  let prod_intf_src = {|
+    type rec_v = [`Leaf of int | `Node of box[rec_v]]
+    val make_rec : unit -> <rec_v>{} @@ const
+  |} in
+  let cons_src = {|
+    type cons_rec_v = [`Leaf of int | `Node of box[cons_rec_v]]
+    let sum_rec (t : cons_rec_v) =
+      match t with
+      | `Leaf n -> n
+      | `Node b -> Int.add 1 (sum_rec b.*)
+    let _ = print_int (sum_rec .~(FixProd.make_rec ()))
+  |} in
+  let prod_snap = Source.Snapshot.create (Source.File_id.create "." "FixProd.stag") prod_src in
+  let prod_intf_snap = Source.Snapshot.create (Source.File_id.create "." "FixProd.stagi") prod_intf_src in
+  let cons_snap = Source.Snapshot.create (Source.File_id.create "." "FixCons.stag") cons_src in
+  let evaluate (request : Typed.Splice.t) =
+    match Executable.Lower.fragment request.layouts request.bindings request.templates request.expression with
+    | Error msg -> Error msg
+    | Ok (block, tag, lower) ->
+      let describe id = lower (request.describe id) in
+      let cache = Ptr.make Core.Map.empty in
+      let constructor modules id =
+        let compare = Core.List.compare String.compare in
+        let table =
+          match Core.Map.find compare cache.* modules with
+          | Some table -> table
+          | None ->
+            let register acc (binder : Names.Binder.t) =
+              Core.Map.add Int.compare acc (tag binder) binder.name in
+            let table = Core.List.fold_left register Core.Map.empty (request.constructors modules) in
+            cache.* <- Core.Map.add compare cache.* modules table;
+            table in
+        Core.Map.find Int.compare table id in
+      Interpreter.Run.splice 1000000 request.target request.span constructor describe block in
+  let fail_ds ds = raise (Failure (Core.String.concat "\n" (Core.List.map Source.Diagnostic.message ds))) in
+  let prod =
+    match Check.Checker.check ["FixProd"] [] (Syntax.Parser.parse prod_snap) (Some (Syntax.Parser.parse_interface prod_intf_snap)) with
+    | Ok b -> b
+    | Error ds -> fail_ds ds in
+  let digest _ = Core.String.make 64 '0' in
+  let resolve_snap (fid : Source.File_id.t) =
+    match Source.File_id.path fid with
+    | "FixProd.stag" -> Some prod_snap
+    | "FixProd.stagi" -> Some prod_intf_snap
+    | "FixCons.stag" -> Some cons_snap
+    | _ -> None in
+  let make_env deps = {
+    Typed.Codec.digest = digest;
+    prelude = (fun _ -> Some (Check.Checker.prelude ()));
+    core = Check.Checker.ensure_core_component;
+    deps = deps;
+    snapshots = Check.Checker.snapshot_resolver resolve_snap;
+  } in
+  let restored_prod =
+    let bytes = Typed.Codec.encode_group digest [] [prod] in
+    match Typed.Codec.decode_group (make_env []) [["FixProd"]] bytes with
+    | Ok [b] -> b
+    | Ok _ -> raise (Failure "expected one producer")
+    | Error msg -> raise (Failure msg) in
+  let cons =
+    match Check.Checker.check_with evaluate ["FixCons"] [restored_prod] (Syntax.Parser.parse cons_snap) None with
+    | Ok b -> b
+    | Error ds -> fail_ds ds in
+  let restored_cons =
+    let bytes = Typed.Codec.encode_group digest [restored_prod] [cons] in
+    match Typed.Codec.decode_group (make_env [restored_prod]) [["FixCons"]] bytes with
+    | Ok [b] -> b
+    | Ok _ -> raise (Failure "expected one consumer")
+    | Error msg -> raise (Failure msg) in
+  let ir = Native_mono.Mono.program [restored_prod;restored_cons] in
+  Native_ir.Verify.verify ir;
+  let _ = Sample.emit true ir in
+  (* Negative check: mismatched payload inside distinct recursive T.Fix nodes
+     must reject cleanly without infinite unfolding. *)
+  let bad_cons =
+    let module T = Types.Ty in
+    let arena = T.arena ["BadFix"] in
+    let self = T.make arena T.Self in
+    let bad_fix = T.make arena (T.Fix (self,T.make arena (T.Variant ([("Leaf",T.make arena T.String);("Node",T.make arena (T.Box self))],None)))) in
+    let empty_ctx = T.make arena (T.Poly_record ([],None)) in
+    let bad_code_ty =
+      let g = Mode.Graph.create () in
+      let m = {T.domain = Mode.Value.fresh g; result = Mode.Value.fresh g; curry = Mode.Value.fresh g} in
+      T.make arena (T.Code (T.make arena (T.Arrow (Box.make (empty_ctx,bad_fix),m)))) in
+    let hit = Ptr.make false in
+    let rec_corrupt (e : E.t) =
+      match e.desc.* with
+      | E.D.Extension (E.X.Residual _) -> hit.* <- true; {e with ty = bad_code_ty}
+      | E.D.Apply (fn,arg) -> {e with desc = Box.make (E.D.Apply (rec_corrupt fn,rec_corrupt arg))}
+      | E.D.Field (inner,slot) -> {e with desc = Box.make (E.D.Field (rec_corrupt inner,slot))}
+      | E.D.Let (b,body) -> {e with desc = Box.make (E.D.Let ({b with value = rec_corrupt b.value},rec_corrupt body))}
+      | E.D.Extension (E.X.Reference (id,inner)) -> {e with desc = Box.make (E.D.Extension (E.X.Reference (id,rec_corrupt inner)))}
+      | _ -> e in
+    let corrupt pair = match pair with origin,b ->
+      let nonrec b : E.binding = b in
+      (origin,{b with value = rec_corrupt b.value}) in
+    let bindings = Core.List.map corrupt (Body.Codec.scoped_bindings restored_cons) in
+    (match hit.* with true -> () | false -> raise (Failure "missing Residual node"));
+    Body.Codec.restore (Body.public_root restored_cons) (Body.Codec.layouts restored_cons)
+      (Core.Option.map Box.make (Body.Codec.prelude restored_cons)) (Body.Codec.libraries restored_cons)
+      (Body.identity restored_cons) (Body.mode_owner restored_cons) (Body.Codec.dependencies restored_cons)
+      bindings (Body.tests restored_cons) (Body.benchmarks restored_cons)
+      (Body.exports restored_cons) (Body.functors restored_cons) (Body.declaration_modes restored_cons) in
+  (match Native_mono.Mono.program [restored_prod;bad_cons] with
+   | exception K.Unsupported msg -> print_endline msg
+   | _ -> raise (Failure "expected Fix payload conflict"));
+  [%expect {| residual type conflict: shape mismatch |}]
+
+let%expect_test "residual solver settles reversed Context_join arms and delayed positive Presence_join" =
+  let module T = Types.Ty in
+  let body = Sample.check "let c = .< 1 >." in
+  match Body.Codec.scoped_bindings body with
+  | [(base_origin,base_code)] ->
+    let g = Mode.Graph.create () in
+    let arrow arena a b =
+      let m = {T.domain = Mode.Value.fresh g; result = Mode.Value.fresh g; curry = Mode.Value.fresh g} in
+      T.make arena (T.Arrow (Box.make (a,b),m)) in
+    let code_ty arena ctx_row res = T.make arena (T.Code (arrow arena ctx_row res)) in
+    let lit_unit = {base_code.value with desc = Box.make (E.D.Literal Syntax.Literal.Unit)} in
+    let dummy_local ty =
+      {base_code.value with desc = Box.make (E.D.Seq (lit_unit,lit_unit)); ty = ty} in
+    let mk_binding ty value = {
+      E.name = None;
+      kind = Syntax.Ast.Expr.Nonrecursive;
+      value = value;
+      scheme = {base_code.scheme with body = ty};
+      binding_placement = Typed.Placement.Heap;
+      binding_span = base_code.binding_span;
+    } in
+    let wrap_lets (core : E.t) items =
+      Core.List.fold_left (fun acc pair -> match pair with b_ty,v ->
+        {core with desc = Box.make (E.D.Let (mk_binding b_ty v,acc))}) core (Core.List.rev items) in
+    let run_residual label inner =
+      let res_expr = {base_code.value with desc = Box.make (E.D.Extension (E.X.Residual inner))} in
+      let top = (base_origin,{base_code with name = None; value = res_expr}) in
+      match Sample.lower_bindings body [top] with
+      | exception K.Unsupported msg -> print_endline (Core.String.append label (Core.String.append ": " msg))
+      | _ -> print_endline (Core.String.append label ": ok") in
+    let run_flat label make_constraints =
+      let arena = T.arena [label] in
+      let items = Core.List.map (fun pair -> match pair with b_ty,v_ty -> (b_ty,dummy_local v_ty)) (make_constraints arena) in
+      run_residual label (wrap_lets base_code.value items) in
+    (* 1. Delayed positive Presence_join: sibling 1 requires join(p1, p2) = true,
+          sibling 2 sets p2 = true. *)
+    run_flat "presence-pos-later" (fun arena ->
+      let p1 = T.make arena (T.Var 10) in
+      let p2 = T.make arena (T.Var 11) in
+      let pj = T.make arena (T.Presence_join [p1;p2]) in
+      let mp = T.make arena (T.Maybe_present (pj,T.make arena T.Int)) in
+      let req = T.make arena T.Int in
+      let set_p2 = T.make arena (T.Maybe_present (p2,T.make arena T.Int)) in
+      [(mp,req);(set_p2,req)]);
+    (* 2. Delayed positive Presence_join with unit propagation: sibling 1 requires
+          join(p1, p2) = true, sibling 2 sets p2 = false -> forces p1 = true. *)
+    run_flat "presence-unit-prop" (fun arena ->
+      let p1 = T.make arena (T.Var 10) in
+      let p2 = T.make arena (T.Var 11) in
+      let pj = T.make arena (T.Presence_join [p1;p2]) in
+      let mp = T.make arena (T.Maybe_present (pj,T.make arena T.Int)) in
+      let req = T.make arena T.Int in
+      let row_opt = T.make arena (T.Poly_record ([("k",T.make arena (T.Maybe_present (p2,T.make arena T.Int)))],None)) in
+      let row_empty = T.make arena (T.Poly_record ([],None)) in
+      [(mp,req);(row_opt,row_empty)]);
+    (* 3. Negative Presence_join: both arms false while required true -> conflict. *)
+    run_flat "presence-conflict" (fun arena ->
+      let p1 = T.make arena (T.Var 10) in
+      let p2 = T.make arena (T.Var 11) in
+      let pj = T.make arena (T.Presence_join [p1;p2]) in
+      let mp = T.make arena (T.Maybe_present (pj,T.make arena T.Int)) in
+      let req = T.make arena T.Int in
+      let row_opt = T.make arena (T.Poly_record ([("a",T.make arena (T.Maybe_present (p1,T.make arena T.Int)));
+                                                  ("b",T.make arena (T.Maybe_present (p2,T.make arena T.Int)))],None)) in
+      let row_empty = T.make arena (T.Poly_record ([],None)) in
+      [(mp,req);(row_opt,row_empty)]);
+    (* 4. Reversed open Context_join arms across parent/child solved after
+          independent sibling bindings constrain each tail. *)
+    (let p_arena = T.arena ["RevParent"] in
+     let c_arena = T.arena ["RevChild"] in
+     let r1 = T.make p_arena (T.Var 20) in
+     let r2 = T.make p_arena (T.Var 21) in
+     let s1 = T.make c_arena (T.Var 20) in
+     let s2 = T.make c_arena (T.Var 21) in
+     let a_ty = T.make c_arena (T.Var 22) in
+     let c_left = code_ty p_arena (T.make p_arena (T.Poly_record ([],Some (T.make p_arena (T.Context_join [r1;r2]))))) (T.make p_arena T.Int) in
+     let c_right = code_ty c_arena (T.make c_arena (T.Poly_record ([],Some (T.make c_arena (T.Context_join [s1;s2]))))) (T.make c_arena T.Int) in
+     let p_rx = T.make p_arena (T.Row ([("x",T.make p_arena T.Int)],None)) in
+     let p_ry = T.make p_arena (T.Row ([("y",T.make p_arena T.String)],None)) in
+     let c_ry = T.make c_arena (T.Row ([("y",T.make c_arena T.String)],None)) in
+     let c_rx_var = T.make c_arena (T.Row ([("x",a_ty)],None)) in
+     let child_node = {base_code.value with ty = c_right} in
+     let child_body = wrap_lets child_node [(s1,dummy_local c_ry);(s2,dummy_local c_rx_var);(a_ty,dummy_local (T.make c_arena T.Int))] in
+     let child_res = {child_node with desc = Box.make (E.D.Extension (E.X.Residual child_body))} in
+     let parent_body = wrap_lets base_code.value [(c_left,child_res);(r1,dummy_local p_rx);(r2,dummy_local p_ry)] in
+     run_residual "context-join-reversed" parent_body);
+    (* 5. Incompatible unequal-length Context_join arms must fail loudly. *)
+    (let p_arena = T.arena ["BadJoinP"] in
+     let c_arena = T.arena ["BadJoinC"] in
+     let r1 = T.make p_arena (T.Var 30) in
+     let r2 = T.make p_arena (T.Var 31) in
+     let s1 = T.make c_arena (T.Var 30) in
+     let c_left = code_ty p_arena (T.make p_arena (T.Poly_record ([],Some (T.make p_arena (T.Context_join [r1;r2]))))) (T.make p_arena T.Int) in
+     let c_right = code_ty c_arena (T.make c_arena (T.Poly_record ([],Some (T.make c_arena (T.Context_join [s1]))))) (T.make c_arena T.Int) in
+     let p_rx = T.make p_arena (T.Row ([("x",T.make p_arena T.Int)],None)) in
+     let p_ry = T.make p_arena (T.Row ([("y",T.make p_arena T.String)],None)) in
+     let c_rz = T.make c_arena (T.Row ([("z",T.make c_arena T.Bool)],None)) in
+     let child_node = {base_code.value with ty = c_right} in
+     let child_body = wrap_lets child_node [(s1,dummy_local c_rz)] in
+     let child_res = {child_node with desc = Box.make (E.D.Extension (E.X.Residual child_body))} in
+     let parent_body = wrap_lets base_code.value [(c_left,child_res);(r1,dummy_local p_rx);(r2,dummy_local p_ry)] in
+     run_residual "context-join-conflict" parent_body);
+    (* 6. Underdetermined join(r1, r2) = join(s1, s2) with no independent
+          constraints must terminate quickly and default cleanly to {}. *)
+    (let p_arena = T.arena ["UnderJoinP"] in
+     let c_arena = T.arena ["UnderJoinC"] in
+     let r1 = T.make p_arena (T.Var 40) in
+     let r2 = T.make p_arena (T.Var 41) in
+     let s1 = T.make c_arena (T.Var 40) in
+     let s2 = T.make c_arena (T.Var 41) in
+     let c_left = code_ty p_arena (T.make p_arena (T.Poly_record ([],Some (T.make p_arena (T.Context_join [r1;r2]))))) (T.make p_arena T.Int) in
+     let c_right = code_ty c_arena (T.make c_arena (T.Poly_record ([],Some (T.make c_arena (T.Context_join [s1;s2]))))) (T.make c_arena T.Int) in
+     let child_node = {base_code.value with ty = c_right} in
+     let child_res = {child_node with desc = Box.make (E.D.Extension (E.X.Residual child_node))} in
+     let parent_body = wrap_lets base_code.value [(c_left,child_res)] in
+     run_residual "context-join-underdetermined" parent_body);
+    (* 7. Context deduplication must OR presence flags in both orders and
+          for late-bound presence variables. *)
+    run_flat "context-dedup-false-true" (fun arena ->
+      let rx1 = T.make arena (T.Row ([("x",T.make arena (T.Maybe_present (T.make arena (T.Presence false),T.make arena T.Int)))],None)) in
+      let rx2 = T.make arena (T.Row ([("x",T.make arena (T.Maybe_present (T.make arena (T.Presence true),T.make arena T.Int)))],None)) in
+      let joined = code_ty arena (T.make arena (T.Poly_record ([],Some (T.make arena (T.Context_join [rx1;rx2]))))) (T.make arena T.Int) in
+      let required = code_ty arena (T.make arena (T.Poly_record ([("x",T.make arena T.Int)],None))) (T.make arena T.Int) in
+      [(joined,required)]);
+    run_flat "context-dedup-true-false" (fun arena ->
+      let rx1 = T.make arena (T.Row ([("x",T.make arena (T.Maybe_present (T.make arena (T.Presence true),T.make arena T.Int)))],None)) in
+      let rx2 = T.make arena (T.Row ([("x",T.make arena (T.Maybe_present (T.make arena (T.Presence false),T.make arena T.Int)))],None)) in
+      let joined = code_ty arena (T.make arena (T.Poly_record ([],Some (T.make arena (T.Context_join [rx1;rx2]))))) (T.make arena T.Int) in
+      let required = code_ty arena (T.make arena (T.Poly_record ([("x",T.make arena T.Int)],None))) (T.make arena T.Int) in
+      [(joined,required)]);
+    run_flat "context-dedup-late-vars" (fun arena ->
+      let p1 = T.make arena (T.Var 50) in
+      let p2 = T.make arena (T.Var 51) in
+      let rx1 = T.make arena (T.Row ([("x",T.make arena (T.Maybe_present (p1,T.make arena T.Int)))],None)) in
+      let rx2 = T.make arena (T.Row ([("x",T.make arena (T.Maybe_present (p2,T.make arena T.Int)))],None)) in
+      let joined = code_ty arena (T.make arena (T.Poly_record ([],Some (T.make arena (T.Context_join [rx1;rx2]))))) (T.make arena T.Int) in
+      let required = code_ty arena (T.make arena (T.Poly_record ([("x",T.make arena T.Int)],None))) (T.make arena T.Int) in
+      let drop_p1 = T.make arena (T.Poly_record ([("k",T.make arena (T.Maybe_present (p1,T.make arena T.Int)))],None)) in
+      let empty = T.make arena (T.Poly_record ([],None)) in
+      let req_p2 = T.make arena (T.Maybe_present (p2,T.make arena T.Int)) in
+      [(joined,required);(drop_p1,empty);(req_p2,T.make arena T.Int)]);
+    (* 8. Optional formal callback present only in an actual Context_join tail
+          must receive the tail's @ local witness (not premature Heap), and
+          conflicting witnesses on the same formal node must fail loudly. *)
+    (let test_opt_cb label dup_ret_place =
+       let p_arena = T.arena [Core.String.append label "P"] in
+       let c_arena = T.arena [Core.String.append label "C"] in
+       let p_flag = T.make p_arena (T.Var 60) in
+       let f_cb = arrow p_arena (T.make p_arena T.Int) (T.make p_arena (T.Box (T.make p_arena T.Int))) in
+       let a_cb = arrow c_arena (T.make c_arena T.Int) (T.make c_arena (T.Box (T.make c_arena T.Int))) in
+       let a_dup = arrow c_arena (T.make c_arena T.Int) (T.make c_arena (T.Box (T.make c_arena T.Int))) in
+       let f_dom = T.make p_arena (T.Poly_record ([("cb",T.make p_arena (T.Maybe_present (p_flag,f_cb)));("dup",f_cb)],None)) in
+       let a_tail_cb = T.make c_arena (T.Row ([("cb",a_cb)],None)) in
+       let a_tail_dup = T.make c_arena (T.Row ([("dup",a_dup)],None)) in
+       let a_dom = T.make c_arena (T.Poly_record ([],Some (T.make c_arena (T.Context_join [a_tail_cb;a_tail_dup])))) in
+       let c_formal = code_ty p_arena f_dom (T.make p_arena T.Int) in
+       let c_actual = code_ty c_arena a_dom (T.make c_arena T.Int) in
+       let with_witness (node : E.t) ty ws =
+         match node.desc.* with
+         | E.D.Extension (E.X.Code (id,q,syn)) ->
+           {node with ty = ty; desc = Box.make (E.D.Extension (E.X.Code (id,{q with witness = ws},syn)))}
+         | _ -> raise (Failure "expected code node") in
+       let child_node =
+         with_witness base_code.value c_actual
+           [Typed.Placement.Heap;Typed.Placement.Heap;Typed.Placement.Heap;
+            Typed.Placement.Heap;Typed.Placement.Caller_region;Typed.Placement.Heap;
+            Typed.Placement.Heap;dup_ret_place;Typed.Placement.Heap] in
+       let child_res = {child_node with desc = Box.make (E.D.Extension (E.X.Residual child_node))} in
+       let parent_body = wrap_lets base_code.value [(c_formal,child_res)] in
+       run_residual label parent_body in
+     test_opt_cb "context-tail-opt-cb-agree" Typed.Placement.Caller_region;
+     test_opt_cb "context-tail-opt-cb-conflict" Typed.Placement.Heap);
+    (* 9. Satisfiable underdetermined multi-tail and single-vs-multi Context_eq
+          with missing concrete labels, plus negative payload conflicts. *)
+    (let p_arena = T.arena ["MultiMissP"] in
+     let c_arena = T.arena ["MultiMissC"] in
+     let r1 = T.make p_arena (T.Var 70) in
+     let r2 = T.make p_arena (T.Var 71) in
+     let s1 = T.make c_arena (T.Var 70) in
+     let s2 = T.make c_arena (T.Var 71) in
+     let c_left = code_ty p_arena (T.make p_arena (T.Poly_record ([("x",T.make p_arena T.Int)],Some (T.make p_arena (T.Context_join [r1;r2]))))) (T.make p_arena T.Int) in
+     let c_right = code_ty c_arena (T.make c_arena (T.Poly_record ([("y",T.make c_arena T.String)],Some (T.make c_arena (T.Context_join [s1;s2]))))) (T.make c_arena T.Int) in
+     let child_node = {base_code.value with ty = c_right} in
+     let child_res = {child_node with desc = Box.make (E.D.Extension (E.X.Residual child_node))} in
+     run_residual "context-join-multi-missing" (wrap_lets base_code.value [(c_left,child_res)]));
+    (let p_arena = T.arena ["SingleMultiP"] in
+     let c_arena = T.arena ["SingleMultiC"] in
+     let r = T.make p_arena (T.Var 72) in
+     let s1 = T.make c_arena (T.Var 72) in
+     let s2 = T.make c_arena (T.Var 73) in
+     let c_left = code_ty p_arena (T.make p_arena (T.Poly_record ([("x",T.make p_arena T.Int)],Some r))) (T.make p_arena T.Int) in
+     let c_right = code_ty c_arena (T.make c_arena (T.Poly_record ([("y",T.make c_arena T.String)],Some (T.make c_arena (T.Context_join [s1;s2]))))) (T.make c_arena T.Int) in
+     let child_node = {base_code.value with ty = c_right} in
+     let child_res = {child_node with desc = Box.make (E.D.Extension (E.X.Residual child_node))} in
+     run_residual "context-join-single-multi" (wrap_lets base_code.value [(c_left,child_res)]));
+    (let p_arena = T.arena ["MultiSingleP"] in
+     let c_arena = T.arena ["MultiSingleC"] in
+     let s1 = T.make p_arena (T.Var 74) in
+     let s2 = T.make p_arena (T.Var 75) in
+     let r = T.make c_arena (T.Var 74) in
+     let c_left = code_ty p_arena (T.make p_arena (T.Poly_record ([("y",T.make p_arena T.String)],Some (T.make p_arena (T.Context_join [s1;s2]))))) (T.make p_arena T.Int) in
+     let c_right = code_ty c_arena (T.make c_arena (T.Poly_record ([("x",T.make c_arena T.Int)],Some r))) (T.make c_arena T.Int) in
+     let child_node = {base_code.value with ty = c_right} in
+     let child_res = {child_node with desc = Box.make (E.D.Extension (E.X.Residual child_node))} in
+     run_residual "context-join-multi-single" (wrap_lets base_code.value [(c_left,child_res)]));
+    (let p_arena = T.arena ["MultiBadP"] in
+     let c_arena = T.arena ["MultiBadC"] in
+     let r1 = T.make p_arena (T.Var 76) in
+     let r2 = T.make p_arena (T.Var 77) in
+     let s1 = T.make c_arena (T.Var 76) in
+     let s2 = T.make c_arena (T.Var 77) in
+     let c_left = code_ty p_arena (T.make p_arena (T.Poly_record ([("x",T.make p_arena T.Int)],Some (T.make p_arena (T.Context_join [r1;r2]))))) (T.make p_arena T.Int) in
+     let c_right = code_ty c_arena (T.make c_arena (T.Poly_record ([("x",T.make c_arena T.String)],Some (T.make c_arena (T.Context_join [s1;s2]))))) (T.make c_arena T.Int) in
+     let child_node = {base_code.value with ty = c_right} in
+     let child_res = {child_node with desc = Box.make (E.D.Extension (E.X.Residual child_node))} in
+     run_residual "context-join-multi-bad-payload" (wrap_lets base_code.value [(c_left,child_res)]));
+    (let p_arena = T.arena ["CrossBadP"] in
+     let c1_arena = T.arena ["CrossBadC1"] in
+     let c2_arena = T.arena ["CrossBadC2"] in
+     let s1 = T.make p_arena (T.Var 78) in
+     let s2 = T.make p_arena (T.Var 79) in
+     let r1 = T.make c1_arena (T.Var 78) in
+     let r2 = T.make c1_arena (T.Var 79) in
+     let t1 = T.make c2_arena (T.Var 78) in
+     let t2 = T.make c2_arena (T.Var 79) in
+     let p_c1 = code_ty p_arena (T.make p_arena (T.Poly_record ([],Some (T.make p_arena (T.Context_join [s1;s2]))))) (T.make p_arena T.Int) in
+     let p_c2 = code_ty p_arena (T.make p_arena (T.Poly_record ([],Some (T.make p_arena (T.Context_join [s1;s2]))))) (T.make p_arena T.Int) in
+     let ch1_ty = code_ty c1_arena (T.make c1_arena (T.Poly_record ([("x",T.make c1_arena T.Int)],Some (T.make c1_arena (T.Context_join [r1;r2]))))) (T.make c1_arena T.Int) in
+     let ch2_ty = code_ty c2_arena (T.make c2_arena (T.Poly_record ([("x",T.make c2_arena T.String)],Some (T.make c2_arena (T.Context_join [t1;t2]))))) (T.make c2_arena T.Int) in
+     let ch1 = {base_code.value with ty = ch1_ty} in
+     let ch2 = {base_code.value with ty = ch2_ty} in
+     let ch1_res = {ch1 with desc = Box.make (E.D.Extension (E.X.Residual ch1))} in
+     let ch2_res = {ch2 with desc = Box.make (E.D.Extension (E.X.Residual ch2))} in
+     run_residual "context-join-cross-conflict" (wrap_lets base_code.value [(p_c1,ch1_res);(p_c2,ch2_res)]));
+    (* 10. Direct open-flag OR in combine_context_field when a single row has
+           duplicate labels guarded by two still-open presence variables. *)
+    run_flat "dedup-open-false-true" (fun arena ->
+      let p1 = T.make arena (T.Var 81) in
+      let p2 = T.make arena (T.Var 82) in
+      let dup_dom = T.make arena (T.Poly_record ([("x",T.make arena (T.Maybe_present (p1,T.make arena T.Int)));
+                                                  ("x",T.make arena (T.Maybe_present (p2,T.make arena T.Int)))],None)) in
+      let req_dom = T.make arena (T.Poly_record ([("x",T.make arena T.Int)],None)) in
+      let drop_p1 = T.make arena (T.Poly_record ([("k",T.make arena (T.Maybe_present (p1,T.make arena T.Int)))],None)) in
+      let empty = T.make arena (T.Poly_record ([],None)) in
+      let req_p2 = T.make arena (T.Maybe_present (p2,T.make arena T.Int)) in
+      [(code_ty arena dup_dom (T.make arena T.Int),code_ty arena req_dom (T.make arena T.Int));
+       (drop_p1,empty);(req_p2,T.make arena T.Int)]);
+    run_flat "dedup-open-true-false" (fun arena ->
+      let p1 = T.make arena (T.Var 83) in
+      let p2 = T.make arena (T.Var 84) in
+      let dup_dom = T.make arena (T.Poly_record ([("x",T.make arena (T.Maybe_present (p1,T.make arena T.Int)));
+                                                  ("x",T.make arena (T.Maybe_present (p2,T.make arena T.Int)))],None)) in
+      let req_dom = T.make arena (T.Poly_record ([("x",T.make arena T.Int)],None)) in
+      let req_p1 = T.make arena (T.Maybe_present (p1,T.make arena T.Int)) in
+      let drop_p2 = T.make arena (T.Poly_record ([("k",T.make arena (T.Maybe_present (p2,T.make arena T.Int)))],None)) in
+      let empty = T.make arena (T.Poly_record ([],None)) in
+      [(code_ty arena dup_dom (T.make arena T.Int),code_ty arena req_dom (T.make arena T.Int));
+       (req_p1,T.make arena T.Int);(drop_p2,empty)]);
+    run_flat "dedup-open-false-false" (fun arena ->
+      let p1 = T.make arena (T.Var 85) in
+      let p2 = T.make arena (T.Var 86) in
+      let dup_dom = T.make arena (T.Poly_record ([("x",T.make arena (T.Maybe_present (p1,T.make arena T.Int)));
+                                                  ("x",T.make arena (T.Maybe_present (p2,T.make arena T.Int)))],None)) in
+      let req_dom = T.make arena (T.Poly_record ([("x",T.make arena T.Int)],None)) in
+      let drop_both = T.make arena (T.Poly_record ([("a",T.make arena (T.Maybe_present (p1,T.make arena T.Int)));
+                                                    ("b",T.make arena (T.Maybe_present (p2,T.make arena T.Int)))],None)) in
+      let empty = T.make arena (T.Poly_record ([],None)) in
+      [(code_ty arena dup_dom (T.make arena T.Int),code_ty arena req_dom (T.make arena T.Int));
+       (drop_both,empty)]);
+    (* 11. Late-absent duplicate callback (presence variable solved to false
+           via sub.plan_here.subst) must be skipped in favour of the live
+           @ local callback regardless of order. *)
+    (let test_late_absent label absent_first dup_ret_place =
+       let p_arena = T.arena [Core.String.append label "P"] in
+       let c_arena = T.arena [Core.String.append label "C"] in
+       let p_abs = T.make c_arena (T.Var 90) in
+       let f_cb = arrow p_arena (T.make p_arena T.Int) (T.make p_arena (T.Box (T.make p_arena T.Int))) in
+       let a_cb_abs = arrow c_arena (T.make c_arena T.Int) (T.make c_arena (T.Box (T.make c_arena T.Int))) in
+       let a_cb_live = arrow c_arena (T.make c_arena T.Int) (T.make c_arena (T.Box (T.make c_arena T.Int))) in
+       let a_dup = arrow c_arena (T.make c_arena T.Int) (T.make c_arena (T.Box (T.make c_arena T.Int))) in
+       let f_dom = T.make p_arena (T.Poly_record ([("cb",f_cb);("dup",f_cb)],None)) in
+       let arm_abs = T.make c_arena (T.Row ([("cb",T.make c_arena (T.Maybe_present (p_abs,a_cb_abs)))],None)) in
+       let arm_live = T.make c_arena (T.Row ([("cb",a_cb_live);("dup",a_dup)],None)) in
+       match (match absent_first with
+         | true ->
+           ([arm_abs;arm_live],
+            [Typed.Placement.Heap;Typed.Placement.Heap;Typed.Placement.Heap;
+             Typed.Placement.Heap;Typed.Placement.Heap;Typed.Placement.Heap;
+             Typed.Placement.Heap;Typed.Placement.Caller_region;Typed.Placement.Heap;
+             Typed.Placement.Heap;dup_ret_place;Typed.Placement.Heap])
+         | false ->
+           ([arm_live;arm_abs],
+            [Typed.Placement.Heap;Typed.Placement.Heap;Typed.Placement.Heap;
+             Typed.Placement.Heap;Typed.Placement.Caller_region;Typed.Placement.Heap;
+             Typed.Placement.Heap;dup_ret_place;Typed.Placement.Heap;
+             Typed.Placement.Heap;Typed.Placement.Heap;Typed.Placement.Heap])) with arms,witness ->
+       let a_dom = T.make c_arena (T.Poly_record ([],Some (T.make c_arena (T.Context_join arms)))) in
+       let c_formal = code_ty p_arena f_dom (T.make p_arena T.Int) in
+       let c_actual = code_ty c_arena a_dom (T.make c_arena T.Int) in
+       let drop_p = T.make c_arena (T.Poly_record ([("k",T.make c_arena (T.Maybe_present (p_abs,T.make c_arena T.Int)))],None)) in
+       let empty = T.make c_arena (T.Poly_record ([],None)) in
+       let with_witness (node : E.t) ty ws =
+         match node.desc.* with
+         | E.D.Extension (E.X.Code (id,q,syn)) ->
+           {node with ty = ty; desc = Box.make (E.D.Extension (E.X.Code (id,{q with witness = ws},syn)))}
+         | _ -> raise (Failure "expected code node") in
+       let child_node = with_witness base_code.value c_actual witness in
+       let child_body = wrap_lets child_node [(drop_p,dummy_local empty)] in
+       let child_res = {child_node with desc = Box.make (E.D.Extension (E.X.Residual child_body))} in
+       run_residual label (wrap_lets base_code.value [(c_formal,child_res)]) in
+     test_late_absent "late-absent-first-agree" true Typed.Placement.Caller_region;
+     test_late_absent "late-absent-first-conflict" true Typed.Placement.Heap;
+     test_late_absent "late-absent-second-agree" false Typed.Placement.Caller_region;
+     test_late_absent "late-absent-second-conflict" false Typed.Placement.Heap);
+    (* 12. Order-independent backtracking for multi-tail Context_eq allocation
+           ({x:int} = join(s1, s2) + {x:string} = join(s1, s3) in both orders)
+           and loud conflict on identical tail sets (join(s1, s2) on both). *)
+    (let test_backtrack label reverse_second same_tails =
+       let p_arena = T.arena [label] in
+       let c_arena = T.arena [Core.String.append label "_c"] in
+       let s1 = T.make p_arena (T.Var 90) in
+       let s2 = T.make p_arena (T.Var 91) in
+       let s3 = match same_tails with true -> s2 | false -> T.make p_arena (T.Var 92) in
+       let second_arms = match reverse_second with true -> [s3;s1] | false -> [s1;s3] in
+       let f1 = T.make p_arena (T.Poly_record ([],Some (T.make p_arena (T.Context_join [s1;s2])))) in
+       let f2 = T.make p_arena (T.Poly_record ([],Some (T.make p_arena (T.Context_join second_arms)))) in
+       let a1 = T.make c_arena (T.Poly_record ([("x",T.make c_arena T.Int)],None)) in
+       let a2 = T.make c_arena (T.Poly_record ([("x",T.make c_arena T.String)],None)) in
+       run_residual label (wrap_lets base_code.value [(f1,dummy_local a1);(f2,dummy_local a2)]) in
+     test_backtrack "context-join-backtrack-order-1" false false;
+     test_backtrack "context-join-backtrack-order-2" true false;
+     test_backtrack "context-join-identical-tails-conflict" false true);
+    (* 13. Non-monotone Follows ([cur], [cal]) where caller activates before
+           current must converge to Current (matching Regions.resolve) without
+           getting stuck at Caller or tripping intermediate-state conflicts. *)
+    (let test_follows_precedence label want_place =
+       let p_arena = T.arena [label] in
+       let c_arena = T.arena [Core.String.append label "_c"] in
+       let f_cb = arrow p_arena (T.make p_arena T.Int) (T.make p_arena (T.Box (T.make p_arena T.Int))) in
+       let a_cb1 = arrow c_arena (T.make c_arena T.Int) (T.make c_arena (T.Box (T.make c_arena T.Int))) in
+       let a_cb2 = arrow c_arena (T.make c_arena T.Int) (T.make c_arena (T.Box (T.make c_arena T.Int))) in
+       let f_dom = T.make p_arena (T.Poly_record ([("cb",f_cb);("dup",f_cb)],None)) in
+       let a_dom = T.make c_arena (T.Poly_record ([("cb",a_cb1);("dup",a_cb2)],None)) in
+       let c_formal = code_ty p_arena f_dom (T.make p_arena T.Int) in
+       let c_actual = code_ty c_arena a_dom (T.make c_arena T.Int) in
+       let with_witness (node : E.t) ty ws =
+         match node.desc.* with
+         | E.D.Extension (E.X.Code (id,q,syn)) ->
+           {node with ty = ty; desc = Box.make (E.D.Extension (E.X.Code (id,{q with witness = ws},syn)))}
+         | _ -> raise (Failure "expected code node") in
+       (* Port indices in c_actual: 0..2 outer, 3..5 cb, 6..8 dup.
+          In pass 1: port 0 becomes Caller (static Caller_region), so port 4
+          (Follows ([7], [0])) first becomes Caller; meanwhile port 1 becomes
+          Caller, feeding port 7 (Follows ([1], [])) on pass 2 so port 4
+          transitions from Caller to Current (has_current = true, has_caller = true).
+          Port 4 and dup's want_place must agree on Current (and conflict on Caller). *)
+       let child_node =
+         with_witness base_code.value c_actual
+           [Typed.Placement.Caller_region;
+            Typed.Placement.Follows ([],[0]);
+            Typed.Placement.Heap;
+            Typed.Placement.Heap;
+            Typed.Placement.Follows ([1],[0]);
+            Typed.Placement.Heap;
+            Typed.Placement.Heap;
+            want_place;
+            Typed.Placement.Heap] in
+       let child_res = {child_node with desc = Box.make (E.D.Extension (E.X.Residual child_node))} in
+       run_residual label (wrap_lets base_code.value [(c_formal,child_res)]) in
+     test_follows_precedence "follows-current-over-caller-agree" Typed.Placement.Region;
+     test_follows_precedence "follows-current-over-caller-conflict" Typed.Placement.Caller_region);
+    (* 14. Disjoint 9-label multi-tail joins:
+           join(S, A) = {a1..a9} /\ join(S, B) = {b1..b9}
+           Domain intersection immediately narrows S to {} and unit propagation
+           solves both arm orders in linear search-node count without hitting search budget. *)
+    (let test_disjoint_domain label s_first =
+       let p_arena = T.arena [label] in
+       let c_arena = T.arena [Core.String.append label "_c"] in
+       let s = T.make p_arena (T.Var 90) in
+       let a = T.make p_arena (T.Var 91) in
+       let b = T.make p_arena (T.Var 92) in
+       let arms1 = match s_first with true -> [s;a] | false -> [a;s] in
+       let arms2 = match s_first with true -> [s;b] | false -> [b;s] in
+       let f1 = T.make p_arena (T.Poly_record ([],Some (T.make p_arena (T.Context_join arms1)))) in
+       let f2 = T.make p_arena (T.Poly_record ([],Some (T.make p_arena (T.Context_join arms2)))) in
+       let mk_fields prefix =
+         Core.List.map (fun k -> (Core.String.append prefix k,T.make c_arena T.Int))
+           ["1";"2";"3";"4";"5";"6";"7";"8";"9"] in
+       let r1 = T.make c_arena (T.Poly_record (mk_fields "a",None)) in
+       let r2 = T.make c_arena (T.Poly_record (mk_fields "b",None)) in
+       run_residual label (wrap_lets base_code.value [(f1,dummy_local r1);(f2,dummy_local r2)]) in
+     test_disjoint_domain "context-join-disjoint-9-s-first" true;
+     test_disjoint_domain "context-join-disjoint-9-s-second" false);
+    [%expect {|
+      presence-pos-later: ok
+      presence-unit-prop: ok
+      presence-conflict: residual type conflict: presence
+      context-join-reversed: ok
+      context-join-conflict: residual type conflict: missing required field
+      context-join-underdetermined: ok
+      context-dedup-false-true: ok
+      context-dedup-true-false: ok
+      context-dedup-late-vars: ok
+      context-tail-opt-cb-agree: ok
+      context-tail-opt-cb-conflict: conflicting locality witness
+      context-join-multi-missing: ok
+      context-join-single-multi: ok
+      context-join-multi-single: ok
+      context-join-multi-bad-payload: residual type conflict: shape mismatch
+      context-join-cross-conflict: residual type conflict: shape mismatch
+      dedup-open-false-true: ok
+      dedup-open-true-false: ok
+      dedup-open-false-false: residual type conflict: presence
+      late-absent-first-agree: ok
+      late-absent-first-conflict: conflicting locality witness
+      late-absent-second-agree: ok
+      late-absent-second-conflict: conflicting locality witness
+      context-join-backtrack-order-1: ok
+      context-join-backtrack-order-2: ok
+      context-join-identical-tails-conflict: residual type conflict: shape mismatch
+      follows-current-over-caller-agree: ok
+      follows-current-over-caller-conflict: conflicting locality witness
+      context-join-disjoint-9-s-first: ok
+      context-join-disjoint-9-s-second: ok |}]
+  | _ -> raise (Failure "expected single code binding")
