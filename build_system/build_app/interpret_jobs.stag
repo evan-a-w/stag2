@@ -30,10 +30,27 @@ let deadline timeout =
   let end_ns = Int.add (Host.Platform.monotonic_ns ()) (Int.mul timeout 1000000) in
   fun (_ : unit) -> Int.ge (Host.Platform.monotonic_ns ()) end_ns
 
-let record fuel timeout suite =
+(* Bound the retained trace while it is being recorded. Reserve space for
+   the event tag and length before retaining each payload. Never restart
+   a suite after executing it, even if its output is too large. *)
+let record remaining fuel timeout suite =
+  let charge n =
+    remaining.* <- Int.sub remaining.* (Int.add n 32);
+    match Int.lt remaining.* 0 with
+    | true -> raise (Failure "Interpreter event stream exceeds the IPC budget")
+    | false -> ()
+  in
+  let issue_size issue = match issue with I.Failed msg -> String.length msg | _ -> 0 in
+  charge 0;
   let setup = Core.Buffer.create () in
   let events = [||] in
-  let append = Array.push events in
+  let append event =
+    (match event with
+     | Hit s | Output s -> charge (String.length s)
+     | End None -> charge 0
+     | End (Some issue) -> charge (issue_size issue));
+    Array.push events event
+  in
   let expect (m : Syntax.Expectation.t) =
     let w = Source.Binary.Writer.create () in
     Source.Binary.Writer.string w m.text;
@@ -46,7 +63,9 @@ let record fuel timeout suite =
     expect = expect;
     finish = (fun issue -> append (End issue));
   } in
-  let outcome = I.tests_timed fuel (deadline timeout) (Some (Core.Buffer.add_string setup)) suite begin_test in
+  let write s = charge (String.length s); Core.Buffer.add_string setup s in
+  let outcome = I.tests_timed fuel (deadline timeout) (Some write) suite begin_test in
+  (match outcome with I.Setup_failed issue -> charge (issue_size issue) | _ -> ());
   {setup = Core.Buffer.contents setup; events = Array.to_list events; outcome = outcome}
 
 let interpret (r : request) =
@@ -58,7 +77,20 @@ let interpret (r : request) =
   match C.decode_suites Host.Platform.digest resolver r.suites with
   | Error msg -> raise (Failure msg)
   | Ok None -> []
-  | Ok (Some (_, suites)) -> L.map (record r.fuel r.timeout) suites
+  | Ok (Some (_, suites)) ->
+    (* Reserve the same maximum trace size for every suite. Once the
+       response is half full, leave unstarted suites to the parent. *)
+    let limit = Int.div Driver.Workers.input_budget 2 in
+    let loop room rest acc =
+      match rest, Int.lt room limit with
+      | [], _ | _, true -> L.rev acc
+      | Cons *(suite, tail), false ->
+        let available = Ptr.make limit in
+        let trace = record available r.fuel r.timeout suite in
+        let used = Int.sub limit available.* in
+        loop (Int.sub room used) tail (Cons (Box.make (trace, acc)))
+    in
+    loop Driver.Workers.input_budget suites []
 
 let task = Pool.task "Interpreter.Run.tests_timed" interpret
 
@@ -90,9 +122,11 @@ let replay resolver suite (trace : trace) =
     rec_cases (P.cases suite) trace.events)
 
 type item = {input : request; result : ptr[option[result[list[trace],Pool.error]]]}
-type t = array[item]
+type t = {items : array[item]; remaining : ptr[int]}
+let create (_ : unit) = {items = [||]; remaining = Ptr.make Driver.Workers.input_budget}
 
-let execute jobs (items : t) =
+let execute jobs (queue : t) =
+  let items = queue.items in
   match Array.length items with
   | 0 -> ()
   | count ->
@@ -102,25 +136,36 @@ let execute jobs (items : t) =
       let _ = L.map2_exn (fun (x : item) reply -> x.result.* <- Some reply) pending replies in
       ())
 
-let schedule (items : t) cache plan jobs fuel timeout first suites =
-  let files = Project.Plan.files plan in
+let schedule (queue : t) cache jobs fuel timeout first suites =
   let source id = (Id.root id, Id.path id, Cache.read_source cache id) in
-  let sources = L.map source files in
+  let charge n s = Int.add n (Driver.Workers.string_bytes s) in
+  let source_size n triple = match triple with root,path,bytes ->
+    charge (charge (charge n root) path) bytes
+  in
+  let local_runner suite =
+    R.interpreted (fun output start -> I.tests_timed fuel (deadline timeout) output suite start)
+  in
   let chunk group =
-    let bytes = C.encode_suites Host.Platform.digest (Some (first, group)) in
-    let input = {suites = bytes; sources = sources; fuel = fuel; timeout = timeout} in
-    let item = {input = input; result = Ptr.make None} in
-    Array.push items item;
-    item
+    match C.encode_suite_request Host.Platform.digest (Some (first, group)) with bytes,ids ->
+    let sources = L.map source ids in
+    let size = L.fold_left source_size (charge 64 bytes) sources in
+    match Int.gt size queue.remaining.* with
+    | true -> (fun (_ : unit) -> L.map local_runner group)
+    | false ->
+      queue.remaining.* <- Int.sub queue.remaining.* size;
+      let input = {suites = bytes; sources = sources; fuel = fuel; timeout = timeout} in
+      let item = {input = input; result = Ptr.make None} in
+      Array.push queue.items item;
+      fun (_ : unit) ->
+        match item.result.* with
+        | None -> raise (Failure "Interpreter jobs have not run")
+        | Some (Error failure) -> Driver.Workers.fail failure
+        | Some (Ok traces) ->
+          let count = L.length traces in
+          let done_ = L.map2_exn (replay (Cache.snaps_resolver cache)) (L.take count group) traces in
+          L.append done_ (L.map local_runner (L.drop count group))
   in
   let pending = L.map chunk (Build_host.partition jobs suites) in
-  let collect (x : item) =
-    match x.result.* with
-    | None -> raise (Failure "Interpreter jobs have not run")
-    | Some (Error failure) -> Driver.Workers.fail failure
-    | Some (Ok traces) -> traces
-  in
   fun (_ : unit) ->
-    let traces = L.concat_map collect pending in
-    let prepare group = Ok (L.map2_exn (replay (Cache.snaps_resolver cache)) group traces) in
+    let prepare _ = Ok (L.concat_map (fun collect -> collect ()) pending) in
     R.run_suites prepare print_string first suites

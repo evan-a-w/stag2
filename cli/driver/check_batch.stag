@@ -26,6 +26,18 @@ type request = {workspace : string; imports : list[group * string]; target : gro
 include .~(W.derive (type request))
 
 let digest = Host.Platform.digest
+
+(* Upper bound without first allocating a second copy of the wire payload.
+   Each integer or collection length takes at most ten bytes. *)
+let group_bytes (g : group) =
+  let add n s = Int.add n (Workers.string_bytes s) in
+  let file n (f : file) = add (add (add n f.root) f.path) f.contents in
+  let unit_ n (u : source) =
+    let base = file (add (Int.add n 10) u.name) u.implementation in
+    match u.api with None -> base | Some f -> file base f
+  in
+  let base = Int.add 40 (Int.mul 10 (L.length g.deps)) in
+  L.fold_left unit_ (L.fold_left add base g.namespace) g.sources
 let paths (g : group) =
   L.map (fun (u : source) -> L.append g.namespace [u.name]) g.sources
 
@@ -69,12 +81,16 @@ let check (r : request) =
   | Error _ -> None
   | Ok body ->
     H.set decoded r.target.id body;
-    Some (C.encode_group_for r.workspace digest deps body)
+    let bytes = C.encode_group_for r.workspace digest deps body in
+    (* Let the parent use its ordinary checker for an oversized reply. *)
+    match Int.gt (String.length bytes) Workers.input_budget with
+    | true -> None
+    | false -> Some bytes
 
 let task = Pool.task "Session.Compiler.check_group" check
 
 type completed = {group : group; bytes : ptr[option[string]]; body : C.group}
-type running = {entry : F.batch_group; target : group; handle : Pool.handle[option[string]]}
+type running = {entry : F.batch_group; target : group; size : int; handle : Pool.handle[option[string]]}
 
 (* A chain can occupy at most one worker. Greedily extend chains in
    topological order to bound the number of useful processes, even on
@@ -138,13 +154,21 @@ let run jobs workspace (store : F.Store.t) read entries =
   let ready (entry : F.batch_group) = L.for_all (H.mem completed) entry.deps in
   let assemble (e : F.batch_group) = (e.name, (H.find_exn completed e.id).body) in
   let finish (_ : unit) = Some (C.assemble_project (L.map assemble entries)) in
-  let dispatch pool (entry : F.batch_group) target =
+  let dispatch pool active (entry : F.batch_group) target =
     let import id =
       let result = H.find_exn completed id in
       (result.group, encoded result)
     in
     let req = {workspace = workspace; imports = L.map import entry.deps; target = target} in
-    {entry = entry; target = target; handle = Pool.submit pool task req}
+    let charge n pair = match pair with g,s ->
+      Int.add n (Int.add (group_bytes g) (Workers.string_bytes s))
+    in
+    let base = Int.add 32 (Int.add (Workers.string_bytes workspace) (group_bytes target)) in
+    let size = L.fold_left charge base req.imports in
+    let total = L.fold_left (fun n (r : running) -> Int.add n r.size) size active in
+    match Int.le total Workers.input_budget with
+    | false -> None
+    | true -> Some {entry = entry; target = target; size = size; handle = Pool.submit pool task req}
   in
   (* Count the coordinator towards -j. Keep one ready group here when the
      worker slots are occupied. Local results need no serialisation until
@@ -158,13 +182,19 @@ let run jobs workspace (store : F.Store.t) read entries =
        | true -> Some pending
        | false ->
          let target = describe entry in
-         match cached entry target, Int.lt (L.length active) limit with
-         | true, _ -> schedule pool limit rest active
-         | false, true -> schedule pool limit rest (Cons (Box.make (dispatch pool entry target, active)))
-         | false, false ->
-           match local_check entry target with
-           | false -> None
-           | true -> schedule pool limit rest active)
+         match cached entry target with
+         | true -> schedule pool limit rest active
+         | false ->
+           let remote = match Int.lt (L.length active) limit with
+             | true -> dispatch pool active entry target
+             | false -> None
+           in
+           match remote with
+           | Some job -> schedule pool limit rest (Cons (Box.make (job, active)))
+           | None ->
+             match local_check entry target with
+             | false -> None
+             | true -> schedule pool limit rest active)
     | None, [] -> (match pending with [] -> Some [] | _ -> None)
     | None, _ ->
       match Pool.wait_any pool (L.map (fun (r : running) -> r.handle) active) with
