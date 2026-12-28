@@ -8,6 +8,9 @@ type t = {
   kind : kind;
 }
 type place = {offset : int; layout : t}
+type segment = {dst_offset : int; src_offset : int; bytes : int}
+type zone = {ptr_bytes : int; scalar_offset : int; scalar_bytes : int; scalar_align : int}
+type case = {layout : t; segments : list[segment]}
 type discriminant = Uninhabited | Single of int | Tag of Leaf.t
   | Niche of Leaf.t * int * list[int * int]
 type kind =
@@ -15,7 +18,7 @@ type kind =
   | Ptr
   | Struct of Shape.Repr.t * list[place]
   | Array of box[t] * int
-  | Union of list[place] * discriminant
+  | Union of list[case] * discriminant * option[zone]
 type plan = {zero_offsets : list[int]; discriminant : option[Leaf.t * int]}
 
 module S = Shape
@@ -26,27 +29,82 @@ module I = Core.Int
 module L = Core.List
 module C = Checked
 
+let leaf_at offset leaf =
+  match leaf with
+  | Leaf.Scalar (_, s) -> Leaf.Scalar (offset, s)
+  | Leaf.Ptr _ -> Leaf.Ptr offset
+
 let make kind size align inhabited bitmap niche =
   {size = size; align = align; inhabited = inhabited; kind = kind;
    bitmap = bitmap; ptrdata = C.mul 8 (B.ptrdata_words bitmap); niche = niche}
 
-let at offset layout = {offset = offset; layout = layout}
-let finish p = C.add p.offset p.layout.size
-let mask p = B.shift (I.div p.offset 8) p.layout.bitmap
-let combine places =
+let at offset layout : place = {offset = offset; layout = layout}
+let finish (p : place) = C.add p.offset p.layout.size
+let mask (p : place) = B.shift (I.div p.offset 8) p.layout.bitmap
+let combine (places : list[place]) =
   L.fold_left (fun bits p -> B.or_ bits (mask p)) B.empty places
 
-let product repr reserved fields =
-  let compare a b =
+let is_ptr_only (x : t) =
+  match I.gt x.size 0, I.equal (I.rem x.size 8) 0 with
+  | true, true -> B.is_ptr_only (I.div x.size 8) x.bitmap
+  | _ -> false
+
+let field_category (x : t) =
+  match I.equal x.size 0, is_ptr_only x, B.is_pointer_free x.bitmap with
+  | true, _, _ -> 3
+  | _, true, _ -> 0
+  | _, _, true -> 2
+  | _ -> 1
+
+let coalesce (segs : list[segment]) =
+  let nonempty = L.filter (fun (s : segment) -> I.gt s.bytes 0) segs in
+  let compare (a : segment) (b : segment) =
+    match I.compare a.src_offset b.src_offset with
+    | 0 -> I.compare a.dst_offset b.dst_offset
+    | n -> n
+  in
+  let sorted = L.sort compare nonempty in
+  let merge rev cur rest =
+    match rest with
+    | [] -> L.rev (Cons (Box.make (cur, rev)))
+    | Cons *(next, more) ->
+      match I.equal (C.add cur.src_offset cur.bytes) next.src_offset,
+            I.equal (C.add cur.dst_offset cur.bytes) next.dst_offset with
+      | true, true ->
+        merge rev {cur with bytes = C.add cur.bytes next.bytes} more
+      | _ ->
+        merge (Cons (Box.make (cur, rev))) next more
+  in
+  match sorted with
+  | [] -> []
+  | Cons *(first, rest) -> merge [] first rest
+
+let contiguous_case offset (x : t) : case =
+  let segs =
+    match x.inhabited, I.gt x.size 0 with
+    | true, true -> [{dst_offset = offset; src_offset = 0; bytes = x.size}]
+    | _ -> []
+  in
+  {layout = x; segments = segs}
+
+let product repr fields =
+  let compare_default a b =
     match a, b with
     | (i, x), (j, y) ->
-      match I.compare x.align y.align with
-      | 0 -> I.compare i j
-      | n -> match reserved with 0 -> I.neg n | _ -> n
+      match I.compare (field_category x) (field_category y) with
+      | 0 ->
+        (match I.compare y.align x.align with
+         | 0 -> I.compare i j
+         | n -> n)
+      | n -> n
   in
   let indexed = L.mapi (fun i x -> (i, x)) fields in
-  let ordered = match repr with R.C -> indexed | R.Default -> L.sort compare indexed in
-  let next = Ptr.make reserved in
+  let ordered =
+    match repr with
+    | R.C -> indexed
+    | R.Default -> L.sort compare_default indexed
+  in
+  let next = Ptr.make 0 in
   let align = Ptr.make 1 in
   let place pair =
     match pair with
@@ -59,7 +117,7 @@ let product repr reserved fields =
   let positions = L.map place ordered in
   let by_index a b = match a, b with (i, _), (j, _) -> I.compare i j in
   let ps = L.map (fun pair -> match pair with _, p -> p) (L.sort by_index positions) in
-  let largest best p =
+  let largest best (p : place) =
     match I.gt (Niche.available p.layout.niche) (Niche.available best) with
     | true -> Core.Option.map (Niche.shift p.offset) p.layout.niche
     | false -> best
@@ -87,7 +145,7 @@ let insert_tail lo hi tails =
     | _, true -> Cons (Box.make ((a, b), insert_tail lo hi rest))
     | _ -> insert_tail (I.min a lo) (I.max b hi) rest
 
-let coverage p =
+let coverage (p : place) =
   match p.layout.size with
   | 0 -> empty
   | _ ->
@@ -130,25 +188,9 @@ let include_case a b =
   {ptrs = B.or_ a.ptrs b.ptrs; nonptrs = B.or_ a.nonptrs b.nonptrs;
    tails = L.fold_left add a.tails b.tails}
 
-let union_layout places bits disc minimum align niche =
-  let alignment = L.fold_left (fun a p -> I.max a p.layout.align) align places in
-  let end_ = L.fold_left (fun n p -> I.max n (finish p)) minimum places in
-  make (Union (places, disc)) (C.align end_ alignment) alignment
-    (L.exists (fun p -> p.layout.inhabited) places) bits.ptrs niche
-
-type placement = Plain of place | Packed of place
-
-let after_tag bytes x =
-  let plain = at (C.align bytes x.align) x in
-  match x.kind with
-  | Struct (R.Default, fields) ->
-    let packed = product R.Default bytes (L.map (fun p -> p.layout) fields) in
-    (match I.lt packed.size (finish plain) with true -> Packed (at 0 packed) | false -> Plain plain)
-  | _ -> Plain plain
-
 (* Start with the normal ABI position. If two alternatives would
    disagree on a trace bit, move the new case to the next word. *)
-let fit repr prior p =
+let fit repr prior (p : place) =
   let bits = coverage p in
   match displacement prior bits with
   | 0 -> (p, bits)
@@ -159,56 +201,53 @@ let fit repr prior p =
       let next = C.mul (C.add (I.div p.offset 8) step) 8 in
       fit repr prior (at next p.layout)
 
-let arrange repr cases position =
-  let prior = Ptr.make empty in
-  let insert i x =
-    match present x with
-    | false -> at 0 x
-    | true ->
-      (* Packing around the tag is useful only while the payload stays
-         at zero. Once displaced, restore its ordinary field offsets. *)
-      let chosen = match position i x with
-        | Packed initial ->
-          let packed = coverage initial in
-          (match displacement prior.* packed with
-           | 0 -> (initial, packed)
-           | _ -> fit repr prior.* (at 8 x))
-        | Plain initial -> fit repr prior.* initial
-      in
-      match chosen with p, bits -> prior.* <- include_case prior.* bits; p
-  in
-  let ps = L.mapi insert cases in
-  (ps, prior.*)
+let better size niche ptrdata (best : t) =
+  match I.compare size best.size with
+  | 0 ->
+    (match I.compare (Niche.available niche) (Niche.available best.niche) with
+     | 0 -> I.lt ptrdata best.ptrdata
+     | order -> I.gt order 0)
+  | order -> I.lt order 0
 
-let tagged repr cases =
+let union_from_places (places : list[place]) bits disc minimum align niche =
+  let alignment = L.fold_left (fun a (p : place) -> I.max a p.layout.align) align places in
+  let end_ = L.fold_left (fun n (p : place) -> I.max n (finish p)) minimum places in
+  let cs = L.map (fun (p : place) -> contiguous_case p.offset p.layout) places in
+  make (Union (cs, disc, None)) (C.align end_ alignment) alignment
+    (L.exists (fun (p : place) -> p.layout.inhabited) places) bits.ptrs niche
+
+let tag_kind repr count =
+  match repr, I.le count 256, I.le count 65536 with
+  | R.Default, true, _ -> K.I8
+  | R.Default, _, true -> K.I16
+  | _ -> K.I32
+
+let tagged_c cases =
   let count = L.length cases in
-  let tag =
-    match repr, I.le count 256, I.le count 65536 with
-    | R.Default, true, _ -> K.I8
-    | R.Default, _, true -> K.I16
-    | _ -> K.I32
-  in
+  let tag = tag_kind R.C count in
   let leaf = Leaf.Scalar (0, tag) in
   let bytes = K.bytes tag in
   let payload = C.align bytes (L.fold_left (fun a x -> I.max a x.align) 1 cases) in
-  let position _ x = match repr with R.C -> Plain (at payload x) | R.Default -> after_tag bytes x in
-  match arrange repr cases position with ps, bits ->
-  union_layout ps bits (Tag leaf) bytes bytes (Niche.range leaf 0 (I.pred count))
+  let prior = Ptr.make empty in
+  let insert x =
+    match present x with
+    | false -> at 0 x
+    | true ->
+      match fit R.C prior.* (at payload x) with
+      | p, bits -> prior.* <- include_case prior.* bits; p
+  in
+  let ps = L.map insert cases in
+  union_from_places ps prior.* (Tag leaf) bytes bytes (Niche.range leaf 0 (I.pred count))
 
-let better size niche best =
-  match I.compare size best.size with
-  | 0 -> I.gt (Niche.available niche) (Niche.available best.niche)
-  | order -> I.lt order 0
-
-let niche_candidate cases active count minimum best pair =
+(* Contiguous fallback niche placement for cases whose niche lives inside an
+   unsplittable Repr.C struct or mixed Array. *)
+let contiguous_niche_candidate cases active count minimum best pair =
   match pair with
   | index, base ->
     match base.niche, I.le count (Niche.available base.niche) with
     | Some n, true ->
       let remaining = Niche.take n count in
-      (* Every case keeps its full size. Even an ideal placement at
-         offset zero must strictly beat the incumbent to be useful. *)
-      (match better minimum remaining best with
+      (match better minimum remaining 0 best with
        | false -> best
        | true ->
         let lo = Leaf.offset n.leaf in
@@ -230,8 +269,6 @@ let niche_candidate cases active count minimum best pair =
             in
             match chosen with p, bits -> prior.* <- include_case prior.* bits; p
         in
-        (* Placement can only increase the final extent. Stop as soon
-           as a single payload rules out an improvement. *)
         let place_all i rev rest =
           match rest with
           | [] ->
@@ -239,31 +276,429 @@ let niche_candidate cases active count minimum best pair =
             let alternatives = L.filter (fun pair -> match pair with j, _ -> Core.Bool.not (I.equal j index)) active in
             let tag k pair = match pair with j, _ -> (j, Niche.advance n k) in
             let disc = Niche (n.leaf, index, L.mapi tag alternatives) in
-            let candidate = union_layout ps prior.* disc 0 1 remaining in
-            (match better candidate.size remaining best with true -> candidate | false -> best)
+            let candidate = union_from_places ps prior.* disc 0 1 remaining in
+            (match better candidate.size remaining candidate.ptrdata best with true -> candidate | false -> best)
           | Cons *(x, xs) ->
             let p = position i x in
-            match better (finish p) remaining best with
+            match better (finish p) remaining 0 best with
             | false -> best
             | true -> place_all (I.succ i) (Cons (Box.make (p, rev))) xs
         in
         place_all 0 [] cases)
     | _ -> best
 
+(* Recursive zone decomposition for Repr.Default unions:
+   Every Ptr, Scalar, Struct(Default), and zone-clean Union(Default) splits into
+   disjoint ptr_zone and scalar_zone segments so variants never collide on trace
+   bits. Only Repr.C structs, mixed arrays, or mixed-zone nested unions fall
+   back to mixed_zone. *)
+type ptr_item = {p_src : int; p_bytes : int}
+type scalar_item = {s_src : int; s_bytes : int; s_align : int}
+type mixed_item = {m_src : int; m_layout : t}
+type decomposed = {
+  d_orig : t;
+  d_ptrs : list[ptr_item];
+  d_scalars : list[scalar_item];
+  d_mixed : list[mixed_item];
+  d_ptr_total : int;
+}
+
+let decompose (x : t) =
+  let ptrs = Ptr.make [] in
+  let scalars = Ptr.make [] in
+  let mixed = Ptr.make [] in
+  let add_ptr src bytes = ptrs.* <- Cons (Box.make ({p_src = src; p_bytes = bytes}, ptrs.*)) in
+  let add_scalar src bytes align =
+    scalars.* <- Cons (Box.make ({s_src = src; s_bytes = bytes; s_align = align}, scalars.*))
+  in
+  let add_mixed src y = mixed.* <- Cons (Box.make ({m_src = src; m_layout = y}, mixed.*)) in
+  let walk src (y : t) =
+    match y.size with
+    | 0 -> ()
+    | _ ->
+      match y.kind with
+      | Ptr -> add_ptr src 8
+      | Scalar _ -> add_scalar src y.size y.align
+      | Struct (R.Default, fields) ->
+        L.iter (fun (p : place) -> walk (C.add src p.offset) p.layout) fields
+      | Union (cases, Single i, _) ->
+        walk src (L.nth_exn cases i).layout
+      | Union (_, _, Some z) ->
+        (match I.gt z.ptr_bytes 0 with true -> add_ptr src z.ptr_bytes | false -> ());
+        (match I.gt z.scalar_bytes 0 with
+         | true -> add_scalar (C.add src z.scalar_offset) z.scalar_bytes z.scalar_align
+         | false -> ())
+      | Struct (R.C, _) | Array (_, _) | Union (_, _, None) ->
+        match B.is_pointer_free y.bitmap, is_ptr_only y with
+        | true, _ -> add_scalar src y.size y.align
+        | _, true -> add_ptr src y.size
+        | _ -> add_mixed src y
+  in
+  (match x.inhabited with true -> walk 0 x | false -> ());
+  let ps = L.rev ptrs.* in
+  let ss = L.rev scalars.* in
+  let ms = L.rev mixed.* in
+  let total = L.fold_left (fun acc (p : ptr_item) -> C.add acc p.p_bytes) 0 ps in
+  {d_orig = x; d_ptrs = ps; d_scalars = ss; d_mixed = ms; d_ptr_total = total}
+
+let place_ptrs skip_opt (items : list[ptr_item]) =
+  let cursor = Ptr.make 0 in
+  let segs = L.map (fun (it : ptr_item) ->
+    let off =
+      match skip_opt with
+      | None -> cursor.*
+      | Some w ->
+        let w_end = C.add w 8 in
+        match I.lt cursor.* w_end, I.gt (C.add cursor.* it.p_bytes) w with
+        | true, true -> w_end
+        | _ -> cursor.*
+    in
+    cursor.* <- C.add off it.p_bytes;
+    {dst_offset = off; src_offset = it.p_src; bytes = it.p_bytes}) items
+  in
+  (segs, cursor.*)
+
+let fits_before cur limit align bytes =
+  let off = C.align cur align in
+  match I.le off limit with
+  | false -> false
+  | true -> I.le bytes (I.sub limit off)
+
+let pack_scalars res_lo res_hi (items : list[scalar_item]) =
+  let cmp_desc (a : scalar_item) (b : scalar_item) =
+    match I.compare b.s_align a.s_align with
+    | 0 -> I.compare a.s_src b.s_src
+    | n -> n
+  in
+  let cmp_asc (a : scalar_item) (b : scalar_item) =
+    match I.compare a.s_align b.s_align with
+    | 0 -> I.compare a.s_src b.s_src
+    | n -> n
+  in
+  let placed = Ptr.make [] in
+  let max_align = Ptr.make 1 in
+  let record off (it : scalar_item) =
+    max_align.* <- I.max max_align.* it.s_align;
+    placed.* <- Cons (Box.make ({dst_offset = off; src_offset = it.s_src; bytes = it.s_bytes}, placed.*))
+  in
+  let fill_window start limit ordered =
+    let cur = Ptr.make start in
+    let leftover = Ptr.make [] in
+    L.iter (fun (it : scalar_item) ->
+      match fits_before cur.* limit it.s_align it.s_bytes with
+      | true ->
+        let off = C.align cur.* it.s_align in
+        record off it;
+        cur.* <- C.add off it.s_bytes
+      | false ->
+        leftover.* <- Cons (Box.make (it, leftover.*))) ordered;
+    (cur.*, L.rev leftover.*)
+  in
+  let rem1 =
+    match I.gt res_lo 0 with
+    | false -> items
+    | true ->
+      match fill_window 0 res_lo (L.sort cmp_desc items) with _, rest -> rest
+  in
+  let after =
+    match I.gt (I.rem res_hi 8) 0 with
+    | false -> (res_hi, rem1)
+    | true -> fill_window res_hi (C.align res_hi 8) (L.sort cmp_asc rem1)
+  in
+  match after with cur_after, rem2 ->
+  let cur = Ptr.make cur_after in
+  L.iter (fun (it : scalar_item) ->
+    let off = C.align cur.* it.s_align in
+    record off it;
+    cur.* <- C.add off it.s_bytes) (L.sort cmp_desc rem2);
+  (L.rev placed.*, I.max res_hi cur.*, max_align.*)
+
+let find_in_segs off bytes (segs : list[segment]) =
+  let matches (s : segment) =
+    match I.le s.src_offset off, I.le (C.add off bytes) (C.add s.src_offset s.bytes) with
+    | true, true -> Some (C.add s.dst_offset (I.sub off s.src_offset))
+    | _ -> None
+  in
+  L.find_map matches segs
+
+(* Return the exclusive end of the first interval in sorted disjoint
+   half-open intervals overlapping [lo, hi), if any. *)
+let overlap_end lo hi intervals =
+  let scan rest =
+    match rest with
+    | [] -> None
+    | Cons *((a, b), more) ->
+      match I.le hi a, I.le b lo with
+      | true, _ -> None
+      | _, true -> scan more
+      | _ -> Some b
+  in
+  scan intervals
+
+(* Place mixed items (Repr.C structs, mixed arrays) starting at mixed_start
+   while avoiding both trace-bit conflicts with prior cases and byte overlap
+   with other mixed items in the same case. Same-case occupancy is tracked
+   as disjoint byte intervals so multi-terabyte scalar extents stay O(1). *)
+let fit_mixed prior case_used off (m : mixed_item) =
+  let rec_fit cur =
+    let p = at cur m.m_layout in
+    let end_ = finish p in
+    match overlap_end cur end_ case_used with
+    | Some jumped -> rec_fit (C.align jumped m.m_layout.align)
+    | None ->
+      let bits = coverage p in
+      match displacement prior bits with
+      | 0 -> (p, bits)
+      | step ->
+        let next = C.mul (C.add (I.div cur 8) step) 8 in
+        rec_fit (C.align next m.m_layout.align)
+  in
+  rec_fit (C.align off m.m_layout.align)
+
+let build_partitioned (decomps : list[decomposed]) disc_kind niche_out
+    ptr_skip scalar_window min_ptr_bytes min_sc_bytes min_sc_align =
+  let ptr_results =
+    L.mapi (fun i (d : decomposed) ->
+      match d.d_orig.inhabited with
+      | false -> ([], 0)
+      | true -> place_ptrs (ptr_skip i) d.d_ptrs) decomps
+  in
+  let ptr_bytes =
+    L.fold_left (fun acc pair -> match pair with _, n -> I.max acc n) min_ptr_bytes ptr_results
+  in
+  let sc_results =
+    L.mapi (fun i (d : decomposed) ->
+      match d.d_orig.inhabited with
+      | false -> ([], 0, 1)
+      | true ->
+        match scalar_window i with
+        | lo, hi -> pack_scalars lo hi d.d_scalars) decomps
+  in
+  let sc_bytes =
+    L.fold_left (fun acc item -> match item with _, n, _ -> I.max acc n) min_sc_bytes sc_results
+  in
+  let sc_align =
+    L.fold_left (fun acc item -> match item with _, _, a -> I.max acc a) min_sc_align sc_results
+  in
+  let scalar_offset =
+    match sc_bytes with
+    | 0 -> ptr_bytes
+    | _ -> C.align ptr_bytes sc_align
+  in
+  let shift_segs delta (segs : list[segment]) =
+    match delta with
+    | 0 -> segs
+    | _ -> L.map (fun (s : segment) -> {s with dst_offset = C.add s.dst_offset delta}) segs
+  in
+  let any_mixed = L.exists (fun (d : decomposed) ->
+    match d.d_orig.inhabited, d.d_mixed with true, Cons _ -> true | _ -> false) decomps
+  in
+  match disc_kind scalar_offset with disc, final_niche ->
+  let niche_value = niche_out scalar_offset final_niche in
+  match any_mixed with
+  | false ->
+    let ptr_words = I.div ptr_bytes 8 in
+    let bitmap = B.range_mask 0 ptr_words in
+    let union_align = I.max (match ptr_bytes with 0 -> 1 | _ -> 8) sc_align in
+    let raw_end = C.add scalar_offset sc_bytes in
+    let size = C.align raw_end union_align in
+    let z = {ptr_bytes = ptr_bytes; scalar_offset = scalar_offset;
+             scalar_bytes = sc_bytes; scalar_align = sc_align} in
+    let make_case (d : decomposed) ptr_res sc_res =
+      match d.d_orig.inhabited with
+      | false -> {layout = d.d_orig; segments = []}
+      | true ->
+        match ptr_res, sc_res with
+        | (psegs, _), (ssegs, _, _) ->
+          {layout = d.d_orig; segments = coalesce (L.append psegs (shift_segs scalar_offset ssegs))}
+    in
+    let cs = L.map2_exn (fun pair sc_res ->
+      match pair with d, ptr_res -> make_case d ptr_res sc_res)
+      (L.zip_exn decomps ptr_results) sc_results
+    in
+    make (Union (cs, disc, Some z)) size union_align true bitmap niche_value
+  | true ->
+    let mixed_start = C.align (C.add scalar_offset sc_bytes) 8 in
+    let ptr_words = I.div ptr_bytes 8 in
+    let mixed_word = I.div mixed_start 8 in
+    let init_ptrs = B.range_mask 0 ptr_words in
+    let init_cov =
+      match I.lt ptr_words mixed_word with
+      | true -> B.scalar_coverage ptr_words mixed_word B.empty
+      | false -> (B.empty, [])
+    in
+    match init_cov with init_nonptrs, init_tails ->
+    let prior = Ptr.make {ptrs = init_ptrs; nonptrs = init_nonptrs; tails = init_tails} in
+    let max_end = Ptr.make (C.add scalar_offset sc_bytes) in
+    let union_align = Ptr.make (I.max (match ptr_bytes with 0 -> 1 | _ -> 8) sc_align) in
+    let place_case (d : decomposed) ptr_res sc_res =
+      match d.d_orig.inhabited with
+      | false -> {layout = d.d_orig; segments = []}
+      | true ->
+        match ptr_res, sc_res with
+        | (psegs, _), (ssegs, _, _) ->
+          let case_used = Ptr.make [] in
+          let msegs = L.map (fun (m : mixed_item) ->
+            match fit_mixed prior.* case_used.* mixed_start m with
+            | p, bits ->
+              prior.* <- include_case prior.* bits;
+              case_used.* <- insert_tail p.offset (finish p) case_used.*;
+              max_end.* <- I.max max_end.* (finish p);
+              union_align.* <- I.max union_align.* m.m_layout.align;
+              {dst_offset = p.offset; src_offset = m.m_src; bytes = m.m_layout.size}) d.d_mixed
+          in
+          let all_segs = L.append psegs (L.append (shift_segs scalar_offset ssegs) msegs) in
+          {layout = d.d_orig; segments = coalesce all_segs}
+    in
+    let cs =
+      L.map2_exn (fun pair sc_res ->
+        match pair with d, ptr_res -> place_case d ptr_res sc_res)
+        (L.zip_exn decomps ptr_results) sc_results
+    in
+    make (Union (cs, disc, None)) (C.align max_end.* union_align.*) union_align.*
+      true prior.*.ptrs niche_value
+
+let sum_default cases active =
+  let decomps = L.map decompose cases in
+  let indexed_decomps = indexed decomps in
+  let active_decomps =
+    L.filter (fun pair -> match pair with _, item -> let d : decomposed = item in d.d_orig.inhabited) indexed_decomps
+  in
+  let count = L.length cases in
+  let tag = tag_kind R.Default count in
+  let tag_bytes = K.bytes tag in
+  let tagged =
+    build_partitioned decomps
+      (fun sc_off ->
+        let leaf = Leaf.Scalar (sc_off, tag) in
+        (Tag leaf, Niche.range leaf 0 (I.pred count)))
+      (fun _ n -> n)
+      (fun _ -> None)
+      (fun _ -> (0, tag_bytes))
+      0 tag_bytes tag_bytes
+  in
+  let need = I.pred (L.length active) in
+  (* Precompute global max & second-max ptr_total across active cases for O(1)
+     lower-bound pruning of pointer-niche candidates. *)
+  let max_ptrs_info =
+    L.fold_left (fun acc pair ->
+      match acc, pair with
+      | (m1, m2, idx1), (i, item) ->
+        let d : decomposed = item in
+        match I.gt d.d_ptr_total m1 with
+        | true -> (d.d_ptr_total, m1, i)
+        | false -> match I.gt d.d_ptr_total m2 with true -> (m1, d.d_ptr_total, idx1) | false -> acc)
+      (0, 0, -1) active_decomps
+  in
+  match max_ptrs_info with max_p1, max_p2, max_p1_idx ->
+  let other_max_ptr i = match I.equal i max_p1_idx with true -> max_p2 | false -> max_p1 in
+  let min_sc_no_tag =
+    L.fold_left (fun acc pair ->
+      match pair with _, item ->
+      let d : decomposed = item in
+      match pack_scalars 0 0 d.d_scalars with _, n, _ -> I.max acc n) 0 active_decomps
+  in
+  let try_niche best pair =
+    match pair with
+    | index, item ->
+      let d_base : decomposed = item in
+      let base = d_base.d_orig in
+      match base.niche, I.le need (Niche.available base.niche) with
+      | Some n, true ->
+        let remaining = Niche.take n need in
+        let n_off = Leaf.offset n.leaf in
+        let n_bytes = Leaf.bytes n.leaf in
+        let make_tags _ =
+          let alternatives = L.filter (fun p -> match p with j, _ -> Core.Bool.not (I.equal j index)) active in
+          L.mapi (fun k p -> match p with j, _ -> (j, Niche.advance n k)) alternatives
+        in
+        (* Fast O(1) lower-bound pruning before scanning segments or building tag maps. *)
+        let pruned =
+          match d_base.d_mixed, n.leaf with
+          | [], Leaf.Ptr _ ->
+            let min_ptrs = I.max d_base.d_ptr_total (C.add (other_max_ptr index) 8) in
+            let min_sz = C.align (C.add min_ptrs min_sc_no_tag) 8 in
+            Core.Bool.not (better min_sz remaining min_ptrs best)
+          | [], Leaf.Scalar (_, _) ->
+            let min_sz = C.add max_p1 (I.max min_sc_no_tag n_bytes) in
+            Core.Bool.not (better min_sz remaining max_p1 best)
+          | _ -> false
+        in
+        (match pruned with
+         | true -> best
+         | false ->
+           match place_ptrs None d_base.d_ptrs, pack_scalars 0 0 d_base.d_scalars with
+           | (base_psegs, _), (base_ssegs, _, _) ->
+             match find_in_segs n_off n_bytes base_psegs with
+             | Some ptr_off ->
+               (* Pointer niche at ptr_off inside ptr_zone. *)
+               let min_ptrs = I.max d_base.d_ptr_total (C.add (other_max_ptr index) 8) in
+               let min_sz = C.align (C.add min_ptrs min_sc_no_tag) 8 in
+               (match better min_sz remaining min_ptrs best with
+                | false -> best
+                | true ->
+                  let leaf = Leaf.Ptr ptr_off in
+                  let tags = make_tags () in
+                  let cand =
+                    build_partitioned decomps
+                      (fun _ -> (Niche (leaf, index, tags), remaining))
+                      (fun _ rem -> Core.Option.map (fun (r : Niche.t) -> {r with leaf = leaf}) rem)
+                      (fun i -> match I.equal i index with true -> None | false -> Some ptr_off)
+                      (fun _ -> (0, 0))
+                      (C.add ptr_off 8) 0 1
+                  in
+                  match better cand.size cand.niche cand.ptrdata best with true -> cand | false -> best)
+             | None ->
+               match find_in_segs n_off n_bytes base_ssegs with
+               | Some sc_off ->
+                 (* Scalar niche at [sc_off .. sc_off + n_bytes) inside scalar_zone. *)
+                 let min_sz = C.add max_p1 (I.max min_sc_no_tag (C.add sc_off n_bytes)) in
+                 (match better min_sz remaining max_p1 best with
+                  | false -> best
+                  | true ->
+                    let tags = make_tags () in
+                    let sc_leaf = leaf_at sc_off n.leaf in
+                    let cand =
+                      build_partitioned decomps
+                        (fun sc_base -> (Niche (Leaf.shift sc_base sc_leaf, index, tags), remaining))
+                        (fun sc_base rem ->
+                          Core.Option.map (fun (r : Niche.t) -> {r with leaf = Leaf.shift sc_base sc_leaf}) rem)
+                        (fun _ -> None)
+                        (fun i -> match I.equal i index with true -> (0, 0) | false -> (sc_off, C.add sc_off n_bytes))
+                        0 (C.add sc_off n_bytes) n_bytes
+                    in
+                    match better cand.size cand.niche cand.ptrdata best with true -> cand | false -> best)
+               | None ->
+                 (* Niche resides in an unsplittable Repr.C struct or mixed Array. *)
+                 let minimum = L.fold_left (fun acc (x : t) -> I.max acc x.size) 0 cases in
+                 contiguous_niche_candidate cases active need minimum best (index, base))
+      | _ -> best
+  in
+  let best = L.fold_left try_niche tagged active_decomps in
+  let any_mixed = L.exists (fun pair ->
+    match pair with _, item -> let d : decomposed = item in
+    match d.d_mixed with Cons _ -> true | [] -> false) active_decomps
+  in
+  match any_mixed with
+  | false -> best
+  | true ->
+    (* For unions containing unsplittable Repr.C structs or mixed arrays, also
+       check contiguous niche placements (which can pack scalars into the
+       leading scalar words of a Repr.C struct). *)
+    let minimum = L.fold_left (fun acc (x : t) -> I.max acc x.size) 0 cases in
+    L.fold_left (contiguous_niche_candidate cases active need minimum) best active
+
 let sum repr original_cases =
   (* Retain constructor numbers but give impossible cases no storage. *)
-  let dead = make (Union ([], Uninhabited)) 0 1 false B.empty None in
+  let dead = make (Union ([], Uninhabited, None)) 0 1 false B.empty None in
   let cases = L.map (fun x -> match present x with true -> x | false -> dead) original_cases in
   let active = L.filter (fun pair -> match pair with _, x -> present x) (indexed cases) in
-  let original _ = L.map (at 0) cases in
+  let original _ = L.map (contiguous_case 0) cases in
   match repr, active with
-  | R.C, _ -> tagged repr cases
-  | _, [] -> make (Union (original (), Uninhabited)) 0 1 false B.empty None
-  | _, [(i, x)] -> {x with kind = Union (original (), Single i)}
-  | _ ->
-    let minimum = L.fold_left (fun n x -> I.max n x.size) 0 cases in
-    let count = I.pred (L.length active) in
-    L.fold_left (niche_candidate cases active count minimum) (tagged repr cases) active
+  | R.C, _ -> tagged_c cases
+  | _, [] -> make (Union (original (), Uninhabited, None)) 0 1 false B.empty None
+  | _, [(i, x)] -> {x with kind = Union (original (), Single i, None)}
+  | _ -> sum_default cases active
 
 let lower shape =
   match shape with
@@ -279,7 +714,7 @@ let lower shape =
       | _ -> None
     in
     make (Scalar k) bytes bytes true B.empty niche
-  | S.Struct p -> product p.repr 0 (L.map lower p.fields)
+  | S.Struct p -> product p.repr (L.map lower p.fields)
   | S.Union u -> sum u.repr (L.map lower u.cases)
   | S.Array a ->
     let elt = lower a.elt.* in
@@ -291,25 +726,77 @@ let lower shape =
 
 let of_shape shape = S.validate shape; lower shape
 
+let slice_segments lo hi (segs : list[segment]) =
+  let clip (s : segment) =
+    let s_hi = C.add s.src_offset s.bytes in
+    let a = I.max s.src_offset lo in
+    let b = I.min s_hi hi in
+    match I.lt a b with
+    | false -> None
+    | true ->
+      Some {
+        dst_offset = C.add s.dst_offset (I.sub a s.src_offset);
+        src_offset = I.sub a lo;
+        bytes = I.sub b a;
+      }
+  in
+  coalesce (L.filter_map clip segs)
+
+let slice_single lo bytes (segs : list[segment]) =
+  match bytes with
+  | 0 -> Some 0
+  | _ ->
+    match slice_segments lo (C.add lo bytes) segs with
+    | [s] ->
+      (match I.equal s.src_offset 0, I.equal s.bytes bytes with
+       | true, true -> Some s.dst_offset
+       | _ -> None)
+    | _ -> None
+
+let case_discriminant disc i =
+  match disc with
+  | Uninhabited -> raise (Invalid_argument "Invalid union case")
+  | Single _ -> None
+  | Tag leaf -> Some (leaf, i)
+  | Niche (leaf, base, tags) ->
+    match I.equal base i with
+    | true -> None
+    | false -> Some (leaf, L.assoc_exn I.equal i tags)
+
 let place t path =
-  let step p selector =
-    let child =
+  let walk (p : place) rest =
+    match rest with
+    | [] -> p
+    | Cons *(selector, tail) ->
       match p.layout.kind, selector with
-      | Union (ps, _), Path.Case i ->
-        (match L.nth ps i with
-         | Some x -> (match present x.layout with true -> x | false -> raise (Invalid_argument "Dead case"))
-         | None -> raise (Invalid_argument "Invalid layout path"))
       | Struct (_, ps), Path.Field i ->
-        (match L.nth ps i with Some x -> x | None -> raise (Invalid_argument "Invalid layout path"))
+        (match L.nth ps i with
+         | Some item -> let x : place = item in walk (at (C.add p.offset x.offset) x.layout) tail
+         | None -> raise (Invalid_argument "Invalid layout path"))
       | Array (elt, n), Path.Index i ->
         (match I.lt i 0, I.lt i n with
-         | false, true -> at (C.mul i elt.*.size) elt.*
+         | false, true -> walk (at (C.add p.offset (C.mul i elt.*.size)) elt.*) tail
          | _ -> raise (Invalid_argument "Array index outside layout"))
+      | Union (cs, _, _), Path.Case i ->
+        (match L.nth cs i with
+         | None -> raise (Invalid_argument "Invalid layout path")
+         | Some item ->
+           let c : case = item in
+           match present c.layout with
+           | false -> raise (Invalid_argument "Dead case")
+           | true ->
+             match slice_single 0 c.layout.size c.segments with
+             | Some dst -> walk (at (C.add p.offset dst) c.layout) tail
+             | None ->
+               (* Split union case: resolve remaining path within the standalone
+                  case layout and verify the target sub-layout stayed contiguous. *)
+               let inner = place c.layout tail in
+               match slice_single inner.offset inner.layout.size c.segments with
+               | Some dst -> at (C.add p.offset dst) inner.layout
+               | None -> raise (Invalid_argument "Split union case has no single address"))
       | _ -> raise (Invalid_argument "Invalid layout step")
-    in
-    at (C.add p.offset child.offset) child.layout
   in
-  L.fold_left step (at 0 t) path
+  walk (at 0 t) path
 
 let address_offset t path = (place t path).offset
 
@@ -317,25 +804,25 @@ let write_plan t path i =
   let p = place t path in
   let invalid (_ : unit) = raise (Invalid_argument "Invalid union case") in
   match p.layout.kind with
-  | Union (ps, disc) ->
-    let value = match L.nth ps i with None -> invalid () | Some x -> x.layout in
+  | Union (cs, disc, _) ->
+    let value = match L.nth cs i with None -> invalid () | Some item -> let x : case = item in x.layout in
     (match present value with false -> invalid () | true -> ());
-    let write leaf n = Some (Leaf.shift p.offset leaf, n) in
-    let tag =
-      match disc with
-      | Uninhabited -> invalid ()
-      | Single _ -> None
-      | Tag leaf -> write leaf i
-      | Niche (leaf, base, tags) ->
-        match I.equal base i with true -> None | false -> write leaf (L.assoc_exn I.equal i tags)
-    in
+    let shift_tag pair = match pair with leaf, n -> (Leaf.shift p.offset leaf, n) in
+    let tag = Core.Option.map shift_tag (case_discriminant disc i) in
     let zero j = C.add p.offset (C.mul 8 j) in
     {zero_offsets = L.map zero (B.indices p.layout.bitmap); discriminant = tag}
   | _ -> invalid ()
 
 let leaves t =
+  let map_leaf base segs leaf =
+    let off = Leaf.offset leaf in
+    let sz = Leaf.bytes leaf in
+    match find_in_segs off sz segs with
+    | Some dst -> leaf_at (C.add base dst) leaf
+    | None -> raise (Invalid_argument "Leaf missing from union copy segments")
+  in
   let walk offset x =
-    let child p = walk (I.add offset p.offset) p.layout in
+    let child (p : place) = walk (I.add offset p.offset) p.layout in
     match x.kind with
     | Scalar k -> [Leaf.Scalar (offset, k)]
     | Ptr -> [Leaf.Ptr offset]
@@ -349,8 +836,13 @@ let leaves t =
          | first ->
            let copy i = L.map (Leaf.shift (I.mul i elt.*.size)) first in
            L.concat (L.init n copy))
-    | Union (cases, d) ->
-      let content = L.concat_map (fun p -> match present p.layout with true -> child p | false -> []) cases in
+    | Union (cases, d, _) ->
+      let case_leaves (c : case) =
+        match present c.layout with
+        | false -> []
+        | true -> L.map (map_leaf offset c.segments) (walk 0 c.layout)
+      in
+      let content = L.concat_map case_leaves cases in
       match d with Tag l -> Cons (Box.make (Leaf.shift offset l, content)) | _ -> content
   in
   walk 0 t
