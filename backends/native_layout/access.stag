@@ -1,0 +1,109 @@
+module I = Core.Int
+module L = Core.List
+module B = Bitmap
+module C = Checked
+
+type segment = Layout.segment
+type zero_range = {offset : int; bytes : int}
+type write_plan = {zero_ranges : list[zero_range]; discriminant : option[Leaf.t * int]}
+
+let invalid msg = raise (Invalid_argument msg)
+
+let union_case (t : Layout.t) i =
+  match t.kind with
+  | Layout.Union (cases, disc, _) ->
+    (match L.nth cases i with
+     | None -> invalid "Invalid union case"
+     | Some c ->
+       match c.layout.inhabited with
+       | false -> invalid "Dead union case"
+       | true -> (c, disc))
+  | _ -> invalid "Expected union layout"
+
+let case_layout t i =
+  match union_case t i with c, _ -> c.layout
+
+let case_segments t i =
+  match union_case t i with c, _ -> c.segments
+
+let case_field_place t i j =
+  match union_case t i with c, _ ->
+  match c.layout.kind with
+  | Layout.Struct (_, fields) ->
+    (match L.nth fields j with
+     | Some p -> p
+     | None -> invalid "Invalid union case field")
+  | _ ->
+    match j with
+    | 0 -> {Layout.offset = 0; layout = c.layout}
+    | _ -> invalid "Invalid union case field"
+
+let case_field_layout t i j = (case_field_place t i j).layout
+
+let case_field_segments t i j =
+  match union_case t i with c, _ ->
+  let p = case_field_place t i j in
+  match p.layout.size with
+  | 0 -> []
+  | sz -> Layout.slice_segments p.offset (C.add p.offset sz) c.segments
+
+let coalesce_words words =
+  let go rev cur_start cur_len rest =
+    match rest with
+    | [] -> L.rev (Cons (Box.make ({offset = C.mul 8 cur_start; bytes = C.mul 8 cur_len}, rev)))
+    | Cons *(w, more) ->
+      match I.equal w (C.add cur_start cur_len) with
+      | true -> go rev cur_start (I.succ cur_len) more
+      | false ->
+        let item = {offset = C.mul 8 cur_start; bytes = C.mul 8 cur_len} in
+        go (Cons (Box.make (item, rev))) w 1 more
+  in
+  match words with
+  | [] -> []
+  | Cons *(w, rest) -> go [] w 1 rest
+
+(* Sweep sorted traced word indices directly against sorted covered word
+   intervals [lo, hi). This stays O(traced_words + segments log segments)
+   even when a segment spans a multi-terabyte scalar array. *)
+let uncovered_words traced intervals =
+  let compare_interval a b =
+    match a, b with
+    | (x, _), (y, _) -> I.compare x y
+  in
+  let sorted = L.sort compare_interval intervals in
+  let sweep rev ws ivs =
+    match ws, ivs with
+    | [], _ -> L.rev rev
+    | _, [] -> L.rev_append rev ws
+    | Cons *(w, more_w), Cons *((lo, hi), more_i) ->
+      match I.lt w lo, I.ge w hi with
+      | true, _ -> sweep (Cons (Box.make (w, rev))) more_w ivs
+      | _, true -> sweep rev ws more_i
+      | _ -> sweep rev more_w ivs
+  in
+  sweep [] traced sorted
+
+let union_write_plan (t : Layout.t) i =
+  match union_case t i with c, disc ->
+  let discriminant = Layout.case_discriminant disc i in
+  (* Every traced word completely overwritten by a payload segment or by
+     a pointer discriminant does not need pre-zeroing. *)
+  let seg_interval (s : segment) =
+    let a = s.dst_offset in
+    let b = C.add a s.bytes in
+    let first = C.add (I.div a 8) (match I.rem a 8 with 0 -> 0 | _ -> 1) in
+    let past = I.div b 8 in
+    match I.lt first past with
+    | true -> Some (first, past)
+    | false -> None
+  in
+  let payload_intervals = L.filter_map seg_interval c.segments in
+  let covered_intervals =
+    match discriminant with
+    | Some (Leaf.Ptr off, _) ->
+      let w = I.div off 8 in
+      Cons (Box.make ((w, I.succ w), payload_intervals))
+    | _ -> payload_intervals
+  in
+  let unwritten = uncovered_words (B.indices t.bitmap) covered_intervals in
+  {zero_ranges = coalesce_words unwritten; discriminant = discriminant}

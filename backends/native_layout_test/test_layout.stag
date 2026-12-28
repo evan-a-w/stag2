@@ -3,6 +3,7 @@ module K = Native_layout.Shape.Scalar
 module B = Native_layout.Bitmap
 module H = Native_layout.Header
 module L = Native_layout.Layout
+module Access = Native_layout.Access
 module P = Native_layout.Path
 module I = Core.Int
 
@@ -68,7 +69,7 @@ let%expect_test "stable struct offsets, interleaved C fields, nested array paths
   let c = L.of_shape mixed in
   eq 40 c.size; eq 32 c.ptrdata; only [1; 3] c.bitmap;
   let d = L.of_shape (S.product fields) in
-  eq 32 d.size; only [0; 2] d.bitmap;
+  eq 32 d.size; eq 16 d.ptrdata; only [0; 1] d.bitmap;
   eq 26 (L.address_offset d [P.Field 0]);
   eq 24 (L.address_offset d [P.Field 4]);
   let a = L.of_shape (S.array mixed 15) in
@@ -91,10 +92,10 @@ let%expect_test "nested pointer, bool, array and code niches" =
   tag f [] 0 0; eq 16 f.size; only [] f.bitmap;
   let u = L.of_shape (S.product [word; opt S.Ptr]) in
   (match L.write_plan u [P.Field 1] 0 with
-   | {zero_offsets = [8]; discriminant = Some (F.Ptr 8, 0)} -> ()
+   | {zero_offsets = [0]; discriminant = Some (F.Ptr 0, 0)} -> ()
    | _ -> raise (Failure "nested plan"));
   let single = L.of_shape (S.union [S.union []; S.Ptr]) in
-  (match single.kind with L.Union (_, L.Single 1) -> () | _ -> raise (Failure "single"));
+  (match single.kind with L.Union (_, L.Single 1, _) -> () | _ -> raise (Failure "single"));
   reject (fun _ -> L.write_plan single [] 0);
   check "empty" (Core.Bool.not (L.of_shape (S.union [])).inhabited);
   [%expect {||}]
@@ -216,7 +217,7 @@ let%expect_test "concrete declarations, delayed substitution, recursive edges an
   eq 8 (lower (named row_id [tail; no])).size;
   tag (lower (named choice [tail; yes])) [] 0 0;
   (match (lower (named choice [tail; no])).kind with
-   | L.Union (_, L.Single 0) -> () | _ -> raise (Failure "absent case"));
+   | L.Union (_, L.Single 0, _) -> () | _ -> raise (Failure "absent case"));
   let deep n = match n with 0 -> int_ty | _ -> named twice [deep (I.pred n)] in
   (match Native_layout.From_type.shape table (deep 32) with
    | S.Struct _ -> () | _ -> raise (Failure "delayed substitution"));
@@ -230,14 +231,14 @@ let%expect_test "concrete declarations, delayed substitution, recursive edges an
   tag (lower (option (ty T.Bool))) [] 0 2;
   let r = lower (named result [int_ty; string_ty]) in
   eq 16 r.size; safe r;
-  only [1] (lower (named pair [int_ty; string_ty])).bitmap;
+  only [0] (lower (named pair [int_ty; string_ty])).bitmap;
   only [0] (lower (ty (T.Poly_record ([("z", int_ty); ("a", string_ty)], None)))).bitmap;
   let unit_ty = ty T.Unit in
   eq 1 (lower (ty (T.Variant ([("X", unit_ty); ("Y", unit_ty)], None)))).size;
   let xs = lower (ty (T.List string_ty)) in
   eq 8 xs.size; only [0] xs.bitmap; tag xs [] 0 0;
   let recursive = lower (named chain []) in
-  only [1] recursive.bitmap; safe recursive;
+  eq 16 recursive.size; only [0] recursive.bitmap; safe recursive;
   let frame_ty = ty (T.Sealed_frame {id = frame; ability = T.Opaque;
     sealed_args = [string_ty]; free = None; copy = None}) in
   let modes = Mode.Graph.create () in
@@ -281,7 +282,7 @@ let%expect_test "dead cases take no space or trace bits and never have a write p
   let cases = [dead; word] in
   let t = L.of_shape (S.union cases) in
   (match t.kind, L.leaves t with
-   | L.Union (_, L.Single 1), [F.Scalar (0, K.I64)] -> ()
+   | L.Union (_, L.Single 1, _), [F.Scalar (0, K.I64)] -> ()
    | _ -> raise (Failure "live case"));
   eq 8 t.size; only [] t.bitmap;
   let c = L.of_shape (S.Union {repr = R.C; cases = cases}) in
@@ -297,13 +298,61 @@ let%expect_test "dead cases take no space or trace bits and never have a write p
   eq 8 (I.sub (L.address_offset u [P.Case 0; P.Field 1]) (L.address_offset u [P.Case 0]));
   [%expect {||}]
 
-let%expect_test "displaced packed cases recover ordinary field offsets" =
-  (* Exhaust the pointer niche to force explicit tagging. The first
-     payload claims word 1, displacing the packed integer field. *)
+let%expect_test "zone-split unions pack tag and sub-word scalars cleanly after pointers" =
+  (* Exhaust the pointer niche to force explicit 2-byte tagging.
+     Pointers occupy word 0, the 2-byte tag starts at byte 8, the byte
+     field packs at byte 10, and the 8-byte word aligns at byte 16. *)
   let cases = Core.List.append [S.Ptr; S.product [word; byte]]
     (Core.List.init 4096 (fun _ -> S.unit)) in
   let t = L.of_shape (S.union cases) in
-  only [1] t.bitmap;
+  eq 24 t.size; eq 8 t.ptrdata; only [0] t.bitmap;
   eq 16 (L.address_offset t [P.Case 1; P.Field 0]);
-  eq 24 (L.address_offset t [P.Case 1; P.Field 1]);
+  eq 10 (L.address_offset t [P.Case 1; P.Field 1]);
+  safe t;
+  [%expect {||}]
+
+let%expect_test "recursive union zone splitting eliminates zebra-stripe bloat and yields exact copy plans" =
+  let leaf_a = S.product [word; S.Ptr; word] in
+  let leaf_b = S.product [S.Ptr; byte; word; S.Ptr] in
+  let nested = S.product [leaf_a; leaf_b; S.bool; S.unit] in
+  let inner_u = S.union [
+    S.product [leaf_a; S.Ptr];
+    S.product [leaf_b; word; byte];
+    S.unit
+  ] in
+  let outer = L.of_shape (S.union [
+    S.product [nested; S.Ptr];
+    S.product [inner_u; inner_u];
+    S.product [leaf_b; leaf_a; word];
+    S.product [S.unit; byte; S.scalar K.I16]
+  ]) in
+  safe outer;
+  (* Max ptrs across cases is 4 (case 0: 1+2+1, case 1: 2+2) = 32 B.
+     Max scalars across cases is case 1 (two inner_u scalar zones of 24 B each = 48 B).
+     Outer steals 3 niche values from inner_u's 1-byte tag -> 32 + 48 = 80 B! *)
+  eq 80 outer.size;
+  eq 32 outer.ptrdata;
+  only [0; 1; 2; 3] outer.bitmap;
+  (match outer.kind with
+   | L.Union (_, L.Niche (_, 1, _), Some z) -> eq 32 z.ptr_bytes; eq 32 z.scalar_offset
+   | _ -> raise (Failure "expected zone-clean niche union"));
+  (* Zero-sized field yields empty copy segments. *)
+  check "unit field empty" (Core.List.is_empty (Access.case_field_segments outer 3 0));
+  (* Case 3 has no pointers: union_write_plan zeroes the entire 32-byte pointer prefix in one range. *)
+  let plan3 = Access.union_write_plan outer 3 in
+  (match plan3.zero_ranges with
+   | [{Access.offset = 0; bytes = 32}] -> ()
+   | _ -> raise (Failure "expected single 32B zero range"));
+  (* Case 0 writes all 4 pointer words: zero_ranges is empty! *)
+  let plan0 = Access.union_write_plan outer 0 in
+  check "full ptr case needs no zeroing" (Core.List.is_empty plan0.zero_ranges);
+  (* Case 2 writes 3 pointer words [0..24): only word 3 [24..32) needs zeroing. *)
+  let plan2 = Access.union_write_plan outer 2 in
+  (match plan2.zero_ranges with
+   | [{Access.offset = 24; bytes = 8}] -> ()
+   | _ -> raise (Failure "expected trailing 8B zero range"));
+  (* Dead case rejection in Access. *)
+  let with_dead = L.of_shape (S.union [S.product [S.Ptr; S.union []]; word]) in
+  reject (fun _ -> Access.case_segments with_dead 0);
+  reject (fun _ -> Access.union_write_plan with_dead 0);
   [%expect {||}]
