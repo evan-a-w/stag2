@@ -5,22 +5,43 @@
 _Static_assert(sizeof(unsigned long long) == 8, "64-bit unsigned long long");
 _Static_assert(sizeof(unsigned) == sizeof(uint32_t), "32-bit unsigned");
 
-enum { PAGE_BITS = 16, PAGE = 1 << PAGE_BITS, CLASSES = 36, ARENA_PAGES = 64 };
+enum {
+    PAGE_BITS = 16,
+    PAGE = 1 << PAGE_BITS,
+    SLAB_PAGE_BITS = 14,
+    SLAB_PAGE = 1 << SLAB_PAGE_BITS,
+    ARENA_BITS = 22,
+    ARENA_BYTES = 1 << ARENA_BITS,
+    ARENA_PAGES = ARENA_BYTES / SLAB_PAGE,
+    ARENA_WORDS = ARENA_PAGES / 64,
+    CLASSES = 36,
+    OCC_BUCKETS = 5
+};
+_Static_assert(ARENA_BYTES == 64 * PAGE, "4 MiB arenas");
+_Static_assert(ARENA_PAGES == ARENA_WORDS * 64, "arena page bitmap multiple of 64");
+_Static_assert(OCC_BUCKETS <= 8, "avail_mask fits in uint8_t");
 typedef unsigned char byte;
+typedef struct slab slab;
 typedef struct arena {
-    struct arena *next;
+    struct arena *next, *prev;
     byte *base;
-    uint64_t used;
+    uint64_t used[ARENA_WORDS];
+    uint64_t committed[ARENA_WORDS];
+    uint16_t free_pages;
+    uint16_t committed_pages;
+    bool in_full_list;
+    slab *slabs[ARENA_PAGES];
 } arena;
-typedef struct slab {
+struct slab {
     struct slab *next, *available;
     arena *owner;
     byte *base;
     size_t pages, stride, count, magic;
     unsigned cls;
     uint16_t first, links[];
-} slab;
-typedef struct { uintptr_t page; slab *owner; } entry;
+};
+_Static_assert(_Alignof(arena) >= 2 && _Alignof(slab) >= 2, "entry.owner bit-0 tag");
+typedef struct { uintptr_t page; void *owner; } entry;
 typedef struct roots {
     struct roots *next;
     void *base;
@@ -50,16 +71,17 @@ struct stag_rt {
     int32_t argc;
     char **argv;
     struct chunk *spare;
-    arena *arenas, *hint;
+    arena *free_arenas, *full_arenas;
     void **ffi_pins;
     ffi_mark_entry *ffi_marks;
     size_t pin_count, pin_room, ffi_depth, ffi_room;
     bool ffi_alloc_allowed;
-    slab *slabs, *available[CLASSES];
+    slab *slabs, *available[CLASSES][OCC_BUCKETS];
+    uint8_t avail_mask[CLASSES];
     entry *index;
     unsigned bits;
     uintptr_t heap_lo, heap_hi;
-    size_t pages, live, threshold, min_words, space_overhead;
+    size_t pages, slab_pages, live, threshold, min_words, space_overhead;
     bool debug;
     roots *globals;
     void **work;
@@ -177,11 +199,34 @@ static inline size_t locate(const stag_rt_t *rt, uintptr_t page) {
     while (rt->index[i].owner && rt->index[i].page != page) i = (i + 1) & mask;
     return i;
 }
-/* Bounds only grow. A hit still requires a live page and a valid slot. */
+static inline size_t stag_next_headroom_words(const stag_rt_t *rt) {
+    size_t extra = (rt->live / 100) * rt->space_overhead +
+                   (rt->live % 100) * rt->space_overhead / 100;
+    return extra < rt->min_words ? rt->min_words : extra;
+}
+static inline size_t stag_sweep_reserve_pages(const stag_rt_t *rt) {
+    if (!rt->live) return 0;
+    size_t extra_words = stag_next_headroom_words(rt);
+    /* ~1.5x payload headroom covers 8-byte headers + class rounding so
+       steady-state GC cycles reuse warm committed slabs with zero faults. */
+    size_t reserve_bytes = extra_words <= SIZE_MAX / 12 ? extra_words * 12 : SIZE_MAX;
+    return reserve_bytes / SLAB_PAGE;
+}
+/* Bounds only grow. A hit still requires a live 4 MiB chunk and a valid slot.
+   entry.owner has bit 0 == 0 for a 4 MiB arena* and bit 0 == 1 for an oversized slab*. */
 static inline byte *heap_slot(const stag_rt_t *rt, uintptr_t addr, size_t *room) {
     if (addr < STAG_NON_POINTER_LIMIT || addr < rt->heap_lo || addr >= rt->heap_hi) return NULL;
-    slab *s = rt->index[locate(rt, addr >> PAGE_BITS)].owner;
-    if (!s) return NULL;
+    void *raw = rt->index[locate(rt, addr >> ARENA_BITS)].owner;
+    if (!raw) return NULL;
+    slab *s;
+    if (__builtin_expect(((uintptr_t)raw & 1u) == 0, 1)) {
+        const arena *a = (const arena *)raw;
+        s = a->slabs[(addr & (ARENA_BYTES - 1)) >> SLAB_PAGE_BITS];
+        if (!s) return NULL;
+    } else {
+        s = (slab *)((uintptr_t)raw & ~(uintptr_t)1u);
+        if (addr - (uintptr_t)s->base >= s->stride) return NULL;
+    }
     /* ceil(2^32 / stride) is exact for offsets and strides below 2^16.
        Large spans use magic zero to select their only slot. */
     size_t i = ((addr - (uintptr_t)s->base) * s->magic) >> 32;

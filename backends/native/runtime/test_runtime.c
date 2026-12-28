@@ -468,22 +468,38 @@ static void arrays(stag_rt_t *rt, stag_array_desc_t *d) {
 }
 
 static void multipage(stag_rt_t *rt) {
-    void *roots[3] = {0};
-    stag_rt_register_roots(rt, roots, 3);
-    roots[0] = stag_rt_gc_alloc(rt, stag_header_bytes(PAGE));
+    void *roots[4] = {0};
+    stag_rt_register_roots(rt, roots, 4);
+    roots[0] = stag_rt_gc_alloc(rt, stag_header_bytes(SLAB_PAGE + 1));
     assert(rt->slabs->owner && rt->slabs->pages == 2);
-    roots[1] = stag_rt_gc_alloc(rt, stag_header_bytes(64 * PAGE - 8));
-    assert(rt->slabs->owner && rt->slabs->owner->used == UINT64_MAX);
+    roots[1] = stag_rt_gc_alloc(rt, stag_header_bytes(PAGE));
+    assert(rt->slabs->owner && rt->slabs->pages == 5);
+    roots[2] = stag_rt_gc_alloc(rt, stag_header_bytes(ARENA_BYTES - 8));
+    assert(rt->slabs->owner && rt->slabs->pages == ARENA_PAGES &&
+           rt->slabs->owner->free_pages == 0 && rt->slabs->owner->in_full_list);
+    for (size_t w = 0; w < ARENA_WORDS; ++w)
+        assert(rt->slabs->owner->used[w] == UINT64_MAX);
     assert(stag_rt_arena_count(rt) == 2);
-    roots[2] = stag_rt_gc_alloc(rt, stag_header_bytes(64 * PAGE));
-    assert(!rt->slabs->owner && rt->slabs->pages == 65);
-    roots[1] = NULL;
+    roots[3] = stag_rt_gc_alloc(rt, stag_header_bytes(ARENA_BYTES));
+    assert(!rt->slabs->owner && rt->slabs->pages == ARENA_PAGES + 1);
+    assert(stag_rt_heap_block_start(rt, (byte *)roots[3] + ARENA_BYTES - 1) == roots[3]);
+    assert(stag_rt_heap_block_start(rt, (byte *)roots[3] + ARENA_BYTES) == NULL);
+    /* Drop both 4 MiB objects so free committed memory exceeds reserve and
+       the extra empty arena is unmapped immediately. */
+    roots[2] = NULL;
+    roots[3] = NULL;
     stag_rt_collect(rt);
     assert(stag_rt_arena_count(rt) == 1);
-    assert(stag_rt_heap_block_start(rt, (byte *)roots[2] + 64 * PAGE - 1) == roots[2]);
+    assert(stag_rt_heap_block_start(rt, (byte *)roots[1] + PAGE - 1) == roots[1]);
     stag_rt_unregister_roots(rt, roots);
     stag_rt_collect(rt);
-    assert(rt->arenas && !rt->arenas->used);
+    assert(rt->free_arenas && !rt->full_arenas &&
+           rt->free_arenas->free_pages == ARENA_PAGES);
+    for (size_t w = 0; w < ARENA_WORDS; ++w) {
+        assert(rt->free_arenas->used[w] == 0);
+        if ((size_t)sysconf(_SC_PAGESIZE) <= ARENA_BYTES)
+            assert(rt->free_arenas->committed[w] == 0);
+    }
 }
 
 /* Three colliding entries at the end of the table force deletion to
@@ -662,15 +678,30 @@ static void guards(stag_rt_t *rt) {
 
 static void corrupt_metadata(stag_rt_t *rt) {
     (void)stag_rt_gc_alloc(rt, stag_header_bytes(8));
-    slab *saved = rt->available[0];
-    assert(saved);
-    rt->available[0] = NULL;
+    unsigned b = OCC_BUCKETS - 1;
+    slab *saved = rt->available[0][b];
+    assert(saved && (rt->avail_mask[0] & (1u << b)));
+    rt->available[0][b] = NULL;
     assert(!stag_rt_gc_check_invariants(rt));
-    rt->available[0] = saved;
-    uint64_t used = saved->owner->used;
-    saved->owner->used = 0;
+    rt->avail_mask[0] &= (uint8_t)~(1u << b);
     assert(!stag_rt_gc_check_invariants(rt));
-    saved->owner->used = used;
+    rt->available[0][b] = saved;
+    assert(!stag_rt_gc_check_invariants(rt));
+    rt->avail_mask[0] |= (uint8_t)(1u << b);
+    assert(stag_rt_gc_check_invariants(rt));
+    uint64_t used0 = saved->owner->used[0];
+    saved->owner->used[0] = 0;
+    assert(!stag_rt_gc_check_invariants(rt));
+    saved->owner->used[0] = used0;
+    uint64_t comm0 = saved->owner->committed[0];
+    saved->owner->committed[0] = 0;
+    assert(!stag_rt_gc_check_invariants(rt));
+    saved->owner->committed[0] = comm0;
+    uint16_t fp = saved->owner->free_pages;
+    saved->owner->free_pages = (uint16_t)(fp - 1);
+    assert(!stag_rt_gc_check_invariants(rt));
+    saved->owner->free_pages = fp;
+    assert(stag_rt_gc_check_invariants(rt));
     stag_rt_collect(rt);
 }
 
@@ -906,6 +937,460 @@ static void multimodule(void) {
     assert(stag_rt_current() == NULL);
 }
 
+static size_t arena_committed_bytes(const stag_rt_t *rt) {
+    size_t pages = 0;
+    for (const arena *a = rt->free_arenas; a; a = a->next)
+        pages += a->committed_pages;
+    for (const arena *a = rt->full_arenas; a; a = a->next)
+        pages += a->committed_pages;
+    return pages * SLAB_PAGE;
+}
+
+static size_t test_decommit_granule(void) {
+    size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+    return ps <= SLAB_PAGE ? 1 : ps / SLAB_PAGE;
+}
+
+/* Compute the exact committed bytes required by live OS-page granules across all arenas. */
+static size_t live_granule_bytes(const stag_rt_t *rt, bool assert_exact) {
+    size_t g = test_decommit_granule();
+    if (g > ARENA_PAGES) return arena_committed_bytes(rt);
+    size_t expected_pages = 0;
+    const arena *lists[2] = { rt->free_arenas, rt->full_arenas };
+    for (unsigned l = 0; l < 2; ++l) {
+        for (const arena *a = lists[l]; a; a = a->next) {
+            for (size_t idx = 0; idx < ARENA_PAGES; idx += g) {
+                bool any_used = false;
+                size_t comm_count = 0;
+                for (size_t k = 0; k < g; ++k) {
+                    size_t p = idx + k;
+                    if ((a->used[p / 64] >> (p % 64)) & 1) any_used = true;
+                    if ((a->committed[p / 64] >> (p % 64)) & 1) ++comm_count;
+                }
+                if (any_used) {
+                    assert(comm_count == g);
+                    expected_pages += g;
+                } else if (assert_exact) {
+                    assert(comm_count == 0);
+                } else {
+                    assert(comm_count == 0 || comm_count == g);
+                }
+            }
+        }
+    }
+    size_t expected_bytes = expected_pages * SLAB_PAGE;
+    if (assert_exact) assert(arena_committed_bytes(rt) == expected_bytes);
+    return expected_bytes;
+}
+
+/* Deterministic, OS-page-size-agnostic verification that every arena's
+   committed bitmap matches the exact union of live OS-page granules in used[]
+   (used when reserve == 0, e.g. empty heap or min_words == 0). */
+static size_t assert_committed_matches_granules(const stag_rt_t *rt) {
+    return live_granule_bytes(rt, true);
+}
+
+#if defined(__linux__)
+static size_t read_rss_bytes(void) {
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    unsigned long total = 0, resident = 0;
+    int ok = fscanf(f, "%lu %lu", &total, &resident);
+    fclose(f);
+    if (ok != 2) return 0;
+    return (size_t)resident * (size_t)sysconf(_SC_PAGESIZE);
+}
+#endif
+
+static void slab_sizing_and_interior(stag_rt_t *rt) {
+    /* Table-driven check across ALL 36 size classes: verify slab sizing,
+       first- and last-slot interior-pointer GC marking, slot-end padding, and
+       slab tail-padding rejection. */
+    const bool saved_debug = rt->debug;
+    stag_rt_collect(rt);
+
+    for (unsigned cls = 0; cls < CLASSES; ++cls) {
+        size_t words = cls < 8 ? (size_t)cls + 1 : (size_t)(5 + cls % 4) << (cls / 4 - 1);
+        size_t stride = (words + 1) * 8;
+        size_t expected_pages = stride <= 168 ? 1 : stride <= 456 ? 2 : 4;
+        size_t cap = (expected_pages * SLAB_PAGE) / stride;
+        size_t payload = words * 8 - 1; /* odd length exercises intra-slot padding */
+
+        void **slots = calloc(cap, sizeof(void *));
+        assert(slots);
+        rt->debug = false;
+        stag_rt_register_roots(rt, slots, cap);
+        for (size_t i = 0; i < cap; ++i) {
+            byte *p = stag_rt_gc_alloc(rt, stag_header_bytes(payload));
+            memset(p, (int)(0x20 + cls + (i == cap - 1 ? 1 : 0)), payload);
+            slots[i] = p;
+        }
+        slab *s = rt->slabs;
+        assert(s->cls == cls && s->stride == stride && s->pages == expected_pages &&
+               s->count == cap && s->owner != NULL);
+        byte *p0 = slots[0];
+        byte *plast = slots[cap - 1];
+        /* Keep ONLY interior pointers into slot 0 and the last slot. */
+        void *interior[2] = { p0 + payload / 2, plast + payload - 1 };
+        stag_rt_register_roots(rt, interior, 2);
+        stag_rt_unregister_roots(rt, slots);
+        free(slots);
+
+        rt->debug = saved_debug;
+        stag_rt_collect(rt);
+        assert(stag_rt_gc_check_invariants(rt));
+
+        /* Both first and last slots survived via interior roots. */
+        assert(stag_rt_heap_block_start(rt, p0 - 1) == NULL);
+        assert(stag_rt_heap_block_start(rt, p0) == p0);
+        assert(stag_rt_heap_block_start(rt, p0 + payload / 2) == p0);
+        assert(stag_rt_heap_block_start(rt, p0 + payload - 1) == p0);
+        assert(stag_rt_heap_block_start(rt, p0 + payload) == NULL);
+        assert(p0[0] == (byte)(0x20 + cls) && p0[payload - 1] == (byte)(0x20 + cls));
+
+        assert(stag_rt_heap_block_start(rt, plast - 1) == NULL);
+        assert(stag_rt_heap_block_start(rt, plast) == plast);
+        assert(stag_rt_heap_block_start(rt, plast + payload / 2) == plast);
+        assert(stag_rt_heap_block_start(rt, plast + payload - 1) == plast);
+        assert(stag_rt_heap_block_start(rt, plast + payload) == NULL);
+        assert(plast[0] == (byte)(0x21 + cls) && plast[payload - 1] == (byte)(0x21 + cls));
+
+        /* Every byte in the slab's unused tail padding must be rejected. */
+        size_t tail_start = s->count * s->stride;
+        size_t slab_bytes = s->pages * SLAB_PAGE;
+        for (size_t off = tail_start; off < slab_bytes; ++off)
+            assert(stag_rt_heap_block_start(rt, s->base + off) == NULL);
+
+        stag_rt_unregister_roots(rt, interior);
+        stag_rt_collect(rt);
+        assert(!stag_rt_live_words(rt));
+    }
+
+    /* Table-driven check across large objects (arena-resident & oversized > 4 MiB). */
+    static const struct { size_t payload; size_t pages; bool in_arena; } large_cases[] = {
+        { SLAB_PAGE + 1,          2,                   true  },
+        { 32768,                  3,                   true  },
+        { PAGE,                   5,                   true  },
+        { ARENA_BYTES - 8,        ARENA_PAGES,         true  },
+        { ARENA_BYTES + 123,      ARENA_PAGES + 1,     false },
+        { 2 * ARENA_BYTES + 123,  2 * ARENA_PAGES + 1, false },
+    };
+    enum { NLARGE = sizeof large_cases / sizeof large_cases[0] };
+    void *interior_roots[NLARGE] = {0};
+    byte *starts[NLARGE] = {0};
+    stag_rt_register_roots(rt, interior_roots, NLARGE);
+    for (size_t i = 0; i < NLARGE; ++i) {
+        size_t n = large_cases[i].payload;
+        byte *p = stag_rt_gc_alloc(rt, stag_header_bytes(n));
+        slab *s = rt->slabs;
+        assert(s->cls == CLASSES && s->pages == large_cases[i].pages);
+        assert((s->owner != NULL) == large_cases[i].in_arena);
+        p[0] = (byte)(0x80 + i);
+        p[n - 1] = (byte)(0x90 + i);
+        starts[i] = p;
+        interior_roots[i] = p + n / 2 + 1;
+        assert(stag_rt_heap_block_start(rt, p - 1) == NULL);
+        assert(stag_rt_heap_block_start(rt, p + 17) == p);
+        if (n > ARENA_BYTES + 32)
+            assert(stag_rt_heap_block_start(rt, p + ARENA_BYTES + 17) == p);
+        assert(stag_rt_heap_block_start(rt, interior_roots[i]) == p);
+        assert(stag_rt_heap_block_start(rt, p + n - 1) == p);
+        assert(stag_rt_heap_block_start(rt, p + n) == NULL);
+    }
+    stag_rt_collect(rt);
+    assert(stag_rt_gc_check_invariants(rt));
+    for (size_t i = 0; i < NLARGE; ++i) {
+        size_t n = large_cases[i].payload;
+        assert(stag_rt_heap_block_start(rt, interior_roots[i]) == starts[i]);
+        assert(starts[i][0] == (byte)(0x80 + i));
+        assert(starts[i][n - 1] == (byte)(0x90 + i));
+    }
+    stag_rt_unregister_roots(rt, interior_roots);
+    stag_rt_collect(rt);
+    assert(!stag_rt_live_words(rt));
+}
+
+static void occupancy_buckets_and_drain(stag_rt_t *rt) {
+    /* Class 1: 2 words (16 B payload, 24 B stride) -> 682 slots per 16 KiB slab.
+       Build one dense slab (~82% full -> bucket 0) and one sparse slab (~0.3%
+       full -> bucket 4), verify new allocations pack into the dense slab while
+       the sparse slab stays untouched and drains cleanly when its roots drop. */
+    bool saved_debug = rt->debug;
+    rt->debug = false;
+    stag_rt_collect(rt);
+
+    enum { CAP = 682, DENSE_KEEP = 560, SPARSE_KEEP = 2 };
+    void **dense_roots = calloc(CAP, sizeof(void *));
+    void **sparse_roots = calloc(CAP, sizeof(void *));
+    assert(dense_roots && sparse_roots);
+    stag_rt_register_roots(rt, dense_roots, CAP);
+    stag_rt_register_roots(rt, sparse_roots, CAP);
+
+    /* Fill Slab A completely. */
+    for (size_t i = 0; i < CAP; ++i)
+        dense_roots[i] = stag_rt_gc_alloc(rt, stag_header_bytes(16));
+    slab *slab_a = rt->slabs;
+    assert(slab_a->cls == 1 && slab_a->count == CAP);
+
+    /* Fill Slab B completely. */
+    for (size_t i = 0; i < CAP; ++i)
+        sparse_roots[i] = stag_rt_gc_alloc(rt, stag_header_bytes(16));
+    slab *slab_b = rt->slabs;
+    assert(slab_b != slab_a && slab_b->cls == 1 && slab_b->count == CAP);
+
+    /* Retain 560/682 (~82%) in Slab A and 2/682 (~0.3%) in Slab B. */
+    for (size_t i = DENSE_KEEP; i < CAP; ++i) dense_roots[i] = NULL;
+    for (size_t i = SPARSE_KEEP; i < CAP; ++i) sparse_roots[i] = NULL;
+    stag_rt_collect(rt);
+    assert(stag_rt_gc_check_invariants(rt));
+    assert(rt->available[1][0] == slab_a);
+    assert(rt->available[1][4] == slab_b);
+
+    /* Allocate 100 objects: every single one must go into dense Slab A,
+       never re-pinning sparse Slab B. */
+    for (size_t i = 0; i < 100; ++i) {
+        byte *p = stag_rt_gc_alloc(rt, stag_header_bytes(16));
+        assert(inside(slab_a->base, slab_a->pages * SLAB_PAGE, p));
+        assert(!inside(slab_b->base, slab_b->pages * SLAB_PAGE, p));
+    }
+    assert(stag_rt_gc_check_invariants(rt));
+
+    /* Drop Slab B's 2 remaining survivors and collect: Slab B must free. */
+    for (size_t i = 0; i < SPARSE_KEEP; ++i) sparse_roots[i] = NULL;
+    size_t pages_before = rt->slab_pages;
+    stag_rt_collect(rt);
+    assert(rt->slab_pages == pages_before - 1);
+    assert(rt->available[1][4] == NULL);
+    assert(stag_rt_gc_check_invariants(rt));
+
+    stag_rt_unregister_roots(rt, sparse_roots);
+    stag_rt_unregister_roots(rt, dense_roots);
+    free(sparse_roots);
+    free(dense_roots);
+    rt->debug = saved_debug;
+    stag_rt_collect(rt);
+    assert(!stag_rt_live_words(rt));
+}
+
+static void decommit_partial_arena(stag_rt_t *rt) {
+    bool saved_debug = rt->debug;
+    size_t saved_min_words = rt->min_words;
+    rt->debug = false;
+    stag_rt_collect(rt);
+
+    const size_t g = test_decommit_granule();
+    const size_t nslabs = (g * 3 <= ARENA_PAGES) ? (g * 3 >= 24 ? g * 3 : 24) : 24;
+    enum { CAP = 682 };
+    void **keepers = calloc(nslabs, sizeof(void *));
+    assert(keepers);
+    stag_rt_register_roots(rt, keepers, nslabs);
+
+    /* Allocate nslabs full 16 KiB slabs inside a single 4 MiB arena, keeping 1 root per slab. */
+    for (size_t s = 0; s < nslabs; ++s) {
+        for (size_t i = 0; i < CAP; ++i) {
+            void *p = stag_rt_gc_alloc(rt, stag_header_bytes(16));
+            if (i == 0) keepers[s] = p;
+        }
+    }
+    stag_rt_collect(rt);
+    assert(stag_rt_arena_count(rt) == 1);
+    assert(rt->slab_pages == nslabs);
+    size_t comm_full = assert_committed_matches_granules(rt);
+    assert(comm_full >= nslabs * SLAB_PAGE);
+
+    /* Phase 0 (steady-state warm reserve): with default min_words (3 MiB
+       reserve >> 384 KiB freed), dropping odd slabs keeps them warm and
+       committed so the next cycle reuses them with zero page faults! */
+    for (size_t s = 1; s < nslabs; s += 2) keepers[s] = NULL;
+    stag_rt_collect(rt);
+    assert(stag_rt_arena_count(rt) == 1);
+    assert(rt->slab_pages == nslabs / 2);
+    assert(arena_committed_bytes(rt) == comm_full);
+    assert(stag_rt_gc_check_invariants(rt));
+
+    /* Phase A (excess decommit above reserve): drop min_words to 0 so reserve
+       is 0 pages and verify OS-page-size-agnostic granule decommit vs sibling retention. */
+    rt->min_words = 0;
+    stag_rt_collect(rt);
+    assert(stag_rt_arena_count(rt) == 1);
+    assert(stag_rt_gc_check_invariants(rt));
+    (void)assert_committed_matches_granules(rt);
+
+    /* Phase B: drop all remaining slabs in the first complete OS-page granule(s)
+       while keeping slabs in later granule(s) live in the same arena. */
+    size_t comm_after_granule_drop = comm_full;
+    if (g * 2 <= nslabs && g <= ARENA_PAGES) {
+        for (size_t s = 0; s < g; ++s) keepers[s] = NULL;
+        stag_rt_collect(rt);
+        assert(stag_rt_arena_count(rt) == 1);
+        assert(stag_rt_gc_check_invariants(rt));
+        comm_after_granule_drop = assert_committed_matches_granules(rt);
+        assert(comm_after_granule_drop < comm_full);
+    }
+
+    /* Phase C: allocate fresh 1-page large slabs into the dropped/decommitted
+       slots of the same arena and verify decommitted pages fault back in
+       cleanly with committed bytes growing and no extra arena allocated. */
+    bool *realloced = calloc(nslabs, sizeof(bool));
+    assert(realloced);
+    for (size_t s = 0; s < nslabs; ++s) {
+        if (keepers[s]) continue;
+        byte *q = stag_rt_gc_alloc(rt, stag_header_bytes(SLAB_PAGE - 8));
+        memset(q, (int)(0xa0 + (s & 0x3f)), SLAB_PAGE - 8);
+        keepers[s] = q;
+        realloced[s] = true;
+    }
+    stag_rt_collect(rt);
+    assert(stag_rt_arena_count(rt) == 1);
+    for (size_t s = 0; s < nslabs; ++s) {
+        if (!realloced[s]) continue;
+        byte *q = keepers[s];
+        byte want = (byte)(0xa0 + (s & 0x3f));
+        assert(q[0] == want && q[SLAB_PAGE - 9] == want);
+    }
+    free(realloced);
+    assert(stag_rt_gc_check_invariants(rt));
+    size_t comm_after_recommit = assert_committed_matches_granules(rt);
+    if (g * 2 <= nslabs && g <= ARENA_PAGES)
+        assert(comm_after_recommit > comm_after_granule_drop);
+
+    stag_rt_unregister_roots(rt, keepers);
+    free(keepers);
+    rt->min_words = saved_min_words;
+    rt->debug = saved_debug;
+    stag_rt_collect(rt);
+    assert(!stag_rt_live_words(rt));
+    if (g <= ARENA_PAGES) assert(assert_committed_matches_granules(rt) == 0);
+}
+
+static void fragmentation_and_rss_stress(stag_rt_t *rt) {
+    /* Simulate the cold self-compile class-1 (24 B Cons/Box) pinning workload:
+       allocate many simultaneously-live small 2-word objects, retain 0.05%
+       (1 in 2000) phase-1 survivors, verify headroom-bounded decommit + arena
+       unmap, run phase-2 churn, then tear down to 0 committed bytes. */
+    const bool debug = rt->debug;
+    const size_t total = debug ? 2000 : 1500000;
+    const size_t keep_stride = debug ? 200 : 2000;
+    const size_t keep_count = total / keep_stride;
+    const size_t churn_batches = debug ? 2 : 10;
+    const size_t churn_per_batch = debug ? 200 : 100000;
+
+    stag_rt_collect(rt);
+    void **phase1 = calloc(total, sizeof(void *));
+    void **survivors = calloc(keep_count, sizeof(void *));
+    assert(phase1 && survivors);
+    stag_rt_register_roots(rt, phase1, total);
+    stag_rt_register_roots(rt, survivors, keep_count);
+
+    size_t kept = 0;
+    for (size_t i = 0; i < total; ++i) {
+        uint64_t *p = stag_rt_gc_alloc(rt, stag_header_bytes(16));
+        p[0] = i;
+        p[1] = ~i;
+        phase1[i] = p;
+        if (i % keep_stride == 0 && kept < keep_count)
+            survivors[kept++] = p;
+    }
+    assert(kept == keep_count);
+    size_t peak_slab_bytes = rt->slab_pages * SLAB_PAGE;
+    size_t peak_arenas = stag_rt_arena_count(rt);
+#if defined(__linux__)
+    size_t peak_rss = read_rss_bytes();
+#endif
+
+    /* Drop 99.95% of phase-1 objects, keeping only sparse survivors. */
+    stag_rt_unregister_roots(rt, phase1);
+    free(phase1);
+    stag_rt_collect(rt);
+    assert(stag_rt_gc_check_invariants(rt));
+    size_t pinned_slab_bytes = rt->slab_pages * SLAB_PAGE;
+    /* Each survivor can pin at most one 16 KiB slab (4x better than 64 KiB). */
+    assert(pinned_slab_bytes <= keep_count * SLAB_PAGE);
+    size_t live_gran = live_granule_bytes(rt, false);
+    size_t pinned_comm_bytes = arena_committed_bytes(rt);
+    size_t reserve_bytes = stag_sweep_reserve_pages(rt) * SLAB_PAGE;
+    size_t g_bytes = test_decommit_granule() * SLAB_PAGE;
+    assert(pinned_comm_bytes >= live_gran);
+    if (test_decommit_granule() <= ARENA_PAGES)
+        assert(pinned_comm_bytes <= live_gran + reserve_bytes + g_bytes);
+    for (size_t k = 0; k < keep_count; ++k) {
+        byte *p = survivors[k];
+        assert(stag_rt_heap_block_start(rt, p + 9) == p);
+    }
+#if defined(__linux__)
+    size_t pinned_rss = read_rss_bytes();
+#endif
+
+    /* Phase-2 churn: allocate and drop 24 B objects across batches. */
+    for (size_t b = 0; b < churn_batches; ++b) {
+        for (size_t i = 0; i < churn_per_batch; ++i) {
+            uint64_t *p = stag_rt_gc_alloc(rt, stag_header_bytes(16));
+            p[0] = b ^ i;
+        }
+        stag_rt_collect(rt);
+    }
+    assert(stag_rt_gc_check_invariants(rt));
+    size_t post_churn_slab_bytes = rt->slab_pages * SLAB_PAGE;
+    assert(post_churn_slab_bytes <= keep_count * SLAB_PAGE);
+
+    /* Verify all survivors and interior-pointer lookups remain intact. */
+    for (size_t k = 0; k < keep_count; ++k) {
+        uint64_t *p = survivors[k];
+        size_t idx = k * keep_stride;
+        assert(stag_rt_heap_block_start(rt, (byte *)p + 15) == p);
+        assert(p[0] == idx && p[1] == ~idx);
+    }
+
+    stag_rt_unregister_roots(rt, survivors);
+    free(survivors);
+    stag_rt_collect(rt);
+    assert(!stag_rt_live_words(rt));
+    assert(rt->slab_pages == 0);
+    assert(stag_rt_arena_count(rt) == 1);
+    assert(rt->bits <= 6);
+    if (test_decommit_granule() <= ARENA_PAGES)
+        assert(assert_committed_matches_granules(rt) == 0);
+    assert(stag_rt_gc_check_invariants(rt));
+
+    /* Verify 4 MiB chunk-index shrinking & post-shrink interior lookup. */
+    if (!debug) {
+        enum { NCHUNKS = 52 };
+        void *big[NCHUNKS] = {0};
+        stag_rt_register_roots(rt, big, NCHUNKS);
+        for (size_t i = 0; i < NCHUNKS; ++i)
+            big[i] = stag_rt_gc_alloc(rt, stag_header_bytes(ARENA_BYTES - 8));
+        unsigned grown_bits = rt->bits;
+        assert(grown_bits >= 7);
+        for (size_t i = 1; i < NCHUNKS; ++i) big[i] = NULL;
+        stag_rt_collect(rt);
+        assert(rt->bits < grown_bits);
+        assert(stag_rt_heap_block_start(rt, (byte *)big[0] + ARENA_BYTES / 2) == big[0]);
+        assert(stag_rt_gc_check_invariants(rt));
+        stag_rt_unregister_roots(rt, big);
+        stag_rt_collect(rt);
+        assert(!stag_rt_live_words(rt) && stag_rt_arena_count(rt) == 1);
+    }
+
+#if defined(__linux__)
+    size_t after_rss = read_rss_bytes();
+    if (!debug && peak_rss > 0 && pinned_rss > 0 && after_rss > 0) {
+        printf("  [frag/rss] peak_slabs=%.1f MiB (%zu arenas) pinned_slabs=%.1f MiB "
+               "post_churn_slabs=%.1f MiB pinned_comm=%.1f MiB "
+               "peak_rss=%.1f MiB pinned_rss=%.1f MiB after_rss=%.1f MiB\n",
+               (double)peak_slab_bytes / (1024.0 * 1024.0), peak_arenas,
+               (double)pinned_slab_bytes / (1024.0 * 1024.0),
+               (double)post_churn_slab_bytes / (1024.0 * 1024.0),
+               (double)pinned_comm_bytes / (1024.0 * 1024.0),
+               (double)peak_rss / (1024.0 * 1024.0),
+               (double)pinned_rss / (1024.0 * 1024.0),
+               (double)after_rss / (1024.0 * 1024.0));
+    }
+#else
+    (void)peak_slab_bytes;
+    (void)peak_arenas;
+#endif
+}
+
 int main(void) {
     assert(stag_rt_current() == NULL);
     stag_rt_t *rt = stag_rt_init();
@@ -920,6 +1405,10 @@ int main(void) {
     wraparound();
     chunks(rt);
     multipage(rt);
+    slab_sizing_and_interior(rt);
+    occupancy_buckets_and_drain(rt);
+    decommit_partial_arena(rt);
+    fragmentation_and_rss_stress(rt);
     enclosing_region(rt, false);
     enclosing_region(rt, true);
     ffi_scope(rt);

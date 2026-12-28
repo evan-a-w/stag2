@@ -130,7 +130,7 @@ bool stag_rt_gc_check_invariants(const stag_rt_t *rt) {
     size_t words = 0, pages = 0;
     for (slab *s = rt->slabs; s; s = s->next) {
         pages += s->pages;
-        if (!s->stride || !s->count || s->count > s->pages * PAGE / s->stride) return false;
+        if (!s->stride || !s->count || s->count > s->pages * SLAB_PAGE / s->stride) return false;
         size_t vacant = 0;
         for (size_t i = 0; i < s->count; ++i) {
             byte *p = s->base + i * s->stride + 8;
@@ -154,7 +154,7 @@ bool stag_rt_gc_check_invariants(const stag_rt_t *rt) {
         if (vacant) return false;
     }
     v.kind = LOCAL;
-    return words == rt->live && pages == rt->pages &&
+    return words == rt->live && pages == rt->slab_pages &&
            shadow_frames(rt, NULL, check_ptr, &v) &&
            regions(rt, check_ptr, &v) && v.ok;
 }
@@ -199,8 +199,6 @@ void stag_rt_collect(stag_rt_t *rt) {
     while (rt->todo)
         if (!scan(rt->work[--rt->todo], mark, rt)) abort();
     stag_rt_sweep(rt, false);
-    size_t extra = (rt->live / 100) * rt->space_overhead +
-                   (rt->live % 100) * rt->space_overhead / 100;
-    rt->threshold = rt->live + (extra < rt->min_words ? rt->min_words : extra);
+    rt->threshold = rt->live + stag_next_headroom_words(rt);
     if (rt->debug && !stag_rt_gc_check_invariants(rt)) abort();
 }

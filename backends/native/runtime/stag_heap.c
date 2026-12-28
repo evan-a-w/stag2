@@ -1,5 +1,78 @@
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#else
+#define _DEFAULT_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include "stag_rt_internal.h"
+#include <sys/mman.h>
+#include <unistd.h>
+
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+
+/* OS virtual-memory abstraction (POSIX mmap/munmap/madvise; isolated so
+   future Windows VirtualAlloc/VirtualFree drops in cleanly). */
+static size_t stag_os_page_size(void) {
+    static size_t cached = 0;
+    size_t ps = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (!ps) {
+        long r = sysconf(_SC_PAGESIZE);
+        if (r <= 0 || ((size_t)r & ((size_t)r - 1)) != 0) abort();
+        ps = (size_t)r;
+        __atomic_store_n(&cached, ps, __ATOMIC_RELAXED);
+    }
+    return ps;
+}
+
+static size_t stag_os_round_up(size_t size, size_t ps) {
+    if (!size || size > (size_t)PTRDIFF_MAX - (ps - 1)) abort();
+    return (size + ps - 1) & ~(ps - 1);
+}
+
+static void *stag_os_alloc_aligned(size_t size, size_t align) {
+    if (!align || (align & (align - 1)) != 0) abort();
+    size_t ps = stag_os_page_size();
+    size_t map_size = stag_os_round_up(size, ps);
+    if (align <= ps) {
+        void *p = mmap(NULL, map_size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) abort();
+        return p;
+    }
+    size_t extra = align - ps;
+    if (map_size > (size_t)PTRDIFF_MAX - extra) abort();
+    void *raw = mmap(NULL, map_size + extra, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) abort();
+    uintptr_t raw_addr = (uintptr_t)raw;
+    uintptr_t aligned_addr = (raw_addr + align - 1) & ~(uintptr_t)(align - 1);
+    size_t prefix = (size_t)(aligned_addr - raw_addr);
+    size_t suffix = extra - prefix;
+    if (prefix && munmap(raw, prefix) != 0) abort();
+    if (suffix && munmap((void *)(aligned_addr + map_size), suffix) != 0) abort();
+    return (void *)aligned_addr;
+}
+
+static bool stag_os_decommit(void *ptr, size_t size) {
+    if (!size) return true;
+#if defined(__APPLE__)
+    return madvise(ptr, size, MADV_FREE) == 0;
+#elif defined(MADV_DONTNEED)
+    return madvise(ptr, size, MADV_DONTNEED) == 0;
+#else
+    (void)ptr;
+    return false;
+#endif
+}
+
+static void stag_os_free(void *ptr, size_t size) {
+    if (!ptr) return;
+    size_t ps = stag_os_page_size();
+    size_t map_size = stag_os_round_up(size, ps);
+    if (munmap(ptr, map_size) != 0) abort();
+}
 
 static _Thread_local stag_rt_t *current;
 static uint64_t empty_block[2] = { STAG_COLOR_IMMORTAL | (STAG_KIND_PTR_ONLY << STAG_KIND_SHIFT), 0 };
@@ -111,29 +184,111 @@ uint64_t *stag_rt_call_args(stag_rt_t *rt, size_t count) {
 size_t stag_rt_live_words(const stag_rt_t *rt) { return rt->live; }
 size_t stag_rt_arena_count(const stag_rt_t *rt) {
     size_t n = 0;
-    for (arena *a = rt->arenas; a; a = a->next) ++n;
+    for (const arena *a = rt->free_arenas; a; a = a->next) ++n;
+    for (const arena *a = rt->full_arenas; a; a = a->next) ++n;
     return n;
 }
 
-static void insert(stag_rt_t *rt, slab *s) {
-    size_t old = (size_t)1 << rt->bits;
-    rt->pages += s->pages;
+static void arena_push(arena **head, arena *a) {
+    a->prev = NULL;
+    a->next = *head;
+    if (*head) (*head)->prev = a;
+    *head = a;
+}
+static void arena_unlink(arena **head, arena *a) {
+    if (a->prev) a->prev->next = a->next;
+    else *head = a->next;
+    if (a->next) a->next->prev = a->prev;
+    a->prev = a->next = NULL;
+}
+static inline size_t arena_committed_free(const arena *a) {
+    return a->committed_pages - (ARENA_PAGES - a->free_pages);
+}
+
+static inline uint64_t bit_range_mask(size_t offset, size_t len) {
+    uint64_t m = len == 64 ? UINT64_MAX : ((UINT64_C(1) << len) - 1);
+    return m << offset;
+}
+static inline bool bit_test(const uint64_t bits[ARENA_WORDS], size_t idx) {
+    return ((bits[idx / 64] >> (idx % 64)) & 1) != 0;
+}
+static void bits_set_range(uint64_t bits[ARENA_WORDS], size_t start, size_t count) {
+    while (count > 0) {
+        size_t w = start / 64, off = start % 64;
+        size_t chunk = 64 - off;
+        if (chunk > count) chunk = count;
+        bits[w] |= bit_range_mask(off, chunk);
+        start += chunk;
+        count -= chunk;
+    }
+}
+static void bits_clear_range(uint64_t bits[ARENA_WORDS], size_t start, size_t count) {
+    while (count > 0) {
+        size_t w = start / 64, off = start % 64;
+        size_t chunk = 64 - off;
+        if (chunk > count) chunk = count;
+        bits[w] &= ~bit_range_mask(off, chunk);
+        start += chunk;
+        count -= chunk;
+    }
+}
+static bool bits_any_set(const uint64_t bits[ARENA_WORDS], size_t start, size_t count) {
+    while (count > 0) {
+        size_t w = start / 64, off = start % 64;
+        size_t chunk = 64 - off;
+        if (chunk > count) chunk = count;
+        if (bits[w] & bit_range_mask(off, chunk)) return true;
+        start += chunk;
+        count -= chunk;
+    }
+    return false;
+}
+static bool bits_all_set(const uint64_t bits[ARENA_WORDS], size_t start, size_t count) {
+    while (count > 0) {
+        size_t w = start / 64, off = start % 64;
+        size_t chunk = 64 - off;
+        if (chunk > count) chunk = count;
+        uint64_t m = bit_range_mask(off, chunk);
+        if ((bits[w] & m) != m) return false;
+        start += chunk;
+        count -= chunk;
+    }
+    return true;
+}
+static size_t decommit_granule(void) {
+    size_t ps = stag_os_page_size();
+    return ps <= SLAB_PAGE ? 1 : ps / SLAB_PAGE;
+}
+
+static void index_rehash(stag_rt_t *rt, unsigned new_bits) {
+    size_t old = rt->index ? ((size_t)1 << rt->bits) : 0;
+    entry *prev = rt->index;
+    rt->bits = new_bits;
+    rt->index = calloc((size_t)1 << rt->bits, sizeof(entry));
+    if (!rt->index) abort();
+    if (prev) {
+        for (size_t i = 0; i < old; ++i)
+            if (prev[i].owner) rt->index[locate(rt, prev[i].page)] = prev[i];
+        free(prev);
+    }
+}
+
+static void index_insert_chunks(stag_rt_t *rt, void *base, size_t chunks, void *owner) {
+    size_t old = rt->index ? ((size_t)1 << rt->bits) : 0;
+    rt->pages += chunks;
     if (rt->pages * 4 > old * 3) {
-        entry *prev = rt->index;
-        if (!prev) rt->bits = 4;
-        while (rt->pages * 4 > ((size_t)1 << rt->bits) * 3) ++rt->bits;
-        rt->index = calloc((size_t)1 << rt->bits, sizeof(entry));
-        if (!rt->index) abort();
-        if (prev) {
-            for (size_t i = 0; i < old; ++i)
-                if (prev[i].owner) rt->index[locate(rt, prev[i].page)] = prev[i];
-            free(prev);
-        }
+        unsigned new_bits = rt->index ? rt->bits : 4;
+        while (rt->pages * 4 > ((size_t)1 << new_bits) * 3) ++new_bits;
+        index_rehash(rt, new_bits);
     }
-    for (size_t i = 0; i < s->pages; ++i) {
-        uintptr_t page = ((uintptr_t)s->base >> PAGE_BITS) + i;
-        rt->index[locate(rt, page)] = (entry){page, s};
-    }
+    uintptr_t first = (uintptr_t)base >> ARENA_BITS;
+    for (size_t i = 0; i < chunks; ++i)
+        rt->index[locate(rt, first + i)] = (entry){first + i, owner};
+}
+static void index_remove_chunks(stag_rt_t *rt, void *base, size_t chunks) {
+    uintptr_t first = (uintptr_t)base >> ARENA_BITS;
+    for (size_t i = 0; i < chunks; ++i)
+        stag_rt_page_remove(rt, first + i);
 }
 void stag_rt_page_remove(stag_rt_t *rt, uintptr_t page) {
     size_t hole = locate(rt, page), mask = ((size_t)1 << rt->bits) - 1;
@@ -148,47 +303,108 @@ void stag_rt_page_remove(stag_rt_t *rt, uintptr_t page) {
     --rt->pages;
 }
 
-bool stag_rt_heap_index_valid(const stag_rt_t *rt) {
-    size_t occupied = 0;
-    bool found_hint = !rt->hint;
-    for (arena *a = rt->arenas; a; a = a->next) {
-        if (a == rt->hint) found_hint = true;
-        for (size_t i = 0; i < ARENA_PAGES; ++i) {
-            if (!((a->used >> i) & 1)) continue;
-            if (!rt->index) return false;
-            uintptr_t page = ((uintptr_t)a->base >> PAGE_BITS) + i;
-            slab *s = rt->index[locate(rt, page)].owner;
-            if (!s || s->owner != a || !inside(s->base, s->pages * PAGE, a->base + i * PAGE))
-                return false;
-            ++occupied;
+static bool validate_arena_list(const stag_rt_t *rt, const arena *head, bool expect_full,
+                                size_t g, size_t *occupied, size_t *expected_index) {
+    const arena *prev = NULL;
+    for (const arena *a = head; a; prev = a, a = a->next) {
+        if (a->prev != prev || a->in_full_list != expect_full) return false;
+        if (expect_full ? (a->free_pages != 0) : (a->free_pages == 0)) return false;
+        if (!a->base || ((uintptr_t)a->base & (ARENA_BYTES - 1)) != 0) return false;
+        if (!rt->index ||
+            rt->index[locate(rt, (uintptr_t)a->base >> ARENA_BITS)].owner != (void *)a)
+            return false;
+        ++(*expected_index);
+        size_t comm_bits = 0;
+        for (size_t w = 0; w < ARENA_WORDS; ++w) {
+            if (a->used[w] & ~a->committed[w]) return false;
+            comm_bits += (size_t)__builtin_popcountll(a->committed[w]);
         }
+        if (a->committed_pages != comm_bits) return false;
+        if (g <= ARENA_PAGES) {
+            for (size_t idx = 0; idx < ARENA_PAGES; idx += g) {
+                bool any_c = bits_any_set(a->committed, idx, g);
+                bool all_c = bits_all_set(a->committed, idx, g);
+                if (any_c != all_c) return false;
+            }
+        } else {
+            bool any_c = bits_any_set(a->committed, 0, ARENA_PAGES);
+            bool all_c = bits_all_set(a->committed, 0, ARENA_PAGES);
+            if (any_c != all_c) return false;
+        }
+        size_t arena_used = 0;
+        for (size_t i = 0; i < ARENA_PAGES; ++i) {
+            if (!bit_test(a->used, i)) {
+                if (a->slabs[i] != NULL) return false;
+                continue;
+            }
+            slab *s = a->slabs[i];
+            if (!s || s->owner != a ||
+                !inside(s->base, s->pages * SLAB_PAGE, a->base + i * SLAB_PAGE))
+                return false;
+            ++arena_used;
+            ++(*occupied);
+        }
+        if (a->free_pages != ARENA_PAGES - arena_used) return false;
     }
-    if (!found_hint) return false;
+    return true;
+}
+
+bool stag_rt_heap_index_valid(const stag_rt_t *rt) {
+    size_t occupied = 0, expected_index = 0, total_slab_pages = 0;
+    size_t g = decommit_granule();
+    if (!validate_arena_list(rt, rt->free_arenas, false, g, &occupied, &expected_index))
+        return false;
+    if (!validate_arena_list(rt, rt->full_arenas, true, g, &occupied, &expected_index))
+        return false;
     size_t available[CLASSES] = {0};
     for (slab *s = rt->slabs; s; s = s->next) {
         if (!rt->index || s->cls > CLASSES || !s->pages ||
+            ((uintptr_t)s->base & (SLAB_PAGE - 1)) != 0 ||
             (s->pages <= ARENA_PAGES) != (s->owner != NULL)) return false;
+        total_slab_pages += s->pages;
         if (s->owner) {
-            if (s->pages > occupied) return false;
+            if (s->pages > occupied || !inside(s->owner->base, ARENA_BYTES, s->base))
+                return false;
+            size_t page = (size_t)(s->base - s->owner->base) / SLAB_PAGE;
+            if (page + s->pages > ARENA_PAGES) return false;
+            for (size_t i = 0; i < s->pages; ++i)
+                if (s->owner->slabs[page + i] != s) return false;
             occupied -= s->pages;
-        }
-        for (size_t i = 0; i < s->pages; ++i) {
-            uintptr_t page = ((uintptr_t)s->base >> PAGE_BITS) + i;
-            if (rt->index[locate(rt, page)].owner != s) return false;
+        } else {
+            if (((uintptr_t)s->base & (ARENA_BYTES - 1)) != 0) return false;
+            size_t chunks = (s->pages + ARENA_PAGES - 1) / ARENA_PAGES;
+            uintptr_t first = (uintptr_t)s->base >> ARENA_BITS;
+            void *tagged = (void *)((uintptr_t)s | 1u);
+            for (size_t c = 0; c < chunks; ++c)
+                if (rt->index[locate(rt, first + c)].owner != tagged) return false;
+            expected_index += chunks;
         }
         if (s->first != UINT16_MAX) {
             if (s->cls >= CLASSES) return false;
             ++available[s->cls];
-        }
+        } else if (s->available != NULL) return false;
     }
     for (unsigned i = 0; i < CLASSES; ++i) {
-        for (slab *s = rt->available[i]; s; s = s->available) {
-            if (!available[i] || s->cls != i || s->first == UINT16_MAX) return false;
-            --available[i];
+        if (rt->avail_mask[i] >> OCC_BUCKETS) return false;
+        for (unsigned b = 0; b < OCC_BUCKETS; ++b) {
+            bool has_bit = ((rt->avail_mask[i] >> b) & 1) != 0;
+            if (has_bit != (rt->available[i][b] != NULL)) return false;
+            for (slab *s = rt->available[i][b]; s; s = s->available) {
+                if (!available[i] || s->cls != i || s->first == UINT16_MAX) return false;
+                --available[i];
+            }
         }
         if (available[i]) return false;
     }
-    return !occupied;
+    if (occupied || total_slab_pages != rt->slab_pages || expected_index != rt->pages)
+        return false;
+    if (rt->index) {
+        size_t cap = (size_t)1 << rt->bits, actual = 0;
+        for (size_t i = 0; i < cap; ++i)
+            if (rt->index[i].owner) ++actual;
+        if (actual != rt->pages) return false;
+    } else if (rt->pages) return false;
+    return true;
 }
 
 void *stag_rt_heap_block_start(const stag_rt_t *rt, const void *p) {
@@ -209,44 +425,207 @@ static unsigned word_class(size_t words) {
 static size_t class_words(unsigned cls) {
     return cls < 8 ? cls + 1 : (5 + cls % 4) << (cls / 4 - 1);
 }
-static byte *pages(stag_rt_t *rt, size_t count) {
-    void *p;
-    if (posix_memalign(&p, PAGE, count * PAGE)) abort();
-    uintptr_t start = (uintptr_t)p, end = start + count * PAGE;
-    if (end < start) abort();
+static size_t class_slab_pages(unsigned cls, size_t stride) {
+    if (cls == CLASSES) return (stride + SLAB_PAGE - 1) / SLAB_PAGE;
+    if (stride <= 168) return 1;  /* 16 KiB: cls 0..12 (97..1024 slots) */
+    if (stride <= 456) return 2;  /* 32 KiB: cls 13..18 (71..163 slots) */
+    return 4;                     /* 64 KiB: cls 19..35 (7..126 slots) */
+}
+static inline unsigned occ_bucket(size_t live, size_t count) {
+    if (live * 4 >= count * 3) return 0; /* >= 75% */
+    if (live * 2 >= count) return 1;     /* 50%..74% */
+    if (live * 4 >= count) return 2;     /* 25%..49% */
+    if (live * 10 >= count) return 3;    /* 10%..24% */
+    return 4;                            /* < 10% */
+}
+static byte *alloc_pages(stag_rt_t *rt, size_t count, size_t min_align) {
+    if (!count || count > (size_t)PTRDIFF_MAX / SLAB_PAGE) abort();
+    size_t bytes = count * SLAB_PAGE;
+    void *p = stag_os_alloc_aligned(bytes, min_align);
+    uintptr_t start = (uintptr_t)p, end = start + bytes;
+    if (start < STAG_NON_POINTER_LIMIT || end < start) abort();
     if (start < rt->heap_lo) rt->heap_lo = start;
     if (end > rt->heap_hi) rt->heap_hi = end;
     return p;
 }
-static uint64_t page_mask(size_t count) {
-    return UINT64_MAX >> (ARENA_PAGES - count);
+static void arena_claim(stag_rt_t *rt, arena *a, size_t start, size_t count, slab *s) {
+    bits_set_range(a->used, start, count);
+    a->free_pages -= (uint16_t)count;
+    for (size_t i = 0; i < count; ++i) a->slabs[start + i] = s;
+    size_t g = decommit_granule();
+    size_t g_start = g <= ARENA_PAGES ? (start & ~(g - 1)) : 0;
+    size_t g_end = g <= ARENA_PAGES ? ((start + count + g - 1) & ~(g - 1)) : ARENA_PAGES;
+    size_t newly_committed = 0;
+    size_t pos = g_start, rem = g_end - g_start;
+    while (rem > 0) {
+        size_t w = pos / 64, off = pos % 64;
+        size_t chunk = 64 - off;
+        if (chunk > rem) chunk = rem;
+        uint64_t m = bit_range_mask(off, chunk);
+        uint64_t add = m & ~a->committed[w];
+        newly_committed += (size_t)__builtin_popcountll(add);
+        a->committed[w] |= m;
+        pos += chunk;
+        rem -= chunk;
+    }
+    a->committed_pages += (uint16_t)newly_committed;
+    if (!a->free_pages && !a->in_full_list) {
+        arena_unlink(&rt->free_arenas, a);
+        arena_push(&rt->full_arenas, a);
+        a->in_full_list = true;
+    }
 }
-static byte *get_pages(stag_rt_t *rt, slab *s) {
-    if (s->pages > ARENA_PAGES) return pages(rt, s->pages);
-    uint64_t mask = page_mask(s->pages);
-    arena *start = rt->hint ? rt->hint : rt->arenas;
-    if (start) {
-        arena *a = start;
-        do {
-            if (a->used != UINT64_MAX) {
-                for (size_t i = 0; i <= ARENA_PAGES - s->pages; ++i) {
-                    if (a->used & (mask << i)) continue;
-                    a->used |= mask << i;
-                    s->owner = a;
-                    rt->hint = a->used == UINT64_MAX && a->next ? a->next : a;
-                    return a->base + i * PAGE;
+static void arena_release(stag_rt_t *rt, arena *a, size_t start, size_t count) {
+    bits_clear_range(a->used, start, count);
+    for (size_t i = 0; i < count; ++i) a->slabs[start + i] = NULL;
+    a->free_pages += (uint16_t)count;
+    if (a->in_full_list) {
+        arena_unlink(&rt->full_arenas, a);
+        arena_push(&rt->free_arenas, a);
+        a->in_full_list = false;
+    }
+}
+static size_t arena_decommit_free(arena *a, size_t max_pages) {
+    if (!max_pages || !arena_committed_free(a)) return 0;
+    size_t g = decommit_granule();
+    if (g > ARENA_PAGES) return 0;
+    size_t decommitted = 0;
+    size_t run_start = 0, run_len = 0;
+    for (size_t idx = 0; idx < ARENA_PAGES; idx += g) {
+        bool can_decommit = decommitted + run_len < max_pages &&
+                            bits_any_set(a->committed, idx, g) &&
+                            !bits_any_set(a->used, idx, g);
+        if (can_decommit) {
+            if (!run_len) run_start = idx;
+            run_len += g;
+        } else if (run_len) {
+            if (stag_os_decommit(a->base + run_start * SLAB_PAGE, run_len * SLAB_PAGE)) {
+                bits_clear_range(a->committed, run_start, run_len);
+                a->committed_pages -= (uint16_t)run_len;
+                decommitted += run_len;
+            }
+            run_len = 0;
+            if (decommitted >= max_pages) break;
+        }
+    }
+    if (run_len && stag_os_decommit(a->base + run_start * SLAB_PAGE, run_len * SLAB_PAGE)) {
+        bits_clear_range(a->committed, run_start, run_len);
+        a->committed_pages -= (uint16_t)run_len;
+        decommitted += run_len;
+    }
+    return decommitted;
+}
+static bool arena_find_run(const arena *a, size_t pages, bool committed_only, size_t *out_idx) {
+    if (pages == 1) {
+        /* Pack 16 KiB slabs into partially-used 64 KiB nibbles first (SWAR). */
+        for (size_t w = 0; w < ARENA_WORDS; ++w) {
+            uint64_t av = committed_only ? (a->committed[w] & ~a->used[w]) : ~a->used[w];
+            if (!av) continue;
+            uint64_t u = a->used[w];
+            uint64_t nib_any = (u | (u >> 1) | (u >> 2) | (u >> 3)) & UINT64_C(0x1111111111111111);
+            uint64_t partial = (nib_any * 0xfu) & av;
+            if (partial) {
+                *out_idx = w * 64 + (size_t)__builtin_ctzll(partial);
+                return true;
+            }
+        }
+        for (size_t w = 0; w < ARENA_WORDS; ++w) {
+            uint64_t av = committed_only ? (a->committed[w] & ~a->used[w]) : ~a->used[w];
+            if (av) {
+                *out_idx = w * 64 + (size_t)__builtin_ctzll(av);
+                return true;
+            }
+        }
+        return false;
+    }
+    if (pages == 2) {
+        for (size_t w = 0; w < ARENA_WORDS; ++w) {
+            uint64_t av = committed_only ? (a->committed[w] & ~a->used[w]) : ~a->used[w];
+            uint64_t pairs = av & (av >> 1) & UINT64_C(0x5555555555555555);
+            if (!pairs) continue;
+            uint64_t u = a->used[w];
+            uint64_t nib_any = (u | (u >> 1) | (u >> 2) | (u >> 3)) & UINT64_C(0x1111111111111111);
+            uint64_t partial = (nib_any * 0xfu) & pairs;
+            if (partial) {
+                *out_idx = w * 64 + (size_t)__builtin_ctzll(partial);
+                return true;
+            }
+        }
+        for (size_t w = 0; w < ARENA_WORDS; ++w) {
+            uint64_t av = committed_only ? (a->committed[w] & ~a->used[w]) : ~a->used[w];
+            uint64_t pairs = av & (av >> 1) & UINT64_C(0x5555555555555555);
+            if (pairs) {
+                *out_idx = w * 64 + (size_t)__builtin_ctzll(pairs);
+                return true;
+            }
+        }
+    } else if (pages == 4) {
+        for (size_t w = 0; w < ARENA_WORDS; ++w) {
+            uint64_t av = committed_only ? (a->committed[w] & ~a->used[w]) : ~a->used[w];
+            uint64_t nibs = av & (av >> 1) & (av >> 2) & (av >> 3) & UINT64_C(0x1111111111111111);
+            if (nibs) {
+                *out_idx = w * 64 + (size_t)__builtin_ctzll(nibs);
+                return true;
+            }
+        }
+    }
+    /* General contiguous run search across 256 16-KiB units. */
+    size_t run_start = 0, run_len = 0;
+    for (size_t w = 0; w < ARENA_WORDS; ++w) {
+        uint64_t av = committed_only ? (a->committed[w] & ~a->used[w]) : ~a->used[w];
+        if (av == UINT64_MAX) {
+            run_len += 64;
+            if (run_len >= pages) {
+                *out_idx = run_start;
+                return true;
+            }
+        } else if (av == 0) {
+            run_len = 0;
+            run_start = (w + 1) * 64;
+        } else {
+            for (size_t bit = 0; bit < 64; ++bit) {
+                if (!((av >> bit) & 1)) {
+                    run_len = 0;
+                    run_start = w * 64 + bit + 1;
+                } else if (++run_len >= pages) {
+                    *out_idx = run_start;
+                    return true;
                 }
             }
-            a = a->next ? a->next : rt->arenas;
-        } while (a != start);
+        }
     }
-    arena *fresh = resize(NULL, 1, sizeof *fresh);
-    *fresh = (arena){NULL, pages(rt, ARENA_PAGES), mask};
-    if (start) {
-        fresh->next = start->next;
-        start->next = fresh;
-    } else rt->arenas = fresh;
-    s->owner = rt->hint = fresh;
+    return false;
+}
+static byte *get_pages(stag_rt_t *rt, slab *s) {
+    if (s->pages > ARENA_PAGES) return alloc_pages(rt, s->pages, ARENA_BYTES);
+    /* Pass 1: reuse already-committed free pages (zero page faults). */
+    for (arena *a = rt->free_arenas; a; a = a->next) {
+        size_t idx;
+        if (arena_committed_free(a) >= s->pages &&
+            arena_find_run(a, s->pages, true, &idx)) {
+            arena_claim(rt, a, idx, s->pages, s);
+            s->owner = a;
+            return a->base + idx * SLAB_PAGE;
+        }
+    }
+    /* Pass 2: use any free pages in existing arenas. */
+    for (arena *a = rt->free_arenas; a; a = a->next) {
+        size_t idx;
+        if (a->free_pages >= s->pages &&
+            arena_find_run(a, s->pages, false, &idx)) {
+            arena_claim(rt, a, idx, s->pages, s);
+            s->owner = a;
+            return a->base + idx * SLAB_PAGE;
+        }
+    }
+    arena *fresh = calloc(1, sizeof *fresh);
+    if (!fresh) abort();
+    fresh->base = alloc_pages(rt, ARENA_PAGES, ARENA_BYTES);
+    fresh->free_pages = ARENA_PAGES;
+    index_insert_chunks(rt, fresh->base, 1, fresh);
+    arena_push(&rt->free_arenas, fresh);
+    arena_claim(rt, fresh, 0, s->pages, s);
+    s->owner = fresh;
     return fresh->base;
 }
 static void vacate(stag_rt_t *rt, slab *s, size_t i) {
@@ -259,14 +638,19 @@ static void vacate(stag_rt_t *rt, slab *s, size_t i) {
 static slab *new_slab(stag_rt_t *rt, unsigned cls, size_t bytes) {
     bool large = cls == CLASSES;
     size_t stride = large ? bytes + 8 : (class_words(cls) + 1) * 8;
-    size_t n = large ? 1 : PAGE / stride;
+    size_t slab_pages = class_slab_pages(cls, stride);
+    size_t n = large ? 1 : (slab_pages * SLAB_PAGE) / stride;
     slab *s = resize(NULL, 1, sizeof *s + n * sizeof(uint16_t));
-    *s = (slab){.next = rt->slabs, .pages = (stride + PAGE - 1) / PAGE,
+    *s = (slab){.next = rt->slabs, .pages = slab_pages,
                 .stride = stride, .count = n, .cls = cls, .first = UINT16_MAX,
                 .magic = large ? 0 : (UINT64_C(0xffffffff) / stride + 1)};
     s->base = get_pages(rt, s);
     for (size_t i = n; i; --i) vacate(rt, s, i - 1);
-    insert(rt, s);
+    if (!s->owner) {
+        size_t chunks = (s->pages + ARENA_PAGES - 1) / ARENA_PAGES;
+        index_insert_chunks(rt, s->base, chunks, (void *)((uintptr_t)s | 1u));
+    }
+    rt->slab_pages += s->pages;
     return rt->slabs = s;
 }
 static void *allocate(stag_rt_t *rt, uint64_t h, size_t cap) {
@@ -275,11 +659,30 @@ static void *allocate(stag_rt_t *rt, uint64_t h, size_t cap) {
     if (rt->debug || rt->live + words > rt->threshold) stag_rt_collect(rt);
     if (!words) return initialise(NULL, h, cap, 0);
     unsigned cls = word_class(words);
-    slab *s = cls < CLASSES ? rt->available[cls] : NULL;
-    if (!s) s = new_slab(rt, cls, bytes);
+    slab *s = NULL;
+    unsigned bucket = OCC_BUCKETS - 1;
+    if (cls < CLASSES) {
+        uint8_t mask = rt->avail_mask[cls];
+        if (mask) {
+            bucket = (unsigned)__builtin_ctz(mask);
+            s = rt->available[cls][bucket];
+        }
+    }
+    bool fresh = !s;
+    if (fresh) s = new_slab(rt, cls, bytes);
     unsigned i = s->first;
     s->first = s->links[i];
-    if (cls < CLASSES) rt->available[cls] = s->first == UINT16_MAX ? s->available : s;
+    if (cls < CLASSES) {
+        if (s->first == UINT16_MAX) {
+            slab *next = s->available;
+            s->available = NULL;
+            rt->available[cls][bucket] = next;
+            if (!next) rt->avail_mask[cls] &= (uint8_t)~(1u << bucket);
+        } else if (fresh) {
+            rt->available[cls][bucket] = s;
+            rt->avail_mask[cls] |= (uint8_t)(1u << bucket);
+        }
+    }
     rt->live += words;
     return initialise(s->base + i * s->stride + 8, h, cap, bytes);
 }
@@ -288,18 +691,26 @@ void *stag_rt_gc_alloc_array(stag_rt_t *rt, const stag_array_desc_t *d, size_t c
     return allocate(rt, stag_header_array(d), cap);
 }
 
+static void destroy_arena(stag_rt_t *rt, arena **list, arena *a) {
+    arena_unlink(list, a);
+    index_remove_chunks(rt, a->base, 1);
+    stag_os_free(a->base, ARENA_BYTES);
+    free(a);
+}
+
 void stag_rt_sweep(stag_rt_t *rt, bool destroy) {
     memset(rt->available, 0, sizeof rt->available);
+    memset(rt->avail_mask, 0, sizeof rt->avail_mask);
     for (slab **link = &rt->slabs; *link;) {
         slab *s = *link;
-        bool keep = false;
+        size_t live = 0;
         if (!destroy) for (size_t i = 0; i < s->count; ++i) {
             byte *block = s->base + i * s->stride + 8;
             uint64_t h = stag_header_load(block);
             if (stag_header_kind(h) == STAG_KIND_FREE) continue;
             if (stag_header_color(h) == STAG_COLOR_MARKED) {
                 stag_header_store(block, stag_header_recolor(h, STAG_COLOR_UNMARKED));
-                keep = true;
+                ++live;
             } else {
                 size_t words;
                 if (stag_header_kind(h) == STAG_KIND_DESC_ARRAY) {
@@ -312,32 +723,68 @@ void stag_rt_sweep(stag_rt_t *rt, bool destroy) {
                 vacate(rt, s, i);
             }
         }
-        if (keep) {
+        s->available = NULL;
+        if (live) {
             if (s->cls < CLASSES && s->first != UINT16_MAX) {
-                s->available = rt->available[s->cls];
-                rt->available[s->cls] = s;
+                unsigned b = occ_bucket(live, s->count);
+                s->available = rt->available[s->cls][b];
+                rt->available[s->cls][b] = s;
+                rt->avail_mask[s->cls] |= (uint8_t)(1u << b);
             }
             link = &s->next;
         } else {
-            for (size_t i = 0; i < s->pages; ++i)
-                stag_rt_page_remove(rt, ((uintptr_t)s->base >> PAGE_BITS) + i);
+            rt->slab_pages -= s->pages;
             if (s->owner) {
-                size_t page = (size_t)(s->base - s->owner->base) / PAGE;
-                s->owner->used &= ~(page_mask(s->pages) << page);
-                rt->hint = s->owner;
-            } else free(s->base);
+                size_t page = (size_t)(s->base - s->owner->base) / SLAB_PAGE;
+                arena_release(rt, s->owner, page, s->pages);
+            } else {
+                size_t chunks = (s->pages + ARENA_PAGES - 1) / ARENA_PAGES;
+                index_remove_chunks(rt, s->base, chunks);
+                stag_os_free(s->base, s->pages * SLAB_PAGE);
+            }
             *link = s->next;
             free(s);
         }
     }
-    for (arena **link = &rt->arenas; *link;) {
-        arena *a = *link;
-        if (destroy || (!a->used && link != &rt->arenas)) {
-            *link = a->next;
-            if (rt->hint == a) rt->hint = rt->arenas;
-            free(a->base);
-            free(a);
-        } else link = &a->next;
+    if (destroy) {
+        while (rt->free_arenas) destroy_arena(rt, &rt->free_arenas, rt->free_arenas);
+        while (rt->full_arenas) destroy_arena(rt, &rt->full_arenas, rt->full_arenas);
+        return;
+    }
+    size_t reserve = stag_sweep_reserve_pages(rt);
+    size_t total_arenas = 0, total_comm_free = 0;
+    for (arena *a = rt->full_arenas; a; a = a->next) ++total_arenas;
+    for (arena *a = rt->free_arenas; a; a = a->next) {
+        ++total_arenas;
+        total_comm_free += arena_committed_free(a);
+    }
+    /* First release whole empty arenas beyond the committed headroom reserve
+       (and any already-decommitted empty arenas), keeping at least 1 arena. */
+    for (arena *a = rt->free_arenas; a;) {
+        arena *next = a->next;
+        if (a->free_pages == ARENA_PAGES && total_arenas > 1 &&
+            (a->committed_pages == 0 || total_comm_free > reserve)) {
+            total_comm_free -= a->committed_pages;
+            --total_arenas;
+            destroy_arena(rt, &rt->free_arenas, a);
+        }
+        a = next;
+    }
+    /* Next decommit excess free granules: empty spare first, then partial arenas. */
+    if (total_comm_free > reserve) {
+        for (arena *a = rt->free_arenas; a && total_comm_free > reserve; a = a->next) {
+            if (a->free_pages != ARENA_PAGES) continue;
+            total_comm_free -= arena_decommit_free(a, total_comm_free - reserve);
+        }
+        for (arena *a = rt->free_arenas; a && total_comm_free > reserve; a = a->next) {
+            if (a->free_pages == ARENA_PAGES) continue;
+            total_comm_free -= arena_decommit_free(a, total_comm_free - reserve);
+        }
+    }
+    if (rt->index && rt->bits > 6 && rt->pages * 8 < ((size_t)1 << rt->bits)) {
+        unsigned new_bits = 6;
+        while (rt->pages * 4 > ((size_t)1 << new_bits) * 3) ++new_bits;
+        if (new_bits < rt->bits) index_rehash(rt, new_bits);
     }
 }
 
