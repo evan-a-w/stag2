@@ -420,6 +420,39 @@ STAG
   cmp errors-1 errors-2
 )
 
+# Asymmetric 3-way -> join -> 2-way -> serial-tail graph exercises
+# leading serial prefix, full-join worker retirement, narrower regrowth,
+# and serial tail checking inside a single pool lifecycle.
+(
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  cd "$scratch"
+  export STAG_CACHE=0 STAG_CACHE_DIR="$PWD/cache"
+  touch stag-project
+  mkdir base w1 w2 w3 join v1 v2 tail app
+  echo '(library (name base))' >base/stag
+  echo 'let seed = 10' >base/v.stag
+  for i in 1 2 3; do
+    echo "(library (name w$i) (libraries base))" >"w$i/stag"
+    echo "let n = Int.add Base.V.seed $i" >"w$i/v.stag"
+  done
+  echo '(library (name join) (libraries w1 w2 w3))' >join/stag
+  echo 'let sum = Int.add W1.V.n (Int.add W2.V.n W3.V.n)' >join/v.stag
+  for i in 1 2; do
+    echo "(library (name v$i) (libraries join))" >"v$i/stag"
+    echo "let n = Int.add Join.V.sum $i" >"v$i/v.stag"
+  done
+  echo '(library (name tail) (libraries v1 v2))' >tail/stag
+  echo 'let total = Int.add V1.V.n V2.V.n' >tail/v.stag
+  echo '(executable (name multi) (libraries tail))' >app/stag
+  echo 'let _ = print_int Tail.V.total' >app/main.stag
+  for jobs in 1 3; do
+    run_build compile --target=js -j "$jobs" -o "multi-$jobs.mjs" multi
+    test "$(node "multi-$jobs.mjs")" = 75
+  done
+  cmp multi-1.mjs multi-3.mjs
+)
+
 # Reporting a source error must not need a runtime, even on a cache miss.
 (
   scratch=$(mktemp -d)
@@ -449,8 +482,32 @@ STAG
   echo 'let _ = print_int 42' > main.stag
   run_build compile --target=llvm -o shared.ll shared
   ln "$STAG_CACHE_DIR"/v1/t3/*/*.s2bc original
-  run_build compile --target=native -O0 -o shared-bin shared
+  run_build compile --target=native -O0 -j 2 -o shared-bin shared
   test "$(./shared-bin)" = 42
+  test "$(run_build exec --jit -O0 shared)" = 42
+  entries=("$STAG_CACHE_DIR"/v1/t3/*/*.s2bc)
+  test "${#entries[@]}" -eq 1
+  test "${entries[0]}" -ef original
+  # Explicit --codegen-units=2 must stay isolated from the single-unit entry.
+  run_build compile --target=native -O0 --codegen-units=2 -o shared-two shared
+  test "$(./shared-two)" = 42
+  entries=("$STAG_CACHE_DIR"/v1/t3/*/*.s2bc)
+  test "${#entries[@]}" -eq 2
+)
+
+# Starting from native -O0 on a small program also shares the single LLVM artefact.
+(
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  cd "$scratch"
+  export STAG_CACHE=1 STAG_CACHE_DIR="$PWD/cache"
+  touch stag-project
+  echo '(executable (name shared))' > stag
+  echo 'let _ = print_int 42' > main.stag
+  run_build compile --target=native -O0 -j 2 -o shared-bin shared
+  test "$(./shared-bin)" = 42
+  ln "$STAG_CACHE_DIR"/v1/t3/*/*.s2bc original
+  run_build compile --target=llvm -o shared.ll shared
   test "$(run_build exec --jit -O0 shared)" = 42
   entries=("$STAG_CACHE_DIR"/v1/t3/*/*.s2bc)
   test "${#entries[@]}" -eq 1
