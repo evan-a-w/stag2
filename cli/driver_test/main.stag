@@ -2,6 +2,17 @@ module Jobs = Driver.Function_jobs
 module Samples = Native_llvm_test.Samples
 
 module Files = Workspace.Files
+module Batch = Driver.Check_batch
+module Pool = Parallel.Pool
+
+let echo_task = Pool.task "driver_test.echo" (fun (n : int) -> n)
+
+let assert_int label expected actual =
+  match Int.equal expected actual with
+  | true -> ()
+  | false ->
+    raise (Failure (Core.String.concat "" [
+      label; ": expected "; Int.to_string expected; ", got "; Int.to_string actual]))
 
 let check_order (_ : unit) =
   let entry id deps : Files.batch_group =
@@ -13,14 +24,61 @@ let check_order (_ : unit) =
   let weight (e : Files.batch_group) =
     match e.id with 1 -> 9 | 2 -> 1 | 3 -> 5 | _ -> 6
   in
-  let ranked = Driver.Check_batch.prioritise weight graph in
+  let ranked = Batch.prioritise weight graph in
   let order = Core.List.map (fun (e : Files.batch_group) -> e.id) ranked in
   match Core.List.equal Int.equal order [2; 3; 1; 4] with
   | true -> ()
   | false -> raise (Failure "Incorrect dependency path priority")
 
+let check_worker_targets (_ : unit) =
+  let entry id deps : Files.batch_group =
+    {id = id; name = ""; namespace = []; units = []; deps = deps; key = None}
+  in
+  (* Empty pending: retire every worker as its active job finishes. *)
+  assert_int "empty pending" 0 (Batch.wait_target 4 [1; 2; 3] []);
+  (* Single active bottleneck: retire idle workers now and last worker on completion. *)
+  assert_int "single bottleneck" 0 (Batch.wait_target 4 [1] [entry 2 [1]; entry 3 [1; 2]]);
+  (* Full-join barrier (transitively closed deps): no work can unlock before full drain. *)
+  let join_pending = [entry 5 [1; 2; 3; 4]; entry 6 [1; 2; 3; 4; 5]] in
+  assert_int "full-join barrier" 0 (Batch.wait_target 4 [1; 2; 3; 4] join_pending);
+  (* Parallel chains: keep all active workers warm when completions unlock follow-ups. *)
+  let chains = [entry 5 [1]; entry 6 [2]; entry 7 [3]; entry 8 [4]] in
+  assert_int "parallel chains" 4 (Batch.wait_target 4 [1; 2; 3; 4] chains);
+  (* Straggler drain with partial unlocks: retire idle workers beyond active count. *)
+  assert_int "straggler shrink" 2 (Batch.wait_target 4 [2; 3] [entry 5 [1; 2]; entry 6 [3]]);
+  (* Dispatch target bounds regrowth by remaining DAG width. *)
+  let wave2 = [entry 10 []; entry 11 []; entry 12 [10; 11]] in
+  assert_int "narrow wave2 regrowth" 2 (Batch.dispatch_target 4 [] wave2);
+  let wave_wide = [entry 10 []; entry 11 []; entry 12 []; entry 13 []; entry 14 [10; 11; 12; 13]] in
+  assert_int "wide wave regrowth" 4 (Batch.dispatch_target 4 [] wave_wide);
+  (* Verify live OS pool retirement and narrower wave regrowth end-to-end. *)
+  Pool.with_pool 3 (fun pool ->
+    assert_int "initial pool workers" 3 (Pool.worker_count pool);
+    (* Shrink from 3 -> 2 while 2 jobs stay warm on a partial-unlock wave. *)
+    let h1 = Pool.submit pool echo_task 1 in
+    let h2 = Pool.submit pool echo_task 2 in
+    Pool.set_target_workers pool (Batch.wait_target 3 [1; 2] [entry 4 [1]; entry 5 [2]]);
+    assert_int "idle worker retired immediately" 2 (Pool.worker_count pool);
+    (* Drain to a full-join barrier: both busy workers retire on completion. *)
+    Pool.set_target_workers pool (Batch.wait_target 3 [1; 2] [entry 6 [1; 2]]);
+    (match Pool.await pool h1, Pool.await pool h2 with
+     | Ok 1, Ok 2 -> ()
+     | _ -> raise (Failure "Unexpected worker echo result"));
+    assert_int "all workers retired at barrier" 0 (Pool.worker_count pool);
+    (* Regrow to width 2 (not 3) for a narrower second wave, then drain to 0. *)
+    Pool.set_target_workers pool (Batch.dispatch_target 3 [] wave2);
+    let g1 = Pool.submit pool echo_task 10 in
+    let g2 = Pool.submit pool echo_task 11 in
+    assert_int "regrown to wave2 width" 2 (Pool.worker_count pool);
+    Pool.set_target_workers pool (Batch.wait_target 3 [10; 11] []);
+    (match Pool.await pool g1, Pool.await pool g2 with
+     | Ok 10, Ok 11 -> ()
+     | _ -> raise (Failure "Unexpected wave2 echo result"));
+    assert_int "all workers retired after tail drain" 0 (Pool.worker_count pool))
+
 let run (_ : unit) =
   check_order ();
+  check_worker_targets ();
   let check opt requested size expected =
     let policy = Jobs.policy 4 opt requested in
     match Int.equal expected (Jobs.unit_count policy size) with
@@ -34,6 +92,14 @@ let run (_ : unit) =
   check Driver.Opt_level.O0 (Some (Jobs.Exact 6)) 100000 6;
   check Driver.Opt_level.O2 None 100000 1;
   check Driver.Opt_level.O2 (Some Jobs.Fast_build) 100000 4;
+  (match Jobs.policy 1 Driver.Opt_level.O0 None with
+   | Jobs.Fixed 1 -> ()
+   | _ -> raise (Failure "Expected single-job automatic policy to normalise to Fixed 1"));
+  (match Int.equal 1 (Jobs.unit_count_for (Jobs.Automatic 4) 1),
+         Int.equal 2 (Jobs.unit_count_for (Jobs.Automatic 4) 2),
+         Int.equal 2 (Jobs.unit_count_for (Jobs.Fixed 2) 1) with
+   | true, true, true -> ()
+   | _ -> raise (Failure "Incorrect capacity-based codegen unit count"));
   Parallel.Pool.with_pool 2 (fun pool ->
     let compare enabled =
       match Jobs.parallel pool (Jobs.split 20) enabled Samples.suite with ir, render ->

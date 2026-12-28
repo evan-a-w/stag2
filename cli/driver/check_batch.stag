@@ -94,17 +94,24 @@ type completed = {group : group; bytes : ptr[option[string]]; body : C.group}
 type running = {entry : F.batch_group; target : group; size : int; handle : Pool.handle[option[string]]}
 
 (* A chain can occupy at most one worker. Greedily extend chains in
-   topological order to bound the number of useful processes, even on
-   hosts with many CPUs. Dependencies are transitively closed. *)
-let width entries =
-  let extend tips (e : F.batch_group) =
-    let rest = match L.find (fun tip -> L.mem Int.equal tip e.deps) tips with
-      | None -> tips
-      | Some tip -> L.filter (fun i -> Core.Bool.not (Int.equal i tip)) tips
-    in
-    Cons (Box.make (e.id, rest))
+   topological order to bound the number of useful processes, stopping once
+   the active tip count reaches [limit] (tips never decrease). Dependencies
+   are transitively closed. *)
+let width_capped limit (entries : list[F.batch_group]) =
+  let loop tips count (rest : list[F.batch_group]) =
+    match Int.ge count limit, rest with
+    | true, _ -> limit
+    | false, [] -> count
+    | false, Cons *(e, tail) ->
+      match L.find (fun tip -> L.mem Int.equal tip e.deps) tips with
+      | None -> loop (Cons (Box.make (e.id, tips))) (Int.add count 1) tail
+      | Some tip ->
+        let kept = L.filter (fun i -> Core.Bool.not (Int.equal i tip)) tips in
+        loop (Cons (Box.make (e.id, kept))) count tail
   in
-  L.length (L.fold_left extend [] entries)
+  match Int.le limit 0 with
+  | true -> 0
+  | false -> loop [] 0 entries
 
 (* Rank ready groups by the longest remaining dependency path, using
    source bytes as an estimate of checking cost. Positive weights keep
@@ -120,6 +127,27 @@ let prioritise weight entries =
   L.iter visit (L.rev entries);
   L.sort (fun (a : F.batch_group) (b : F.batch_group) ->
     Int.compare (cost b.id) (cost a.id)) entries
+
+(* Before blocking on [active_ids], bound live workers to what can still be
+   used. If only one job is active (a dependency bottleneck) or every pending
+   group depends on all of [active_ids] (including empty [pending]), no work
+   can start before [active_ids] drains completely, so target 0 to retire each
+   worker immediately upon completion before decoding its reply. Otherwise keep
+   only the busy workers alive so idle excess workers retire right away while
+   warm workers stay ready for unlocked groups. *)
+let wait_target max_workers active_ids pending =
+  let can_unlock (e : F.batch_group) =
+    L.exists (fun id -> Core.Bool.not (L.mem Int.equal id e.deps)) active_ids
+  in
+  match active_ids with
+  | [] | [_] -> 0
+  | _ ->
+    match L.exists can_unlock pending with
+    | false -> 0
+    | true -> Core.Int.min max_workers (L.length active_ids)
+
+let dispatch_target max_workers active_entries pending =
+  width_capped max_workers (L.append active_entries pending)
 
 let run jobs workspace (store : F.Store.t) read entries =
   let completed : H.t[int,completed] = H.create 32 in
@@ -203,50 +231,58 @@ let run jobs workspace (store : F.Store.t) read entries =
     | Some (_, Error failure) -> Workers.fail failure
     | None -> raise (Sys_error "Compiler worker lost an active check")
   in
+  let active_entries active = L.map (fun (r : running) -> r.entry) active in
+  let active_ids active = L.map (fun (r : running) -> r.entry.id) active in
+  let wait_for pool max_workers pending active =
+    Pool.set_target_workers pool (wait_target max_workers (active_ids active) pending);
+    collect pool active
+  in
   (* During fanout only workers check groups. Keep the parent draining
      completions so an occupied slot can be reused as soon as possible.
-     A lone ready group runs locally with no round trip. *)
-  let schedule pool limit pending active =
-    let next = match Int.lt (L.length active) limit with
+     A lone ready group runs locally with no round trip and no live workers. *)
+  let schedule pool max_workers pending active =
+    let next = match Int.lt (L.length active) max_workers with
       | true -> L.find ready pending
       | false -> None
     in
     match next, active with
     | Some entry, _ ->
       let rest = L.filter (fun (e : F.batch_group) -> Core.Bool.not (Int.equal e.id entry.id)) pending in
-      let tail = match active with [] -> Int.equal (width pending) 1 | _ -> false in
+      let tail = match active with [] -> Int.le (width_capped 2 pending) 1 | _ -> false in
       (match tail with
-       | true -> Some (pending, None)
+       | true -> Some pending
        | false ->
          let target = describe entry in
          match cached entry target with
-         | true -> schedule pool limit rest active
+         | true -> schedule pool max_workers rest active
          | false ->
            let remote = match active with
              | [] ->
                (match L.find ready rest with
                 | None -> None
-                | Some _ -> dispatch pool active entry target)
-             | Cons _ -> dispatch pool active entry target
+                | Some _ ->
+                  Pool.set_target_workers pool (dispatch_target max_workers [] pending);
+                  dispatch pool active entry target)
+             | Cons _ ->
+               Pool.set_target_workers pool (dispatch_target max_workers (active_entries active) pending);
+               dispatch pool active entry target
            in
            match remote, active with
-           | Some job, _ -> schedule pool limit rest (Cons (Box.make (job, active)))
+           | Some job, _ -> schedule pool max_workers rest (Cons (Box.make (job, active)))
            | None, Cons _ ->
-             (match collect pool active with
+             (match wait_for pool max_workers pending active with
               | None -> None
-              | Some (item, group, bytes, jobs) -> publish item group bytes; schedule pool limit pending jobs)
+              | Some (item, group, bytes, jobs) -> publish item group bytes; schedule pool max_workers pending jobs)
            | None, [] ->
+             Pool.set_target_workers pool 0;
              match local_check entry target with
              | false -> None
-             | true -> schedule pool limit rest active)
-    | None, [] -> (match pending with [] -> Some ([], None) | _ -> None)
+             | true -> schedule pool max_workers rest active)
+    | None, [] -> (match pending with [] -> Some [] | _ -> None)
     | None, _ ->
-      match collect pool active with
+      match wait_for pool max_workers pending active with
       | None -> None
-      (* At a dependency bottleneck every worker is idle. Release their
-         heaps before decoding the final reply into the parent heap. *)
-      | Some (item, group, bytes, []) -> Some (pending, Some (item, group, bytes))
-      | Some (item, group, bytes, jobs) -> publish item group bytes; schedule pool limit pending jobs
+      | Some (item, group, bytes, jobs) -> publish item group bytes; schedule pool max_workers pending jobs
   in
   (* Release worker heaps before processing the serial tail. In particular
      the root executable can use all dependency bodies directly. *)
@@ -262,17 +298,42 @@ let run jobs workspace (store : F.Store.t) read entries =
         | false -> None
         | true -> serial rest
   in
-  let resume pending =
-    match Core.Int.min jobs (width pending) with
-    | 0 | 1 -> serial pending
-    | n ->
-      let workers = Core.Int.min n Workers.reply_slots in
-      match Pool.with_pool workers (fun pool -> schedule pool workers pending []) with
-      | None -> None
-      | Some (tail, None) -> serial tail
-      | Some (rest, Some (item, group, bytes)) -> publish item group bytes; resume rest
+  (* Consume any leading cached or lone-ready groups before opening the pool,
+     so a serial prefix (such as a shared base library) does not spawn workers
+     only to retire them immediately. *)
+  let peel_cached pending =
+    let loop kept changed rest =
+      match rest with
+      | [] -> (L.rev kept, changed)
+      | Cons *(e, tail) ->
+        match ready e with
+        | true ->
+          (match cached e (describe e) with
+           | true -> loop kept true tail
+           | false -> loop (Cons (Box.make (e, kept))) changed tail)
+        | false -> loop (Cons (Box.make (e, kept))) changed tail
+    in
+    let fix xs =
+      match loop [] false xs with
+      | next, true -> fix next
+      | next, false -> next
+    in
+    fix pending
   in
-  (* Avoid starting workers on a fully cached project. *)
+  let drain_prefix pending =
+    let uncached = peel_cached pending in
+    match L.filter ready uncached with
+    | [entry] ->
+      (match Int.le (width_capped 2 uncached) 1 with
+       | true -> Some (uncached, true)
+       | false ->
+         let rest = L.filter (fun (e : F.batch_group) -> Core.Bool.not (Int.equal e.id entry.id)) uncached in
+         match local_check entry (describe entry) with
+         | false -> None
+         | true -> drain_prefix rest)
+    | _ -> Some (uncached, false)
+  in
+  (* Avoid starting workers on a fully cached or serial project. *)
   let start pending =
     match pending with
     | [] -> finish ()
@@ -280,8 +341,21 @@ let run jobs workspace (store : F.Store.t) read entries =
       match cached entry (describe entry) with
       | true -> start rest
       | false ->
-        match Core.Int.min jobs (width pending) with
+        match width_capped jobs pending with
         | 0 | 1 -> None
-        | _ -> resume (prioritise (fun e -> group_bytes (describe e)) pending)
+        | _ ->
+          let ranked = prioritise (fun e -> group_bytes (describe e)) pending in
+          match drain_prefix ranked with
+          | None -> None
+          | Some (tail, true) -> serial tail
+          | Some ([], false) -> finish ()
+          | Some (remaining, false) ->
+            match width_capped jobs remaining with
+            | 0 | 1 -> serial remaining
+            | n ->
+              let workers = Core.Int.min n Workers.reply_slots in
+              match Pool.with_pool workers (fun pool -> schedule pool workers remaining []) with
+              | None -> None
+              | Some tail -> serial tail
   in
   start entries
