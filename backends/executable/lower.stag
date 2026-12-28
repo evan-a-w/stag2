@@ -6,6 +6,16 @@ module B = Block
 
 module L = Core.List
 
+type delayed_op = {
+  deps : list[delayed_op];
+  emit : unit -> unit;
+  done_ : ptr[bool];
+}
+
+type force_work =
+  | Visit of delayed_op
+  | Emit of delayed_op
+
 module Registers = struct
   type slots = Core.Map.t[Names.Binder.t, int, gc]
   type global = Slot of int * list[int] | External of Types.Foreign.t[Names.Binder.t]
@@ -617,85 +627,108 @@ let abstract_layout (outer : Builder.t) self keys args code =
   let put (b : Builder.t) r op =
     b.ops.* <- Cons (Box.make ((r, op), b.ops.*))
   in
-  let delay env id action =
-    let done_ = Ptr.make false in
-    let force _ =
-      match done_.* with
-      | true -> ()
-      | false -> action (); done_.* <- true
+  let delay env id deps emit =
+    let dep_nodes = L.filter_map (Core.Map.find Int.compare env) deps in
+    let node = {deps = dep_nodes; emit = emit; done_ = Ptr.make false} in
+    Core.Map.add Int.compare env id node
+  in
+  let force_many env ids =
+    let initial =
+      L.map (fun d -> Visit d) (L.filter_map (Core.Map.find Int.compare env) ids)
     in
-    Core.Map.add Int.compare env id force
+    let loop work =
+      match work with
+      | [] -> ()
+      | Cons *(Visit d, rest) ->
+        (match d.done_.* with
+         | true -> loop rest
+         | false ->
+           let children = L.map (fun dep -> Visit dep) d.deps in
+           loop (L.append children (Cons (Box.make (Emit d, rest)))))
+      | Cons *(Emit d, rest) ->
+        (match d.done_.* with
+         | true -> loop rest
+         | false ->
+           d.emit ();
+           d.done_.* <- true;
+           loop rest)
+    in
+    loop initial
   in
-  let force env id =
-    match Core.Map.find Int.compare env id with
-    | None -> ()
-    | Some run -> run ()
-  in
+  let force env id = force_many env [id] in
   let pending env id = Core.Map.mem Int.compare env id in
   let split (eager : Builder.t) env block =
-    match block with
-    | B.Return _ -> block
-    | B.Let (r, op, rest) ->
-      let inputs = L.filter (pending env) (Core.Set.to_list (Capture.inputs op)) in
-      let later operation =
-        let sample _ =
-          L.iter (force env) inputs;
-          put eager r operation
+    let wrap tail steps =
+      L.fold_left
+        (fun acc pair ->
+           match pair with
+           | r, op -> B.Let (r, op, Box.make acc))
+        tail
+        steps
+    in
+    let loop env steps cur =
+      match cur with
+      | B.Return _ -> wrap cur steps
+      | B.Let (r, op, rest) ->
+        let inputs = L.filter (pending env) (Core.Set.to_list (Capture.inputs op)) in
+        let later operation =
+          let emit _ = put eager r operation in
+          loop (delay env r inputs emit) (Cons (Box.make ((r, operation), steps))) rest.*
         in
-        let tail = split eager (delay env r sample) rest.* in
-        B.Let (r, operation, Box.make tail)
-      in
-      match inputs, op with
-      | [], _ ->
-        put eager r op;
-        split eager env rest.*
-      | _, B.Select (subject, arms) ->
-        force env subject;
-        let branch (arm : B.arm) =
-          let test_inputs = B.test_inputs arm.tests in
-          L.iter (force env) test_inputs;
-          let here = Builder.create eager.regs in
-          let ids =
-            match L.exists (pending env) (Cons (Box.make (subject, test_inputs))) with
-            | false -> []
-            | true -> L.filter specialised (B.bound arm.tests)
+        match inputs, op with
+        | [], _ ->
+          put eager r op;
+          loop env steps rest.*
+        | _, B.Select (subject, arms) ->
+          force env subject;
+          let branch (arm : B.arm) =
+            let test_inputs = B.test_inputs arm.tests in
+            force_many env test_inputs;
+            let here = Builder.create eager.regs in
+            let ids =
+              match L.exists (pending env) (Cons (Box.make (subject, test_inputs))) with
+              | false -> []
+              | true -> L.filter specialised (B.bound arm.tests)
+            in
+            let inner =
+              L.fold_left (fun m id -> delay m id [] (fun _ -> ())) env ids
+            in
+            let bind id = (id, project here subject arm.tests id) in
+            let bindings = L.map bind ids in
+            let body = split here inner arm.body in
+            let add tail pair =
+              match pair with
+              | id, operation -> B.Let (id, operation, Box.make tail)
+            in
+            let result = L.fold_left add body bindings in
+            let param = Registers.fresh eager.regs in
+            let fn = Builder.emit here (Capture.tuple_closure None param inputs result) in
+            {arm with body = Builder.finish here fn}
           in
-          let inner =
-            L.fold_left (fun m id -> delay m id (fun _ -> ())) env ids
+          let fn = Builder.emit eager (B.Select (subject, L.map branch arms)) in
+          let tuple = Registers.fresh eager.regs in
+          let pack = B.Tuple inputs in
+          let call = B.Call (fn, tuple) in
+          let emit _ =
+            put eager tuple pack;
+            put eager r call
           in
-          let bind id = (id, project here subject arm.tests id) in
-          let bindings = L.map bind ids in
-          let body = split here inner arm.body in
-          let add tail pair =
-            match pair with
-            | id, operation -> B.Let (id, operation, Box.make tail)
+          let next_steps =
+            Cons (Box.make ((r, call), Cons (Box.make ((tuple, pack), steps))))
           in
-          let result = L.fold_left add body bindings in
-          let param = Registers.fresh eager.regs in
-          let fn = Builder.emit here (Capture.tuple_closure None param inputs result) in
-          {arm with body = Builder.finish here fn}
-        in
-        let fn = Builder.emit eager (B.Select (subject, L.map branch arms)) in
-        let tuple = Registers.fresh eager.regs in
-        let pack = B.Tuple inputs in
-        let call = B.Call (fn, tuple) in
-        let sample _ =
-          L.iter (force env) inputs;
-          put eager tuple pack;
-          put eager r call
-        in
-        let tail = split eager (delay env r sample) rest.* in
-        B.Let (tuple, pack, Box.make (B.Let (r, call, Box.make tail)))
-      | _ -> later op
+          loop (delay env r inputs emit) next_steps rest.*
+        | _ -> later op
+    in
+    loop env [] block
   in
   let dictionary env arg =
-    delay env arg (fun _ -> put outer arg (Storage.unit_dictionary (Builder.emit outer)))
+    delay env arg [] (fun _ -> put outer arg (Storage.unit_dictionary (Builder.emit outer)))
   in
   let env = L.fold_left dictionary Core.Map.empty args in
   let bound =
     match self with
     | None -> env
-    | Some id -> delay env id (fun _ -> raise (Failure "eager recursive layout use"))
+    | Some id -> delay env id [] (fun _ -> raise (Failure "eager recursive layout use"))
   in
   split outer bound code
 
@@ -875,15 +908,29 @@ let fragment_inner table bindings count body =
       | _ -> None
     in
     let access = L.filter_map classify bindings in
+    let label (binding : E.binding) =
+      match binding.name with
+      | None -> None
+      | Some id ->
+        match Registers.find regs.globals id with
+        | Some (Registers.Slot (i, _)) ->
+          let parts = L.append (Names.Binder.path id) [id.name] in
+          Some (i, String.concat "." parts)
+        | _ -> None
+    in
+    let global_names = L.filter_map label bindings in
     match Program.verify_fragment setup access count (Builder.finish b output) with
     | Error message -> Error message
     | Ok fragment ->
+      let named = Program.with_names global_names fragment in
       let lower item =
         let builder = Builder.create regs in
         let out = expr builder item in
-        Program.verify_fragment setup access 0 (Builder.finish builder out)
+        match Program.verify_fragment setup access 0 (Builder.finish builder out) with
+        | Error message -> Error message
+        | Ok sub -> Ok (Program.with_names global_names sub)
       in
-      Ok (fragment, Registers.tag regs, lower)
+      Ok (named, Registers.tag regs, lower)
 
 let protect f =
   match f () with

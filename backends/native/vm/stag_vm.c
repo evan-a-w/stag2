@@ -3097,6 +3097,8 @@ static VM_NOINLINE stag_vm_status_t vm_exec_runtime_call(stag_rt_t *rt,
     case RT_INT_DIV:          rv = (uint64_t)stag_rt_int_div(rt, (int64_t)a0, (int64_t)a1); break;
     case RT_INT_REM:          rv = (uint64_t)stag_rt_int_rem(rt, (int64_t)a0, (int64_t)a1); break;
     case RT_INVALID:          stag_rt_invalid(rt, (stag_str_t)a0);
+    case RT_STRING_OF_CHAR_ARRAY: rv = (uint64_t)stag_rt_string_of_char_array(rt, a0, (int64_t)a1, (int64_t)a2); break;
+    case RT_STRING_TO_CHAR_ARRAY: rv = stag_rt_string_to_char_array(rt, (stag_str_t)a0); break;
     default:
         return STAG_VM_ERR_RUNTIME;
     }

@@ -1155,4 +1155,36 @@ STAG
 )
 rm -rf "$js_proj"
 
+# Splice fuel configuration: stag-project (splice_fuel N) and CLI --splice-fuel N precedence
+fuel_proj="$(mktemp -d "${TMPDIR:-/tmp}/stag2_fuel_XXXXXX")"
+trap 'rm -rf "$fuel_proj"' EXIT
+mkdir -p "$fuel_proj/app"
+printf '(splice_fuel 1000)\n' > "$fuel_proj/stag-project"
+printf '(executable (name app))\n' > "$fuel_proj/app/stag"
+cat > "$fuel_proj/app/main.stag" <<'STAG'
+let spin n acc =
+  match Int.le n 0 with
+  | true -> acc
+  | false -> spin (Int.sub n 1) (Int.add acc 1)
+
+let value = .~(let v = spin 5000 0 in .< v >.)
+let main = print_int value; print_endline ""
+STAG
+(
+  cd "$fuel_proj"
+  reject 'limit: 1000 steps' build
+  grep -Fq 'Main.spin' err
+  grep -Fq -- '--splice-fuel N' err
+  # CLI --splice-fuel overrides stag-project
+  run_build --splice-fuel 500000 exec app > out
+  grep -Fxq '5000' out
+  # Raising fuel via CLI preserves cached group (warm build with different --splice-fuel succeeds)
+  run_build --splice-fuel=600000 build
+  # Invalid --splice-fuel exits 2
+  st=0
+  run_build --splice-fuel 0 build >/dev/null 2>bad.err || st=$?
+  test "$st" -eq 2
+)
+rm -rf "$fuel_proj"
+
 echo 'Project discovery, checking, execution and JS compilation passed'

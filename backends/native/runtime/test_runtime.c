@@ -730,6 +730,46 @@ static void primitives(stag_rt_t *rt) {
     stag_rt_exn_push(rt, &frame);
     if (!_setjmp(frame.state.env)) { stag_rt_string_sub(rt, r[0], 1, INT64_MAX); abort(); }
     assert(stag_load_word(stag_rt_take_exn(rt)) == STAG_INVALID_ARGUMENT);
+    /* String.to_char_array and String.of_char_array */
+    {
+        static const uint8_t raw_bytes[] = { 0x00, 'A', 0x80, 0xff, 'Z' };
+        r[0] = stag_rt_str_new(rt, raw_bytes, sizeof raw_bytes);
+        r[1] = stag_rt_string_to_char_array(rt, r[0]);
+        uint64_t *hdr = (uint64_t *)(uintptr_t)r[1];
+        assert(hdr[0] == 5 && hdr[1] == 5);
+        uint8_t *buf = (uint8_t *)(uintptr_t)hdr[2];
+        assert(!memcmp(buf, raw_bytes, 5));
+        /* Full slice, sub-slice, empty slice */
+        r[2] = stag_rt_string_of_char_array(rt, r[1], 0, 5);
+        assert(stag_str_len(r[2]) == 5 && !memcmp(stag_str_data(r[2]), raw_bytes, 5));
+        r[2] = stag_rt_string_of_char_array(rt, r[1], 1, 3);
+        assert(stag_str_len(r[2]) == 3 && !memcmp(stag_str_data(r[2]), raw_bytes + 1, 3));
+        assert(stag_str_len(stag_rt_string_of_char_array(rt, r[1], 5, 0)) == 0);
+        /* Mutation-after-snapshot independence */
+        buf[1] = 'X';
+        assert(stag_str_data(r[2])[0] == 'A');
+        assert(stag_str_data(r[0])[1] == 'A');
+        /* Empty string roundtrip */
+        r[2] = stag_rt_str_new(rt, NULL, 0);
+        uint64_t empty_arr = stag_rt_string_to_char_array(rt, r[2]);
+        assert(((uint64_t *)(uintptr_t)empty_arr)[0] == 0);
+        assert(stag_str_len(stag_rt_string_of_char_array(rt, empty_arr, 0, 0)) == 0);
+        /* Out-of-bounds checks raise Invalid_argument "String.of_char_array" */
+        int64_t bad_cases[6][2] = {
+            {-1, 0}, {0, -1}, {6, 0}, {4, 2}, {1, INT64_MAX}, {INT64_MAX, 1}
+        };
+        for (int ci = 0; ci < 6; ++ci) {
+            stag_rt_exn_push(rt, &frame);
+            if (!_setjmp(frame.state.env)) {
+                stag_rt_string_of_char_array(rt, r[1], bad_cases[ci][0], bad_cases[ci][1]);
+                abort();
+            }
+            uint64_t *ex = stag_rt_take_exn(rt);
+            assert(ex[0] == STAG_INVALID_ARGUMENT);
+            assert(stag_str_len(ex[1]) == 20 && !memcmp(stag_str_data(ex[1]), "String.of_char_array", 20));
+        }
+        r[0] = stag_rt_str_new(rt, (const uint8_t *)"abc", 3);
+    }
     r[1] = stag_rt_str_new(rt, (const uint8_t *)"x\0y", 3);
     stag_rt_exn_push(rt, &frame);
     if (!_setjmp(frame.state.env)) { stag_rt_read_file(rt, r[1]); abort(); }

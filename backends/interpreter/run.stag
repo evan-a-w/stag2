@@ -25,7 +25,13 @@ module Registers = struct
 end
 
 module Global = struct
-  type t = Runtime_only | Pending of B.t * option[Names.Binder.t] | Running | Aborted of string | Ready of V.t | Failed of V.t
+  type t =
+    | Runtime_only
+    | Pending of B.t * option[Names.Binder.t] * option[string]
+    | Running
+    | Aborted of string
+    | Ready of V.t
+    | Failed of V.t
 end
 
 module Frame = struct
@@ -33,7 +39,8 @@ module Frame = struct
     env : Registers.t;
     result : int;
     next : box[B.t];
-    initialising : option[int * option[Names.Binder.t]];
+    initialising : option[int * option[Names.Binder.t] * option[string]];
+    caller : option[string];
   }
 
   type t = Resume of resume | Handler of Registers.t * list[B.arm] * list[B.arm]
@@ -317,6 +324,40 @@ let primitive (host : host_io) next_cell output fn arg =
     V.Literal (L.String (Core.Char.to_string c))
   | V.Primitive P.String_length, V.Literal (L.String s) ->
     V.Literal (L.Int (String.length s))
+  | V.Primitive P.String_to_char_array, V.Literal (L.String s) ->
+    let n = String.length s in
+    let items = Array.make n (V.Literal (L.Char '\000')) in
+    let fill i =
+      match Int.lt i n with
+      | false -> ()
+      | true ->
+        items.[i] <- V.Literal (L.Char (String.get s i));
+        fill (Int.add i 1)
+    in
+    fill 0;
+    V.Array (Ptr.make {V.items = items; used = n; capacity = n})
+  | V.Primitive P.String_of_char_array, V.Array a ->
+    V.String_of_char_array a
+  | V.String_of_char_array a, V.Literal (L.Int pos) ->
+    V.String_of_char_array_pos (a, pos)
+  | V.String_of_char_array_pos (a, pos), V.Literal (L.Int len) ->
+    let arr_len = a.*.used in
+    (match (Int.lt pos 0, Int.lt len 0, Int.gt pos arr_len) with
+     | false, false, false ->
+       (match Int.gt len (Int.sub arr_len pos) with
+        | true -> invalid "String.of_char_array"
+        | false ->
+          let items = a.*.items in
+          let text =
+            Core.String.init
+              len
+              (fun i ->
+                 match items.[Int.add pos i] with
+                 | V.Literal (L.Char c) -> c
+                 | _ -> raise (Runtime_error "Invalid char array element"))
+          in
+          V.Literal (L.String text))
+     | _ -> invalid "String.of_char_array")
   | V.Primitive P.Print_endline, V.Literal (L.String s) ->
     emit (String.append s "\n")
   | V.Primitive P.Prerr_endline, V.Literal (L.String s) ->
@@ -533,9 +574,9 @@ let select value env arms =
   in
   choose arms
 
-let push env id (next : box[B.t]) stack =
+let push caller env id (next : box[B.t]) stack =
   let frame =
-    {Frame.env = env; result = id; next = next; initialising = None}
+    {Frame.env = env; result = id; next = next; initialising = None; caller = caller}
   in
   match next.* with
   | B.Return register ->
@@ -547,25 +588,27 @@ let push env id (next : box[B.t]) stack =
 module Program = Executable.Program
 
 exception Limit
+exception Limit_at of option[string] * list[Frame.t]
 
 let pending_globals globals =
-  Array.of_list (Core.List.map (fun code -> Global.Pending (code, None)) globals)
+  Array.of_list (Core.List.map (fun code -> Global.Pending (code, None, None)) globals)
 
 let initialise program = pending_globals (Program.globals program)
 
 type transition = Continue of Registers.t * B.t * list[Frame.t] | Done of V.t
 
-let unwind globals value frames =
+let unwind active globals value frames =
   match frames with
   | [] -> raise (Runtime_error (uncaught value))
   | Cons *(Frame.Resume f, rest) ->
+    active.* <- f.caller;
     (match f.initialising with
      | None -> ()
-     | Some (index, _) -> globals.[index] <- Global.Failed value);
-    unwind globals value rest
+     | Some (index, _, _) -> globals.[index] <- Global.Failed value);
+    unwind active globals value rest
   | Cons *(Frame.Handler (scope, _, arms), rest) ->
     match select value scope arms with
-    | None -> unwind globals value rest
+    | None -> unwind active globals value rest
     | Some (inner, branch) -> Continue (inner, branch, rest)
 
 let drive advance state =
@@ -598,10 +641,17 @@ let budget fuel check =
 
 let unlimited (_ : unit) = ()
 
-let evaluate_in host reflect spend output expect next_tag globals initial body =
+let evaluate_with host reflect spend profile initial_active output expect next_tag globals initial body =
   let next_cell = match reflect with None -> None | Some _ -> Some (Ptr.make 0) in
+  let active = Ptr.make initial_active in
+  let current_stack = Ptr.make [] in
   let step env block stack = Continue (env, block, stack) in
   let advance (env : Registers.t) (block : B.t) (stack : list[Frame.t]) =
+    (match profile with
+     | None -> ()
+     | Some sample ->
+       current_stack.* <- stack;
+       sample active.*);
     spend ();
     let get id = Registers.lookup env id in
     let dispatch value scope arms rest =
@@ -617,12 +667,19 @@ let evaluate_in host reflect spend output expect next_tag globals initial body =
        | Cons *(Frame.Handler (scope, arms, _), rest) ->
          dispatch value scope arms rest
        | Cons *(Frame.Resume f, rest) ->
+         active.* <- f.caller;
          let result = match f.initialising with
           | None -> value
-          | Some (index, owner) ->
+          | Some (index, owner, label) ->
+            let named =
+              match value, label with
+              | V.Closure (self, parameter, captured, code, _), Some _ ->
+                V.Closure (self, parameter, captured, code, label)
+              | _ -> value
+            in
             let result = match owner with
-              | None -> value
-              | Some id -> exported_code id value in
+              | None -> named
+              | Some id -> exported_code id named in
             globals.[index] <- Global.Ready result;
             result in
          step (Registers.bind f.env f.result result) f.next.* rest)
@@ -634,6 +691,7 @@ let evaluate_in host reflect spend output expect next_tag globals initial body =
         | None ->
           let message = V.Literal (L.String "index out of bounds") in
           unwind
+            active
             globals
             (V.Construct
                (V.Static Names.Binder.invalid_argument.slot, None, [|message|]))
@@ -645,18 +703,20 @@ let evaluate_in host reflect spend output expect next_tag globals initial body =
          | Global.Runtime_only ->
            raise (Runtime_error "A mutable toplevel is only available at runtime")
          | Global.Ready value -> resume value
-         | Global.Failed value -> unwind globals value stack
+         | Global.Failed value -> unwind active globals value stack
          | Global.Aborted message -> raise (Runtime_error message)
          | Global.Running ->
            raise (Runtime_error "Cyclic global initialisation")
-         | Global.Pending (code, owner) ->
+         | Global.Pending (code, owner, label) ->
            globals.[index] <- Global.Running;
            let frame = {
              Frame.env = env;
              result = id;
              next = next;
-             initialising = Some (index, owner);
+             initialising = Some (index, owner, label);
+             caller = active.*;
            } in
+           (match label with Some _ -> active.* <- label | None -> ());
            step M.empty code (Cons (Box.make (Frame.Resume frame, stack))))
       | B.Reference (reference, payload) ->
         resume (V.Reference (reference, Box.make (get payload)))
@@ -749,12 +809,12 @@ let evaluate_in host reflect spend output expect next_tag globals initial body =
             M.empty
             captures
         in
-        resume (V.Closure (self, arg, captured, code))
+        resume (V.Closure (self, arg, captured, code, active.*))
       | B.Select (source, arms) ->
-        dispatch (get source) env arms (push env id next stack)
+        dispatch (get source) env arms (push active.* env id next stack)
       | B.Handle (subject, values, raised) ->
         let handler = Frame.Handler (env, values, raised) in
-        step env subject.* (Cons (Box.make (handler, push env id next stack)))
+        step env subject.* (Cons (Box.make (handler, push active.* env id next stack)))
       | B.Call (fn, arg) ->
         let callee =
           match get fn with
@@ -770,25 +830,35 @@ let evaluate_in host reflect spend output expect next_tag globals initial body =
                (match describe reference with
                 | Error message -> raise (Runtime_error message)
                 | Ok fragment ->
-                  step M.empty (Program.entry fragment) (push env id next stack))
+                  step M.empty (Program.entry fragment) (push active.* env id next stack))
              | _ -> raise (Runtime_error "Expected a reflected type"))
-          | V.Primitive P.Raise -> unwind globals value stack
-          | V.Closure (self, parameter, captured, code) ->
+          | V.Primitive P.Raise -> unwind active globals value stack
+          | V.Closure (self, parameter, captured, code, label) ->
             let scope =
               match self with
               | None -> captured
               | Some k -> Registers.bind captured k callee
             in
+            let next_stack = push active.* env id next stack in
+            (match label with Some _ -> active.* <- label | None -> ());
             step
               (Registers.bind scope parameter value)
               code.*
-              (push env id next stack)
+              next_stack
           | _ ->
             match primitive host next_cell output callee value with
-            | exception Guest raised -> unwind globals raised stack
+            | exception Guest raised -> unwind active globals raised stack
             | result -> resume result
   in
-  drive advance (step initial body [])
+  match profile with
+  | None -> drive advance (step initial body [])
+  | Some _ ->
+    match drive advance (step initial body []) with
+    | value -> value
+    | exception Limit -> raise (Limit_at (active.*, current_stack.*))
+
+let evaluate_in host reflect spend output expect next_tag globals initial body =
+  evaluate_with host reflect spend None None output expect next_tag globals initial body
 
 let evaluate host fuel output expect next_tag globals body =
   let _ = evaluate_in host None (budget fuel unlimited) output expect next_tag globals M.empty body in
@@ -827,21 +897,113 @@ let stage_output target span constructor value =
        | None -> raise (Syntax_data.Invalid "Invalid macro scope"))
       | _ -> raise (Syntax_data.Invalid "Expected a scoped macro result")
 
+let format_span span =
+  let snap = Source.Span.snapshot span in
+  let pos = Source.Snapshot.position snap (Source.Span.start span) in
+  let file = Source.File_id.path (Source.Snapshot.file snap) in
+  let location =
+    Core.String.concat ":" [Int.to_string pos.line; Int.to_string (Int.add pos.column 1)]
+  in
+  match Core.String.is_empty file with
+  | true -> location
+  | false -> Core.String.concat ":" [file; location]
+
 let splice fuel target span constructor describe p =
   let output _ =
     raise (Runtime_error "Compile-time output requires an output sink")
   in
   let globals = pending_globals (Program.environment p) in
+  let assign_name pair =
+    match pair with
+    | index, name ->
+      match globals.[index] with
+      | Global.Pending (code, owner, _) ->
+        globals.[index] <- Global.Pending (code, owner, Some name)
+      | _ -> ()
+  in
+  Core.List.iter assign_name (Program.names p);
   let configure pair = match pair with
     | index, Program.Runtime_only -> globals.[index] <- Global.Runtime_only
     | index, Program.Code id ->
       (match globals.[index] with
-       | Global.Pending (code, _) -> globals.[index] <- Global.Pending (code, Some id)
+       | Global.Pending (code, _, label) -> globals.[index] <- Global.Pending (code, Some id, label)
        | _ -> raise (Runtime_error "Invalid code global")) in
   Core.List.iter configure (Program.access p);
+  let samples = Ptr.make M.empty in
+  let tick = Ptr.make 0 in
+  let record_sample name =
+    let key = match name with Some s -> s | None -> "<splice>" in
+    let prev = match M.find String.compare samples.* key with Some n -> n | None -> 0 in
+    samples.* <- M.add String.compare samples.* key (Int.add prev 1)
+  in
+  let profile name =
+    let n = tick.* in
+    tick.* <- Int.add n 1;
+    match Int.equal (Int.band n 255) 0 with
+    | true -> record_sample name
+    | false -> ()
+  in
+  let format_limit current frames =
+    let collect_frames cur stack =
+      let add_name acc opt =
+        match opt with
+        | None -> acc
+        | Some name ->
+          match acc with
+          | Cons *(prev, _) ->
+            (match String.equal prev name with true -> acc | false -> Cons (Box.make (name, acc)))
+          | [] -> [name]
+      in
+      let loop count acc rest =
+        match Int.ge count 6, rest with
+        | true, _ | _, [] -> Core.List.rev acc
+        | false, Cons *(Frame.Resume f, tail) ->
+          let next = add_name acc f.caller in
+          loop (Core.List.length next) next tail
+        | false, Cons *(Frame.Handler (_, _, _), tail) ->
+          loop count acc tail
+      in
+      let initial = add_name [] cur in
+      loop (Core.List.length initial) initial stack
+    in
+    let top_frames = collect_frames current frames in
+    let hottest =
+      let pick name count best =
+        match best with
+        | None -> Some (name, count)
+        | Some (_, best_count) ->
+          match Int.gt count best_count with
+          | true -> Some (name, count)
+          | false -> best
+      in
+      match M.fold pick samples.* None with
+      | Some (name, _) -> name
+      | None -> match current with Some name -> name | None -> "<splice>"
+    in
+    let frames_text =
+      match top_frames with
+      | [] -> "<splice>"
+      | xs -> Core.String.concat " -> " xs
+    in
+    Core.String.concat
+      ""
+      [
+        "Splice instruction limit exceeded (limit: ";
+        Int.to_string fuel;
+        " steps at ";
+        format_span span;
+        "; active frames: ";
+        frames_text;
+        "; hottest enclosing global: ";
+        hottest;
+        "; increase via (splice_fuel N) in stag-project or --splice-fuel N)";
+      ]
+  in
   match
-    stage_output target span constructor (evaluate_in sandboxed (Some describe)
+    stage_output target span constructor (evaluate_with sandboxed (Some describe)
       (budget (Some fuel) unlimited)
+      (Some profile)
+      (Some "<splice>")
       output
       unexpected
       (Ptr.make 0)
@@ -852,7 +1014,8 @@ let splice fuel target span constructor describe p =
   | result -> Ok result
   | exception Runtime_error message -> Error message
   | exception Syntax_data.Invalid message -> Error message
-  | exception Limit -> Error "Splice instruction limit exceeded"
+  | exception Limit -> Error (format_limit (Some "<splice>") [])
+  | exception Limit_at (current, frames) -> Error (format_limit current frames)
 
 (* Only immutable projections cross the VM boundary. In particular no
    caller can replace a field of a shared tuple or retain a raw cell. *)
@@ -970,7 +1133,7 @@ let prepare (vm : instance) body diagnostic =
     let evaluate p fuel =
       let globals = vm.globals in
       Program.install p (Array.length globals)
-        (fun code -> Array.push globals (Global.Pending (code, None)));
+        (fun code -> Array.push globals (Global.Pending (code, None, None)));
       (* A partially executed initialiser may already have produced effects.
          Never retry it implicitly after interruption. *)
       let abort message =

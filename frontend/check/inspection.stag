@@ -19,6 +19,10 @@ let intern compare =
       next.* <- Core.Int.succ index;
       index
 
+type spine_frame =
+  | Spine_let of E.t * E.t * E.t
+  | Spine_seq of E.t * E.t * E.t
+
 let tree (env : Scope.t) span index literal share (root : E.t) =
   let s = env.services.solver in
   let binders = intern Names.Binder.compare in
@@ -92,20 +96,76 @@ let tree (env : Scope.t) span index literal share (root : E.t) =
   let pat_ty = named "pattern" in
   let arm_ty = named "arm" in
   let field_ty = V.named env ["Typed"; "Field"] in
+  let origin_ty = V.named env ["Typed"; "Origin"] in
   let typed name = V.construct env span ["Typed"; name] in
+  let helper_fn param_tys build_body =
+    let make_param ty =
+      let id = Scope.symbol env "" in
+      let mode = Flow.fresh s in
+      (id, ty, Flow.reference s span (E.D.Var (id, E.mono)) ty mode)
+    in
+    let params = L.map make_param param_tys in
+    let body : E.t = build_body (L.map (fun t -> match t with _, _, v -> v) params) in
+    let fn_ty =
+      L.fold_left
+        (fun ret t -> match t with _, ty, _ -> Solver.arrow s ty ret)
+        body.ty
+        (L.rev params)
+    in
+    let ids = L.map (fun t -> match t with id, _, _ -> Some id) params in
+    share (make (E.D.Fun (ids, body)) fn_ty)
+  in
+  let apply_fn fn args =
+    L.fold_left
+      (fun (f : E.t) (arg : E.t) ->
+         match Solver.view s f.ty with
+         | T.Arrow (pair, _) ->
+           (match pair.* with
+            | _, result -> make (E.D.Apply (f, arg)) result)
+         | _ -> raise (Failure "Inspection: expected helper function type"))
+      fn
+      args
+  in
   let boxed (value : E.t) =
     let fn = make (E.primitive Types.Primitive.Box_make)
       (Solver.arrow s value.ty (Solver.make s (T.Box value.ty))) in
     make (E.D.Apply (fn, value)) (Solver.make s (T.Box value.ty))
   in
   let unit_value = make (E.D.Literal Syntax.Literal.Unit) (Solver.make s T.Unit) in
+  let compare_origin a b =
+    match a, b with
+    | (r1, p1, f1), (r2, p2, f2) ->
+      match String.compare r1 r2 with
+      | 0 ->
+        (match String.compare p1 p2 with
+         | 0 -> Int.compare f1 f2
+         | c -> c)
+      | c -> c
+  in
+  let origin_helpers = Ptr.make M.empty in
   let origin loc =
     let snapshot = Source.Span.snapshot loc in
     let file = Source.Snapshot.file snapshot in
-    let revision = number (Source.Snapshot.fingerprint snapshot) in
-    typed "Origin" "Source"
-      [text (Source.File_id.root file); text (Source.File_id.path file); revision;
-       number (Source.Span.start loc); number (Source.Span.stop loc)]
+    let root_name = Source.File_id.root file in
+    let path_name = Source.File_id.path file in
+    let revision = Source.Snapshot.fingerprint snapshot in
+    let key = (root_name, path_name, revision) in
+    let fn =
+      match M.find compare_origin origin_helpers.* key with
+      | Some f -> f
+      | None ->
+        let f =
+          helper_fn [integer; integer] (fun params ->
+            match params with
+            | [st; sp] ->
+              typed "Origin" "Source"
+                [text root_name; text path_name; number revision; st; sp]
+            | _ -> raise (Failure "Inspection: expected origin parameters"))
+        in
+        origin_helpers.* <- M.add compare_origin origin_helpers.* key f;
+        f
+    in
+    apply_fn fn [number (Source.Span.start loc); number (Source.Span.stop loc)]
   in
   let field step =
     match step with
@@ -142,48 +202,43 @@ let tree (env : Scope.t) span index literal share (root : E.t) =
     in
     build "pattern" "Pattern" [describe p.ty; origin p.span; boxed d]
   in
-  let visit (e : E.t) =
-    let node d = build "t" "Node" [describe e.ty; origin e.span; unit_value; boxed d] in
-    let form name xs = node (desc name xs) in
+  let form_helpers = Ptr.make M.empty in
+  let visit (root_e : E.t) =
+    let form_with ty_v loc_v name (xs : list[E.t]) =
+      let fn =
+        match M.find String.compare form_helpers.* name with
+        | Some f -> f
+        | None ->
+          let arg_tys = L.map (fun (x : E.t) -> x.ty) xs in
+          let param_tys =
+            Cons (Box.make (shape_ty, Cons (Box.make (origin_ty, arg_tys))))
+          in
+          let f =
+            helper_fn param_tys (fun params ->
+              match params with
+              | Cons *(ty_p, Cons *(loc_p, arg_vs)) ->
+                build "t" "Node" [ty_p; loc_p; unit_value; boxed (desc name arg_vs)]
+              | _ -> raise (Failure "Inspection: expected form parameters"))
+          in
+          form_helpers.* <- M.add String.compare form_helpers.* name f;
+          f
+      in
+      apply_fn fn (Cons (Box.make (ty_v, Cons (Box.make (loc_v, xs)))))
+    in
+    let form_for (e : E.t) name (xs : list[E.t]) =
+      form_with (describe e.ty) (origin e.span) name xs
+    in
     let items xs = V.list env span node_ty (L.map visit xs) in
-    let extension name args =
+    let extension (e : E.t) name args =
       let extra = V.construct_named env span ["Typed"; "Rep"] "extension" name args in
-      form "Extension" [extra]
+      form_for e "Extension" [extra]
     in
     let global r = typed "Reference" "Global" [Reference.make env span r] in
     let arms xs =
       let arm (a : E.arm) = build "arm" "Arm" [pattern a.pattern; visit a.body; origin a.arm_span] in
       V.list env span arm_ty (L.map arm xs)
     in
-    match e.desc.* with
-    | E.D.Extension (E.X.Residual _) -> Code_view.sealed env span
-    | E.D.Extension (E.X.Deferred slot) ->
-      (match slot.* with
-       | Some child -> visit child
-       | None -> extension "Opaque" [items []])
-    | E.D.Extension (E.X.Code (_, _, _)) -> extension "Quote" []
-    | E.D.Extension (E.X.Hole i) -> extension "Hole" [number i]
-    | E.D.Extension (E.X.Reference (_, _)) -> extension "Opaque" [items []]
-    | E.D.Var (id, inst) | E.D.Extension (E.X.Readonly_cell (id, inst)) ->
-      let r =
-        match M.mem Names.Binder.compare index id with
-        | false -> typed "Reference" "Local" [binder id; text id.name]
-        | true -> global (Names.Reference.Value id)
-      in
-      let args =
-        match Freeze.type_arguments s id inst with
-        | Some xs -> typed "Instantiation" "Arguments" [shapes (L.map describe xs)]
-        | None -> typed "Instantiation" "Unavailable" []
-      in
-      form "Var" [r; args]
-    | E.D.Extension (E.X.Primitive (_, Some (modules, name))) ->
-      form "Var" [global (Names.Reference.Primitive (modules, name)); typed "Instantiation" "Unavailable" []]
-    | E.D.Literal x -> form "Literal" [literal x]
-    | E.D.Apply (f, x) -> form "Apply" [visit f; visit x]
-    | E.D.Fun (params, body) ->
-      let opt = Solver.make s (T.Named ((V.option_declaration env).id, [integer])) in
-      form "Fun" [V.list env span opt (L.map optional params); visit body]
-    | E.D.Let (b, body) ->
+    let make_binding (b : E.binding) =
       let param (p : Types.Scheme.parameter) = variable p.id in
       let keys = V.list env span integer (L.map param b.scheme.quantified) in
       let kind =
@@ -193,37 +248,96 @@ let tree (env : Scope.t) span index literal share (root : E.t) =
         | Syntax.Ast.Expr.Mutable -> "Mutable"
       in
       let scheme = typed "Scheme" "Scheme" [typed "Kind" kind []; keys; describe b.scheme.body] in
-      let binding = build "binding" "Binding"
-        [optional b.name; scheme; visit b.value; origin b.binding_span] in
-      form "Let" [binding; visit body]
-    | E.D.Coroutine (id, p, body) -> form "Coroutine" [binder id; pattern p; visit body]
-    | E.D.Match (x, cases) -> form "Match" [visit x; arms cases]
-    | E.D.Handle (x, cases, errors) -> form "Handle" [visit x; arms cases; arms errors]
-    | E.D.Field (x, step) -> form "Field" [visit x; field step]
-    | E.D.Record (base, layout, fields) ->
-      let shape =
-        match layout with
-        | E.Shape.Nominal n -> typed "Record" "Nominal" [number n]
-        | E.Shape.Structural names -> typed "Record" "Structural" [V.list env span string (L.map text names)]
-      in
-      let entry pair = match pair with k, v -> V.tuple env span [field k; visit v] in
-      let ty = Solver.make s (T.Tuple [field_ty; node_ty]) in
-      form "Record" [V.optional env span node_ty (Core.Option.map visit base); shape;
-                     V.list env span ty (L.map entry fields)]
-    | E.D.Tuple xs -> form "Tuple" [items xs]
-    | E.D.Construct (c, xs) -> form "Construct" [tag c; items xs]
-    | E.D.Poly_variant (label, x) -> form "Poly_variant" [text label; visit x]
-    | E.D.Array xs -> form "Array" [items xs]
-    | E.D.Index (a, i) -> form "Index" [visit a; visit i]
-    | E.D.Index_set (a, i, x) -> form "Index_set" [visit a; visit i; visit x]
-    | E.D.Seq (x, y) -> form "Seq" [visit x; visit y]
-    | E.D.Extension (E.X.Describe) | E.D.Extension (E.X.Size_of) | E.D.Extension (E.X.Region _) | E.D.Extension (E.X.Exclave _)
-    | E.D.Extension (E.X.Suspension (_, _)) | E.D.Extension (E.X.Suspend_loop (_, _, _, _)) | E.D.Extension (E.X.Suspend_jump (_, _))
-    | E.D.Extension (E.X.Yield _) | E.D.Extension (E.X.Yield_from (_, _, _, _)) | E.D.Extension (E.X.Expect _) | E.D.Extension (E.X.Offset _)
-    | E.D.Extension (E.X.Foreign _) | E.D.Extension (E.X.Primitive (_, None)) | E.D.Extension (E.X.Fresh_tag _) | E.D.Extension (E.X.Array_cell (_, _))
-    | E.D.Extension (E.X.Field_cell (_, _)) | E.D.Extension (E.X.Load _) | E.D.Extension (E.X.Store (_, _)) | E.D.Extension (E.X.Deref _) ->
-      let children = Ptr.make [] in
-      E.iter_children (fun x -> children.* <- Cons (Box.make (x, children.*))) e;
-      extension "Opaque" [items (L.rev children.*)]
+      build "binding" "Binding"
+        [optional b.name; scheme; visit b.value; origin b.binding_span]
+    in
+    let visit_leaf (e : E.t) =
+      let form name xs = form_for e name xs in
+      match e.desc.* with
+      | E.D.Extension (E.X.Residual _) -> share (Code_view.sealed env span)
+      | E.D.Extension (E.X.Deferred _) -> extension e "Opaque" [items []]
+      | E.D.Extension (E.X.Code (_, _, _)) -> extension e "Quote" []
+      | E.D.Extension (E.X.Hole i) -> extension e "Hole" [number i]
+      | E.D.Extension (E.X.Reference (_, _)) -> extension e "Opaque" [items []]
+      | E.D.Var (id, inst) | E.D.Extension (E.X.Readonly_cell (id, inst)) ->
+        let r =
+          match M.mem Names.Binder.compare index id with
+          | false -> typed "Reference" "Local" [binder id; text id.name]
+          | true -> global (Names.Reference.Value id)
+        in
+        let args =
+          match Freeze.type_arguments s id inst with
+          | Some xs -> typed "Instantiation" "Arguments" [shapes (L.map describe xs)]
+          | None -> typed "Instantiation" "Unavailable" []
+        in
+        form "Var" [r; args]
+      | E.D.Extension (E.X.Primitive (_, Some (modules, name))) ->
+        form "Var" [global (Names.Reference.Primitive (modules, name)); typed "Instantiation" "Unavailable" []]
+      | E.D.Literal x -> form "Literal" [literal x]
+      | E.D.Apply (f, x) -> form "Apply" [visit f; visit x]
+      | E.D.Fun (params, body) ->
+        let opt = Solver.make s (T.Named ((V.option_declaration env).id, [integer])) in
+        form "Fun" [V.list env span opt (L.map optional params); visit body]
+      | E.D.Coroutine (id, p, body) -> form "Coroutine" [binder id; pattern p; visit body]
+      | E.D.Match (x, cases) -> form "Match" [visit x; arms cases]
+      | E.D.Handle (x, cases, errors) -> form "Handle" [visit x; arms cases; arms errors]
+      | E.D.Field (x, step) -> form "Field" [visit x; field step]
+      | E.D.Record (base, layout, fields) ->
+        let shape =
+          match layout with
+          | E.Shape.Nominal n -> typed "Record" "Nominal" [number n]
+          | E.Shape.Structural names -> typed "Record" "Structural" [V.list env span string (L.map text names)]
+        in
+        let entry pair = match pair with k, v -> V.tuple env span [field k; visit v] in
+        let ty = Solver.make s (T.Tuple [field_ty; node_ty]) in
+        form "Record" [V.optional env span node_ty (Core.Option.map visit base); shape;
+                       V.list env span ty (L.map entry fields)]
+      | E.D.Tuple xs -> form "Tuple" [items xs]
+      | E.D.Construct (c, xs) -> form "Construct" [tag c; items xs]
+      | E.D.Poly_variant (label, x) -> form "Poly_variant" [text label; visit x]
+      | E.D.Array xs -> form "Array" [items xs]
+      | E.D.Index (a, i) -> form "Index" [visit a; visit i]
+      | E.D.Index_set (a, i, x) -> form "Index_set" [visit a; visit i; visit x]
+      | E.D.Let (_, _) | E.D.Seq (_, _) ->
+        raise (Failure "Inspection: unexpected spine node in leaf")
+      | E.D.Extension (E.X.Describe) | E.D.Extension (E.X.Size_of) | E.D.Extension (E.X.Region _) | E.D.Extension (E.X.Exclave _)
+      | E.D.Extension (E.X.Suspension (_, _)) | E.D.Extension (E.X.Suspend_loop (_, _, _, _)) | E.D.Extension (E.X.Suspend_jump (_, _))
+      | E.D.Extension (E.X.Yield _) | E.D.Extension (E.X.Yield_from (_, _, _, _)) | E.D.Extension (E.X.Expect _) | E.D.Extension (E.X.Offset _)
+      | E.D.Extension (E.X.Foreign _) | E.D.Extension (E.X.Primitive (_, None)) | E.D.Extension (E.X.Fresh_tag _) | E.D.Extension (E.X.Array_cell (_, _))
+      | E.D.Extension (E.X.Field_cell (_, _)) | E.D.Extension (E.X.Load _) | E.D.Extension (E.X.Store (_, _)) | E.D.Extension (E.X.Deref _) ->
+        let children = Ptr.make [] in
+        E.iter_children (fun x -> children.* <- Cons (Box.make (x, children.*))) e;
+        extension e "Opaque" [items (L.rev children.*)]
+    in
+    let peel frames (cur : E.t) =
+      match cur.desc.* with
+      | E.D.Extension (E.X.Deferred slot) ->
+        (match slot.* with
+         | Some child -> peel frames child
+         | None -> (frames, visit_leaf cur))
+      | E.D.Let (b, body) ->
+        let ty_v = describe cur.ty in
+        let loc_v = origin cur.span in
+        let binding = share (make_binding b) in
+        peel (Cons (Box.make (Spine_let (ty_v, loc_v, binding), frames))) body
+      | E.D.Seq (x, y) ->
+        let ty_v = describe cur.ty in
+        let loc_v = origin cur.span in
+        let first = share (visit x) in
+        peel (Cons (Box.make (Spine_seq (ty_v, loc_v, first), frames))) y
+      | _ -> (frames, visit_leaf cur)
+    in
+    let wrap acc frame =
+      match frame with
+      | Spine_let (ty_v, loc_v, binding) ->
+        share (form_with ty_v loc_v "Let" [binding; acc])
+      | Spine_seq (ty_v, loc_v, first) ->
+        share (form_with ty_v loc_v "Seq" [first; acc])
+    in
+    match peel [] root_e with
+    | frames, leaf ->
+      match frames with
+      | [] -> leaf
+      | Cons _ -> L.fold_left wrap (share leaf) frames
   in
   visit root

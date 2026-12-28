@@ -91,6 +91,8 @@ int64_t stag_rt_string_compare(stag_rt_t *rt, stag_str_t x, stag_str_t y);
 stag_str_t stag_rt_string_append(stag_rt_t *rt, stag_str_t x, stag_str_t y);
 stag_str_t stag_rt_string_sub(stag_rt_t *rt, stag_str_t x, int64_t y, int64_t z);
 stag_str_t stag_rt_string_concat(stag_rt_t *rt, stag_str_t x, stag_str_t y);
+stag_str_t stag_rt_string_of_char_array(stag_rt_t *rt, uint64_t arr, int64_t pos, int64_t len);
+uint64_t stag_rt_string_to_char_array(stag_rt_t *rt, stag_str_t s);
 stag_str_t stag_rt_int_to_string(stag_rt_t *rt, int64_t x);
 stag_str_t stag_rt_char_to_string(stag_rt_t *rt, uint8_t x);
 uint8_t stag_rt_char_of_code(stag_rt_t *rt, int64_t x);

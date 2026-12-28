@@ -169,6 +169,33 @@ stag_str_t stag_rt_string_sub(stag_rt_t *rt, stag_str_t x, int64_t y, int64_t z)
     if (z) memcpy(out, stag_str_data(x) + y, (size_t)z);
     return (uintptr_t)out;
 }
+stag_str_t stag_rt_string_of_char_array(stag_rt_t *rt, uint64_t arr, int64_t pos, int64_t len) {
+    const uint64_t *header = (const uint64_t *)(uintptr_t)arr;
+    uint64_t arr_len = header[0];
+    if (pos < 0 || len < 0 || (uint64_t)pos > arr_len || (uint64_t)len > arr_len - (uint64_t)pos)
+        stag_rt_invalid(rt, str(rt, "String.of_char_array"));
+    uint64_t *slots = push_pair(rt, arr, 0);
+    uint8_t *out = stag_rt_gc_alloc(rt, stag_header_bytes((size_t)len));
+    const uint64_t *cur = (const uint64_t *)(uintptr_t)slots[0];
+    const uint8_t *data = (const uint8_t *)(uintptr_t)cur[2];
+    if (len) memcpy(out, data + (size_t)pos, (size_t)len);
+    stag_rt_shadow_pop(rt);
+    return (uintptr_t)out;
+}
+uint64_t stag_rt_string_to_char_array(stag_rt_t *rt, stag_str_t s) {
+    size_t n = stag_str_len(s);
+    if (n > UINT32_MAX) stag_rt_invalid(rt, str(rt, "String.to_char_array"));
+    uint64_t *slots = push_pair(rt, s, 0);
+    uint8_t *buf = stag_rt_gc_alloc(rt, stag_header_bytes(n));
+    if (n) memcpy(buf, stag_str_data(slots[0]), n);
+    slots[1] = (uintptr_t)buf;
+    uint64_t *arr = stag_rt_gc_alloc(rt, stag_header_inline(3, 4));
+    arr[0] = (uint64_t)n;
+    arr[1] = (uint64_t)n;
+    arr[2] = slots[1];
+    stag_rt_shadow_pop(rt);
+    return (uintptr_t)arr;
+}
 stag_str_t stag_rt_int_to_string(stag_rt_t *rt, int64_t x) {
     char buf[32];
     snprintf(buf, sizeof buf, "%" PRId64, x);
