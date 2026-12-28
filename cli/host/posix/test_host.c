@@ -307,12 +307,47 @@ static void async_processes(void) {
   assert(!host_wait_any(encode_ids(&p4, 1), INT64_MAX, &out_id, &out_status));
   assert(out_id == p4 && out_status == 0);
 
+  /* host_spawn_async_env overrides and adds env vars without mutating parent. */
+  {
+    assert(!setenv("STAG_TEST_ENV_A", "parent", 1));
+    unsetenv("STAG_TEST_ENV_B");
+    struct frame ef = {0};
+    assert(!append(&ef, "STAG_TEST_ENV_A"));
+    assert(!append(&ef, "childA"));
+    assert(!append(&ef, "STAG_TEST_ENV_B"));
+    assert(!append(&ef, "childB"));
+    Str env_bytes = stag_str_new(ef.data, ef.size);
+    free(ef.data);
+    int64_t p5 = 0;
+    assert(!host_spawn_async_env(
+        redirected(chars(exe), "check_env", "/dev/null", "env.out", "/dev/null"),
+        env_bytes, &p5));
+    assert(!host_wait_any(encode_ids(&p5, 1), 5000, &out_id, &out_status));
+    assert(out_id == p5 && out_status == 0);
+    assert(!strcmp(getenv("STAG_TEST_ENV_A"), "parent"));
+    assert(!getenv("STAG_TEST_ENV_B"));
+    /* Invalid env key with '=' rejected with EINVAL. */
+    struct frame bad = {0};
+    assert(!append(&bad, "A=B"));
+    assert(!append(&bad, "v"));
+    Str bad_bytes = stag_str_new(bad.data, bad.size);
+    free(bad.data);
+    assert(host_spawn_async_env(
+        redirected(chars(exe), "check_env", "/dev/null", "/dev/null", "/dev/null"),
+        bad_bytes, &p5) == EINVAL);
+  }
+
   /* Zero zombies left behind. */
   assert(waitpid(-1, NULL, WNOHANG) < 0 && errno == ECHILD);
 }
 
 int main(int argc, char **argv) {
   if (argc == 2) {
+    if (!strcmp(argv[1], "check_env")) {
+      const char *a = getenv("STAG_TEST_ENV_A");
+      const char *b = getenv("STAG_TEST_ENV_B");
+      return (a && !strcmp(a, "childA") && b && !strcmp(b, "childB")) ? 0 : 1;
+    }
     if (!strcmp(argv[1], "terminal")) {
       for (int i = 0; i < 3; ++i)
         if (isatty(i)) return tcgetpgrp(i) != getpgrp();

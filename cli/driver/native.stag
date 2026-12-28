@@ -18,10 +18,56 @@ let version = "native-mono-v1"
 let backend_key opt =
   key [version; Opt_level.flag opt; (match Opt_level.optimise opt with true -> "opt" | false -> "plain")]
 
+let cached_clang_version = Ptr.make None
+let clang_version dir =
+  match cached_clang_version.* with
+  | Some v -> v
+  | None ->
+    let v = Linker.compile dir ["--version"] "" in
+    cached_clang_version.* <- Some v;
+    v
+
+let cached_tool = Ptr.make None
 let tool dir =
-  let pair item = match item with name, value -> [name; value] in
-  key (L.append [version; A.clang (); Linker.compile dir ["--version"] ""]
-         (L.concat_map pair (Io.compiler_env ())))
+  match cached_tool.* with
+  | Some k -> k
+  | None ->
+    let pair item = match item with name, value -> [name; value] in
+    let ld = match A.ld () with Some v -> v | None -> "" in
+    let k = key (concat [[version; A.clang (); clang_version dir; ld];
+                         Linker.ld_flags ();
+                         L.concat_map pair (Io.compiler_env ())]) in
+    cached_tool.* <- Some k;
+    k
+
+let tool_key (_ : unit) =
+  match cached_tool.* with
+  | Some k -> k
+  | None -> Io.with_dir "stag-tool-" tool
+
+let cached_runtime_a_digest = Ptr.make None
+let runtime_a_digest (_ : unit) =
+  match cached_runtime_a_digest.* with
+  | Some d -> d
+  | None ->
+    let d = P.digest (read_file (A.runtime_a ())) in
+    cached_runtime_a_digest.* <- Some d;
+    d
+
+let cached_jit_digest = Ptr.make None
+let jit_digest (_ : unit) =
+  match cached_jit_digest.* with
+  | Some d -> d
+  | None ->
+    let path = A.jit () in
+    let d = match Io.is_file path with true -> P.digest (read_file path) | false -> path in
+    cached_jit_digest.* <- Some d;
+    d
+
+let effective_lto units lto =
+  match units, lto with
+  | [_], _ -> Native_inputs.No_lto
+  | _, m -> m
 
 (* Compile privately, then publish atomically. A read-only cache is optional. *)
 let artefact publish dir cache name build =
@@ -94,9 +140,8 @@ let compiler_key dir (inputs : Native_inputs.t) =
   | None | Some "" -> ""
   | Some _ -> tool dir
 
-let compile_bitcode dir compiler (inputs : Native_inputs.t) =
+let preprocess_c dir (inputs : Native_inputs.t) =
   let common = [Opt_level.flag inputs.opt; Linker.quiet; "-pthread"; "-fPIC"] in
-  let options = L.append common ["-x"; "cpp-output"; "-c"; "-emit-llvm"; "-"] in
   let files = Array.to_list inputs.c_sources in
   let path i suffix = Path.join dir (S.append (Int.to_string i) suffix) in
   let preprocess i file =
@@ -104,8 +149,13 @@ let compile_bitcode dir compiler (inputs : Native_inputs.t) =
     {Clang_jobs.args = args; input = D.Null; output = D.File (path i ".i")}
   in
   Clang_jobs.run dir inputs.jobs (L.mapi preprocess files);
-  let bitcode i _file =
-    let input = path i ".i" in
+  (common, L.mapi (fun i _ -> path i ".i") files)
+
+let compile_bitcode dir compiler (inputs : Native_inputs.t) =
+  match preprocess_c dir inputs with common, i_files ->
+  let options = L.append common ["-x"; "cpp-output"; "-c"; "-emit-llvm"; "-"] in
+  let path i suffix = Path.join dir (S.append (Int.to_string i) suffix) in
+  let bitcode i input =
     let output = path i ".bc" in
     let cached =
       match inputs.cache_dir with
@@ -128,7 +178,7 @@ let compile_bitcode dir compiler (inputs : Native_inputs.t) =
       (match Io.is_file target with true -> (None, fun (_ : unit) -> target) | false -> compile ())
     | None -> compile ()
   in
-  let plans = L.mapi bitcode files in
+  let plans = L.mapi bitcode i_files in
   Clang_jobs.run dir inputs.jobs (L.filter_map (fun plan -> match plan with cmd, _ -> cmd) plans);
   L.map (fun plan -> match plan with _, finish -> finish ()) plans
 
@@ -161,7 +211,7 @@ let run_jit bytes args timeout inputs =
 let compile_objects dir (inputs : Native_inputs.t) =
   let compile i file =
     let output = Path.join dir (S.concat "" ["source-"; Int.to_string i; ".o"]) in
-    let args = concat [[Opt_level.flag inputs.opt; Linker.quiet; "-pthread"];
+    let args = concat [[Opt_level.flag inputs.opt; Linker.quiet; "-pthread"; "-fPIC"];
                        preprocessing inputs.opt;
                        ["-I"; A.include_dir (); "-c"; source file; "-o"; output]] in
     ({Clang_jobs.args = args; input = D.Null; output = D.Null}, output)
@@ -170,7 +220,7 @@ let compile_objects dir (inputs : Native_inputs.t) =
   Clang_jobs.run dir inputs.jobs (L.map (fun plan -> match plan with cmd, _ -> cmd) plans);
   L.map (fun plan -> match plan with _, path -> path) plans
 
-let link_units output units lto (inputs : Native_inputs.t) =
+let link_units_with runtime_opt output units lto (inputs : Native_inputs.t) =
   Io.attempt (fun _ -> Io.with_dir "stag-link-" (fun dir ->
     let level = Opt_level.flag inputs.opt in
     let path i suffix = Path.join dir (S.concat "" ["unit-"; Int.to_string i; suffix]) in
@@ -180,16 +230,21 @@ let link_units output units lto (inputs : Native_inputs.t) =
       file
     in
     let files = L.mapi write units in
+    let eff_lto = effective_lto files lto in
     let names = Array.to_list inputs.c_libraries in
-    let runtime = match Linker.resolve dir names with _, paths -> paths in
+    let runtime =
+      match runtime_opt with
+      | Some paths -> paths
+      | None -> match Linker.resolve dir names with _, paths -> paths
+    in
     let tail = concat [Linker.flags (); runtime; L.map Linker.library names; Linker.runtime_args (); ["-o"; source output]] in
-    let flags = match lto with Native_inputs.No_lto -> [] | Native_inputs.Thin -> ["-flto=thin"] in
-    let link_flags = match lto with
+    let flags = match eff_lto with Native_inputs.No_lto -> [] | Native_inputs.Thin -> ["-flto=thin"] in
+    let link_flags = match eff_lto with
       | Native_inputs.No_lto -> []
       | Native_inputs.Thin -> ["-flto=thin"; S.append "-flto-jobs=" (Int.to_string inputs.jobs)]
     in
     let link first objects =
-      let code = match L.tl_exn files, lto with
+      let code = match L.tl_exn files, eff_lto with
         | [], Native_inputs.No_lto -> [first]
         | rest, _ ->
           let compile i file =
@@ -201,7 +256,9 @@ let link_units output units lto (inputs : Native_inputs.t) =
           Clang_jobs.run dir inputs.jobs (L.mapi compile (Cons (Box.make (first, rest))));
           L.mapi (fun i _ -> path i ".o") files
       in
-      invoke (concat [[A.clang (); level; Linker.quiet; "-Wno-override-module"]; link_flags;
+      Io.ensure_directory (Path.dirname output);
+      invoke (concat [[A.clang (); level; Linker.quiet; "-Wno-override-module"];
+                      Linker.ld_flags (); link_flags;
                       code; ["-pthread"]; objects; tail]) 0
     in
     let file = L.hd_exn files in
@@ -214,4 +271,140 @@ let link_units output units lto (inputs : Native_inputs.t) =
       (match status with 0 -> link linked [] | _ -> status)
     | _ -> link file (compile_objects dir inputs)))
 
+let link_units output units lto inputs = link_units_with None output units lto inputs
+
 let link_native output bytes inputs = link_units output [bytes] Native_inputs.No_lto inputs
+
+type binary_request = {
+  units : list[string];
+  lto : Native_inputs.lto;
+  inputs : Native_inputs.t;
+  fallback_dir : string;
+}
+
+let binary_hash (req : binary_request) eff_lto =
+  let w = W.create () in
+  W.string w "native-aot-bin-v1";
+  W.string w version;
+  W.string w (tool_key ());
+  W.string w (runtime_a_digest ());
+  W.string w (Opt_level.flag req.inputs.opt);
+  W.string w (match eff_lto with Native_inputs.No_lto -> "none" | Native_inputs.Thin -> "thin");
+  W.u32le w (L.length req.units);
+  L.iter (fun u -> W.string w (P.digest u)) req.units;
+  (match Array.length req.inputs.c_sources with
+   | 0 -> W.u32le w 0
+   | n ->
+     W.u32le w n;
+     (match Opt_level.optimise req.inputs.opt with
+      | true -> W.string w (jit_digest ())
+      | false -> ());
+     Io.with_dir "stag-cprep-" (fun dir ->
+       match preprocess_c dir req.inputs with _, i_files ->
+       L.iter (fun path -> W.string w (P.digest (read_file path))) i_files));
+  let runtime =
+    match Array.length req.inputs.c_libraries with
+    | 0 -> W.u32le w 0; []
+    | _ ->
+      W.u32le w 1;
+      let names = Array.to_list req.inputs.c_libraries in
+      Io.with_dir "stag-lres-" (fun dir ->
+        match Linker.resolve dir names with resolved, runtime ->
+        W.list w W.string (Linker.flags ());
+        W.list w W.string runtime;
+        W.list w (fun w item ->
+          match item with
+          | name, None -> W.u8 w 0; W.string w name
+          | name, Some file ->
+            W.u8 w 1;
+            W.string w name;
+            W.string w file;
+            W.string w (P.digest (read_file file)))
+          resolved;
+        runtime)
+  in
+  (P.digest (W.finish w), runtime)
+
+let publish_local local target_opt =
+  match target_opt with
+  | None -> Ok local
+  | Some target ->
+    match Io.publish_cache P.publish_executable target (read_file local) with
+    | true ->
+      let _ = P.remove local in
+      Ok target
+    | false -> Ok local
+
+type planned_binary =
+  | Ready of result[string, string]
+  | Fast_link of (unit -> result[string, string])
+  | Full_link of binary_request * Native_inputs.lto * string * option[string] * option[list[string]]
+
+let ensure_binaries jobs requests =
+  Io.with_dir "stag-bin-link-" (fun work_dir ->
+    let batch = Host.Process_batch.create (Core.Int.max 1 jobs) in
+    let has_fast = Ptr.make false in
+    let schedule_miss idx (req : binary_request) eff_lto target_opt runtime_opt =
+      let local = Path.join req.fallback_dir (S.append "bin-" (Int.to_string idx)) in
+      match req.units, Array.length req.inputs.c_sources, eff_lto with
+      | [ir], 0, Native_inputs.No_lto ->
+        has_fast.* <- true;
+        let ir_path = Path.join work_dir (S.concat "" ["u-"; Int.to_string idx; ".ll"]) in
+        let err_path = Path.join work_dir (S.concat "" ["err-"; Int.to_string idx]) in
+        write_file ir_path ir;
+        let names = Array.to_list req.inputs.c_libraries in
+        let runtime =
+          match runtime_opt with
+          | Some paths -> paths
+          | None -> match Linker.resolve work_dir names with _, paths -> paths
+        in
+        let args = concat [
+          [A.clang (); Opt_level.flag req.inputs.opt; Linker.quiet; "-Wno-override-module"];
+          Linker.ld_flags ();
+          [ir_path; "-pthread"];
+          Linker.flags (); runtime; L.map Linker.library names; Linker.runtime_args ();
+          ["-o"; source local]
+        ] in
+        let status = Host.Process_batch.submit batch 1 0 (Array.of_list args) D.Null D.Null (D.File err_path) in
+        Fast_link (fun (_ : unit) ->
+          Io.attempt (fun _ ->
+            match status () with
+            | P.Exited 0 -> Io.require (publish_local local target_opt)
+            | P.Signaled n ->
+              raise (Sys_error (S.concat "" [A.clang (); " terminated by signal "; Int.to_string n; ": "; read_file err_path]))
+            | _ -> raise (Sys_error (S.concat ": " [A.clang (); read_file err_path]))))
+      | _ -> Full_link (req, eff_lto, local, target_opt, runtime_opt)
+    in
+    let plan idx (req : binary_request) =
+      match Io.attempt (fun _ ->
+        let eff_lto = effective_lto req.units req.lto in
+        match req.inputs.cache_dir with
+        | None | Some "" -> schedule_miss idx req eff_lto None None
+        | Some base ->
+          match binary_hash req eff_lto with h, runtime ->
+          let prefix = match Int.ge (S.length h) 2 with true -> S.prefix h 2 | false -> "00" in
+          let target = Path.join (Path.join (Path.join (Path.absolute base) "bin") prefix) h in
+          match Io.is_file target with
+          | true -> Ready (Ok target)
+          | false -> schedule_miss idx req eff_lto (Some target) (Some runtime)) with
+      | Ok item -> item
+      | Error msg -> Ready (Error msg)
+    in
+    let planned = L.mapi plan requests in
+    (match has_fast.* with true -> Host.Process_batch.run batch | false -> ());
+    let finish item =
+      match item with
+      | Ready res -> res
+      | Fast_link collect -> collect ()
+      | Full_link (req, eff_lto, local, target_opt, runtime_opt) ->
+        match link_units_with runtime_opt local req.units eff_lto req.inputs with
+        | Error msg -> Error msg
+        | Ok 0 -> Io.attempt (fun _ -> Io.require (publish_local local target_opt))
+        | Ok code -> Error (S.append "Native link failed with exit status " (Int.to_string code))
+    in
+    L.map finish planned)
+
+let ensure_binary fallback_dir (inputs : Native_inputs.t) lto units =
+  match ensure_binaries inputs.jobs [{units = units; lto = lto; inputs = inputs; fallback_dir = fallback_dir}] with
+  | [res] -> res
+  | _ -> Error "Unexpected binary count"

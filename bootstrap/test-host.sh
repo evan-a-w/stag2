@@ -8,6 +8,7 @@ case ${STAG2_JIT:-} in /*) ;; */*) export STAG2_JIT=$PWD/$STAG2_JIT ;; esac
 case ${STAG2_RUNTIME_A:-} in ""|/*) ;; *) export STAG2_RUNTIME_A=$PWD/$STAG2_RUNTIME_A ;; esac
 case ${STAG2_RUNTIME_BC:-} in ""|/*) ;; *) export STAG2_RUNTIME_BC=$PWD/$STAG2_RUNTIME_BC ;; esac
 case ${STAG2_CLANG:-} in /*) ;; */*) export STAG2_CLANG=$PWD/$STAG2_CLANG ;; esac
+case ${STAG2_LD:-} in ''|/*) ;; */*) export STAG2_LD=$PWD/$STAG2_LD ;; esac
 cd "$root"
 export STAG2_LIBDIR=$root
 export STAG2_JIT=${STAG2_JIT:-"$root/_build/stag-jit"}

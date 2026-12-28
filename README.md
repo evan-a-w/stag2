@@ -33,19 +33,15 @@ The package includes the LLVM 21 JIT worker and Clang linker. The installed comm
 ./_build/hello
 ```
 
-Both drivers accept one of `-O0`, `-O1`, `-O2` or `-O3` for native compilation and JIT execution. `compile --target=native` defaults to `-O2`. For faster startup, `run --jit`, `exec --jit` and `test --jit` default to `-O0`. For example, use `stag-build exec --jit -O2 demo` to run LLVM’s optimisation passes before execution. `compile --target=llvm` writes the original IR and rejects optimisation flags. Pass the desired level to Clang when compiling that IR separately.
+Both drivers accept one of `-O0`, `-O1`, `-O2` or `-O3` for native compilation and JIT execution. `compile --target=native` and `bench` (`--native` / `--jit`) default to `-O2`. For faster startup, `run --jit`, `exec` (`--native` / `--jit`) and `test` (`--native` / `--jit`) default to `-O0`. For example, use `stag-build exec -O2 demo` or `stag-build exec --jit -O2 demo` to run LLVM’s optimisation passes before execution. `compile --target=llvm`, `--js`, `--interpreter`, and `build` reject optimisation flags. Pass the desired level to Clang when compiling emitted LLVM IR separately.
 
-For a project executable named `demo`, use `stag-build exec --jit demo` or `stag-build compile --target=native -o ./demo demo`. Without `-o`, native project builds write to `_build/demo` under the project root. Use `--target=llvm` for textual LLVM IR. Native compilation targets the local 64-bit host. Use trusted programs only. Native executables support guest arguments, binary files and standard streams. When linking emitted LLVM IR manually, include `_build/libstag_rt.a -pthread -lm` for POSIX I/O. The packaged linker and worker supply this adapter automatically.
+For a project executable named `demo`, `stag-build exec demo` compiles and runs a cached native binary (use `--jit`, `--js`, or `--interpreter` to pick another backend), and `stag-build compile --target=native -o ./demo demo` writes a standalone binary. Parent directories for `-o` are created automatically once checking and compilation succeed. Without `-o`, native project builds write to `_build/demo` under the project root. Use `--target=llvm` for textual LLVM IR. Native compilation targets the local 64-bit host. Use trusted programs only. Native executables support guest arguments, binary files and standard streams. When linking emitted LLVM IR manually, include `_build/libstag_rt.a -pthread -lm` for POSIX I/O. The packaged linker and worker supply this adapter automatically.
 
-Use `stag-build test -j 4` to run up to four test workers across selected targets. The interpreter, `--js` and `--jit` default to one job. The driver reports results in target and file order and checks for conflicting corrections before writing them.
+`stag-build test`, `stag-build bench`, `stag-build exec`, `stag-build build` and `stag-build compile` all accept `-j N` / `--jobs N` / `--jobs=N` and default to the host CPU count. `stag-build test` defaults to cached AOT `--native` (`-O0`), and also supports `--jit`, `--js` / `-js`, and `--interpreter` (`-fuel N` implies `--interpreter`). `stag-build bench` defaults to cached AOT `--native` (`-O2`), and also supports `--jit` and `--interpreter` (pass `--` before benchmark filters starting with `-`). The driver reports test results in target and file order and checks for conflicting corrections before writing them.
 
-Use `stag-build compile -j 4 --target=native demo` to limit parallel checking, IR optimisation, LLVM emission and Clang compilation to four jobs. The default follows the host CPU count. Use `-j 1` for serial compilation. Worker processes exchange checked groups directly, including when `STAG_CACHE=0`.
+Native project builds default to a single LLVM module at `-O2`. On any AOT native command (`compile --target=native`, `test --native`, `bench --native`, `exec --native`), use **`--codegen-units auto`** (or its alias `--fast-build`) to split large programs across LLVM modules in parallel, or `--codegen-units N` for an explicit upper bound (up to 256). Add `--lto thin` / `--lto=thin` (or `--lto none` / `--lto=none`) to enable ThinLTO across split units (1-unit builds skip ThinLTO automatically). On Linux, Nix shells and packages wire Nix-wrapped `ld.lld` via `STAG2_LD`; outside Nix, Clang probes `-fuse-ld=lld` and falls back to the default linker.
 
-Native project builds default to a single LLVM module at `-O2`. Use **`stag-build compile --target=native --fast-build demo`** to keep `-O2` and compile large programs in parallel across LLVM modules. This can reduce cross-module inlining and slow the resulting binary. Add `--lto=thin` to allow cross-module optimisation at link time with a compatible Clang and linker. ThinLTO can increase build time and is off by default.
-
-At `-O0`, the compiler automatically splits large programs into up to `-j` codegen units, using the CPU count when `-j` is omitted. Small programs stay in one unit. Use `--codegen-units 1` to force a single module. To compile several modules concurrently, try `stag-build compile --target=native --codegen-units 4 demo`. The requested unit count is an upper bound, independent of `-j`. The compiler skips empty units and caps the output at 256 object files. Choose either `--fast-build` or `--codegen-units N`.
-
-For development, `nix develop` supplies Git, Make, Node.js 24, Clang 21 and the JIT worker. Run `make` in that shell to build into `_build/`. Outside Nix, set `STAG2_JIT` to the worker executable and `STAG2_CLANG` to Clang if it isn't on PATH.
+For development, `nix develop` supplies Git, Make, Node.js 24, Clang 21, wrapped `ld.lld` on Linux (`STAG2_LD`), and the JIT worker. Run `make` in that shell to build into `_build/`. Outside Nix, set `STAG2_JIT`, `STAG2_CLANG`, or `STAG2_LD` if those tools aren't on PATH.
 
 ## Running the compiler
 
@@ -335,11 +331,10 @@ Every predicate in a branch must match. Each selected module needs exactly one m
 
 | Command | Matching predicates |
 | --- | --- |
-| `compile --target=js`, `test --js` | `js`, `node` |
+| `compile --target=js`, `exec --js`, `test --js` | `js`, `node` |
 | `compile --target=browser` | `js`, `browser` |
-| `compile --target=native`, `compile --target=llvm`, `exec --jit`, `test --jit` | `native`, `posix` |
-| `exec`, interpreted `test` | `interpreter` |
-| `bench` | `interpreter`, skipping targets without interpreter support |
+| `compile --target=native`, `compile --target=llvm`, `exec` (`--native`/`--jit`), `test` (`--native`/`--jit`), `bench` (`--native`/`--jit`) | `native`, `posix` |
+| `exec --interpreter`, `test --interpreter`, `bench --interpreter` | `interpreter` |
 | `build` | All supported platforms for selected targets and their dependants, otherwise `interpreter` |
 
 The requested output determines selection, even when the compiler itself runs under Node. Whole-project `build` and `bench` plan every target. Benchmark filters select individual benchmarks after planning. An interpreted test run skips `compiled_only` roots before checking their dependencies. Those libraries still participate when needed by a selected root.
@@ -377,7 +372,7 @@ Tests default to five minutes. Set limits in the root `stag-project` with `(test
 (test_timeout sink/sweeps js 60m)
 ```
 
-The closest ancestor of the target's `stag` directory wins, including that directory itself. Use `.` for the root. At the same directory, `js`, `jit` or `interpreter` overrides `all`. Duplicate rules for the same directory and backend are errors. Use a positive whole number followed by `ms`, `s` or `m`, up to 2147483647 milliseconds.
+The closest ancestor of the target's `stag` directory wins, including that directory itself. Use `.` for the root. At the same directory, `js`, `jit`, `native` or `interpreter` overrides `all`. Duplicate rules for the same directory and backend are errors. Use a positive whole number followed by `ms`, `s` or `m`, up to 2147483647 milliseconds.
 
 JS and interpreter limits apply per test file including setup. The interpreter checks elapsed time cooperatively between instructions, independently of `-fuel`. Each JIT worker’s timeout covers compilation and execution of one test file.
 

@@ -311,6 +311,32 @@ let write_llvm_units (t : t) pkey (ll : Executable.Codec.cached[list[string]]) =
     write_tier t "t3" (llvm_key t pkey)
       (Executable.Codec.encode_artefact_with t.root Host.Platform.digest 3 encode ll)
 
+let decode_suite_event snaps r =
+  match R.u8 r with
+  | 0 -> Prog.Initialised
+  | 1 ->
+    let text = R.string r in
+    let payload = Executable.Codec.decode_span snaps r in
+    let span = Executable.Codec.decode_span snaps r in
+    Prog.Hit
+      {Syntax.Expectation.text = text; payload = payload; span = span}
+  | 2 -> Prog.Completed
+  | 3 -> Prog.Failed
+  | 4 -> Prog.Diagnostic
+  | _ -> Bin.corrupt "invalid suite event tag"
+
+let encode_suite_event workspace_root w ev =
+  match ev with
+  | Prog.Initialised -> W.u8 w 0
+  | Prog.Hit ex ->
+    W.u8 w 1;
+    W.string w ex.text;
+    Executable.Codec.encode_span_for workspace_root w ex.payload;
+    Executable.Codec.encode_span_for workspace_root w ex.span
+  | Prog.Completed -> W.u8 w 2
+  | Prog.Failed -> W.u8 w 3
+  | Prog.Diagnostic -> W.u8 w 4
+
 let decode_suite_artefact (t : t) expected_sub bytes =
   let snaps = snaps_resolver t in
   let res =
@@ -323,23 +349,7 @@ let decode_suite_artefact (t : t) expected_sub bytes =
           | true -> ()
           | false -> Bin.corrupt "unexpected suite artefact subtype");
          let code = R.string r in
-         let events =
-           R.list
-             r
-             (fun r ->
-                match R.u8 r with
-                | 0 -> Prog.Initialised
-                | 1 ->
-                  let text = R.string r in
-                  let payload = Executable.Codec.decode_span snaps r in
-                  let span = Executable.Codec.decode_span snaps r in
-                  Prog.Hit
-                    {Syntax.Expectation.text = text; payload = payload; span = span}
-                | 2 -> Prog.Completed
-                | 3 -> Prog.Failed
-                | 4 -> Prog.Diagnostic
-                | _ -> Bin.corrupt "invalid suite event tag")
-         in
+         let events = R.list r (decode_suite_event snaps) in
          (code, Array.of_list events))
       bytes
   in
@@ -354,24 +364,25 @@ let encode_suite_artefact workspace_root sub code (table : array[Prog.suite_even
     (fun w ->
        W.u8 w sub;
        W.string w code;
-       W.list
-         w
-         (fun w ev ->
-            match ev with
-            | Prog.Initialised -> W.u8 w 0
-            | Prog.Hit ex ->
-              W.u8 w 1;
-              W.string w ex.text;
-              Executable.Codec.encode_span_for workspace_root w ex.payload;
-              Executable.Codec.encode_span_for workspace_root w ex.span
-            | Prog.Completed -> W.u8 w 2
-            | Prog.Failed -> W.u8 w 3
-            | Prog.Diagnostic -> W.u8 w 4)
-         (Array.to_list table))
+       W.list w (encode_suite_event workspace_root) (Array.to_list table))
 
 module Run = Expect_runner.Run
 type jit_group = list[Expect_runner.Run.case] * string * array[Executable.Program.suite_event]
 type jit_suites = option[Source.Span.t * list[jit_group]]
+type native_group = list[Expect_runner.Run.case] * list[string] * array[Executable.Program.suite_event]
+type native_suites = option[Source.Span.t * list[native_group]]
+
+let read_case span r =
+  let name = R.string r in
+  let at = span r in
+  let body = span r in
+  {Run.name = {Syntax.Name.text = name; span = at}; body_span = body; ends_in_match = R.bool r}
+
+let write_case root w (c : Run.case) =
+  W.string w c.name.text;
+  Executable.Codec.encode_span_for root w c.name.span;
+  Executable.Codec.encode_span_for root w c.body_span;
+  W.bool w c.ends_in_match
 
 (* A complete JIT hit requires both the native modules and the metadata
    for replay. Keep them atomic, independent of executable lowering. *)
@@ -380,13 +391,8 @@ let jit_suite_key t key opt =
 
 let read_jit (t : t) key =
   let span = Executable.Codec.decode_span (snaps_resolver t) in
-  let read_case r =
-    let name = R.string r in
-    let at = span r in
-    let body = span r in
-    {Run.name = {Syntax.Name.text = name; span = at}; body_span = body; ends_in_match = R.bool r} in
   let group r =
-    let cases = R.list r read_case in
+    let cases = R.list r (read_case span) in
     match decode_suite_artefact t 2 (R.string r) with
     | None -> Bin.corrupt "invalid JIT suite"
     | Some (ir,events) -> (cases,ir,events) in
@@ -402,13 +408,8 @@ let read_jit (t : t) key =
       | Ok suites -> Some {Executable.Codec.value = suites; warnings = item.warnings}
 
 let write_jit (t : t) key (item : Executable.Codec.cached[jit_suites]) =
-  let write_case w (c : Run.case) =
-    W.string w c.name.text;
-    Executable.Codec.encode_span_for t.root w c.name.span;
-    Executable.Codec.encode_span_for t.root w c.body_span;
-    W.bool w c.ends_in_match in
   let group w x = match x with cases,ir,events ->
-    W.list w write_case cases;
+    W.list w (write_case t.root) cases;
     W.string w (encode_suite_artefact t.root 2 ir events) in
   let write w x = match x with first,groups ->
     Executable.Codec.encode_span_for t.root w first;
@@ -418,6 +419,99 @@ let write_jit (t : t) key (item : Executable.Codec.cached[jit_suites]) =
   | true ->
     let bytes = Bin.encode Host.Platform.digest Bin.Artefact (fun w -> W.option w write item.value) in
     write_tier t "t3" key (write_artefact_bytes t 2 {Executable.Codec.value = bytes; warnings = item.warnings})
+
+let policy_parts (policy : Driver.Function_jobs.units) =
+  match policy with
+  | Driver.Function_jobs.Fixed n -> ["fixed"; Int.to_string n]
+  | Driver.Function_jobs.Automatic n -> ["automatic"; Int.to_string n]
+
+let native_suite_key t key opt policy =
+  derived_key t "stag2-tier3-native-suites-v1"
+    (L.append [key; Driver.Native.backend_key opt] (policy_parts policy))
+
+let read_native_suites (t : t) key =
+  let snaps = snaps_resolver t in
+  let span = Executable.Codec.decode_span snaps in
+  let group r =
+    let cases = R.list r (read_case span) in
+    let units = R.list r R.string in
+    let events = Array.of_list (R.list r (decode_suite_event snaps)) in
+    (cases, units, events)
+  in
+  let read r = let first = span r in (first, R.list r group) in
+  match read_tier t "t3" key with
+  | None -> None
+  | Some bytes ->
+    match read_artefact_bytes t 5 bytes with
+    | Error _ -> None
+    | Ok item ->
+      match Bin.decode Host.Platform.digest Bin.Artefact (fun r -> R.option r read) item.value with
+      | Error _ -> None
+      | Ok suites -> Some {Executable.Codec.value = suites; warnings = item.warnings}
+
+let write_native_suites (t : t) key (item : Executable.Codec.cached[native_suites]) =
+  let group w x = match x with cases, units, events ->
+    W.list w (write_case t.root) cases;
+    W.list w W.string units;
+    W.list w (encode_suite_event t.root) (Array.to_list events)
+  in
+  let write w x = match x with first, groups ->
+    Executable.Codec.encode_span_for t.root w first;
+    W.list w group groups
+  in
+  match t.is_enabled with
+  | false -> ()
+  | true ->
+    let bytes = Bin.encode Host.Platform.digest Bin.Artefact (fun w -> W.option w write item.value) in
+    write_tier t "t3" key (write_artefact_bytes t 5 {Executable.Codec.value = bytes; warnings = item.warnings})
+
+type bench_native = option[list[string] * array[Native_mono.Mono.benchmark_event] * list[string]]
+
+let bench_native_key t pkey files filters opt policy =
+  let selected = derived_key t "stag2-benchmark-filters-v1" filters in
+  derived_key t "stag2-tier3-bench-native-v1"
+    (L.concat [[pkey; selected; Driver.Native.backend_key opt]; policy_parts policy; selected_paths t files])
+
+let read_bench_native (t : t) key =
+  let snaps = snaps_resolver t in
+  let decode_bench_event r =
+    match R.u8 r with
+    | 0 -> Native_mono.Mono.Reporting
+    | 1 -> Native_mono.Mono.Suite (decode_suite_event snaps r)
+    | _ -> Bin.corrupt "invalid benchmark event tag"
+  in
+  let read r =
+    let units = R.list r R.string in
+    let events = Array.of_list (R.list r decode_bench_event) in
+    let labels = R.list r R.string in
+    (units, events, labels)
+  in
+  match read_tier t "t3" key with
+  | None -> None
+  | Some bytes ->
+    match read_artefact_bytes t 6 bytes with
+    | Error _ -> None
+    | Ok item ->
+      match Bin.decode Host.Platform.digest Bin.Artefact (fun r -> R.option r read) item.value with
+      | Error _ -> None
+      | Ok value -> Some {Executable.Codec.value = value; warnings = item.warnings}
+
+let write_bench_native (t : t) key (item : Executable.Codec.cached[bench_native]) =
+  let encode_bench_event w ev =
+    match ev with
+    | Native_mono.Mono.Reporting -> W.u8 w 0
+    | Native_mono.Mono.Suite s -> W.u8 w 1; encode_suite_event t.root w s
+  in
+  let write w x = match x with units, events, labels ->
+    W.list w W.string units;
+    W.list w encode_bench_event (Array.to_list events);
+    W.list w W.string labels
+  in
+  match t.is_enabled with
+  | false -> ()
+  | true ->
+    let bytes = Bin.encode Host.Platform.digest Bin.Artefact (fun w -> W.option w write item.value) in
+    write_tier t "t3" key (write_artefact_bytes t 6 {Executable.Codec.value = bytes; warnings = item.warnings})
 
 let js_bundle_key t key urls idx =
   derived_key

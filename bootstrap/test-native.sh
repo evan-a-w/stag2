@@ -5,7 +5,7 @@ bin=$(cd "$1" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
-unset STAG2_JIT STAG2_CLANG STAG2_LIBDIR STAG2_NODE STAG2_RUNTIME_A STAG2_RUNTIME_BC
+unset STAG2_JIT STAG2_CLANG STAG2_LD STAG2_LIBDIR STAG2_NODE STAG2_RUNTIME_A STAG2_RUNTIME_BC
 touch stag-project
 printf '(executable (name stag))\n' > stag
 cp stag original
@@ -19,13 +19,16 @@ printf '42' > expected
   "$bin/stag" compile --target=native -o 'link/../file output' main.stag
   './nested/file output' > file-aot
   "$bin/stag-build" exec --jit stag > project-jit
+  "$bin/stag-build" exec stag > project-exec-aot
   "$bin/stag-build" compile --target=llvm -o demo.ll stag
   "$bin/stag-build" compile --target=native stag
   ./_build/stag > project-aot
+  "$bin/stag" compile --target=native -o new-nested/dir/auto-out main.stag
+  ./new-nested/dir/auto-out > file-auto-mkdir
 )
 test ! -s diagnostics
 cmp original stag
-for output in file-jit file-aot project-jit project-aot; do
+for output in file-jit file-aot project-jit project-exec-aot project-aot file-auto-mkdir; do
   cmp expected "$output"
 done
 

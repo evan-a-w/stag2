@@ -75,17 +75,17 @@ build build 2>warnings || { cat warnings; exit 1; }
 for branch in node posix; do
   test "$(grep -c "variants/$branch/variant.stag:.*macro-warning:" warnings)" = 1 || { cat warnings; exit 1; }
 done
-build bench
+build bench --interpreter
 echo 'let only = missing_value' > unused/posix/host.stag
 if build build 2>err; then exit 1; fi
 grep -Eq '^unused/posix/host.stag:1:[0-9]+: unbound-value:' err
 echo 'let only = 1' > unused/posix/host.stag
-build test unrelated
+build test --interpreter unrelated
 # A skipped test root still has to supply a valid library to consumers.
 mkdir consumer
 echo '(test (name checks) (libraries unrelated))' > consumer/stag
 echo 'let _ = ()' > consumer/main.stag
-if build test checks 2>err; then exit 1; fi
+if build test --interpreter checks 2>err; then exit 1; fi
 grep -Fq 'unsupported-platform' err
 grep -Fq 'unused/stag' err
 mkdir cached
@@ -109,7 +109,7 @@ expect_output() {
   test "$actual" = "$expected"
 }
 for pass in cold warm; do
-  expect_output 2147483648 build exec demo
+  expect_output 2147483648 build exec --interpreter demo
   build compile --target=js -o node.mjs demo
   expect_output 42 node node.mjs
   build compile --target=browser -o browser.mjs demo
@@ -136,6 +136,12 @@ changed=$(node --input-type=module -e 'globalThis.__stag_host = {stdout: s => pr
 test "$changed" = 2
 entries=(cache-parent/cache/v1/t3/*/*.s2bc)
 test "${#entries[@]}" -eq 4
+# Default AOT native test, bench, exec, and exec --js select their target branches.
+build test unrelated
+build test checks
+build bench
+expect_output 1065353216 build exec demo
+expect_output 42 build exec --js demo
 # Reuse the same implementation and plan in two different JS hosts.
 mv app/main.stag saved-main
 mv app/stag saved-stanza
@@ -154,5 +160,6 @@ grep -Fq 'lib/platform.stagi:1:1: type-mismatch:' err
 echo 'let answer = missing_value' > lib/browser/platform.stag
 if build compile --target=browser -o wrong.mjs demo 2>err; then exit 1; fi
 grep -Eq '^lib/browser/platform\.stag:[0-9]+:[0-9]+: unbound-value:' err
-expect_output 2147483648 build exec demo
+expect_output 2147483648 build exec --interpreter demo
+expect_output 1065353216 build exec demo
 echo "Platform selection and warm-cache checks passed"

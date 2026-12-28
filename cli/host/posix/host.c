@@ -723,7 +723,7 @@ static int redirect_fd(const struct redirect *r, int stream, int *fd) {
 
 /* Resolve before opening output files. Search failures cannot truncate a
    destination and redirection failures cannot trigger a second PATH search. */
-static int launch(pid_t *child, char **argv, posix_spawnattr_t *attr,
+static int launch(pid_t *child, char **argv, char **envp, posix_spawnattr_t *attr,
                   const struct redirect streams[3], const struct deadline *d) {
   char *file;
   int err = resolve_command(argv[0], &file);
@@ -745,7 +745,7 @@ static int launch(pid_t *child, char **argv, posix_spawnattr_t *attr,
   }
   if (!err) {
     static char *empty_env[] = {NULL};
-    char **env = environment();
+    char **env = envp ? envp : environment();
     err = posix_spawn(child, file, &actions, attr, argv, env ? env : empty_env);
   }
   for (int i = 0; i < 3; ++i) if (fds[i] >= 0) close(fds[i]);
@@ -783,7 +783,7 @@ static int spawn_argv(char **argv, int64_t timeout_ms, const struct redirect str
     }
     if (!err) err = posix_spawnattr_setflags(&attr, flags);
     if (!err && timeout_ms && clock_gettime(CLOCK_MONOTONIC, &d.start) < 0) err = errno;
-    if (!err) err = launch(&child, argv, &attr, streams, &d);
+    if (!err) err = launch(&child, argv, NULL, &attr, streams, &d);
     posix_spawnattr_destroy(&attr);
   }
   if (err) return err;
@@ -864,12 +864,114 @@ static void remove_async_proc_at(size_t index) {
   --async_proc_count;
 }
 
-int64_t host_spawn_async(Str command, int64_t *id_out) {
+static void free_env_list(char **envp, size_t count) {
+  if (!envp) return;
+  for (size_t i = 0; i < count; ++i) free(envp[i]);
+  free(envp);
+}
+
+static int build_child_env(Str overrides, char ***envp_out, size_t *count_out) {
+  *envp_out = NULL;
+  *count_out = 0;
+  struct cursor c = {stag_str_data(overrides), stag_str_len(overrides)};
+  if (!c.left) return 0;
+
+  size_t ov_cap = 8, ov_count = 0;
+  char **keys = malloc(ov_cap * sizeof *keys);
+  char **vals = malloc(ov_cap * sizeof *vals);
+  if (!keys || !vals) { free(keys); free(vals); return ENOMEM; }
+
+  int err = 0;
+  while (!err && c.left) {
+    if (ov_count == ov_cap) {
+      size_t next = ov_cap * 2;
+      char **nk = realloc(keys, next * sizeof *nk);
+      char **nv = realloc(vals, next * sizeof *nv);
+      if (!nk || !nv) {
+        if (nk) keys = nk;
+        if (nv) vals = nv;
+        err = ENOMEM;
+        break;
+      }
+      keys = nk; vals = nv; ov_cap = next;
+    }
+    char *k = NULL, *v = NULL;
+    err = field(&c, &k);
+    if (!err) {
+      if (!c.left) err = EINVAL;
+      else err = field(&c, &v);
+    }
+    if (!err && (!k[0] || strchr(k, '='))) err = EINVAL;
+    if (err) { free(k); free(v); break; }
+    keys[ov_count] = k;
+    vals[ov_count] = v;
+    ++ov_count;
+  }
+
+  char **out = NULL;
+  size_t len = 0;
+  if (!err) {
+    char **base = environment();
+    size_t base_count = 0;
+    if (base) while (base[base_count]) ++base_count;
+    out = calloc(base_count + ov_count + 1, sizeof *out);
+    if (!out) err = ENOMEM;
+    for (size_t i = 0; !err && i < base_count; ++i) {
+      out[len] = strdup(base[i]);
+      if (!out[len]) err = ENOMEM;
+      else ++len;
+    }
+    for (size_t i = 0; !err && i < ov_count; ++i) {
+      size_t klen = strlen(keys[i]);
+      size_t vlen = strlen(vals[i]);
+      char *entry = malloc(klen + 1 + vlen + 1);
+      if (!entry) { err = ENOMEM; break; }
+      memcpy(entry, keys[i], klen);
+      entry[klen] = '=';
+      memcpy(entry + klen + 1, vals[i], vlen + 1);
+      int replaced = 0;
+      for (size_t j = 0; j < len; ) {
+        if (strncmp(out[j], keys[i], klen) == 0 && out[j][klen] == '=') {
+          if (!replaced) {
+            free(out[j]);
+            out[j] = entry;
+            replaced = 1;
+            ++j;
+          } else {
+            free(out[j]);
+            out[j] = out[--len];
+            out[len] = NULL;
+          }
+        } else {
+          ++j;
+        }
+      }
+      if (!replaced) out[len++] = entry;
+    }
+    if (!err) out[len] = NULL;
+  }
+
+  for (size_t i = 0; i < ov_count; ++i) { free(keys[i]); free(vals[i]); }
+  free(keys);
+  free(vals);
+  if (err) {
+    free_env_list(out, len);
+    return err;
+  }
+  *envp_out = out;
+  *count_out = len;
+  return 0;
+}
+
+static int64_t spawn_async_impl(Str command, const Str *env_bytes, int64_t *id_out) {
   struct redirect streams[3] = {0};
   char **argv = NULL;
   size_t count = 0;
+  char **envp = NULL;
+  size_t env_count = 0;
   int err = parse_spawn_command(command, streams, &argv, &count);
   if (!err && (!argv[0] || !argv[0][0])) err = EINVAL;
+  if (!err && env_bytes) err = build_child_env(*env_bytes, &envp, &env_count);
   struct sigaction disposition;
   if (!err && sigaction(SIGCHLD, NULL, &disposition) < 0) err = errno;
   if (!err && (disposition.sa_handler != SIG_DFL ||
@@ -897,16 +999,25 @@ int64_t host_spawn_async(Str command, int64_t *id_out) {
                                                   POSIX_SPAWN_SETSIGDEF |
                                                   POSIX_SPAWN_SETPGROUP);
       struct deadline none = {0};
-      if (!err) err = launch(&child, argv, &attr, streams, &none);
+      if (!err) err = launch(&child, argv, envp, &attr, streams, &none);
       posix_spawnattr_destroy(&attr);
     }
   }
+  free_env_list(envp, env_count);
   free_spawn_command(streams, argv, count);
   if (err) return err;
   int64_t id = next_async_proc_id++;
   async_procs[async_proc_count++] = (struct async_proc){.id = id, .pid = child};
   *id_out = id;
   return 0;
+}
+
+int64_t host_spawn_async(Str command, int64_t *id_out) {
+  return spawn_async_impl(command, NULL, id_out);
+}
+
+int64_t host_spawn_async_env(Str command, Str env_bytes, int64_t *id_out) {
+  return spawn_async_impl(command, &env_bytes, id_out);
 }
 
 static int parse_id_list(Str bytes, int64_t **ids_out, size_t *count_out) {

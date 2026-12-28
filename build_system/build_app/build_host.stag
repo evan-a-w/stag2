@@ -31,13 +31,19 @@ let self_digest (_ : unit) =
 module Jobs = Host.Process_batch
 module I = Core.Int
 
-type batch = {root : string; jobs : int; queue : Jobs.t}
+type native_entry = {
+  request : Driver.Native.binary_request;
+  timeout : int;
+  outcome : ptr[option[result[list[int * string], string]]];
+}
+
+type batch = {root : string; jobs : int; queue : Jobs.t; pending_native : array[native_entry]}
 type collect = unit -> result[list[list[int * string]], string]
 
 let with_batch jobs f =
-  Io.with_dir "stag2-tests-" (fun root -> f {root = root; jobs = jobs; queue = Jobs.create jobs})
+  Io.with_dir "stag2-tests-" (fun root ->
+    f {root = root; jobs = jobs; queue = Jobs.create jobs; pending_native = [||]})
 
-let execute batch = Jobs.run batch.queue
 let directory batch = Io.require (P.temp_dir_in batch.root "suite-")
 
 let check_size pair = match pair with path,label ->
@@ -62,15 +68,53 @@ let check errors name status =
     in
     raise (Sys_error (S.concat "" [name; " failed: "; S.suffix stderr 2000; " ("; reason; ")"]))
 
-let submit batch dir name slots timeout args output files =
+let submit_env batch dir name slots timeout args env output files =
   let errors = Path.join dir "errors" in
   let watched = Cons (Box.make ((errors, S.append name " stderr"), files)) in
   let monitor (_ : unit) = L.iter check_size watched in
-  let status = Jobs.monitored batch.queue monitor slots timeout (Array.of_list args) D.Null output (D.File errors) in
+  let status =
+    match env with
+    | [] -> Jobs.monitored batch.queue monitor slots timeout (Array.of_list args) D.Null output (D.File errors)
+    | _ -> Jobs.monitored_env batch.queue monitor slots timeout (Array.of_list args) env D.Null output (D.File errors)
+  in
   fun (_ : unit) ->
     let result = status () in
     monitor ();
     check errors name result
+
+let submit batch dir name slots timeout args output files =
+  submit_env batch dir name slots timeout args [] output files
+
+let execute batch =
+  let entries = Array.to_list batch.pending_native in
+  Array.clear batch.pending_native;
+  let collectors =
+    match entries with
+    | [] -> []
+    | _ ->
+      let requests = L.map (fun (e : native_entry) -> e.request) entries in
+      let binaries = Driver.Native.ensure_binaries batch.jobs requests in
+      let enqueue (entry : native_entry) bin_res =
+        match bin_res with
+        | Error msg ->
+          entry.outcome.* <- Some (Error msg);
+          fun (_ : unit) -> ()
+        | Ok bin ->
+          let local_dir = directory batch in
+          let output = Path.join local_dir "output" in
+          let events = Path.join local_dir "events" in
+          let collect = submit_env batch local_dir "Native test" 1 entry.timeout [bin]
+            [("STAG_EVENTS_FILE", events)] (D.File output)
+            [(output, "Native test output"); (events, "Native test events")] in
+          fun (_ : unit) ->
+            entry.outcome.* <- Some (Io.attempt (fun _ ->
+              collect ();
+              Protocol.native (read_file events) (read_file output)))
+      in
+      L.map2_exn enqueue entries binaries
+  in
+  Jobs.run batch.queue;
+  L.iter (fun finish -> finish ()) collectors
 
 let partition jobs items =
   let split n slots rest acc =
@@ -107,6 +151,32 @@ let schedule_jit batch modules timeout (inputs : Driver.Native_inputs.t) =
   (* Time and output limits belong to a suite, independent of the job cap.
      Collect each outcome separately so a timeout cannot hide a sibling. *)
   L.map schedule (L.mapi file modules)
+
+let schedule_native batch bundles lto timeout (inputs : Driver.Native_inputs.t) =
+  let fallback = directory batch in
+  let add units =
+    let outcome = Ptr.make None in
+    let req : Driver.Native.binary_request = {
+      units = units;
+      lto = lto;
+      inputs = inputs;
+      fallback_dir = fallback;
+    } in
+    Array.push batch.pending_native {request = req; timeout = timeout; outcome = outcome};
+    fun (_ : unit) ->
+      match outcome.* with
+      | Some res -> res
+      | None -> Error "Native test result requested before execution"
+  in
+  L.map add bundles
+
+let run_native units lto timeout inputs =
+  Io.attempt (fun _ -> with_batch 1 (fun batch ->
+    match schedule_native batch [units] lto timeout inputs with
+    | [collect] ->
+      execute batch;
+      Io.require (collect ())
+    | _ -> raise (Failure "Expected one native task")))
 
 let jit modules timeout inputs =
   Io.attempt (fun _ -> with_batch 1 (fun batch ->
