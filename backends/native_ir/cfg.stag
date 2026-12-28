@@ -73,7 +73,7 @@ let dominance f =
 
 (* Track casts, integer and floating-point arithmetic, pointer offsets,
    String_data views and joins in one provenance graph per function. *)
-let derived (f : F.t) =
+let derived_with edge_sources (f : F.t) =
   let params = M.of_list I.compare (L.map (fun (b : B.t) -> (b.id,b.params)) f.blocks) in
   let successors = Ptr.make M.empty in
   let link dst src =
@@ -81,11 +81,9 @@ let derived (f : F.t) =
     successors.* <- M.add I.compare successors.* src (Cons (Box.make (dst,prior)))
   in
   let instruction (i : X.t) =
-    match i.dst, i.op with
-    | Some (v, _), (X.Cast (_, _, _) | X.Binop (_, _, _) | X.Ptr_add (_, _) | X.Not _ | X.Neg _
-      | X.Fbinop (_, _, _) | X.Fneg _ | X.Runtime_call (X.String_data, _)) ->
-      L.iter (link v) (X.uses i.op)
-    | _ -> ()
+    match i.dst with
+    | None -> ()
+    | Some (v, _) -> L.iter (link v) (edge_sources i.op)
   in
   let edge (e : E.edge) =
     match M.find I.compare params e.target with
@@ -106,9 +104,319 @@ let derived (f : F.t) =
   in
   fun seeds -> match seeds with [] -> [] | _ -> walk M.empty seeds
 
+let derived_sources op =
+  match op with
+  | X.Cast (_, _, _) | X.Binop (_, _, _) | X.Ptr_add (_, _) | X.Not _ | X.Neg _
+  | X.Fbinop (_, _, _) | X.Fneg _ | X.Runtime_call (X.String_data, _) -> X.uses op
+  | _ -> []
+
+let derived f = derived_with derived_sources f
+
 let local_slot_vregs (f : F.t) =
   let address (i : X.t) = match i.dst, i.op with
     | Some (v,_), (X.Stack_slot_addr _ | X.Exn_slot_addr _) -> Some v
     | _ -> None
   in
   derived f (L.concat_map (fun (b : B.t) -> L.filter_map address b.body) f.blocks)
+
+(* Single source of truth for GC-derived raw views (shared by Verify, Opt and Roots):
+   seeds are Addr_space_cast(x, Ptr Raw) and String_data([x]); propagation stops at
+   Addr_space_cast(_, Ptr Gc) (where tracked GC rooting resumes) and also flows across
+   Direct_call / Indirect_call returning Ptr Raw. *)
+let raw_view_seeds (f : F.t) =
+  let seed (i : X.t) =
+    match i.dst, i.op with
+    | Some (v, _), X.Cast (X.Addr_space_cast, x, T.Ptr T.Raw)
+    | Some (v, _), X.Runtime_call (X.String_data, [x]) -> Some (v, x)
+    | _ -> None
+  in
+  L.concat_map (fun (b : B.t) -> L.filter_map seed b.body) f.blocks
+
+let raw_view_sources op =
+  match op with
+  | X.Cast (X.Addr_space_cast, _, T.Ptr T.Gc) -> []
+  | X.Direct_call (_, xs, Some (T.Ptr T.Raw))
+  | X.Indirect_call (_, xs, Some (T.Ptr T.Raw)) -> xs
+  | _ -> derived_sources op
+
+let raw_view_derived f = derived_with raw_view_sources f
+
+let raw_view_vregs (f : F.t) =
+  match raw_view_seeds f with
+  | [] -> []
+  | seeds -> raw_view_derived f (L.map (fun pair -> match pair with v, _ -> v) seeds)
+
+let raw_view_owners (f : F.t) =
+  match raw_view_seeds f with
+  | [] -> []
+  | seeds ->
+    let reach = raw_view_derived f in
+    L.map (fun pair -> match pair with v, x -> (x, reach [v])) seeds
+
+type catch_site = {
+  sj_block : Block.t;
+  sj_pos : int;
+  sj_dst : option[int];
+  sj_suffix_rev : list[int * Instr.t];
+  normal_edge : Terminator.edge;
+  catch_edge : Terminator.edge;
+  catch_outer_sites : list[int];
+  suffix_has_safepoint : bool;
+}
+
+type handler_analysis = {
+  sites : array[catch_site];
+  site_of_block : Core.Map.t[int, int, gc];
+  instr_sites : Core.Map.t[int, array[list[int]], gc];
+  term_sites : Core.Map.t[int, list[int], gc];
+  unstructured_setjmp : bool;
+}
+
+let cons x xs = Cons (Box.make (x, xs))
+let union_ints a b = L.dedup I.compare (L.append a b)
+let top_sites stack = match stack with Cons *((_, _, sites), _) -> sites | [] -> []
+let stack_ids xs = L.map (fun triple -> match triple with h, _, _ -> h) xs
+let has_handler k xs = L.exists (fun triple -> match triple with h, _, _ -> I.equal h k) xs
+
+let same_stack a b =
+  let eq_entry x y =
+    match x, y with
+    | (k1, u1, s1), (k2, u2, s2) ->
+      match I.equal k1 k2, Core.Bool.equal u1 u2 with
+      | true, true -> L.equal I.equal s1 s2
+      | _ -> false
+  in
+  L.equal eq_entry a b
+
+let merge_stack prev next =
+  let go xs ys =
+    match xs, ys with
+    | Cons *((k1, u1, s1), xt), Cons *((k2, u2, s2), yt) ->
+      (match I.equal k1 k2 with
+       | true ->
+         let u = match u1 with true -> true | false -> u2 in
+         cons (k1, u, union_ints s1 s2) (go xt yt)
+       | false -> xs)
+    | _ -> xs
+  in
+  go prev next
+
+(* Shared exception-handler stack analysis for Verify (strict = true) and
+   Roots (strict = false). A normal setjmp result leaves the handler frame
+   installed; on the exceptional edge stag_rt_raise has already popped it.
+   In strict mode, reject handler changes and throwing instructions between
+   Exn_setjmp and its terminating zero-test branch so the suffix cannot
+   throw on longjmp replay under an outer handler. *)
+let analyze_handlers strict (f : F.t) : handler_analysis =
+  let invalid label = raise (Invalid_argument label) in
+  let require label ok = match ok with true -> () | false -> invalid label in
+  let blocks_map = M.of_list I.compare (L.map (fun (b : B.t) -> (b.id, b)) f.blocks) in
+  let rpo_blocks = rpo f in
+  let zeros = M.of_list I.compare (L.concat_map (fun (b : B.t) ->
+    L.filter_map (fun (i : X.t) ->
+      match i.op, i.dst with X.Const_i32 0, Some (v, _) -> Some (v, ()) | _ -> None) b.body) f.blocks) in
+  let sites = [||] in
+  let site_of_block = Ptr.make M.empty in
+  let unstructured_setjmp = Ptr.make false in
+  let entry_stack = Ptr.make M.empty in
+
+  let pop k xs =
+    match xs with
+    | Cons *((top, _, _), rest) ->
+      (match I.equal top k with
+       | true -> rest
+       | false ->
+         match strict with
+         | true -> invalid "handler order"
+         | false -> L.filter (fun triple -> match triple with h, _, _ -> Core.Bool.not (I.equal h k)) xs)
+    | [] ->
+      match strict with
+      | true -> invalid "handler underflow"
+      | false -> []
+  in
+
+  let find_setjmp_edges (b : B.t) sj_dst =
+    match b.term with
+    | E.Branch (cond, a, c) ->
+      let test (i : X.t) =
+        match i.op, i.dst with
+        | X.Icmp (op, l, r), Some (x, _) ->
+          (match I.equal x cond, I.equal l sj_dst, I.equal r sj_dst with
+           | true, true, _ ->
+             (match strict with true -> require "setjmp zero" (M.mem I.compare zeros r) | false -> ());
+             (match M.mem I.compare zeros r with true -> Some op | false -> None)
+           | true, _, true ->
+             (match strict with true -> require "setjmp zero" (M.mem I.compare zeros l) | false -> ());
+             (match M.mem I.compare zeros l with true -> Some op | false -> None)
+           | _ -> None)
+        | _ -> None
+      in
+      (match L.find_map test b.body with
+       | Some X.Eq -> Some (a, c)
+       | Some X.Ne -> Some (c, a)
+       | _ ->
+         match strict with true -> invalid "setjmp branch" | false -> None)
+    | E.Switch (x, [(0, e)], fallback) ->
+      (match strict with true -> require "setjmp switch" (I.equal x sj_dst) | false -> ());
+      (match I.equal x sj_dst with true -> Some (e, fallback) | false -> None)
+    | _ ->
+      match strict with true -> invalid "missing setjmp branch" | false -> None
+  in
+
+  let get_or_add_site (b : B.t) sj_pos sj_dst rest =
+    match M.find I.compare site_of_block.* b.id with
+    | Some sid ->
+      let cur = sites.[sid] in
+      let merged_outer = union_ints cur.catch_outer_sites (top_sites rest) in
+      (match L.equal I.equal cur.catch_outer_sites merged_outer with
+       | true -> ()
+       | false -> sites.[sid] <- {cur with catch_outer_sites = merged_outer});
+      Some sid
+    | None ->
+      match sj_dst with
+      | None ->
+        (match strict with true -> invalid "missing setjmp branch" | false -> ());
+        unstructured_setjmp.* <- true; None
+      | Some v ->
+        match find_setjmp_edges b v with
+        | None -> unstructured_setjmp.* <- true; None
+        | Some (normal_e, catch_e) ->
+          let suffix_rev =
+            let collect pos acc xs =
+              match xs with
+              | [] -> acc
+              | Cons *(i, tl) ->
+                let next_acc = match I.gt pos sj_pos with
+                  | true -> cons (pos, i) acc
+                  | false -> acc
+                in
+                collect (I.succ pos) next_acc tl
+            in
+            collect 0 [] b.body
+          in
+          let has_sp = L.exists (fun pair -> match pair with _, i -> X.safepoint (i : X.t).op) suffix_rev in
+          let sid = Array.length sites in
+          Array.push sites {
+            sj_block = b;
+            sj_pos = sj_pos;
+            sj_dst = Some v;
+            sj_suffix_rev = suffix_rev;
+            normal_edge = normal_e;
+            catch_edge = catch_e;
+            catch_outer_sites = top_sites rest;
+            suffix_has_safepoint = has_sp;
+          };
+          site_of_block.* <- M.add I.compare site_of_block.* b.id sid;
+          Some sid
+  in
+
+  let visit id stack =
+    let proceed =
+      match M.find I.compare entry_stack.* id with
+      | None ->
+        entry_stack.* <- M.add I.compare entry_stack.* id stack;
+        Some stack
+      | Some prev ->
+        (match strict with
+         | true -> require "handler stack at join" (L.equal I.equal (stack_ids prev) (stack_ids stack))
+         | false -> ());
+        let merged = merge_stack prev stack in
+        match same_stack prev merged with
+        | true -> None
+        | false ->
+          entry_stack.* <- M.add I.compare entry_stack.* id merged;
+          Some merged
+    in
+    match proceed with
+    | None -> ()
+    | Some start_stack ->
+      match M.find I.compare blocks_map id with
+      | None -> (match strict with true -> invalid "handler block" | false -> ())
+      | Some b ->
+        let jump_out = Ptr.make None in
+        let step pos xs (i : X.t) =
+          (match strict, xs with
+           | true, Cons *((_, true, _), _) ->
+             (match X.may_throw i.op with
+              | true -> invalid "throwing instruction before setjmp"
+              | false -> ())
+           | _ -> ());
+          (match strict, jump_out.* with
+           | true, Some _ ->
+             (match i.op with
+              | X.Exn_push _ | X.Exn_pop _ -> invalid "handler change before setjmp branch"
+              | _ -> ());
+             (match X.may_throw i.op with
+              | true -> invalid "throwing instruction before setjmp branch"
+              | false -> ())
+           | _ -> ());
+          match i.op, i.dst with
+          | X.Exn_push k, _ ->
+            (match strict with true -> require "handler reuse" (Core.Bool.not (has_handler k xs)) | false -> ());
+            (match has_handler k xs with true -> xs | false -> cons (k, true, []) xs)
+          | X.Exn_pop k, _ -> pop k xs
+          | X.Exn_setjmp k, dst ->
+            (match strict, jump_out.* with true, Some _ -> invalid "multiple setjmp" | _ -> ());
+            let rest = pop k xs in
+            let v_opt = match dst with Some (v, _) -> Some v | None -> None in
+            (match get_or_add_site b pos v_opt rest with
+             | Some sid ->
+               let normal_stack = cons (k, false, [sid]) rest in
+               jump_out.* <- Some (sid, normal_stack, rest);
+               normal_stack
+             | None -> xs)
+          | _ -> xs
+        in
+        let walk pos xs body =
+          match body with
+          | [] -> xs
+          | Cons *(i, tl) -> walk (I.succ pos) (step pos xs i) tl
+        in
+        let out = walk 0 start_stack b.body in
+        match jump_out.* with
+        | Some (sid, normal_stack, catch_stack) ->
+          let s = sites.[sid] in
+          visit s.normal_edge.target normal_stack;
+          visit s.catch_edge.target catch_stack
+        | None ->
+          (match strict, b.term, out with
+           | true, E.Raise _, Cons *((_, true, _), _) -> invalid "throwing instruction before setjmp"
+           | _ -> ());
+          (match strict, b.term with
+           | true, (E.Return _ | E.Tail_call (_, _)) -> require "active handler on return" (L.is_empty out)
+           | _ -> ());
+          L.iter (fun (e : E.edge) -> visit e.target out) (E.edges b.term)
+  in
+  visit (L.hd_exn f.blocks).id [];
+
+  let instr_sites = Ptr.make M.empty in
+  let term_sites = Ptr.make M.empty in
+  L.iter (fun (b : B.t) ->
+    let start_stack = match M.find I.compare entry_stack.* b.id with None -> [] | Some s -> s in
+    let n = L.length b.body in
+    let arr = Array.make n [] in
+    let sid_opt = M.find I.compare site_of_block.* b.id in
+    let walk pos xs body =
+      match body with
+      | [] -> xs
+      | Cons *(i, tl) ->
+        arr.[pos] <- top_sites xs;
+        let next =
+          match (i : X.t).op with
+          | X.Exn_push k ->
+            (match has_handler k xs with true -> xs | false -> cons (k, true, []) xs)
+          | X.Exn_pop k -> pop k xs
+          | X.Exn_setjmp k ->
+            (match sid_opt with
+             | Some sid -> cons (k, false, [sid]) (pop k xs)
+             | None -> xs)
+          | _ -> xs
+        in
+        walk (I.succ pos) next tl
+    in
+    let out = walk 0 start_stack b.body in
+    instr_sites.* <- M.add I.compare instr_sites.* b.id arr;
+    term_sites.* <- M.add I.compare term_sites.* b.id (top_sites out)) rpo_blocks;
+
+  {sites = sites; site_of_block = site_of_block.*; instr_sites = instr_sites.*;
+   term_sites = term_sites.*; unstructured_setjmp = unstructured_setjmp.*}

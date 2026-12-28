@@ -59,6 +59,7 @@ let promote (f : F.t) =
     | true -> f
     | false ->
       let addrs = addr_to_slot.* in
+      let raw_views = M.of_list I.compare (L.map (fun v -> (v, ())) (Cfg.raw_view_vregs f)) in
       let known = Ptr.make M.empty in
       let compatible k t =
         match M.mem I.compare bad.* k, get slots_by_id k with
@@ -89,7 +90,10 @@ let promote (f : F.t) =
             escape_vreg x;
             (match get addrs p with
              | None -> ()
-             | Some k -> compatible k t)
+             | Some k ->
+               match M.mem I.compare raw_views x with
+               | true -> mark_bad k
+               | false -> compatible k t)
           | _ -> L.iter escape_vreg (X.uses i.op)) b.body) f.blocks;
       let promoted = L.filter_map (fun (s : Stack_slot.t) ->
         match M.mem I.compare bad.* s.id, get known.* s.id with
@@ -276,9 +280,10 @@ let leaf (callee : F.t) =
   | _ -> None
 
 let inline_small fn (f : F.t) =
-  (* Inlining must not introduce a new local provenance path through a
-     call result, even an integer later used as a pointer offset. *)
+  (* Inlining must not introduce a new local or raw-view provenance path through
+     a call result, even an integer later used as a pointer offset or block param. *)
   let locals = M.of_list I.compare (L.map (fun v -> (v,())) (Cfg.local_slot_vregs f)) in
+  let raw_views = M.of_list I.compare (L.map (fun v -> (v,())) (Cfg.raw_view_vregs f)) in
   let forwards_local callee bindings result =
     match result with
     | None -> false
@@ -288,6 +293,28 @@ let inline_small fn (f : F.t) =
       match L.filter_map seed bindings with
       | [] -> false
       | seeds -> L.mem I.equal r (Cfg.derived callee seeds)
+  in
+  let forwards_raw_view (callee : F.t) (b : B.t) bindings result =
+    let returns_own =
+      match result with
+      | None -> false
+      | Some r -> L.mem I.equal r (Cfg.raw_view_vregs callee)
+    in
+    match returns_own with
+    | true -> true
+    | false ->
+      let seed pair = match pair with param, arg ->
+        match M.mem I.compare raw_views arg with true -> Some param | false -> None in
+      match L.filter_map seed bindings with
+      | [] -> false
+      | seeds ->
+        let derived = Cfg.raw_view_derived callee seeds in
+        let returns_param = match result with None -> false | Some r -> L.mem I.equal r derived in
+        let stores_param = L.exists (fun (j : X.t) ->
+          match j.op with
+          | X.Store (_, _, y, t) -> (match T.pointer t with true -> L.mem I.equal y derived | false -> false)
+          | _ -> false) b.body in
+        match returns_param with true -> true | false -> stores_param
   in
   let fresh = fresh_ids f in
   let copies = Ptr.make M.empty in
@@ -301,9 +328,8 @@ let inline_small fn (f : F.t) =
          match b.term with
          | E.Return result ->
             let bindings = L.zip_exn (L.map (fun pair -> match pair with v, _ -> v) b.params) args in
-            (match forwards_local callee bindings result with
-             | true -> [i]
-             | false ->
+            (match forwards_local callee bindings result, forwards_raw_view callee b bindings result with
+             | false, false ->
                let env = Ptr.make bindings in
                let rename v = L.assoc_exn I.equal v env.* in
                let clone (j : X.t) =
@@ -315,7 +341,8 @@ let inline_small fn (f : F.t) =
                (match i.dst, result with
                 | Some (v, _), Some r -> copies.* <- M.add I.compare copies.* v (rename r)
                 | _ -> ());
-               body)
+               body
+             | _ -> [i])
          | _ -> raise (Invalid_argument "inliner expected a leaf"))
     | _ -> [i]
   in
@@ -518,10 +545,10 @@ let iter_ops visit functions =
 
 (* Send only referenced signatures and static closures. The pre-pass
    rewrites existing addresses, and never creates new function addresses. *)
-let preparation fn data inputs =
+let preparation signature data inputs =
   let signatures = Ptr.make M.empty in
   let closures = Ptr.make M.empty in
-  let add id = signatures.* <- M.add I.compare signatures.* id (signature_of (fn id)) in
+  let add id = signatures.* <- M.add I.compare signatures.* id (signature id) in
   let scan op = match op with
     | X.Fn_addr id -> add id
     | X.Static_addr id ->
@@ -533,32 +560,38 @@ let preparation fn data inputs =
   iter_ops scan inputs;
   {inputs = inputs; signatures = M.to_list signatures.*; closures = M.to_list closures.*}
 
-let finalisation fn effects prepared =
+let finalisation leaf_of effects prepared =
   let calls = Ptr.make M.empty in
   iter_ops (fun op -> match op with
     | X.Direct_call (id, _, _) -> calls.* <- M.add I.compare calls.* id ()
     | _ -> ()) prepared;
   let ids = L.map (fun pair -> match pair with id, _ -> id) (M.to_list calls.*) in
-  {prepared = prepared; leaves = L.filter_map (fun id -> leaf (fn id)) ids;
+  {prepared = prepared; leaves = L.filter_map leaf_of ids;
    effects = L.filter (M.mem I.compare effects) ids}
 
 let optimise workers (p : P.t) =
-  let fn = P.fn p in
-  let data = M.of_list I.compare p.statics in
+  let shell = {p with functions = []} in
+  let orig = p.functions in
+  let signatures = M.of_list I.compare (L.map (fun (f : F.t) -> (f.id, signature_of f)) orig) in
+  let signature id = match get signatures id with
+    | Some s -> s
+    | None -> raise (Invalid_argument "unknown function")
+  in
+  let data = M.of_list I.compare shell.statics in
   let first = match workers with
-    | None -> L.map (prepare_one (fun id -> signature_of (fn id)) data) p.functions
+    | None -> L.map (prepare_one signature data) orig
     | Some (split, prepare, _) ->
-      L.concat (prepare (L.map (preparation fn data) (split p.functions)))
+      L.concat (prepare (L.map (preparation signature data) (split orig)))
   in
-  let prepared = {p with functions = first} in
-  let prepared_fn = P.fn prepared in
-  let effects = region_effects prepared in
+  let effects = region_effects {shell with functions = first} in
+  let leaves = M.of_list I.compare (L.filter_map (fun (f : F.t) ->
+    match leaf f with None -> None | Some g -> Some (g.id, g)) first) in
   let last = match workers with
-    | None -> L.map (finish_one (fun id -> leaf (prepared_fn id)) effects) first
+    | None -> L.map (finish_one (get leaves) effects) first
     | Some (split, _, finish) ->
-      L.concat (finish (L.map (finalisation prepared_fn effects) (split first)))
+      L.concat (finish (L.map (finalisation (get leaves) effects) (split first)))
   in
-  let result = {p with functions = last} in
+  let result = {shell with functions = last} in
   Verify.verify result;
   result
 

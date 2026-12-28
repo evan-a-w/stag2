@@ -5,6 +5,7 @@ type t = {
   allocas : list[Stack_slot.t];
   registers : list[int * int];
   volatile : list[int];
+  zero_before : list[(int * int) * list[int]];
 }
 module I = Core.Int
 module L = Core.List
@@ -21,92 +22,253 @@ module Exn = Exn_slot
 module A = Native_layout.Abi_header
 module C = Cfg
 module M = Core.Map
+
 let cons x xs = Cons (Box.make (x, xs))
 let mem = L.mem I.equal
 let union a b = L.dedup I.compare (L.append a b)
-let remove xs id = L.filter (fun v -> Core.Bool.not (I.equal v id)) xs
-let safepoint op =
-  match op with
-  | X.Gc_alloc _ | X.Gc_alloc_fixed _ | X.Gc_alloc_array (_, _) | X.Direct_call (_, _, _)
-  | X.Indirect_call (_, _, _) -> true
-  | X.Extern_c_call (_, abi, _) -> Core.Bool.not abi.noalloc
-  | X.Runtime_call (op,_) -> (match op with X.Monotonic_ns | X.Live_words | X.Fresh_tag | X.String_data | X.String_len -> false | _ -> true)
-  | _ -> false
+let bit i = Bits.shift i Bits.single_ptr
+let inter a b = Bits.diff a (Bits.diff a b)
+let compare_pos a b =
+  match a, b with
+  | (b1, p1), (b2, p2) ->
+    match I.compare b1 b2 with
+    | 0 -> I.compare p1 p2
+    | n -> n
 
-(* The live-in set excludes the destination block's parameters. Their
-   incoming operands are uses of the predecessor terminator. *)
-let plan_with max_alloca (f : F.t) =
+let safepoint = X.safepoint
+let may_throw_instr = X.may_throw
+
+let plan_with_options max_alloca reuse (f : F.t) =
+  let blocks = C.rpo f in
   let block_at = F.block f in
-  let live = Ptr.make M.empty in
-  let borrowed = Ptr.make [] in
-  let across = Ptr.make [] in
-  let jump_live = Ptr.make [] in
-  let jump_blocks = Ptr.make [] in
-  let instructions = L.concat_map (fun (b : B.t) -> b.body) f.blocks in
-  let transfer observe (b : B.t) =
-    let merge acc (e : E.edge) =
-      match M.find I.compare live.* e.target with None -> acc | Some xs -> union acc xs
+  let instructions = L.concat_map (fun (b : B.t) -> b.body) blocks in
+
+  (* Dense vreg indexing over all definitions in reachable blocks. *)
+  let defs = L.concat_map (fun (b : B.t) ->
+    L.append b.params (L.filter_map (fun (i : X.t) -> i.dst) b.body)) blocks in
+  let vreg_to_idx = Ptr.make M.empty in
+  let idx_to_vreg = [||] in
+  let idx_is_gc = [||] in
+  L.iter (fun pair -> match pair with v, ty ->
+    match M.mem I.compare vreg_to_idx.* v with
+    | true -> ()
+    | false ->
+      let idx = Array.length idx_to_vreg in
+      vreg_to_idx.* <- M.add I.compare vreg_to_idx.* v idx;
+      Array.push idx_to_vreg v;
+      Array.push idx_is_gc (match ty with T.Ptr T.Gc -> true | _ -> false)) defs;
+  let vreg_bit v =
+    match M.find I.compare vreg_to_idx.* v with
+    | None -> Bits.empty
+    | Some idx -> bit idx
+  in
+  let vregs_bits xs =
+    L.fold_left (fun acc v -> Bits.or_ acc (vreg_bit v)) Bits.empty xs
+  in
+  let in_bits bs v =
+    match M.find I.compare vreg_to_idx.* v with
+    | None -> false
+    | Some idx -> Bits.bit_at bs idx
+  in
+  let gc_mask =
+    let rec_mask i acc =
+      match I.lt i (Array.length idx_is_gc) with
+      | false -> acc
+      | true ->
+        let next = match idx_is_gc.[i] with true -> Bits.or_ acc (bit i) | false -> acc in
+        rec_mask (I.succ i) next
     in
-    let out = L.fold_left merge (E.uses b.term) (E.edges b.term) in
-    let step after (i : X.t) =
-      let during = match i.dst with None -> after | Some (v, _) -> remove after v in
-      let before = union during (X.uses i.op) in
-      observe b.id i during;
+    rec_mask 0 Bits.empty
+  in
+  let gc_only s = inter s gc_mask in
+
+  (* Shared exact active handler stack and structured catch edges per Exn_setjmp site. *)
+  let handlers = C.analyze_handlers false f in
+  let sites = handlers.sites in
+  let site_of_block = handlers.site_of_block in
+  let unstructured_setjmp = handlers.unstructured_setjmp in
+  let instr_sites_of bid =
+    match M.find I.compare handlers.instr_sites bid with
+    | Some a -> a
+    | None -> [||]
+  in
+  let term_sites_of bid =
+    match M.find I.compare handlers.term_sites bid with
+    | Some xs -> xs
+    | None -> []
+  in
+
+  (* Precompute reversed indexed body per block for fast backward sweeps. *)
+  let bodies_rev = M.of_list I.compare (L.map (fun (b : B.t) ->
+    let indexed = L.mapi (fun pos i -> (pos, i)) b.body in
+    (b.id, L.rev indexed)) blocks) in
+  let body_rev_of bid =
+    match M.find I.compare bodies_rev bid with
+    | Some xs -> xs
+    | None -> []
+  in
+
+  (* Exact backward liveness with active-handler exceptional CFG edges. *)
+  let num_sites = Array.length sites in
+  let live = Ptr.make M.empty in
+  let get_live bid =
+    match M.find I.compare live.* bid with None -> Bits.empty | Some bs -> bs
+  in
+  let catch_live = Array.make num_sites Bits.empty in
+  let refresh_catch_live (_ : unit) =
+    let rec_upd sid =
+      match I.lt sid num_sites with
+      | false -> ()
+      | true ->
+        let s = sites.[sid] in
+        let term_cond = match s.sj_block.term with
+          | E.Branch (c, _, _) -> vreg_bit c
+          | E.Switch (x, _, _) -> vreg_bit x
+          | _ -> Bits.empty
+        in
+        let out = Bits.or_ (Bits.or_ (get_live s.catch_edge.target) (vregs_bits s.catch_edge.args)) term_cond in
+        let step acc pair = match pair with _, raw_i ->
+          let i : X.t = raw_i in
+          let d0 = match i.dst with None -> acc | Some (v, _) -> Bits.diff acc (vreg_bit v) in
+          let d = match may_throw_instr i.op with
+            | false -> d0
+            | true -> L.fold_left (fun a osid -> Bits.or_ a catch_live.[osid]) d0 s.catch_outer_sites
+          in
+          Bits.or_ d (vregs_bits (X.uses i.op))
+        in
+        let after_sj = L.fold_left step out s.sj_suffix_rev in
+        catch_live.[sid] <- (match s.sj_dst with None -> after_sj | Some v -> Bits.diff after_sj (vreg_bit v));
+        rec_upd (I.succ sid)
+    in
+    rec_upd 0
+  in
+
+  let transfer_live observe (b : B.t) =
+    let merge acc (e : E.edge) = Bits.or_ acc (get_live e.target) in
+    let out0 = L.fold_left merge (vregs_bits (E.uses b.term)) (E.edges b.term) in
+    let out = match b.term with
+      | E.Raise _ -> L.fold_left (fun acc sid -> Bits.or_ acc catch_live.[sid]) out0 (term_sites_of b.id)
+      | _ -> out0
+    in
+    let sites_arr = instr_sites_of b.id in
+    let step after pair = match pair with pos, raw_i ->
+      let i : X.t = raw_i in
+      let during0 = match i.dst with None -> after | Some (v, _) -> Bits.diff after (vreg_bit v) in
+      let during = match may_throw_instr i.op with
+        | false -> during0
+        | true -> L.fold_left (fun acc sid -> Bits.or_ acc catch_live.[sid]) during0 sites_arr.[pos]
+      in
+      let before = Bits.or_ during (vregs_bits (X.uses i.op)) in
+      observe b.id pos i during;
       before
     in
-    let input = L.fold_left step out (L.rev b.body) in
-    (b.id, L.fold_left (fun xs pair -> match pair with v, _ -> remove xs v) input b.params)
+    let input = L.fold_left step out (body_rev_of b.id) in
+    let params_bits = L.fold_left (fun acc pair -> match pair with v, _ -> Bits.or_ acc (vreg_bit v)) Bits.empty b.params in
+    (b.id, Bits.diff input params_bits)
   in
-  (* In reverse postorder, a backwards sweep can use each successor's
-     updated facts immediately. Iterate to convergence across back edges. *)
-  let backwards = L.rev f.blocks in
-  let loop (_ : unit) =
+
+  let backwards = L.rev blocks in
+  let live_loop (_ : unit) =
+    refresh_catch_live ();
     let changed = Ptr.make false in
-    let update b = match transfer (fun _ _ _ -> ()) b with id,xs ->
-      let prior = match M.find I.compare live.* id with None -> [] | Some ys -> ys in
-      match L.equal I.equal prior xs with
-      | true -> ()
-      | false -> live.* <- M.add I.compare live.* id xs; changed.* <- true
+    let update b =
+      match transfer_live (fun _ _ _ _ -> ()) b with
+      | id, bs ->
+        let prior = get_live id in
+        match Bits.equal prior bs with
+        | true -> ()
+        | false -> live.* <- M.add I.compare live.* id bs; changed.* <- true
     in
     L.iter update backwards;
-    match changed.* with true -> loop () | false -> ()
+    match changed.* with true -> live_loop () | false -> ()
   in
-  loop ();
-  (* Only inspect converged live sets. Borrowed call inputs need their
-     backing objects during the call, even on the operand's last use. *)
-  let inspect block (i : X.t) during =
-    (match safepoint i.op with true -> across.* <- union across.* during | false -> ());
-    let borrow (_ : unit) = borrowed.* <- union borrowed.* (X.uses i.op) in
-    match i.op with
-    | X.Exn_setjmp _ ->
-      jump_live.* <- union jump_live.* during;
-      jump_blocks.* <- union jump_blocks.* [block]
-    | X.Direct_call (_,_,_) | X.Indirect_call (_,_,_) -> borrow ()
-    | X.Runtime_call (_,_) ->
-      (match safepoint i.op with true -> borrow (); across.* <- union across.* (X.uses i.op) | false -> ())
-    | X.Extern_c_call (_, abi, _) ->
-      (match abi.noalloc with
-       | true -> ()
-       | false ->
-         borrow ();
-         across.* <- union across.* (X.uses i.op);
-         (match i.dst with Some (v,_) -> across.* <- union [v] across.* | _ -> ()))
-    | _ -> ()
+  live_loop ();
+  refresh_catch_live ();
+
+  (* Derived raw-pointer owners from shared Cfg.raw_view_owners (single source of truth
+     with Verify and Opt): keep GC owner x alive wherever any derived raw view y is live or used. *)
+  let derived = C.derived f in
+  let owners_of = Ptr.make M.empty in
+  L.iter (fun pair ->
+    match pair with
+    | x, ys ->
+      let bx = gc_only (vreg_bit x) in
+      match Bits.is_pointer_free bx with
+      | true -> ()
+      | false ->
+        L.iter (fun y ->
+          match M.find I.compare vreg_to_idx.* y with
+          | None -> ()
+          | Some yidx ->
+            let prev = match M.find I.compare owners_of.* yidx with None -> Bits.empty | Some bs -> bs in
+            owners_of.* <- M.add I.compare owners_of.* yidx (Bits.or_ prev bx)) ys) (C.raw_view_owners f);
+  let has_owners = Core.Bool.not (M.is_empty owners_of.*) in
+  let raw_owners bs =
+    match has_owners with
+    | false -> Bits.empty
+    | true ->
+      L.fold_left (fun acc yidx ->
+        match M.find I.compare owners_of.* yidx with
+        | None -> acc
+        | Some ox -> Bits.or_ acc ox) Bits.empty (Bits.indices bs)
   in
-  L.iter (fun b -> let _ = transfer inspect b in ()) f.blocks;
-  (* A raise transfers control back to setjmp without a CFG edge from
-     the protected call. Keep handler inputs alive through that call. *)
-  (match L.exists (fun (i : X.t) -> safepoint i.op) instructions with
-   | true -> across.* <- union jump_live.* across.*
-   | false -> ());
-  (* A single address definition in a loop can recreate the address
-     after a collection, reading a value stored by an earlier iteration. *)
+
+  (* Inspect converged live sets to compute exact keep(sp) and stack-slot facts. *)
+  let keep_map = Ptr.make M.empty in
+  let all_roots = Ptr.make Bits.empty in
+  let borrowed = Ptr.make Bits.empty in
+  let across = Ptr.make Bits.empty in
+  let jump_live = Ptr.make Bits.empty in
+  let jump_blocks = Ptr.make [] in
+  let inspect bid pos (i : X.t) during =
+    (match i.op with
+     | X.Exn_setjmp _ ->
+       jump_live.* <- Bits.or_ jump_live.* during;
+       jump_blocks.* <- union jump_blocks.* [bid]
+     | _ -> ());
+    match safepoint i.op with
+    | false -> ()
+    | true ->
+      across.* <- Bits.or_ across.* during;
+      let uses_bits = vregs_bits (X.uses i.op) in
+      let keep_uses_gc =
+        match i.op with
+        | X.Direct_call (_, _, _) | X.Indirect_call (_, _, _) ->
+          borrowed.* <- Bits.or_ borrowed.* uses_bits;
+          Bits.empty
+        | X.Runtime_call (_, _) | X.Extern_c_call (_, _, _) ->
+          borrowed.* <- Bits.or_ borrowed.* uses_bits;
+          across.* <- Bits.or_ across.* uses_bits;
+          gc_only uses_bits
+        | _ -> Bits.empty
+      in
+      let k = Bits.or_
+        (Bits.or_ (gc_only during) (raw_owners during))
+        (Bits.or_ (raw_owners uses_bits) keep_uses_gc)
+      in
+      keep_map.* <- M.add compare_pos keep_map.* (bid, pos) k;
+      all_roots.* <- Bits.or_ all_roots.* k
+  in
+  L.iter (fun b -> let _ = transfer_live inspect b in ()) blocks;
+
+  (* Conservative fallback only for synthetic unverified IR with unstructured setjmp. *)
+  (match unstructured_setjmp, M.is_empty keep_map.* with
+   | true, false ->
+     let jl = jump_live.* in
+     let jl_gc = Bits.or_ (gc_only jl) (raw_owners jl) in
+     across.* <- Bits.or_ across.* jl;
+     all_roots.* <- Bits.or_ all_roots.* jl_gc;
+     keep_map.* <- M.of_list compare_pos (L.map (fun pair ->
+       match pair with pos, k -> (pos, Bits.or_ k jl_gc)) (M.to_list keep_map.*))
+   | _ -> ());
+
+  (* Stack-slot placement (uncoloured to preserve alias and volatile-slot semantics). *)
   let repeated = match f.slots with
     | [] -> M.empty
     | _ ->
       let graph : Core.Graph.t[int] = Core.Graph.create () in
       L.iter (fun (b : B.t) ->
-        L.iter (fun (e : E.edge) -> Core.Graph.add_edge graph b.id e.target) (E.edges b.term)) f.blocks;
+        L.iter (fun (e : E.edge) -> Core.Graph.add_edge graph b.id e.target) (E.edges b.term)) blocks;
       let collect acc ids =
         let cyclic = match ids with
           | [id] -> mem id (Core.Graph.successors graph id)
@@ -126,13 +288,8 @@ let plan_with max_alloca (f : F.t) =
       M.add I.compare m k (cons v xs)
     | _ -> m) M.empty instructions in
   let addresses id = match M.find I.compare addresses_by_slot id with None -> [] | Some xs -> xs in
-  (* An address can also be rematerialised on the catch path. Follow
-     pointer derivations, including edge arguments, back to the slot. *)
-  let derived = C.derived f in
   let volatile_slot (slot : Slot.t) direct aliases =
     let touches (i : X.t) = L.exists (fun v -> mem v aliases) (X.uses i.op) in
-    (* Re-materialised addresses need the old contents only if a read
-       can precede a full overwrite on a continuation of setjmp. *)
     let visited = Ptr.make [] in
     let reads body term =
       match body with
@@ -161,8 +318,6 @@ let plan_with max_alloca (f : F.t) =
           | _ -> scan rest
       in scan b.body
     in
-    (* Calls and opaque operations can retain or return an alias which
-       is invisible to SSA provenance on the exceptional path. *)
     let escaped (i : X.t) =
       match i.op with
       | X.Store (_,_,v,_) -> mem v aliases
@@ -170,18 +325,19 @@ let plan_with max_alloca (f : F.t) =
       | X.Runtime_call (_,_) | X.Opaque _ -> touches i
       | _ -> false
     in
-    match L.exists (fun v -> mem v jump_live.*) aliases, L.exists continuation jump_blocks.*,
+    match L.exists (in_bits jump_live.*) aliases, L.exists continuation jump_blocks.*,
           L.exists escaped instructions with
     | false, false, false -> []
     | _ -> aliases
   in
   let volatile = Ptr.make [] in
   let allocas = Ptr.make [] in
-  let needed = union borrowed.* across.* in
-  let escapes = L.filter_map (fun (i : X.t) -> match i.op with
-    | X.Store (_,_,v,_) | X.Opaque v -> Some v
-    | _ -> None) instructions in
-  let traced = M.of_list I.compare (L.map (fun v -> (v,())) (union escapes needed)) in
+  let needed = Bits.or_ borrowed.* across.* in
+  let escapes = L.fold_left (fun acc (i : X.t) ->
+    match i.op with
+    | X.Store (_, _, v, _) | X.Opaque v -> Bits.or_ acc (vreg_bit v)
+    | _ -> acc) Bits.empty instructions in
+  let traced = Bits.or_ escapes needed in
   let words = Ptr.make 0 in
   let mask = Ptr.make Bits.empty in
   let allocate key count bitmap =
@@ -190,9 +346,6 @@ let plan_with max_alloca (f : F.t) =
     mask.* <- Bits.or_ mask.* (Bits.shift start bitmap);
     Some (key, start)
   in
-  (* Large matches can have thousands of short-lived temporaries. Bound
-     the machine stack cost per activation, even before LLVM optimisation.
-     Excess temporaries use untraced space on the growable shadow stack. *)
   let remaining = Ptr.make max_alloca in
   let shadow (s : Slot.t) bitmap =
     let padding = I.max 0 (I.pred (I.div s.align A.word_bytes)) in
@@ -204,17 +357,14 @@ let plan_with max_alloca (f : F.t) =
     | direct ->
       let aliases = derived direct in
       let saved = match jump_blocks.* with [] -> [] | _ -> volatile_slot s direct aliases in
-      (* A second address can read the slot after a call even when no
-         individual address is live across it. Keep such slots traced. *)
       let crosses = match direct with
         | [_] -> (match M.mem I.compare repeated s.id with
           | true -> true
-          | false -> L.exists (M.mem I.compare traced) aliases)
+          | false -> L.exists (in_bits traced) aliases)
         | _ -> true in
       match saved, Bits.is_pointer_free s.bitmap, crosses with
       | [],true,_ | [],_,false ->
         let available = I.sub remaining.* (I.pred s.align) in
-        (* Keep only small candidates for scalar replacement on the C stack. *)
         (match I.le s.size (I.min 64 available) with
          | true ->
            remaining.* <- I.sub available s.size;
@@ -226,21 +376,301 @@ let plan_with max_alloca (f : F.t) =
         shadow s s.bitmap
   in
   let slots = L.filter_map place f.slots in
-  (* A raw view does not become a traceable word. Retain its GC owner. *)
-  let owners = L.filter_map (fun (i : X.t) ->
-    match i.op, i.dst with
-    | X.Cast (X.Addr_space_cast, x, T.Ptr T.Raw), Some (v, _)
-    | X.Runtime_call (X.String_data, [x]), Some (v, _) ->
-      (match L.exists (fun y -> mem y needed) (derived [v]) with true -> Some x | false -> None)
-    | _ -> None) instructions in
-  let roots = union owners across.* in
-  let register pair =
-    match pair with
-    | v, T.Ptr T.Gc -> (match mem v roots with true -> allocate v 1 Bits.single_ptr | false -> None)
-    | _ -> None
-  in
-  let registers = L.filter_map register (F.definitions f) in
-  {words = words.*; slots = slots; bitmap = mask.*; registers = registers;
-   allocas = L.rev allocas.*; volatile = L.rev volatile.*}
 
-let plan f = plan_with 256 f
+  (* Register shadow-slot assignment. *)
+  let root_indices = Bits.indices all_roots.* in
+  let root_count = L.length root_indices in
+  let reg_plan =
+    match root_count, reuse with
+    | 0, _ -> ([], [])
+    | _, false ->
+      (* Unique shadow word per rooted GC register (required by Native_vm). *)
+      let regs = L.filter_map (fun idx ->
+        allocate idx_to_vreg.[idx] 1 Bits.single_ptr) root_indices in
+      (regs, [])
+    | _, true ->
+      (* Dense 0..root_count-1 indexing for rooted GC registers R. *)
+      let vreg_of_r = Array.make root_count 0 in
+      let r_of_idx = Ptr.make M.empty in
+      let r_of_vreg = Ptr.make M.empty in
+      L.iteri (fun r idx ->
+        let v = idx_to_vreg.[idx] in
+        vreg_of_r.[r] <- v;
+        r_of_idx.* <- M.add I.compare r_of_idx.* idx r;
+        r_of_vreg.* <- M.add I.compare r_of_vreg.* v r) root_indices;
+      let r_bit_opt v =
+        match M.find I.compare r_of_vreg.* v with
+        | None -> None
+        | Some r -> Some (bit r)
+      in
+      let kill_r bs v =
+        match r_bit_opt v with
+        | None -> bs
+        | Some b -> Bits.diff bs b
+      in
+      let remap_keep bs =
+        L.fold_left (fun acc idx ->
+          match M.find I.compare r_of_idx.* idx with
+          | None -> acc
+          | Some r -> Bits.or_ acc (bit r)) Bits.empty (Bits.indices bs)
+      in
+      let keep_r_map = M.of_list compare_pos (L.map (fun pair ->
+        match pair with pos, bs -> (pos, remap_keep bs)) (M.to_list keep_map.*)) in
+      let get_keep_r bid pos =
+        match M.find compare_pos keep_r_map (bid, pos) with
+        | None -> Bits.empty
+        | Some bs -> bs
+      in
+
+      (* Backward slot_live seeded by keep(sp), killed at defs and block params,
+         propagating along normal and active-handler exceptional edges. *)
+      let slot_live = Ptr.make M.empty in
+      let get_slot_live bid =
+        match M.find I.compare slot_live.* bid with None -> Bits.empty | Some bs -> bs
+      in
+      let catch_slot_live = Array.make num_sites Bits.empty in
+      let refresh_catch_slot_live (_ : unit) =
+        let rec_upd sid =
+          match I.lt sid num_sites with
+          | false -> ()
+          | true ->
+            let s = sites.[sid] in
+            let out = get_slot_live s.catch_edge.target in
+            let step acc pair = match pair with pos, raw_i ->
+              let i : X.t = raw_i in
+              let mid0 = match i.dst with None -> acc | Some (w, _) -> kill_r acc w in
+              let mid = match may_throw_instr i.op with
+                | false -> mid0
+                | true -> L.fold_left (fun a osid -> Bits.or_ a catch_slot_live.[osid]) mid0 s.catch_outer_sites
+              in
+              match safepoint i.op with
+              | true -> Bits.or_ mid (get_keep_r s.sj_block.id pos)
+              | false -> mid
+            in
+            catch_slot_live.[sid] <- L.fold_left step out s.sj_suffix_rev;
+            rec_upd (I.succ sid)
+        in
+        rec_upd 0
+      in
+
+      let transfer_slot_live on_def on_sp on_entry (b : B.t) =
+        let out0 = L.fold_left (fun acc (e : E.edge) -> Bits.or_ acc (get_slot_live e.target)) Bits.empty (E.edges b.term) in
+        let out = match b.term with
+          | E.Raise _ -> L.fold_left (fun acc sid -> Bits.or_ acc catch_slot_live.[sid]) out0 (term_sites_of b.id)
+          | _ -> out0
+        in
+        let sites_arr = instr_sites_of b.id in
+        let step after pair = match pair with pos, raw_i ->
+          let i : X.t = raw_i in
+          (match i.dst with None -> () | Some (w, _) -> on_def w after);
+          let mid0 = match i.dst with None -> after | Some (w, _) -> kill_r after w in
+          let mid = match may_throw_instr i.op with
+            | false -> mid0
+            | true -> L.fold_left (fun acc sid -> Bits.or_ acc catch_slot_live.[sid]) mid0 sites_arr.[pos]
+          in
+          match safepoint i.op with
+          | true ->
+            let k = get_keep_r b.id pos in
+            on_sp k;
+            Bits.or_ mid k
+          | false -> mid
+        in
+        let body_in = L.fold_left step out (body_rev_of b.id) in
+        on_entry b.params body_in;
+        let input = L.fold_left (fun acc pair -> match pair with v, _ -> kill_r acc v) body_in b.params in
+        (b.id, input)
+      in
+
+      let slot_live_loop (_ : unit) =
+        refresh_catch_slot_live ();
+        let changed = Ptr.make false in
+        let update b =
+          match transfer_slot_live (fun _ _ -> ()) (fun _ -> ()) (fun _ _ -> ()) b with
+          | id, bs ->
+            let prior = get_slot_live id in
+            match Bits.equal prior bs with
+            | true -> ()
+            | false -> slot_live.* <- M.add I.compare slot_live.* id bs; changed.* <- true
+        in
+        L.iter update backwards;
+        match changed.* with true -> slot_live_loop () | false -> ()
+      in
+      slot_live_loop ();
+      refresh_catch_slot_live ();
+
+      (* Build symmetric interference graph over R. *)
+      let adj = Array.make root_count Bits.empty in
+      let add_edges rw set =
+        let others = Bits.diff set (bit rw) in
+        match Bits.is_pointer_free others with
+        | true -> ()
+        | false ->
+          adj.[rw] <- Bits.or_ adj.[rw] others;
+          let bw = bit rw in
+          L.iter (fun rv -> adj.[rv] <- Bits.or_ adj.[rv] bw) (Bits.indices others)
+      in
+      let add_clique set =
+        L.iter (fun rw ->
+          adj.[rw] <- Bits.or_ adj.[rw] (Bits.diff set (bit rw))) (Bits.indices set)
+      in
+      let on_def w after =
+        match M.find I.compare r_of_vreg.* w with
+        | None -> ()
+        | Some rw -> add_edges rw after
+      in
+      let on_entry params body_in =
+        let ps = L.fold_left (fun acc pair ->
+          match pair with v, _ ->
+            match r_bit_opt v with None -> acc | Some b -> Bits.or_ acc b) Bits.empty params in
+        add_clique ps;
+        L.iter (fun rw -> add_edges rw body_in) (Bits.indices ps)
+      in
+      L.iter (fun b -> let _ = transfer_slot_live on_def add_clique on_entry b in ()) blocks;
+
+      (* Largest-first greedy graph colouring. *)
+      let degrees = Array.make root_count 0 in
+      let fill_deg i =
+        match I.lt i root_count with
+        | false -> ()
+        | true ->
+          degrees.[i] <- L.length (Bits.indices adj.[i]);
+          fill_deg (I.succ i)
+      in
+      fill_deg 0;
+      let order = L.sort (fun a b ->
+        match I.compare degrees.[b] degrees.[a] with
+        | 0 -> I.compare a b
+        | n -> n) (L.init root_count (fun i -> i)) in
+      let color = Array.make root_count (-1) in
+      let num_colors = Ptr.make 0 in
+      let first_free used c =
+        match Bits.bit_at used c with
+        | false -> c
+        | true -> first_free used (I.succ c)
+      in
+      L.iter (fun u ->
+        let used = L.fold_left (fun acc v ->
+          let cv = color.[v] in
+          match I.ge cv 0 with true -> Bits.or_ acc (bit cv) | false -> acc) Bits.empty (Bits.indices adj.[u]) in
+        let c = first_free used 0 in
+        color.[u] <- c;
+        num_colors.* <- I.max num_colors.* (I.succ c)) order;
+
+      let reg_base = words.* in
+      words.* <- Native_layout.Checked.add reg_base num_colors.*;
+      mask.* <- Bits.or_ mask.* (Bits.shift reg_base (Bits.range_mask 0 num_colors.*));
+      let regs = L.init root_count (fun u -> (vreg_of_r.[u], I.add reg_base color.[u])) in
+
+      (* Minimal forward dirty \ keep_slots(sp) zeroing. *)
+      let keep_slots_map = M.of_list compare_pos (L.map (fun pair ->
+        match pair with pos, kr ->
+          let ks = L.fold_left (fun acc r -> Bits.or_ acc (bit color.[r])) Bits.empty (Bits.indices kr) in
+          (pos, ks)) (M.to_list keep_r_map)) in
+      let get_keep_slots bid pos =
+        match M.find compare_pos keep_slots_map (bid, pos) with
+        | None -> Bits.empty
+        | Some bs -> bs
+      in
+      let add_vreg_slot d v =
+        match M.find I.compare r_of_vreg.* v with
+        | None -> d
+        | Some r -> Bits.or_ d (bit color.[r])
+      in
+      let dirty_in = Ptr.make M.empty in
+      let get_dirty bid =
+        match M.find I.compare dirty_in.* bid with None -> Bits.empty | Some bs -> bs
+      in
+      let throw_dirty = Array.make num_sites Bits.empty in
+      let zero_entries = [||] in
+
+      let sweep record =
+        let changed = Ptr.make false in
+        let push_dirty bid bs =
+          let prior = get_dirty bid in
+          let merged = Bits.or_ prior bs in
+          match Bits.equal prior merged with
+          | true -> ()
+          | false -> dirty_in.* <- M.add I.compare dirty_in.* bid merged; changed.* <- true
+        in
+        let push_throw sid bs =
+          let prior = throw_dirty.[sid] in
+          let merged = Bits.or_ prior bs in
+          match Bits.equal prior merged with
+          | true -> ()
+          | false -> throw_dirty.[sid] <- merged; changed.* <- true
+        in
+        L.iter (fun (b : B.t) ->
+          let d = Ptr.make (L.fold_left (fun acc pair -> match pair with v, _ -> add_vreg_slot acc v) (get_dirty b.id) b.params) in
+          let sid_opt = M.find I.compare site_of_block b.id in
+          let d_catch_opt = Ptr.make None in
+          let sites_arr = instr_sites_of b.id in
+          let push_throw_at pos bs =
+            L.iter (fun sid -> push_throw sid bs) sites_arr.[pos];
+            (* Defense-in-depth for unverified IR with a throwing op in a setjmp suffix:
+               on longjmp replay the suffix executes under the outer handler. *)
+            match sid_opt with
+            | Some sid ->
+              let s = sites.[sid] in
+              (match I.gt pos s.sj_pos with
+               | true -> L.iter (fun osid -> push_throw osid bs) s.catch_outer_sites
+               | false -> ())
+            | None -> ()
+          in
+          L.iteri (fun pos (i : X.t) ->
+            (match safepoint i.op with
+             | true ->
+               let ks = get_keep_slots b.id pos in
+               let to_zero = Bits.diff d.* ks in
+               d.* <- Bits.diff d.* to_zero;
+               (match record, Bits.is_pointer_free to_zero with
+                | true, false ->
+                  let words_to_zero = L.map (fun c -> I.add reg_base c) (Bits.indices to_zero) in
+                  Array.push zero_entries ((b.id, pos), words_to_zero)
+                | _ -> ());
+               push_throw_at pos d.*
+             | false ->
+               match may_throw_instr i.op with
+               | true -> push_throw_at pos d.*
+               | false -> ());
+            (match i.dst with
+             | None -> ()
+             | Some (v, _) ->
+               d.* <- add_vreg_slot d.* v;
+               (match d_catch_opt.* with
+                | None -> ()
+                | Some dc -> d_catch_opt.* <- Some (add_vreg_slot dc v)));
+            match sid_opt with
+            | Some sid ->
+              let s = sites.[sid] in
+              (match I.equal pos s.sj_pos with
+               | false -> ()
+               | true ->
+                 match s.suffix_has_safepoint with
+                 | true -> d.* <- Bits.or_ d.* throw_dirty.[sid]
+                 | false -> d_catch_opt.* <- Some (Bits.or_ d.* throw_dirty.[sid]))
+            | None -> ()) b.body;
+          (match b.term with
+           | E.Raise _ -> L.iter (fun sid -> push_throw sid d.*) (term_sites_of b.id)
+           | _ -> ());
+          match sid_opt, d_catch_opt.* with
+          | Some sid, Some d_catch ->
+            let s = sites.[sid] in
+            push_dirty s.normal_edge.target d.*;
+            push_dirty s.catch_edge.target d_catch
+          | _ ->
+            L.iter (fun (e : E.edge) -> push_dirty e.target d.*) (E.edges b.term)) blocks;
+        changed.*
+      in
+      let dirty_loop (_ : unit) =
+        match sweep false with true -> dirty_loop () | false -> ()
+      in
+      dirty_loop ();
+      let _ = sweep true in
+      (regs, Array.to_list zero_entries)
+  in
+  match reg_plan with registers, zero_before ->
+  {words = words.*; slots = slots; bitmap = mask.*; registers = registers;
+   allocas = L.rev allocas.*; volatile = L.rev volatile.*; zero_before = zero_before}
+
+let plan_with max_alloca f = plan_with_options max_alloca false f
+let plan f = plan_with_options 256 true f
