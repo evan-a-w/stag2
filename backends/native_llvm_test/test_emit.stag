@@ -526,3 +526,159 @@ let%expect_test "noalloc C externals omit shadow frames and ffi_enter/leave" =
      check "allocating emits ffi_enter call" (has_substr "call i64 @stag_rt_ffi_enter(" ir);
      check "allocating emits ffi_leave call" (has_substr "call void @stag_rt_ffi_leave(" ir));
   [%expect {||}]
+
+let%expect_test "shadow-stack slot colouring and dead-slot zeroing" =
+  let slot_of v (r : R.t) = L.assoc_exn I.equal v r.registers in
+  let has_zero_at bid pos word (r : R.t) =
+    let eq_pos a b = match a, b with (b1, p1), (b2, p2) ->
+      match I.equal b1 b2 with true -> I.equal p1 p2 | false -> false in
+    match L.assoc eq_pos (bid, pos) r.zero_before with
+    | None -> false
+    | Some ws -> L.mem I.equal word ws
+  in
+  (* 1. Sequential disjoint lifetimes reuse 1 shadow word and emit null zeroing before later safepoint. *)
+  let seq_fn = S.fn 1 (Some T.I64) [
+    S.block 0 [] [
+      S.header 0 (Native_layout.Header.Byte_length 8);
+      S.d 1 S.gc (X.Gc_alloc 0); S.collect; S.d 2 T.I64 (S.load 1 0);
+      S.d 3 S.gc (X.Gc_alloc 0); S.collect; S.d 4 T.I64 (S.load 3 0);
+      S.d 5 S.gc (X.Gc_alloc 0); S.collect; S.d 6 T.I64 (S.load 5 0);
+      S.d 7 T.I64 (X.Binop (X.Add, 2, 4));
+      S.d 8 T.I64 (X.Binop (X.Add, 7, 6))] (S.ret 8)] in
+  let seq_reuse = R.plan seq_fn in
+  let seq_unique = R.plan_with_options 256 false seq_fn in
+  check "sequential reuse uses 1 word" (I.equal seq_reuse.words 1);
+  check "sequential unique uses 3 words" (I.equal seq_unique.words 3);
+  check "sequential unique has no zero_before" (L.is_empty seq_unique.zero_before);
+  check "dead v1 zeroed before v3 alloc" (has_zero_at 0 4 0 seq_reuse);
+  check "dead v3 zeroed before v5 alloc" (has_zero_at 0 7 0 seq_reuse);
+
+  (* 2. Dead root reclamation in same function emits store ptr null at first safepoint after last use
+        (pos 7 = expect 4 2) and avoids a redundant second null store at pos 8 (collect). *)
+  let reclaim_plan = R.plan S.dead_root_reclaim in
+  check "reclaim uses 1 word" (I.equal reclaim_plan.words 1);
+  check "reclaim zeroes v1 before expect safepoint" (has_zero_at 0 7 (slot_of 1 reclaim_plan) reclaim_plan);
+  check "reclaim omits redundant zero before collect" (Core.Bool.not (has_zero_at 0 8 (slot_of 1 reclaim_plan) reclaim_plan));
+  let reclaim_ir = Native_llvm.Emit.program (S.program [
+    S.fn 0 (Some T.I32) [S.block 0 [] [S.d 0 T.I64 (S.call 40 []); S.d 1 T.I32 (X.Const_i32 0)] (S.ret 1)];
+    S.dead_root_reclaim]) in
+  check "reclaim IR stores null to shadow slot" (has_substr "store ptr null, ptr %tmp" reclaim_ir);
+
+  (* 3. Diamond CFG: v2 and v4 interfere; each branch zeroes the dead branch's slot before collect. *)
+  let dia = R.plan S.diamond_gc in
+  let s2 = slot_of 2 dia in
+  let s4 = slot_of 4 dia in
+  check "diamond v2 and v4 distinct slots" (Core.Bool.not (I.equal s2 s4));
+  check "diamond b1 zeroes v4 before collect" (has_zero_at 1 0 s4 dia);
+  check "diamond b1 keeps v2 across collect" (Core.Bool.not (has_zero_at 1 0 s2 dia));
+  check "diamond b2 zeroes v2 before collect" (has_zero_at 2 0 s2 dia);
+  check "diamond b2 keeps v4 across collect" (Core.Bool.not (has_zero_at 2 0 s4 dia));
+
+  (* 4. Exception handler: catch-only v1 interferes with try-local v9;
+        v13 (Take_pending_exn) coalesces with aborted v9 in try_catch_gc, and when
+        catch collects before defining any new root, aborted v9 is explicitly zeroed. *)
+  let tc = R.plan S.try_catch_gc in
+  let sv1 = slot_of 1 tc in
+  let sv9 = slot_of 9 tc in
+  let sv13 = slot_of 13 tc in
+  check "try/catch v1 and v9 distinct slots" (Core.Bool.not (I.equal sv1 sv9));
+  check "try/catch v1 and v13 distinct slots" (Core.Bool.not (I.equal sv1 sv13));
+  check "try/catch keeps v1 across try collect" (Core.Bool.not (has_zero_at 1 4 sv1 tc));
+  check "try/catch keeps v1 across catch collect" (Core.Bool.not (has_zero_at 2 1 sv1 tc));
+  check "try/catch v9 either coalesced with v13 or zeroed before catch collect"
+    (match I.equal sv9 sv13 with true -> true | false -> has_zero_at 2 1 sv9 tc);
+  let tc_zero_fn =
+    let f = S.fn 50 (Some T.I64) [
+      S.block 0 [] [
+        S.header 0 (Native_layout.Header.Byte_length 8);
+        S.d 1 S.gc (X.Gc_alloc 0);
+        S.effect (X.Exn_push 0);
+        S.d 2 T.I32 (X.Exn_setjmp 0); S.d 3 T.I32 (X.Const_i32 0);
+        S.d 4 T.I8 (X.Icmp (X.Eq, 2, 3))] (E.Branch (4, S.edge 1 [], S.edge 2 []));
+      S.block 1 [] [
+        S.d 5 S.gc (X.Gc_alloc 0);
+        S.effect (X.Direct_call (42, [5], None));
+        S.d 6 T.I64 (S.load 5 0);
+        S.effect (X.Exn_pop 0)] (S.ret 6);
+      S.block 2 [] [
+        S.collect;
+        S.d 7 S.gc X.Take_pending_exn;
+        S.d 8 T.I64 (S.load 1 0);
+        S.d 9 T.I64 (S.load 7 0);
+        S.d 10 T.I64 (X.Binop (X.Add, 8, 9))] (S.ret 10)] in
+    {f with exceptions = [{id = 0}]}
+  in
+  let tcz = R.plan tc_zero_fn in
+  let tcz1 = slot_of 1 tcz in
+  let tcz5 = slot_of 5 tcz in
+  check "try/catch zeroing v1 and v5 distinct" (Core.Bool.not (I.equal tcz1 tcz5));
+  check "try/catch zeroing zeroes aborted v5 at catch collect" (has_zero_at 2 0 tcz5 tcz);
+  check "try/catch zeroing keeps catch-live v1 at catch collect" (Core.Bool.not (has_zero_at 2 0 tcz1 tcz));
+
+  (* 5. Loop phi coalescing + raw-view (Addr_space_cast) owner liveness across safepoint. *)
+  let lr_reuse = R.plan S.loop_raw_view_gc in
+  let lr_unique = R.plan_with_options 256 false S.loop_raw_view_gc in
+  check "loop raw-view owner v5 rooted" (rooted 5 lr_reuse.registers);
+  check "loop phi coalesces v5 and v10 into 1 word" (I.equal lr_reuse.words 1);
+  check "loop unique uses 2 words" (I.equal lr_unique.words 2);
+  check "loop zeroes v5 before expect safepoint in b1" (has_zero_at 1 3 (slot_of 5 lr_reuse) lr_reuse);
+  check "loop omits redundant zero before v10 alloc in b2" (Core.Bool.not (has_zero_at 2 0 (slot_of 5 lr_reuse) lr_reuse));
+
+  (* 6. String_data raw-view owner stays rooted across safepoint even after Ptr_add derivation. *)
+  let sd_fn = S.fn 1 (Some T.I64) [
+    S.block 0 [] [
+      S.header 0 (Native_layout.Header.Byte_length 8);
+      S.d 1 S.gc (X.Gc_alloc 0);
+      S.d 2 S.raw (X.Runtime_call (X.String_data, [1]));
+      S.word 3 4;
+      S.d 4 S.raw (X.Ptr_add (2, 3));
+      S.collect;
+      S.d 5 T.I8 (X.Load (4, 0, T.I8));
+      S.d 6 T.I64 (X.Cast (X.Zext, 5, T.I64))] (S.ret 6)] in
+  let sd_plan = R.plan sd_fn in
+  check "String_data derived raw ptr keeps owner v1 rooted" (rooted 1 sd_plan.registers);
+  check "String_data owner not zeroed before collect" (Core.Bool.not (has_zero_at 0 5 (slot_of 1 sd_plan) sd_plan));
+
+  (* 7. Native_vm compatibility: plan_with 0 assigns unique shadow words with no duplicates. *)
+  let vm_seq = Native_ir.Roots.plan_with 0 seq_fn in
+  let vm_words = L.map (fun pair -> match pair with _, w -> w) vm_seq.registers in
+  check "VM plan_with 0 has unique shadow words"
+    (I.equal (L.length vm_words) (L.length (L.dedup I.compare vm_words)));
+  check "VM plan_with 0 emits no zero_before" (L.is_empty vm_seq.zero_before);
+
+  (* 8. Verify rejects GC-derived raw pointer block params (loop backedge counterexample)
+        and throwing instructions in Exn_setjmp suffixes, while safe (prev_gc, cur_gc) loop
+        and nested try/catch pass both Verify and Roots.plan. *)
+  let reject_ir p =
+    match Native_ir.Verify.program p with
+    | Error _ -> true
+    | Ok () -> false
+  in
+  let bad_raw_phi = S.fn 0 (Some T.I32) [
+    S.block 0 [] [S.header 0 (Native_layout.Header.Byte_length 8);
+      S.d 1 S.gc (X.Gc_alloc 0); S.d 2 S.raw (X.Cast (X.Addr_space_cast, 1, S.raw))]
+      (S.jump 1 [2; 1]);
+    S.block 1 [(3, S.raw); (4, S.gc)] [
+      S.d 5 S.gc (X.Gc_alloc 0); S.d 6 S.raw (X.Cast (X.Addr_space_cast, 5, S.raw));
+      S.d 7 T.I8 (X.Const_i8 0)] (E.Branch (7, S.edge 2 [], S.edge 1 [6; 5]));
+    S.block 2 [] [S.d 8 T.I32 (X.Const_i32 0)] (S.ret 8)] in
+  check "Verify rejects loop(prev_raw, cur_gc) raw-view phi" (reject_ir (S.program [bad_raw_phi]));
+  let bad_sj_suffix =
+    let f = S.fn 0 (Some T.I32) [
+      S.block 0 [] [
+        S.effect (X.Exn_push 0); S.d 1 T.I32 (X.Exn_setjmp 0);
+        S.collect;
+        S.d 2 T.I32 (X.Const_i32 0); S.d 3 T.I8 (X.Icmp (X.Eq, 1, 2))]
+        (E.Branch (3, S.edge 1 [], S.edge 2 []));
+      S.block 1 [] [S.effect (X.Exn_pop 0)] (S.ret 2);
+      S.block 2 [] [] (S.ret 2)] in
+    {f with exceptions = [{id = 0}]}
+  in
+  check "Verify rejects throwing op in Exn_setjmp suffix" (reject_ir (S.program [bad_sj_suffix]));
+  let prev_plan = R.plan S.loop_prev_gc_raw_view in
+  check "safe (prev_gc, cur_gc) loop roots both v6 and v7 in distinct slots"
+    (Core.Bool.not (I.equal (slot_of 6 prev_plan) (slot_of 7 prev_plan)));
+  let nested_plan = R.plan S.nested_try_catch_gc in
+  check "nested try/catch roots outer v1 and inner v6 in distinct slots"
+    (Core.Bool.not (I.equal (slot_of 1 nested_plan) (slot_of 6 nested_plan)));
+  [%expect {||}]

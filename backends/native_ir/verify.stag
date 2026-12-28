@@ -71,63 +71,8 @@ let check_extern seen name (abi : X.c_sig) =
     | Some x, Some y -> require "C result" (abi_equal x y)
     | _ -> invalid "C result"
 
-(* A normal setjmp result leaves the frame installed. On the exceptional
-   edge stag_rt_raise has already popped it. Require an explicit zero
-   test so the two continuations cannot silently share a stack state. *)
-let check_handlers (f : F.t) (blocks : M.t[int,B.t,gc]) =
-  let states = Ptr.make M.empty in
-  let zero = L.concat_map (fun (b : B.t) -> L.filter_map (fun (i : X.t) ->
-    match i.op, i.dst with X.Const_i32 0, Some (v,_) -> Some (v,()) | _ -> None) b.body) f.blocks in
-  let zeros = M.of_list I.compare zero in
-  let visit id stack =
-    match M.find I.compare states.* id with
-    | Some prev -> require "handler stack at join" (L.equal I.equal stack prev)
-    | None ->
-      states.* <- M.add I.compare states.* id stack;
-      let b = match M.find I.compare blocks id with Some b -> b | None -> invalid "handler block" in
-      let jump = Ptr.make None in
-      let pop k xs = match xs with
-        | Cons *(top,rest) -> require "handler order" (I.equal top k); rest
-        | [] -> invalid "handler underflow"
-      in
-      let step xs (i : X.t) =
-        (match jump.*, i.op with
-         | Some _, (X.Exn_push _ | X.Exn_pop _) -> invalid "handler change before setjmp branch"
-         | _ -> ());
-        match i.op, i.dst with
-        | X.Exn_push k, _ ->
-          require "handler reuse" (Core.Bool.not (L.mem I.equal k xs));
-          Cons (Box.make (k,xs))
-        | X.Exn_pop k, _ -> pop k xs
-        | X.Exn_setjmp k, Some (v,_) ->
-          let rest = pop k xs in
-          (match jump.* with None -> () | _ -> invalid "multiple setjmp");
-          jump.* <- Some (v,rest); xs
-        | _ -> xs
-      in
-      let out = L.fold_left step stack b.body in
-      let send (e : E.edge) xs = visit e.target xs in
-      match jump.*, b.term with
-      | None, (E.Return _ | E.Tail_call (_, _)) -> require "active handler on return" (L.is_empty out)
-      | None, term -> L.iter (fun e -> send e out) (E.edges term)
-      | Some (v,rest), E.Branch (cond,a,c) ->
-        let test (i : X.t) = match i.op, i.dst with
-          | X.Icmp (op,l,r), Some (x,_) ->
-            (match I.equal x cond, I.equal l v, I.equal r v with
-             | true,true,_ -> require "setjmp zero" (M.mem I.compare zeros r); Some op
-             | true,_,true -> require "setjmp zero" (M.mem I.compare zeros l); Some op
-             | _ -> None)
-          | _ -> None
-        in
-        (match L.find_map test b.body with
-         | Some X.Eq -> send a out; send c rest
-         | Some X.Ne -> send a rest; send c out
-         | _ -> invalid "setjmp branch")
-      | Some (v,rest), E.Switch (x,[(0,e)],fallback) ->
-        require "setjmp switch" (I.equal x v); send e out; send fallback rest
-      | _ -> invalid "missing setjmp branch"
-  in
-  visit (L.hd_exn f.blocks).id []
+let check_handlers (f : F.t) =
+  let _ = Cfg.analyze_handlers true f in ()
 
 let verify (p : P.t) =
   let seen = Ptr.make M.empty in
@@ -185,9 +130,12 @@ let verify (p : P.t) =
     L.iter collect f.blocks;
     let dominates = Cfg.dominance f in
     let local = M.of_list I.compare (L.map (fun v -> (v,())) (Cfg.local_slot_vregs f)) in
+    let raw_views = M.of_list I.compare (L.map (fun v -> (v,())) (Cfg.raw_view_vregs f)) in
     let raw = T.Ptr T.Raw in
     let gc = T.Ptr T.Gc in
     let block (b : B.t) =
+      L.iter (fun pair -> match pair with v, _ ->
+        require "GC-derived raw pointer in block parameter" (Core.Bool.not (M.mem I.compare raw_views v))) b.params;
       let use pos x =
         match M.find I.compare defs.* x with
         | None -> invalid "undefined register"
@@ -240,7 +188,12 @@ let verify (p : P.t) =
           | X.Cast (k, x, t) -> cast k (ty x) t; Some t
           | X.Ptr_add (x, n) -> ptr x; same (ty n) T.I64; Some (ty x)
           | X.Load (x, _, t) -> ptr x; Some t
-          | X.Store (x, _, y, t) -> ptr x; same (ty y) t; None
+          | X.Store (x, _, y, t) ->
+            ptr x; same (ty y) t;
+            (match T.pointer t with
+             | false -> ()
+             | true -> require "storing GC-derived raw pointer" (Core.Bool.not (M.mem I.compare raw_views y)));
+            None
           | X.Memcpy (x, y, n) -> ptr x; ptr y; same (ty n) T.I64; None
           | X.Memzero (x, n) -> ptr x; same (ty n) T.I64; None
           | X.Gc_alloc x -> same (ty x) T.I64; Some gc
@@ -273,7 +226,13 @@ let verify (p : P.t) =
       let ty = use (L.length b.body) in
       L.iter (fun (e : E.edge) ->
         call (L.map (fun pair -> match pair with _, t -> t) (target e.target).params) (L.map ty e.args)) (E.edges b.term);
-      let escape x = match T.pointer (ty x) with false -> () | true -> require "escaping local" (Core.Bool.not (M.mem I.compare local x)) in
+      let escape x =
+        match T.pointer (ty x) with
+        | false -> ()
+        | true ->
+          require "escaping local" (Core.Bool.not (M.mem I.compare local x));
+          require "escaping raw view" (Core.Bool.not (M.mem I.compare raw_views x))
+      in
       match b.term with
       | E.Jump _ | E.Unreachable -> ()
       | E.Branch (x, _, _) -> same (ty x) T.I8
@@ -297,7 +256,7 @@ let verify (p : P.t) =
         | E.Indirect (x, t) -> escape x; same (ty x) raw; returns t f.ret_ty
     in
     L.iter block f.blocks;
-    check_handlers f blocks
+    check_handlers f
   in
   L.iter check p.functions
 
