@@ -34,71 +34,122 @@ let fresh_ids f =
 
 let prune (f : F.t) = {f with blocks = Cfg.rpo f}
 
-(* A promotable slot has one typed view and no escape. Use a block
-   parameter at every join, then remove trivial parameters below. *)
-let promote_one fresh (f : F.t) (slot : Stack_slot.t) =
-  let addresses = L.concat_map (fun (b : B.t) ->
-    L.filter_map (fun (i : X.t) ->
-      match i.dst, i.op with
-      | Some (v, _), X.Stack_slot_addr k -> (match I.equal k slot.id with true -> Some v | false -> None)
-      | _ -> None) b.body) f.blocks in
-  let addr x = L.mem I.equal x addresses in
-  let known = Ptr.make None in
-  let compatible t =
-    let good = match known.* with None -> true | Some u -> T.equal u t in
-    known.* <- Some t;
-    match good, I.equal slot.size (T.bytes t) with
-    | true, true -> Core.Bool.equal (T.equal t (T.Ptr T.Gc)) (Native_layout.Bitmap.bit_at slot.bitmap 0)
-    | _ -> false
-  in
-  let legal (i : X.t) =
-    match i.op with
-    | X.Exn_setjmp _ -> false
-    | _ ->
-      match L.exists addr (X.uses i.op) with
-      | false -> true
-      | true ->
+(* Promotable slots have one typed view and no escape. Classify and rewrite
+   all promotable slots in a single pass, using a block parameter at every
+   join and removing trivial parameters below. *)
+let promote (f : F.t) =
+  match f.slots with
+  | [] -> f
+  | _ ->
+    let slots_by_id = M.of_list I.compare (L.map (fun (s : Stack_slot.t) -> (s.id, s)) f.slots) in
+    let addr_to_slot = Ptr.make M.empty in
+    let bad = Ptr.make M.empty in
+    let has_setjmp = Ptr.make false in
+    let mark_bad k = bad.* <- M.add I.compare bad.* k () in
+    L.iter (fun (b : B.t) ->
+      L.iter (fun (i : X.t) ->
         match i.op with
-        | X.Load (_, 0, t) -> compatible t
-        | X.Store (_, 0, x, t) -> (match addr x with true -> false | false -> compatible t)
-        | _ -> false
-  in
-  let safe (b : B.t) =
-    match L.exists addr (E.uses b.term) with true -> false | false -> L.for_all legal b.body
-  in
-  let ok = L.for_all safe f.blocks in
-  match ok, known.* with
-  | true, Some t ->
-    let zero = match t with
-      | T.Ptr a -> X.Null_ptr a | T.I8 -> X.Const_i8 0 | T.I16 -> X.Const_i16 0
-      | T.I32 -> X.Const_i32 0 | T.I64 -> X.Const_i64 0
-      | T.F32 -> X.Const_f32 0 | T.F64 -> X.Const_f64 0
-    in
-    let copies = Ptr.make M.empty in
-    let change index (b : B.t) =
-      let initial = fresh () in
-      let current = Ptr.make initial in
-      let step (i : X.t) =
-        match i.dst, i.op with
-        | Some (v, _), X.Stack_slot_addr _ -> (match addr v with true -> None | false -> Some i)
-        | Some (v, _), X.Load (p, _, _) ->
-          (match addr p with false -> Some i | true -> copies.* <- M.add I.compare copies.* v (current.*); None)
-        | _, X.Store (p, _, x, _) -> (match addr p with false -> Some i | true -> current.* <- x; None)
-        | _ -> Some i
+        | X.Exn_setjmp _ -> has_setjmp.* <- true
+        | X.Stack_slot_addr k ->
+          (match i.dst with
+           | Some (v, _) -> addr_to_slot.* <- M.add I.compare addr_to_slot.* v k
+           | None -> mark_bad k)
+        | _ -> ()) b.body) f.blocks;
+    match has_setjmp.* with
+    | true -> f
+    | false ->
+      let addrs = addr_to_slot.* in
+      let known = Ptr.make M.empty in
+      let compatible k t =
+        match M.mem I.compare bad.* k, get slots_by_id k with
+        | true, _ | _, None -> ()
+        | false, Some slot ->
+          let good = match get known.* k with None -> true | Some u -> T.equal u t in
+          known.* <- M.add I.compare known.* k t;
+          let ok = match good, I.equal slot.size (T.bytes t) with
+            | true, true -> Core.Bool.equal (T.equal t (T.Ptr T.Gc)) (Native_layout.Bitmap.bit_at slot.bitmap 0)
+            | _ -> false in
+          match ok with true -> () | false -> mark_bad k
       in
-      let body = L.filter_map step b.body in
-      let extra (e : E.edge) = {e with args = cons current.* e.args} in
-      let term = E.map identity extra b.term in
-      match index with
-      | 0 -> {b with body = cons (X.def initial t zero) body; term = term}
-      | _ -> {b with params = cons (initial, t) b.params; body = body; term = term}
-    in
-    let blocks = L.mapi change f.blocks in
-    let slots = L.filter (fun (s : Stack_slot.t) -> Core.Bool.not (I.equal s.id slot.id)) f.slots in
-    substitute copies.* {f with blocks = blocks; slots = slots}
-  | _ -> f
-
-let promote (f : F.t) = L.fold_left (promote_one (fresh_ids f)) f f.slots
+      let escape_vreg v =
+        match get addrs v with Some k -> mark_bad k | None -> ()
+      in
+      L.iter (fun (b : B.t) ->
+        L.iter escape_vreg (E.uses b.term);
+        L.iter (fun (i : X.t) ->
+          match i.op with
+          | X.Load (p, 0, t) ->
+            (match get addrs p with
+             | None -> ()
+             | Some k ->
+               match i.dst with
+               | Some _ -> compatible k t
+               | None -> mark_bad k)
+          | X.Store (p, 0, x, t) ->
+            escape_vreg x;
+            (match get addrs p with
+             | None -> ()
+             | Some k -> compatible k t)
+          | _ -> L.iter escape_vreg (X.uses i.op)) b.body) f.blocks;
+      let promoted = L.filter_map (fun (s : Stack_slot.t) ->
+        match M.mem I.compare bad.* s.id, get known.* s.id with
+        | false, Some t -> Some (s.id, t)
+        | _ -> None) f.slots in
+      match promoted with
+      | [] -> f
+      | _ ->
+        let promoted_set = M.of_list I.compare promoted in
+        let fresh = fresh_ids f in
+        let zero_of t = match t with
+          | T.Ptr a -> X.Null_ptr a | T.I8 -> X.Const_i8 0 | T.I16 -> X.Const_i16 0
+          | T.I32 -> X.Const_i32 0 | T.I64 -> X.Const_i64 0
+          | T.F32 -> X.Const_f32 0 | T.F64 -> X.Const_f64 0
+        in
+        let copies = Ptr.make M.empty in
+        let change index (b : B.t) =
+          let init_pairs = L.map (fun pair -> match pair with k, t -> (k, fresh (), t)) promoted in
+          let current = Ptr.make (L.fold_left (fun m triple ->
+            match triple with k, v, _ -> M.add I.compare m k v) M.empty init_pairs) in
+          let step (i : X.t) =
+            match i.dst, i.op with
+            | Some (v, _), X.Stack_slot_addr k ->
+              (match M.mem I.compare promoted_set k with true -> None | false -> Some i)
+            | Some (v, _), X.Load (p, _, _) ->
+              (match get addrs p with
+               | None -> Some i
+               | Some k ->
+                 match M.mem I.compare promoted_set k with
+                 | false -> Some i
+                 | true ->
+                   let cur = match get current.* k with Some c -> c | None -> raise (Invalid_argument "missing promoted slot") in
+                   copies.* <- M.add I.compare copies.* v cur;
+                   None)
+            | _, X.Store (p, _, x, _) ->
+              (match get addrs p with
+               | None -> Some i
+               | Some k ->
+                 match M.mem I.compare promoted_set k with
+                 | false -> Some i
+                 | true -> current.* <- M.add I.compare current.* k x; None)
+            | _ -> Some i
+          in
+          let body = L.filter_map step b.body in
+          let cur_map = current.* in
+          let outgoing = L.map (fun pair -> match pair with k, _ ->
+            match get cur_map k with Some c -> c | None -> raise (Invalid_argument "missing promoted slot")) promoted in
+          let extra (e : E.edge) = {e with args = L.append outgoing e.args} in
+          let term = E.map identity extra b.term in
+          match index with
+          | 0 ->
+            let defs = L.map (fun triple -> match triple with _, v, t -> X.def v t (zero_of t)) init_pairs in
+            {b with body = L.append defs body; term = term}
+          | _ ->
+            let ps = L.map (fun triple -> match triple with _, v, t -> (v, t)) init_pairs in
+            {b with params = L.append ps b.params; body = body; term = term}
+        in
+        let blocks = L.mapi change f.blocks in
+        let slots = L.filter (fun (s : Stack_slot.t) -> Core.Bool.not (M.mem I.compare promoted_set s.id)) f.slots in
+        substitute copies.* {f with blocks = blocks; slots = slots}
 
 let simplify (f : F.t) =
   let copies = Ptr.make M.empty in
@@ -176,7 +227,7 @@ let devirtualise fn data (f : F.t) =
   let statics = Ptr.make M.empty in
   let block (b : B.t) =
     let local = Ptr.make [] in
-    let fresh = Ptr.make [] in
+    let fresh = Ptr.make M.empty in
     let change (i : X.t) =
       let remember v k = targets.* <- M.add I.compare targets.* v k in
       let invalidate (_ : unit) = local.* <- [] in
@@ -185,10 +236,10 @@ let devirtualise fn data (f : F.t) =
       | Some (v, _), X.Static_addr id ->
         (match get data id with Some (P.Closure k) -> statics.* <- M.add I.compare statics.* v k | _ -> ()); i
       | Some (v, _), (X.Gc_alloc _ | X.Gc_alloc_fixed _ | X.Region_alloc (_,_) | X.Region_alloc_fixed (_,_)) ->
-        fresh.* <- cons v fresh.*; i
+        fresh.* <- M.add I.compare fresh.* v (); i
       | _, X.Store (base, offset, x, _) ->
         invalidate ();
-        (match offset, L.mem I.equal base fresh.*, get targets.* x with
+        (match offset, M.mem I.compare fresh.* base, get targets.* x with
          | 0, true, Some k -> local.* <- [(base, k)]
          | _ -> ());
         i
@@ -316,11 +367,8 @@ let regions effects (f : F.t) =
     | _ -> false
   in
   let rec_body body =
-    match body with
-    | [] -> []
-    | Cons *(i, rest) ->
-      let tail = rec_body rest in
-      match (i : X.t).op, i.dst with
+    let step tail (i : X.t) =
+      match i.op, i.dst with
       | X.Region_enter, Some (v, _) ->
         let scan acc xs =
           match xs with
@@ -336,6 +384,8 @@ let regions effects (f : F.t) =
         in
         scan [] tail
       | _ -> cons i tail
+    in
+    L.fold_left step [] (L.rev body)
   in
   {f with blocks = L.map (fun (b : B.t) -> {b with body = rec_body b.body}) f.blocks}
 
@@ -402,12 +452,18 @@ let dce (f : F.t) =
   in
   let defs = Ptr.make M.empty in
   let live = Ptr.make M.empty in
-  let mark v =
-    match M.mem I.compare live.* v with
-    | true -> ()
-    | false ->
-      live.* <- M.add I.compare live.* v ();
-      L.iter mark (lookup defs.* v [])
+  let mark_all seeds =
+    let loop work =
+      match work with
+      | [] -> ()
+      | Cons *(v, rest) ->
+        match M.mem I.compare live.* v with
+        | true -> loop rest
+        | false ->
+          live.* <- M.add I.compare live.* v ();
+          loop (L.rev_append (lookup defs.* v []) rest)
+    in
+    loop seeds
   in
   let removable (i : X.t) =
     match i.dst, pure i.op with Some (v,_), true -> Some v | _ -> None
@@ -417,9 +473,9 @@ let dce (f : F.t) =
     | None -> ()
     | Some v -> defs.* <- M.add I.compare defs.* v (X.uses i.op)) b.body) f.blocks;
   L.iter (fun (b : B.t) ->
-    L.iter mark (E.uses b.term);
+    mark_all (E.uses b.term);
     L.iter (fun (i : X.t) -> match removable i with
-      | None -> L.iter mark (X.uses i.op) | Some _ -> ()) b.body) f.blocks;
+      | None -> mark_all (X.uses i.op) | Some _ -> ()) b.body) f.blocks;
   let keep i = match removable i with None -> true | Some v -> M.mem I.compare live.* v in
   {f with blocks = L.map (fun (b : B.t) -> {b with body = L.filter keep b.body}) f.blocks}
 

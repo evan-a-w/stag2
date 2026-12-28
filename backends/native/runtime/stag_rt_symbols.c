@@ -65,6 +65,8 @@ static const stag_rt_symbol_t exported_symbols[] = {
     STAG_SYM(stag_rt_string_append),
     STAG_SYM(stag_rt_string_sub),
     STAG_SYM(stag_rt_string_concat),
+    STAG_SYM(stag_rt_string_of_char_array),
+    STAG_SYM(stag_rt_string_to_char_array),
     STAG_SYM(stag_rt_int_to_string),
     STAG_SYM(stag_rt_char_to_string),
     STAG_SYM(stag_rt_char_of_code),

@@ -196,7 +196,9 @@ enum vm_runtime {
     RT_INT_DIV = 27,
     RT_INT_REM = 28,
     RT_INVALID = 29,
-    RT_COUNT = 30
+    RT_STRING_OF_CHAR_ARRAY = 30,
+    RT_STRING_TO_CHAR_ARRAY = 31,
+    RT_COUNT = 32
 };
 
 static inline uint8_t vm_rt_expected_argc(uint8_t op) {
@@ -231,6 +233,8 @@ static inline uint8_t vm_rt_expected_argc(uint8_t op) {
         [RT_INT_DIV] = 2u,
         [RT_INT_REM] = 2u,
         [RT_INVALID] = 1u,
+        [RT_STRING_OF_CHAR_ARRAY] = 3u,
+        [RT_STRING_TO_CHAR_ARRAY] = 1u,
     };
     return op < RT_COUNT ? tbl[op] : 0xffu;
 }
@@ -267,6 +271,8 @@ static inline uint8_t vm_rt_expected_has_ret(uint8_t op) {
         [RT_INT_DIV] = 1u,
         [RT_INT_REM] = 1u,
         [RT_INVALID] = 0u,
+        [RT_STRING_OF_CHAR_ARRAY] = 1u,
+        [RT_STRING_TO_CHAR_ARRAY] = 1u,
     };
     return op < RT_COUNT ? tbl[op] : 0xffu;
 }
