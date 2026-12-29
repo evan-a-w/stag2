@@ -39,6 +39,7 @@ module I = Core.Int
 module Pool = Parallel.Pool
 module Opt = Native_ir.Opt
 module Emit = Native_llvm.Emit
+include .~(W.derive (type Native_ir.Symbols.slice))
 include .~(W.derive (type Native_llvm.Text.reference))
 include .~(W.derive (type Native_llvm.Text.fragment))
 include .~(W.derive (type Opt.preparation))
@@ -110,42 +111,55 @@ let distribute {A : W.S} {B : W.S} (batch : batch[A.t,B.t]) pool inputs =
 let prepare_task = bounded "Native_ir.Opt.prepare" Opt.prepare_batch
 let finish_task = bounded "Native_ir.Opt.finish" Opt.finish_batch
 let emit_task = bounded "Native_llvm.Emit.batch" Emit.batch
+let emit_symbols_task = bounded "Native_llvm.Emit.batch_with_symbols" Emit.batch_with_symbols
 let export_task = bounded "Native_llvm.Emit.export_batch" Emit.export_batch
+let export_symbols_task = bounded "Native_llvm.Emit.export_batch_with_symbols" Emit.export_batch_with_symbols
 
 let prepare pool inputs = distribute prepare_task pool inputs
 let finish pool inputs = distribute finish_task pool inputs
 let emit pool inputs = distribute emit_task pool inputs
+let emit_symbols pool symbols chunks =
+  distribute emit_symbols_task pool
+    (L.map (fun fs -> (Native_ir.Symbols.slice_for_functions symbols fs, fs)) chunks)
 let exports pool inputs = distribute export_task pool inputs
+let exports_symbols pool symbols chunks =
+  distribute export_symbols_task pool
+    (L.map (fun fs -> (Native_ir.Symbols.slice_for_functions symbols fs, fs)) chunks)
+
+let canonical_units = Native_llvm.Units.canonical_units
 
 type request = Auto | Exact of int
 type units = Fixed of int | Automatic of int
 type compiled = {units : list[string]; capacity : int}
 
-let policy jobs opt requested =
+let policy_with supports_thin_lto opt requested =
   match requested, opt with
-  | Some (Exact n), _ -> Fixed n
-  | Some Auto, _ | None, Opt_level.O0 ->
-    let n = I.min Native_llvm.Units.max_units jobs in
-    (match I.le n 1 with true -> Fixed 1 | false -> Automatic n)
-  | None, _ -> Fixed 1
+  | Some (Exact n), _ -> Fixed (I.min Native_llvm.Units.max_units n)
+  | Some Auto, _ | None, Opt_level.O0 -> Automatic canonical_units
+  | None, _ ->
+    match supports_thin_lto () with
+    | true -> Automatic canonical_units
+    | false -> Fixed 1
+
+let policy opt requested = policy_with Linker.supports_thin_lto opt requested
 
 let limit policy = match policy with Fixed n | Automatic n -> n
 
-(* Use the emission threshold for automatic object-file fanout too. *)
-let capacity size = I.max 1 (I.div size 8192)
+(* Split threshold: programs below 8192 instructions stay single-unit;
+   at or above 8192 instructions, automatic splitting uses fixed canonical_units. *)
+let capacity size = I.succ (I.div size 8192)
 
 let unit_count_for policy cap =
   match policy with
   | Fixed n -> n
-  | Automatic n -> I.min n cap
+  | Automatic n -> match I.le cap 1 with true -> 1 | false -> n
 
 let unit_count policy size = unit_count_for policy (capacity size)
 
 (* Contiguous batches preserve the stable program order. Give each worker
    several batches to distribute unusually large functions, while amortising
    serialisation and process startup on small programs. *)
-let weight (f : F.t) =
-  L.fold_left (fun n (b : Native_ir.Block.t) -> I.add n (I.succ (L.length b.body))) 1 f.blocks
+let weight = Native_llvm.Units.weight
 
 let split limit functions =
   let collect size chunk chunks rest =
@@ -168,35 +182,34 @@ let parallel pool batches enabled (p : Native_ir.Program.t) =
   let render fs = L.concat (emit pool (batches fs)) in
   (ir, render)
 
-let compile jobs policy source enabled (p : Native_ir.Program.t) =
+let compile jobs policy symbols source enabled (p : Native_ir.Program.t) =
   let size = L.fold_left (fun n f -> I.add n (weight f)) 0 p.functions in
   let cap = capacity size in
   let workers = I.min jobs cap in
   let count = unit_count_for policy cap in
-  let output ir =
-    match count with
-    | 1 -> [Emit.program ir]
-    | _ -> Emit.units_with enabled None count source ir
-  in
+  let batches_for ir_size = split (I.max 1 (I.div ir_size (I.mul 4 workers))) in
   let units =
-    match I.gt workers 1, count, enabled with
-    | false, _, _ -> output (Opt.run enabled p)
-    | true, 1, _ ->
-      let batches = split (I.div size (I.mul 4 workers)) in
+    match I.gt workers 1 with
+    | false ->
+      let ir = Opt.run enabled p in
+      (match count with
+       | 1 -> [Emit.program_with_symbols symbols (Emit.local_batch symbols) ir]
+       | _ -> Emit.units_with_symbols symbols enabled None count source ir)
+    | true ->
+      let plain_ir = match enabled with false -> Some (Opt.run false p) | true -> None in
       Pool.with_pool workers (fun pool ->
-        match parallel pool batches enabled p with ir, render ->
-        [Emit.program_with render ir])
-    | true, _, false ->
-      let ir = Opt.run false p in
-      let batches = split (I.div size (I.mul 4 workers)) in
-      Pool.with_pool workers (fun pool ->
-        let render fs = L.concat (exports pool (batches fs)) in
-        Emit.units_with false (Some render) count source ir)
-    | true, _, true ->
-      let batches = split (I.div size (I.mul 4 workers)) in
-      let ir = Pool.with_pool workers (fun pool ->
-        Opt.run_with batches (prepare pool) (finish pool) p)
-      in
-      output ir
+        let ir = match plain_ir with
+          | Some ir -> ir
+          | None -> Opt.run_with (batches_for size) (prepare pool) (finish pool) p
+        in
+        let emit_size = L.fold_left (fun n f -> I.add n (weight f)) 0 ir.functions in
+        let emit_batches = batches_for emit_size in
+        match count with
+        | 1 ->
+          let render fs = L.concat (emit_symbols pool symbols (emit_batches fs)) in
+          [Emit.program_with_symbols symbols render ir]
+        | _ ->
+          let render fs = L.concat (exports_symbols pool symbols (emit_batches fs)) in
+          Emit.units_with_symbols symbols enabled (Some render) count source ir)
   in
   {units = units; capacity = cap}

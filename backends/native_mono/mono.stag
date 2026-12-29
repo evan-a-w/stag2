@@ -20,7 +20,7 @@ module K = Mono_key
 module B = Builder
 
 module Ast = Syntax.Ast.Expr
-type template = {defining_fn : int; defining_marks : list[int]; defining_caller : option[int]; ports : list[Regions.place]; scope : int; binding : E.binding; outer : K.subst; visible : list[N.t * T.t * list[Regions.place]]; snapshotted : bool}
+type template = {defining_fn : int; defining_marks : list[int]; defining_caller : option[int]; ports : list[Regions.place]; scope : K.scope; binding : E.binding; outer : K.subst; visible : list[N.t * T.t * list[Regions.place]]; snapshotted : bool}
 type recipe = {
   owner : Regions.target; results : list[Regions.place]; key : K.t; domains : list[T.t]; result : T.t;
   names : list[option[N.t * list[Regions.place]]]; body : E.t; source : E.t; subst : K.subst;
@@ -42,7 +42,7 @@ type state = {
   w : B.world; globals : M.t[N.t,E.binding,gc];
   initialisers : ptr[M.t[N.t,B.t,gc]];
   cells : ptr[M.t[K.t,int * int * option[value],gc]]; direct : ptr[M.t[K.t,int,gc]];
-  wrappers : ptr[M.t[K.t,int,gc]]; keys : ptr[M.t[K.t,int,gc]];
+  wrappers : ptr[M.t[K.t,int,gc]];
   resolving : ptr[M.t[K.t,unit,gc]];
   reducing : ptr[M.t[K.t,unit,gc]];
   shared_cells : ptr[list[N.t * int * int]];
@@ -156,17 +156,28 @@ let static v = match v with
   | Method _ | Global (_,_,_) -> true
   | Dictionary (Regions.Managed,_,xs) -> L.for_all static xs
   | Dictionary (Regions.In _,_,_) -> false
-  | Known (r,xs) -> match r.key.scope,r.owner with 0,Regions.Managed -> L.for_all static xs | _ -> false
-let fingerprint e v =
-  let sequence tag xs = L.concat [[tag;L.length xs]; L.concat_map (fingerprint e) xs] in
+  | Known (r,xs) -> match r.key.scope,r.owner with K.Global,Regions.Managed -> L.for_all static xs | _ -> false
+let write_fingerprint ctx w v =
+  let module W = Source.Binary.Writer in
   match v with
-  | Known (r,xs) -> sequence (key_id e e.state.keys r.key (fun _ -> ())) xs
-  | Dictionary (owner,_,xs) -> sequence (match owner with Regions.Managed -> -1 | Regions.In _ -> -2) xs
+  | Known (r,xs) ->
+    W.u8 w 1;
+    K.write_key ctx w r.key;
+    W.list w (write_fingerprint ctx) xs
+  | Dictionary (owner,_,xs) ->
+    W.u8 w (match owner with Regions.Managed -> 2 | Regions.In _ -> 3);
+    W.list w (write_fingerprint ctx) xs
   | Method id ->
-    let key = {K.ports = []; primitive = "method"; binder = Some id; scope = 0; args = []; witnesses = []; evidence = []} in
-    sequence (key_id e e.state.keys key (fun _ -> ())) []
-  | Global (key,_,_) -> sequence (key_id e e.state.keys key (fun _ -> ())) []
-  | _ -> [0]
+    W.u8 w 4;
+    N.identity_writer w id
+  | Global (key,_,_) ->
+    W.u8 w 5;
+    K.write_key ctx w key
+  | _ -> W.u8 w 0
+let fingerprint e v =
+  let w = Source.Binary.Writer.create () in
+  write_fingerprint (context e) w v;
+  Source.Binary.Writer.finish w
 let box_value b l v = let p = B.heap b l in B.write b p 0 l v; p
 let regs = B.regs
 let result_slot b ret = match ret with C.Indirect l -> Some (B.stack b l) | _ -> None
@@ -285,7 +296,7 @@ let follow_binding base outer_of base_ports name (binding : E.binding) uses visi
       | [] -> Regions.defaults binding.scheme.body
       | xs -> L.map (Regions.resolve caller.ports) xs in
     let child = specialise base (outer_of caller) binding ts in
-    let key : K.t = {ports = prefix; primitive = ""; binder = Some name; scope = 0; args = ts; witnesses = child.subst.names; evidence = []} in
+    let key : K.t = {ports = prefix; primitive = ""; binder = Some name; scope = K.Global; args = ts; witnesses = child.subst.names; evidence = []} in
     let compare = K.compare (context base) in
     match M.mem compare seen.* key with
     | true -> ()
@@ -1954,7 +1965,7 @@ let reference_with e witnesses id (args : E.instantiation) =
     let restored = restore owner t in
     use restored t.scope restored.subst t.binding false
   | _ -> match M.find N.compare e.state.globals id with
-    | Some binding -> use {(bare e.state e.b) with live = e.live; marks = e.marks; caller_mark = e.caller_mark} 0 {K.empty with names = witnesses} binding true
+    | Some binding -> use {(bare e.state e.b) with live = e.live; marks = e.marks; caller_mark = e.caller_mark} K.Global {K.empty with names = witnesses} binding true
     | None -> raise (K.Unsupported (String.append "unbound " id.name))
 
 let global_value e (key : K.t) (binding : E.binding) =
@@ -1962,8 +1973,9 @@ let global_value e (key : K.t) (binding : E.binding) =
   let addr b id = B.def b B.raw (X.Global_addr id) in
   let table = e.state.cells in
   let ensure _ =
-    let cell = B.global e.b.w l in
-    let flag = B.global e.b.w (A.of_shape (S.scalar S.Scalar.I8)) in
+    let encoded_key = K.encode_key (context e) key in
+    let cell = B.global e.b.w "cell" encoded_key l in
+    let flag = B.global e.b.w "flag" encoded_key (A.of_shape (S.scalar S.Scalar.I8)) in
     let host_slot =
       match key.binder with
       | Some id -> M.find N.compare e.state.host_slots id
@@ -1974,9 +1986,11 @@ let global_value e (key : K.t) (binding : E.binding) =
        e.state.shared_cells.* <- B.cons (id, cell, flag) e.state.shared_cells.*
      | _ -> ());
     let init = fresh e in
+    match B.seed "init" encoded_key with sym, full_seed ->
+    B.register_fn e.b.w init sym full_seed;
     table.* <- M.add (K.compare (context e)) table.* key (cell,init,None);
     e.state.record_source init binding.value.span;
-    let b = B.create e.b.w init None in
+    let b = B.create e.b.w init full_seed None in
     B.mark b 0;
     let state = addr b flag in
     let start = B.label b in let done_ = B.label b in
@@ -2061,7 +2075,7 @@ let bind e (binding : E.binding) =
     | true ->
       let visible = L.map (fun pair -> match pair with name,(t,ps,_) -> (name,t,ps)) (capture e binding.value) in
       let t = {defining_fn = e.b.id; defining_marks = e.marks; defining_caller = e.caller_mark;
-               ports = e.ports; scope = fresh e; binding = binding; outer = e.subst; visible = visible; snapshotted = false} in
+               ports = e.ports; scope = B.fresh_scope e.b; binding = binding; outer = e.subst; visible = visible; snapshotted = false} in
       let here = {e with templates = B.cons (id,t) e.templates} in
       match Co.lookup e.scope id with
       | None -> here
@@ -2138,10 +2152,12 @@ let invoke e dest (r : recipe) values =
   let dynamic = L.filter_map (fun pair -> match pair with ty,v ->
     match static v with true -> None | false -> Some (ty,v)) (L.zip_exn r.domains values) in
   let ret = classify e r.result in
-  let key = {r.key with evidence = L.concat_map (fingerprint e) constants} in
+  let key = {r.key with evidence = L.map (fingerprint e) constants} in
   let build id =
     e.state.record_source id r.source.span;
-    let f = B.create b.w id (C.ret_ty ret) in
+    match B.seed "fn" (K.encode_key (context e) key) with sym, full_seed ->
+    B.register_fn b.w id sym full_seed;
+    let f = B.create b.w id full_seed (C.ret_ty ret) in
     let classes = L.map (fun pair -> match pair with ty,_ -> classify e ty) dynamic in
     let types = C.direct_param_tys false classes ret in
     let first = B.start f 0 types in
@@ -2207,7 +2223,7 @@ let apply_known e dest (r : recipe) values =
       match L.for_all static values,L.for_all dictionary r.domains,head e r.result with
       | true,true,T.Arrow (_,_) ->
         let active = e.state.reducing in
-        let key = {r.key with evidence = L.concat_map (fingerprint e) values} in
+        let key = {r.key with evidence = L.map (fingerprint e) values} in
         (match M.mem (K.compare (context e)) active.* key with
         | true -> invoke e dest r values
         | false ->
@@ -2239,12 +2255,20 @@ let closure e (r : recipe) prefix =
   let n = L.length prefix in
   let l = closure_layout e r prefix in
   let place i = closure_field l i in
-  let key = {r.key with evidence = B.cons n (L.concat_map (fun v -> match static v with true -> fingerprint e v | false -> [0]) prefix)} in
+  let arity_tag =
+    let w = Source.Binary.Writer.create () in
+    Source.Binary.Writer.u8 w 255;
+    Source.Binary.Writer.uvarint w n;
+    Source.Binary.Writer.finish w
+  in
+  let key = {r.key with evidence = B.cons arity_tag (L.map (fun v -> match static v with true -> fingerprint e v | false -> "") prefix)} in
   let build id =
     let arg = classify e (L.nth_exn r.domains n) in
     let ret = match I.equal (I.succ n) (L.length r.domains) with true -> classify e r.result | false -> C.Ptr in
     e.state.record_source id r.source.span;
-    let f = B.create e.b.w id (C.ret_ty ret) in
+    match B.seed "wrap" (K.encode_key (context e) key) with sym, full_seed ->
+    B.register_fn e.b.w id sym full_seed;
+    let f = B.create e.b.w id full_seed (C.ret_ty ret) in
     let params = B.start f 0 (C.apply_param_tys [arg] ret) in
     (* A curried entry forwards its result into its invoker's extent. *)
     let destination = match I.lt n (L.length r.results) with
@@ -2487,10 +2511,10 @@ let eval e dest (x : E.t) =
     let key = match x.desc.* with
       | E.D.Extension (E.X.Primitive (op,_)) ->
         let w = Source.Binary.Writer.create () in Types.Primitive_codec.write w op;
-        {K.ports = []; primitive = String.append "op" (Source.Binary.Writer.finish w); binder = None; scope = 0; args = [ty]; witnesses = []; evidence = []}
-      | E.D.Extension (E.X.Describe) -> {K.ports = []; primitive = "describe"; binder = None; scope = 0; args = [ty]; witnesses = []; evidence = []}
-      | E.D.Extension (E.X.Size_of) -> {K.ports = []; primitive = "size"; binder = None; scope = 0; args = [ty]; witnesses = []; evidence = []}
-      | _ -> {K.ports = e.ports; primitive = ""; binder = None; scope = fresh e; args = []; witnesses = []; evidence = []} in
+        {K.ports = []; primitive = String.append "op" (Source.Binary.Writer.finish w); binder = None; scope = K.Global; args = [ty]; witnesses = []; evidence = []}
+      | E.D.Extension (E.X.Describe) -> {K.ports = []; primitive = "describe"; binder = None; scope = K.Global; args = [ty]; witnesses = []; evidence = []}
+      | E.D.Extension (E.X.Size_of) -> {K.ports = []; primitive = "size"; binder = None; scope = K.Global; args = [ty]; witnesses = []; evidence = []}
+      | _ -> {K.ports = e.ports; primitive = ""; binder = None; scope = B.fresh_scope e.b; args = []; witnesses = []; evidence = []} in
     recipe e key ty x
   | E.D.Extension (E.X.Expect marker) ->
     (match e.state.events with
@@ -2703,15 +2727,17 @@ let coroutine e ty pattern (body : E.t) =
   (* The ordinary global frame has no local placement decisions. This
      is the only specialisation recoverable from its concrete type. *)
   let ports = match L.exists Regions.local e.ports with true -> e.ports | false -> [] in
-  let methods = L.concat_map (fun pair -> match pair with _,(_,_,v) -> fingerprint e v) evidence.* in
+  let methods = L.map (fun pair -> match pair with _,(_,_,v) -> fingerprint e v) evidence.* in
   let key = (t,types,e.subst,ports,methods) in
   let fn = match M.find (K.compare_resume ctx) resumes.* key with
     | Some id -> id
     | None ->
       let id = fresh e in
+      match B.seed "resume" (K.encode_resume ctx key) with sym, full_seed ->
+      B.register_fn e.b.w id sym full_seed;
       e.state.record_source id body.span;
       resumes.* <- M.add (K.compare_resume ctx) resumes.* key id;
-      (match Co.enter e.b.w id frame co with b,scope ->
+      (match Co.enter e.b.w id full_seed frame co with b,scope ->
         let a = Co.current scope in
         let capture i =
           let s = frame.held.[i] in
@@ -2752,9 +2778,10 @@ let prepare_with_host bodies selected events host_slots =
   Foreign.prepare w.types bodies bindings selected;
   let state = {record_source = (fun _ _ -> ()); events = events; w = w; globals = M.of_list N.compare (L.filter_map named bindings);
     initialisers = Ptr.make M.empty; cells = Ptr.make M.empty; direct = Ptr.make M.empty; wrappers = Ptr.make M.empty;
-    keys = Ptr.make M.empty; resolving = Ptr.make M.empty; reducing = Ptr.make M.empty;
+    resolving = Ptr.make M.empty; reducing = Ptr.make M.empty;
     shared_cells = Ptr.make []; host_slots = M.of_list N.compare host_slots} in
-  let b = B.create w 0 None in B.mark b 0;
+  B.register_fn w 0 "entry" "entry";
+  let b = B.create w 0 "entry" None in B.mark b 0;
   (state,b)
 
 let prepare bodies selected events = prepare_with_host bodies selected events []
@@ -2777,7 +2804,12 @@ let initialise bodies e =
       (match M.mem N.compare e.state.globals id with
        | false -> ()
        | true ->
-         let f = B.create e.b.w (fresh e) None in
+         let fid = fresh e in
+         let bw = Source.Binary.Writer.create () in
+         N.identity_writer bw id;
+         match B.seed "poly_init" (Source.Binary.Writer.finish bw) with sym, full_seed ->
+         B.register_fn e.b.w fid sym full_seed;
+         let f = B.create e.b.w fid full_seed None in
          e.state.record_source f.id binding.value.span;
          B.mark f 0;
          let pending = e.state.initialisers in
@@ -2788,7 +2820,7 @@ let initialise bodies e =
   (* Prelude staging helpers are available on demand, never startup roots. *)
   L.iter init (Typed.Body.environment None [] bodies)
 
-let publish (s : state) =
+let publish_with_symbols (s : state) =
   let w = s.w in
   let pending = s.initialisers.* in
   M.iter (fun (k : K.t) entry -> match k.binder,entry with
@@ -2798,9 +2830,34 @@ let publish (s : state) =
        | Some f -> B.effect f (X.Direct_call (init,[],None)))
     | _ -> ()) s.cells.*;
   M.iter (fun _ f -> B.stop f (J.Return None); B.finish f) pending;
-  let p = {G.functions = Regions.complete (L.rev w.functions.*); entry = 0; globals = L.rev w.globals.*;
-           statics = L.rev w.statics.*; exceptions = Exceptions.names w} in
-  match Native_ir.Verify.program p with Ok () -> p | Error msg -> raise (K.Unsupported msg)
+  match Exceptions.finalize w (Regions.complete (L.rev w.functions.*)) with
+  | functions, exceptions ->
+    let p = {G.functions = functions; entry = 0; globals = L.rev w.globals.*;
+             statics = L.rev w.statics.*; exceptions = exceptions} in
+    (match Native_ir.Verify.program p with Ok () -> () | Error msg -> raise (K.Unsupported msg));
+    let fn_syms = Native_ir.Symbols.disambiguate w.fn_seeds.* in
+    let fn_map = M.of_list I.compare fn_syms in
+    let fn_sym id = match M.find I.compare fn_map id with Some name -> name | None -> I.to_string id in
+    let global_syms = Native_ir.Symbols.disambiguate w.global_seeds.* in
+    let static_seeds =
+      L.map (fun pair ->
+        match pair with
+        | id, G.Bytes bytes ->
+          (match B.seed "bytes" bytes with sym, full -> (id, sym, full))
+        | id, G.Closure fn_id ->
+          (match B.seed "closure" (fn_sym fn_id) with sym, full -> (id, sym, full))) p.statics
+    in
+    let static_syms = Native_ir.Symbols.disambiguate static_seeds in
+    (p, Native_ir.Symbols.of_lists fn_syms global_syms static_syms)
+
+let publish (s : state) =
+  match publish_with_symbols s with p, _ -> p
+
+type compiled = {
+  program : Native_ir.Program.t;
+  symbols : Native_ir.Symbols.t;
+  sources : list[int * Source.File_id.t];
+}
 
 type shared_global = {
   binder : Names.Binder.t;
@@ -2820,15 +2877,20 @@ let compile_program record_source bodies =
   let e = enter (bare state b) in
   initialise bodies e;
   leave e; B.stop b (J.Return None); B.finish b;
-  publish state
+  publish_with_symbols state
 
-let program bodies = compile_program (fun _ _ -> ()) bodies
+let program bodies =
+  match compile_program (fun _ _ -> ()) bodies with p, _ -> p
 
-let program_with_sources bodies =
+let compile_with_sources bodies =
   let sources = [||] in
   let record id span = Array.push sources (id, Source.Snapshot.file (Source.Span.snapshot span)) in
-  let ir = compile_program record bodies in
-  (ir, Array.to_list sources)
+  match compile_program record bodies with ir, symbols ->
+  {program = ir; symbols = symbols; sources = Array.to_list sources}
+
+let program_with_sources bodies =
+  let c = compile_with_sources bodies in
+  (c.program, c.sources)
 
 let live_expression imports expr_body expr_binder host_slots =
   let find_binding (bs : list[E.binding]) =
@@ -2842,7 +2904,7 @@ let live_expression imports expr_body expr_binder host_slots =
   in
   let bodies = L.append imports [expr_body] in
   match prepare_with_host bodies [expr_binding.value] None host_slots with state,b ->
-  let result_global = B.global state.w (A.of_shape S.Ptr) in
+  let result_global = B.global state.w "live_result" "" (A.of_shape S.Ptr) in
   let e = enter (bare state b) in
   let res = eval (binding_env e expr_binding) None expr_binding.value in
   let res_ty = type_of e expr_binding.value in
@@ -2868,18 +2930,25 @@ let live_expression imports expr_body expr_binder host_slots =
   in
   {program = p; result_global_index = idx result_global; shared_globals = shared}
 
-let suites bodies groups =
+let suites_with_sources bodies groups =
   let expr (test : Typed.Expect_test.t) = test.body in
   let suite tests =
     let selected = L.map expr tests in
     let events = [||] in
-    match prepare bodies selected (Some events) with state,b ->
+    let sources = [||] in
+    let record id span = Array.push sources (id, Source.Snapshot.file (Source.Span.snapshot span)) in
+    match prepare bodies selected (Some events) with initial,b ->
+    let state = {initial with record_source = record} in
     let scope f m = push (bare state f) m in
     let setup f m = initialise bodies (scope f m) in
     let run test f m = let _ = eval (scope f m) None (expr test) in () in
     Suites.run b events setup (L.map run tests);
-    (publish state,events) in
+    match publish_with_symbols state with ir, symbols ->
+    ({program = ir; symbols = symbols; sources = Array.to_list sources}, events) in
   L.map suite (match groups with [] -> [[]] | _ -> groups)
+
+let suites bodies groups =
+  L.map (fun pair -> match pair with c, events -> ((c : compiled).program, events)) (suites_with_sources bodies groups)
 
 let measure state before_report item b mark =
   match item with label,argument,body ->
@@ -2908,11 +2977,18 @@ let benchmarks bodies items matches =
    use the same protected calls as tests. *)
 type benchmark_event = Reporting | Suite of Executable.Program.suite_event
 
-let benchmark_suite bodies entries =
+let benchmark_suite_with_sources bodies entries =
   let events = [||] in
-  match prepare bodies (L.concat_map Suites.roots entries) None with state,b ->
+  let sources = [||] in
+  let record id span = Array.push sources (id, Source.Snapshot.file (Source.Span.snapshot span)) in
+  match prepare bodies (L.concat_map Suites.roots entries) None with initial,b ->
+  let state = {initial with record_source = record} in
   let setup f m = initialise bodies (push (bare state f) m) in
   let emit event = Suites.checkpoint b events (Suite event) in
   let report f = Suites.checkpoint f events Reporting in
   Suites.protected b emit setup (L.map (measure state report) entries);
-  (publish state,events)
+  match publish_with_symbols state with ir, symbols ->
+  ({program = ir; symbols = symbols; sources = Array.to_list sources}, events)
+
+let benchmark_suite bodies entries =
+  match benchmark_suite_with_sources bodies entries with c, events -> (c.program, events)

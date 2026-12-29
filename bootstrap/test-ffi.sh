@@ -428,21 +428,27 @@ exec "$REAL_CLANG" "$@"
 EOF
     chmod +x record-clang
     check_split() {
-      local name=$1
-      shift
+      local name=$1 expected=$2
+      shift 2
       : > "$LLVM_OBJECTS"
       driver "$@"
       local objects
       objects=$(wc -l < "$LLVM_OBJECTS")
       echo "$name compiled $objects LLVM objects"
-      test "$objects" -eq 2
+      if [ "$expected" = multi ]; then
+        test "$objects" -gt 1
+      else
+        test "$objects" -eq "$expected"
+      fi
       test "$(./"$name")" = "$((3 * steps * calls))"
     }
-    STAG_CACHE=0 check_split auto "$@" compile --target=native -O0 -j 2 -o auto split_app
+    STAG_CACHE=0 check_split auto-1 multi "$@" compile --target=native -O0 -j 1 -o auto-1 split_app
+    STAG_CACHE=0 check_split auto-2 multi "$@" compile --target=native -O0 -j 2 -o auto-2 split_app
+    cmp auto-1 auto-2
     for jobs in 1 2; do
-      STAG_CACHE=1 check_split fixed "$@" compile --target=native -O0 --codegen-units 2 -j "$jobs" -o fixed split_app
-      cmp auto fixed
+      STAG_CACHE=0 check_split "fixed-$jobs" 2 "$@" compile --target=native -O0 --codegen-units 2 -j "$jobs" -o "fixed-$jobs" split_app
     done
+    cmp fixed-1 fixed-2
   )
 fi
 

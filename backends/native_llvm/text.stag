@@ -13,6 +13,7 @@ module A = Native_layout.Abi_header
 module H = Native_layout.Header
 module S = Core.String
 module M = Core.Map
+module Sym = Native_ir.Symbols
 let cat = S.concat ""
 let comma = S.concat ", "
 let n = I.to_string
@@ -22,11 +23,14 @@ let ty t = match t with
 let ret t = match t with None -> "void" | Some x -> ty x
 let v i = cat ["%v"; n i]
 let fn i = cat ["@stag.fn."; n i]
+let fn_sym syms i = cat ["@stag.fn."; Sym.fn_name syms i]
 let block i = cat ["b"; n i]
 let slot i = cat ["%slot"; n i]
 let handler i = cat ["%handler"; n i]
 let global i = cat ["@stag.global."; n i]
+let global_sym syms i = cat ["@stag.global."; Sym.global_name syms i]
 let data i = cat ["@stag.static."; n i]
+let static_sym syms i = cat ["@stag.static."; Sym.static_name syms i]
 let exn_id i = cat ["@stag.exn_id."; n i]
 let shared_global i = cat ["@stag.shared.g."; n i]
 let shared_static i = cat ["@stag.shared.s."; n i]
@@ -85,10 +89,11 @@ declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)
 
 type t = {
   mode : mode;
+  symbols : Sym.t;
   output : Core.Buffer.t;
   next_descriptor : ptr[int];
   descriptors : ptr[M.t[bool * list[int],string,gc]];
-  symbols : ptr[M.t[string,unit,gc]];
+  declared : ptr[M.t[string,unit,gc]];
   pinned : ptr[list[string]];
 }
 let runtime_ret op =
@@ -97,8 +102,9 @@ let runtime_params op xs =
   match X.runtime_needs_context op with
   | true -> Cons (Box.make ("ptr",xs))
   | false -> xs
-let create mode =
+let create_with_symbols symbols mode =
   let buf = Core.Buffer.create () in
+  Core.Buffer.add_string buf "source_filename = \"stag.ll\"\n";
   (match mode with
    | Standalone ->
      Core.Buffer.add_string buf standalone_declarations;
@@ -111,8 +117,9 @@ let create mode =
       let ts = runtime_params op (L.map param params) in
       Core.Buffer.add_string buf (cat ["declare "; runtime_ret op; " @"; X.runtime_symbol op;
         "("; comma ts; ")"; (match op with X.Exit | X.Invalid -> " noreturn" | _ -> ""); "\n"])) X.runtime_symbols;
-  {mode = mode; output = buf; next_descriptor = Ptr.make 0; descriptors = Ptr.make M.empty; symbols = Ptr.make M.empty;
-   pinned = Ptr.make []}
+  {mode = mode; symbols = symbols; output = buf; next_descriptor = Ptr.make 0;
+   descriptors = Ptr.make M.empty; declared = Ptr.make M.empty; pinned = Ptr.make []}
+let create mode = create_with_symbols Sym.empty mode
 let line m text = Core.Buffer.add_string m.output text; Core.Buffer.add_char m.output '\n'
 let pin (m : t) name = m.pinned.* <- Cons (Box.make (name, m.pinned.*))
 let finish (m : t) =
@@ -123,10 +130,10 @@ let finish (m : t) =
     line m (cat ["@llvm.compiler.used = appending global ["; n (L.length names);
       " x ptr] ["; comma (L.map entry names); "], section \"llvm.metadata\""])
 let declare_once m name (a : X.c_sig) =
-  match M.mem S.compare m.symbols.* name with
+  match M.mem S.compare m.declared.* name with
   | true -> ()
   | false ->
-    m.symbols.* <- M.add S.compare m.symbols.* name ();
+    m.declared.* <- M.add S.compare m.declared.* name ();
     line m (cat ["declare "; c_ret a; " @"; name; "("; comma (L.map param a.params); ")"])
 
 let reserved_for_mode mode name =
@@ -174,7 +181,7 @@ let descriptor m array payload =
     name
 
 let append_fragment m (f : fragment) =
-  (match f.pinned with true -> pin m (fn f.id) | false -> ());
+  (match f.pinned with true -> pin m (fn_sym m.symbols f.id) | false -> ());
   let resolve ref_ =
     match ref_ with
     | External (name, abi) -> declare m name abi; None
@@ -196,9 +203,9 @@ let static_fields value =
 
 let storage_declarations m statics globals =
   L.iter (fun pair -> match pair with id,value ->
-    line m (cat [data id; " = external hidden constant { i64, "; static_fields value; " }"])) statics;
+    line m (cat [static_sym m.symbols id; " = external hidden constant { i64, "; static_fields value; " }"])) statics;
   L.iter (fun (g : P.global) ->
-    line m (cat [global g.id; " = external hidden global ["; n g.size; " x i8]"])) globals
+    line m (cat [global_sym m.symbols g.id; " = external hidden global ["; n g.size; " x i8]"])) globals
 
 let startup m storage (p : P.t) =
   match m.mode with
@@ -258,11 +265,29 @@ let startup m storage (p : P.t) =
     line m (cat ["@"; prefix; "_fns = constant ["; n fn_count; " x ptr] [";
       comma fn_ptrs; "], align "; n A.word_bytes])
   | Standalone | Module _ ->
+    let syms = m.symbols in
+    match
+      (match m.mode with
+       | Standalone ->
+         let cmp_static a b = match a, b with (i, _), (j, _) ->
+           match S.compare (Sym.static_name syms i) (Sym.static_name syms j) with
+           | 0 -> I.compare i j | c -> c
+         in
+         let cmp_global (a : P.global) (b : P.global) =
+           match S.compare (Sym.global_name syms a.id) (Sym.global_name syms b.id) with
+           | 0 -> I.compare a.id b.id | c -> c
+         in
+         let cmp_exn a b = match a, b with (i, _), (j, _) -> I.compare i j in
+         (L.sort cmp_static p.statics, L.sort cmp_global p.globals, L.sort cmp_exn p.exceptions)
+       | _ -> (p.statics, p.globals, p.exceptions))
+    with
+    | static_list, global_list, exception_list ->
     let static pair =
       match pair with
       | id, value ->
+        let sname = static_sym syms id in
         let emit h body =
-          line m (cat [data id; " = "; storage; " constant { i64, "; static_fields value; " } { i64 ";
+          line m (cat [sname; " = "; storage; " constant { i64, "; static_fields value; " } { i64 ";
             n (H.encode H.Immortal h); ", "; body; " }, align "; n A.word_bytes])
         in
         (match value with
@@ -270,21 +295,21 @@ let startup m storage (p : P.t) =
            let len = S.length s in
            let storage = match len with 0 -> "\000" | _ -> s in
            emit (H.Byte_length len) (bytes storage)
-         | P.Closure k -> emit (H.Inline (1,0)) (cat ["ptr "; fn k]));
-        cat ["ptr "; address (data id) A.header_bytes]
+         | P.Closure k -> emit (H.Inline (1,0)) (cat ["ptr "; fn_sym syms k]));
+        cat ["ptr "; address sname A.header_bytes]
     in
-    let statics = L.map static p.statics in
+    let statics = L.map static static_list in
     let count = L.length statics in
     line m (cat ["@stag.blocks = private constant ["; n count; " x ptr] ["; comma statics; "]"]);
-    L.iter (fun (g : P.global) -> line m (cat [global g.id; " = "; storage; " global ["; n g.size; " x i8] zeroinitializer, align "; n A.word_bytes])) p.globals;
+    L.iter (fun (g : P.global) -> line m (cat [global_sym syms g.id; " = "; storage; " global ["; n g.size; " x i8] zeroinitializer, align "; n A.word_bytes])) global_list;
     let exn_name id = cat ["@stag.exn."; n id] in
     L.iter (fun pair -> match pair with id, name ->
-      line m (cat [exn_name id; " = private constant "; bytes (cat [name; "\000"])])) p.exceptions;
+      line m (cat [exn_name id; " = private constant "; bytes (cat [name; "\000"])])) exception_list;
     let register_data (_ : unit) =
       line m (cat ["  call void @stag_rt_register_static_blocks(ptr %rt, ptr @stag.blocks, i64 "; n count; ")"]);
       L.iter (fun (g : P.global) ->
         L.iter (fun i -> line m (cat ["  call void @stag_rt_register_roots(ptr %rt, ptr ";
-          address (global g.id) (I.mul A.word_bytes i); ", i64 1)"])) (Bits.indices g.bitmap)) p.globals
+          address (global_sym syms g.id) (I.mul A.word_bytes i); ", i64 1)"])) (Bits.indices g.bitmap)) global_list
     in
     let result = (P.fn p p.entry).ret_ty in
     match m.mode with
@@ -294,19 +319,19 @@ let startup m storage (p : P.t) =
       line m "  call void @stag_rt_set_args(ptr %rt, i32 signext %argc, ptr %argv)";
       register_data ();
       L.iter (fun pair -> match pair with id, _ ->
-        line m (cat ["  call void @stag_rt_register_exn(ptr %rt, i32 "; n id; ", ptr "; exn_name id; ")"])) p.exceptions;
+        line m (cat ["  call void @stag_rt_register_exn(ptr %rt, i32 "; n id; ", ptr "; exn_name id; ")"])) exception_list;
       let status = match result with None -> "0" | Some _ -> "%status" in
       let assign = match result with None -> "" | Some _ -> "%status = " in
-      line m (cat ["  "; assign; "call tailcc "; ret result; " "; fn p.entry; "(ptr %rt)"]);
+      line m (cat ["  "; assign; "call tailcc "; ret result; " "; fn_sym syms p.entry; "(ptr %rt)"]);
       line m "  call void @stag_rt_destroy(ptr %rt)";
       line m (cat ["  ret i32 "; status; "\n}"])
     | Module prefix ->
-      (match p.exceptions with
+      (match exception_list with
        | [] -> ()
        | _ ->
          line m "declare i32 @stag_rt_alloc_exn_tag(ptr, ptr)";
          L.iter (fun pair -> match pair with id, _ ->
-           line m (cat [exn_id id; " = private global i32 0, align 4"])) p.exceptions);
+           line m (cat [exn_id id; " = private global i32 0, align 4"])) exception_list);
       line m "declare void @llvm.trap() cold noreturn";
       line m "@stag.init_done = private global i1 false";
       line m (cat ["define void @"; prefix; "_init(ptr %rt) {"]);
@@ -321,17 +346,17 @@ let startup m storage (p : P.t) =
       L.iter (fun pair -> match pair with id, _ ->
         let slot = cat ["%exn."; n id] in
         line m (cat ["  "; slot; " = call i32 @stag_rt_alloc_exn_tag(ptr %rt, ptr "; exn_name id; ")"]);
-        line m (cat ["  store i32 "; slot; ", ptr "; exn_id id; ", align 4"])) p.exceptions;
+        line m (cat ["  store i32 "; slot; ", ptr "; exn_id id; ", align 4"])) exception_list;
       line m "  ret void\n}";
-      let fn_ptrs = L.map (fun (f : F.t) -> cat ["ptr "; fn f.id]) p.functions in
+      let fn_ptrs = L.map (fun (f : F.t) -> cat ["ptr "; fn_sym syms f.id]) p.functions in
       line m (cat ["@"; prefix; "_fns = constant ["; n (L.length fn_ptrs); " x ptr] [";
         comma fn_ptrs; "], align "; n A.word_bytes]);
       line m (cat ["define "; ret result; " @"; prefix; "_entry(ptr %rt) {"]);
       (match result with
        | None ->
-         line m (cat ["  call tailcc void "; fn p.entry; "(ptr %rt)"]);
+         line m (cat ["  call tailcc void "; fn_sym syms p.entry; "(ptr %rt)"]);
          line m "  ret void\n}"
        | Some t ->
-         line m (cat ["  %result = call tailcc "; ty t; " "; fn p.entry; "(ptr %rt)"]);
+         line m (cat ["  %result = call tailcc "; ty t; " "; fn_sym syms p.entry; "(ptr %rt)"]);
          line m (cat ["  ret "; ty t; " %result\n}"]))
     | Tiered _ -> ()

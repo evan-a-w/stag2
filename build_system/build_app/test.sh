@@ -1364,4 +1364,100 @@ STAG
   test "$(node nested/js/dir/jsapp.mjs)" = 77
 )
 
+# Incremental .o cache hit-rate, -j determinism, ThinLTO cache determinism & read-only cache fallback.
+(
+  inc_proj=$(mktemp -d)
+  trap 'chmod -R u+w "$inc_proj" 2>/dev/null || true; rm -rf "$inc_proj"' EXIT
+  cd "$inc_proj"
+  export STAG_CACHE=1 STAG_CACHE_DIR="$inc_proj/cache"
+  touch stag-project
+  mkdir -p lib app
+  echo '(library (name lib))' > lib/stag
+  # Generate 10 modules with non-trivial bodies so each hashes into distinct buckets.
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    cat > "lib/m${i}.stag" <<STAG
+let compute_${i} x =
+  let a = Int.add x $((i * 11)) in
+  let b = Int.mul a $((i + 2)) in
+  let c = Int.sub b $((i * 3)) in
+  let d = Int.add c (Int.mul a 3) in
+  Int.add d ${i}
+STAG
+  done
+  echo '(executable (name app) (libraries lib))' > app/stag
+  cat > app/main.stag <<'STAG'
+let run x =
+  let s1 = Lib.M1.compute_1 x in
+  let s2 = Int.add s1 (Lib.M2.compute_2 s1) in
+  let s3 = Int.add s2 (Lib.M3.compute_3 s2) in
+  let s4 = Int.add s3 (Lib.M4.compute_4 s3) in
+  let s5 = Int.add s4 (Lib.M5.compute_5 s4) in
+  let s6 = Int.add s5 (Lib.M6.compute_6 s5) in
+  let s7 = Int.add s6 (Lib.M7.compute_7 s6) in
+  let s8 = Int.add s7 (Lib.M8.compute_8 s7) in
+  let s9 = Int.add s8 (Lib.M9.compute_9 s8) in
+  Int.add s9 (Lib.M10.compute_10 s9)
+
+let _ = print_int (run 5)
+STAG
+
+  # 1. Cold -O2 --codegen-units=16 build populates native/obj/ and native/thinlto/ (when ThinLTO supported).
+  run_build compile --target=native -O2 --codegen-units=16 -j 4 -o app-cold app
+  out_before=$(./app-cold)
+  obj_before=()
+  while IFS= read -r f; do obj_before+=("$f"); done < <(find "$STAG_CACHE_DIR/native/obj" -name '*.o' | sort)
+  n_before=${#obj_before[@]}
+  echo "incremental .o cache cold count: $n_before"
+  test "$n_before" -ge 8
+
+  # Snapshot inodes of all cached .o files.
+  mkdir -p snap
+  idx=0
+  for f in "${obj_before[@]}"; do
+    ln "$f" "snap/o-$idx"
+    idx=$((idx + 1))
+  done
+
+  # 2. Edit 1 function body in 1 module (lib/m5.stag) and rebuild.
+  cat > lib/m5.stag <<'STAG'
+let compute_5 x =
+  let a = Int.add x 55 in
+  let b = Int.mul a 7 in
+  let c = Int.sub b 15 in
+  let d = Int.add c (Int.mul a 3) in
+  Int.add d 1005
+STAG
+  run_build compile --target=native -O2 --codegen-units=16 -j 4 -o app-warm app
+  out_after=$(./app-warm)
+  test "$out_before" != "$out_after"
+
+  # Count total .o files in cache now: only 1-2 new .o files should have been added!
+  obj_after=()
+  while IFS= read -r f; do obj_after+=("$f"); done < <(find "$STAG_CACHE_DIR/native/obj" -name '*.o' | sort)
+  n_after=${#obj_after[@]}
+  new_objs=$((n_after - n_before))
+  echo "incremental .o cache after 1-file edit: $n_before -> $n_after (+$new_objs new)"
+  # Every original .o must still exist with the exact same inode (never overwritten).
+  idx=0
+  for f in "${obj_before[@]}"; do
+    test "$f" -ef "snap/o-$idx"
+    idx=$((idx + 1))
+  done
+  # At least 75% of units must hit cache (new_objs <= n_before / 4, at most 2 new .o's).
+  test "$new_objs" -ge 1
+  test "$new_objs" -le 2
+
+  # 3. Determinism: -j 1 vs -j 4 (warm cache) vs STAG_CACHE=0 (cold, no .o/ThinLTO cache) must be byte-identical!
+  run_build compile --target=native -O2 --codegen-units=16 -j 1 -o app-j1 app
+  STAG_CACHE=0 run_build compile --target=native -O2 --codegen-units=16 -j 4 -o app-nocache app
+  cmp app-warm app-j1
+  cmp app-warm app-nocache
+
+  # 4. Read-only cache directory fallback must still link cleanly (skipping ThinLTO cache dir & .o writes).
+  chmod -R a-w "$STAG_CACHE_DIR"
+  run_build compile --target=native -O2 --codegen-units=16 -j 2 -o app-ro app
+  cmp app-warm app-ro
+  chmod -R u+w "$STAG_CACHE_DIR"
+)
+
 echo 'Project discovery, checking, execution and JS compilation passed'
