@@ -13,11 +13,15 @@ let resolve (env : Scope.t) span v =
   | Some ready -> ready
   | None -> Solver.fail span "unbound-value" "Unavailable module member"
 
-let furnish_with (env : Scope.t) span active ty template actual children select =
+let furnish_with (env : Scope.t) span active ty contract template actual children select =
   let s = env.services.solver in
   match Solver.view s ty with
   | T.Evidence (key, args) ->
-    let formal = Instances.contract env span key in
+    let formal =
+      match contract with
+      | Some spec -> spec
+      | None -> Instances.contract env span key
+    in
     Evidence.flat span formal;
     let given = Instances.arguments s span formal actual in
     L.iter
@@ -44,8 +48,8 @@ let furnish_with (env : Scope.t) span active ty template actual children select 
       "unexpected-implicit"
       "This function does not take an implicit argument"
 
-let furnish (env : Scope.t) span active ty template actual children =
-  furnish_with env span active ty template actual children (fun view pick ->
+let furnish (env : Scope.t) span active ty contract template actual children =
+  furnish_with env span active ty contract template actual children (fun view pick ->
     let field (v : S.value) = pick v.binder None in
     Flow.expr
       env.services.solver
@@ -56,7 +60,7 @@ let furnish (env : Scope.t) span active ty template actual children =
 let supply (env : Scope.t) span active domain choice =
   match choice with
   | Provider_view.Selected proof ->
-    furnish env span active domain proof.selection proof.provider (fun _ -> proof.children)
+    furnish env span active domain proof.contract proof.selection proof.provider (fun _ -> proof.children)
   | Provider_view.Self root ->
     fun _ ->
       let fn = L.assoc_exn T.same_node root active in
@@ -132,6 +136,38 @@ let with_dictionaries s span domains witnesses ty args arguments lookup =
   in
   L.fold_left apply fn arguments
 
+let with_proof_dictionaries (env : Scope.t) span active (actual : S.t) children build =
+  let args = Provider_view.Product (L.zip_exn actual.prerequisites children) in
+  dictionaries
+    env
+    span
+    active
+    args
+    (fun shape ->
+       build
+         (L.map
+            (fun p -> match p with _, value -> value)
+            (Provider_view.parts shape)))
+
+let apply_bound (env : Scope.t) position span inputs witnesses id ty args lookup =
+  let s = env.services.solver in
+  let argument pair =
+    match pair with domain, proof -> supply env span [] domain proof ()
+  in
+  let arguments = L.map argument inputs in
+  let domains = L.map (fun pair -> match pair with domain, _ -> domain) inputs in
+  with_dictionaries s span domains witnesses ty args arguments (fun lifted instance ->
+    lookup (Closure.nontail position) id instance lifted)
+
+let apply_selected (env : Scope.t) span (selection : Provider_view.selection) id access item mode args arguments =
+  let s = env.services.solver in
+  let position = Closure.nontail env.lexical.closure in
+  let witnesses = Provider_view.arguments selection.witnesses in
+  with_dictionaries s span selection.template.prerequisites witnesses item args arguments (fun lifted instance ->
+    match Closure.lookup s env.lexical.closure span (E.D.Var (id, instance), lifted, access, mode) with
+    | desc, t, S.Immutable, held -> Closure.reference s position span desc t held
+    | _ -> Evidence.unsupported span)
+
 let construct_with (env : Scope.t) span (selection : Provider_view.selection) (actual : S.t) (arguments : list[E.t]) build =
   let s = env.services.solver in
   let member id selected =
@@ -160,39 +196,22 @@ let construct_with (env : Scope.t) span (selection : Provider_view.selection) (a
       in
       match instance with
       | item, mode, args ->
-        let position = Closure.nontail env.lexical.closure in
-        let lookup args ty =
-          match Closure.lookup s env.lexical.closure span (E.D.Var (id, args), ty, ready.access, mode) with
-          | desc, t, S.Immutable, held -> (desc, t, held)
-          | _ -> Evidence.unsupported span
-        in
         (* Ordinary members can be lexical views of an applied provider.
            A selected provider already owns its arguments, even on re-entry. *)
         match arguments with
         | [] ->
-          (match lookup args item with
-           | desc, t, held -> reference env position span desc t held)
+          let position = Closure.nontail env.lexical.closure in
+          (match Closure.lookup s env.lexical.closure span (E.D.Var (id, args), item, ready.access, mode) with
+           | desc, t, S.Immutable, held -> reference env position span desc t held
+           | _ -> Evidence.unsupported span)
         | _ ->
-          let witnesses = Provider_view.arguments selection.witnesses in
-          with_dictionaries s span template.prerequisites witnesses item args arguments (fun lifted instance ->
-            match lookup instance lifted with
-            | desc, t, held -> Closure.reference s position span desc t held)
+          apply_selected env span selection id ready.access item mode args arguments
   in
   build member
 
 let construct (env : Scope.t) span active template (actual : S.t) children build =
-  let finish arguments = construct_with env span template actual arguments build in
-  let args = Provider_view.Product (L.zip_exn actual.prerequisites children) in
-  dictionaries
-    env
-    span
-    active
-    args
-    (fun shape ->
-       finish
-         (L.map
-            (fun p -> match p with _, value -> value)
-            (Provider_view.parts shape)))
+  with_proof_dictionaries env span active actual children (fun arguments ->
+    construct_with env span template actual arguments build)
 
 let defer_or_select (env : Scope.t) span domain =
   let s = env.services.solver in
@@ -283,6 +302,7 @@ let member (env : Scope.t) span ty name =
       span
       []
       ty
+      proof.contract
       proof.selection
       proof.provider
       (fun _ -> proof.children)
@@ -308,30 +328,20 @@ let member (env : Scope.t) span ty name =
 let reference (env : Scope.t) position span desc ty mode =
   let entry =
     match desc with
-    | E.D.Var (id, args) -> Core.Option.map (fun view -> (view, args)) (Scope.supplied env id)
+    | E.D.Var (id, args) -> Core.Option.map (fun view -> (id, view, args)) (Scope.supplied env id)
     | _ -> None
   in
   match entry with
   | None -> Closure.reference env.services.solver position span desc ty mode
-  | Some (Provider_view.Bound (inputs, witnesses), args) ->
-    let s = env.services.solver in
-    let argument pair =
-      match pair with domain, proof -> supply env span [] domain proof ()
-    in
-    let arguments = L.map argument inputs in
-    let domains = L.map (fun pair -> match pair with domain, _ -> domain) inputs in
+  | Some (id, Provider_view.Bound (inputs, witnesses), args) ->
     (* A lexical back edge shares the provider's formal parameters.
        Only an explicitly selected provider supplies new witnesses. *)
     let nonrec witnesses =
       match args.pending with Some (E.X.Pending_recursive (_, _, _)) -> [] | _ -> witnesses
     in
-    with_dictionaries s span domains witnesses ty args arguments (fun lifted instance ->
-      match desc with
-      | E.D.Var (id, _) ->
-        let source = E.D.Var (id, instance) in
-        Closure.reference s (Closure.nontail position) span source lifted mode
-      | _ -> raise (Failure "Expected a bound provider method"))
-  | Some (Provider_view.Applied (proof, original), args) ->
+    apply_bound env position span inputs witnesses id ty args (fun pos id instance lifted ->
+      Closure.reference env.services.solver pos span (E.D.Var (id, instance)) lifted mode)
+  | Some (_, Provider_view.Applied (proof, original), args) ->
     construct
       env
       span
@@ -340,6 +350,81 @@ let reference (env : Scope.t) position span desc ty mode =
       proof.provider
       proof.children
       (fun member -> member original (Some (ty, mode, args)))
+
+(* Sealing or packing an applied or bound provider member cannot emit a raw
+   reference to a synthetic or unapplied binder. Resolve the underlying
+   executable member against the wanted scheme using covariant subsumption
+   so signature aliases, abstract types, polymorphism and modes are preserved. *)
+let sealed_reference
+    (env : Scope.t)
+    span
+    id
+    (offered : Types.Scheme.t)
+    (wanted : Types.Scheme.t)
+    reveal_self
+    reveal_right
+    (args : E.instantiation) =
+  let s = env.services.solver in
+  let position = Closure.nontail env.lexical.closure in
+  let offered_mode scheme =
+    match Solver.instance s scheme with _, held, _ -> held
+  in
+  let finish (expr : E.t) =
+    Flow.move s span Mode.Value.Same wanted.body expr.mode wanted.value;
+    expr
+  in
+  match Scope.supplied env id with
+  | None ->
+    Scope.observe_member env (Typed.Template.Implicit span) id;
+    finish
+      (match Closure.lookup s env.lexical.closure span (E.D.Var (id, args), wanted.body, S.Immutable, offered_mode offered) with
+       | desc, item, _, held -> Closure.reference s position span desc item held)
+  | Some (Provider_view.Bound (inputs, witnesses)) ->
+    Scope.observe_member env (Typed.Template.Implicit span) id;
+    let mode = offered_mode offered in
+    finish
+      (apply_bound env position span inputs witnesses id wanted.body args (fun pos id instance lifted ->
+         match Closure.lookup s env.lexical.closure span (E.D.Var (id, instance), lifted, S.Immutable, mode) with
+         | desc, t, S.Immutable, held -> Closure.reference s pos span desc t held
+         | _ -> Evidence.unsupported span))
+  | Some (Provider_view.Applied (proof, original)) ->
+    match proof.children with
+    | [] ->
+      sealed_reference env span original offered wanted reveal_self reveal_right args
+    | children ->
+      let selection = proof.selection in
+      let named (item : S.value) = B.equal item.binder original in
+      match L.find named selection.template.values with
+      | None -> raise (Failure "Missing checked implicit member")
+      | Some value ->
+        let ready = resolve env span value in
+        Scope.observe_member env (Typed.Template.Implicit span) original;
+        let subst = L.append selection.parameters selection.witnesses in
+        let extra_weak =
+          L.concat_map
+            (fun pair -> match pair with _, arg -> T.mode_nodes (Solver.apply s arg))
+            subst
+        in
+        let reveal_left ty = reveal_self (Provider_view.substitute s subst ty) in
+        let captured = Ptr.make None in
+        Solver.subsumes_with_witness
+          (Some (fun inst -> captured.* <- Some inst))
+          extra_weak
+          s
+          span
+          ready.scheme
+          wanted
+          reveal_left
+          reveal_right;
+        let inst =
+          match captured.* with
+          | Some x -> x
+          | None -> raise (Failure "Missing sealed provider witness")
+        in
+        let mode = offered_mode ready.scheme in
+        finish
+          (with_proof_dictionaries env span [] proof.provider children (fun arguments ->
+             apply_selected env span selection original ready.access wanted.body mode inst arguments))
 
 (* An applied provider can capture local dictionaries. Keep its proof
    with the lexical arguments and expose only manifest aliases and
@@ -360,7 +445,13 @@ let bind
       (let api = Scope.resolve env path in
        match S.parameterised api with
        | true -> module_error span
-       | false -> {Provider_view.selection = Provider_view.select api []; provider = api; children = []})
+       | false ->
+         {
+           Provider_view.selection = Provider_view.select api [];
+           provider = api;
+           contract = None;
+           children = [];
+         })
     | Syntax.Ast.Declaration.Apply (fn, args) ->
       (let api = Template.alias env fn in
        match api.prerequisites with
@@ -391,10 +482,15 @@ let bind
                    actual
                    formal
                in
-               Solver.make s (T.Evidence (key, types))
+               (Solver.make s (T.Evidence (key, types)),
+                Provider_view.Selected {proof with contract = Some formal})
              | _ -> raise (Failure "Expected a provider domain")
          in
-         let given = L.map argument (L.zip_exn domains children) in
+         let checked = L.map argument (L.zip_exn domains children) in
+         let given = L.map (fun pair -> match pair with ty, _ -> ty) checked in
+         let resolved_children =
+           L.map (fun pair -> match pair with _, child -> child) checked
+         in
          let tuple ts = Solver.make s (T.Tuple ts) in
          match
            Solver.match_provider
@@ -415,7 +511,8 @@ let bind
            {
              Provider_view.selection = Provider_view.select api bindings;
              provider = provider;
-             children = L.map (fun x -> Provider_view.Selected x) children;
+             contract = None;
+             children = resolved_children;
            })
     | _ -> module_error span
   in
