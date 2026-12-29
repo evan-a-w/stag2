@@ -39,14 +39,14 @@ type locals = list[N.t * (T.t * list[Regions.place] * value)]
 type state = {
   record_source : int -> Source.Span.t -> unit;
   events : option[array[Executable.Program.suite_event]];
-  w : B.world; globals : M.t[N.t,E.binding,gc];
-  initialisers : ptr[M.t[N.t,B.t,gc]];
-  cells : ptr[M.t[K.t,int * int * option[value],gc]]; direct : ptr[M.t[K.t,int,gc]];
-  wrappers : ptr[M.t[K.t,int,gc]];
-  resolving : ptr[M.t[K.t,unit,gc]];
-  reducing : ptr[M.t[K.t,unit,gc]];
+  w : B.world; globals : Table.t[N.t,E.binding];
+  initialisers : Table.t[N.t,B.t];
+  cells : Table.t[K.t,int * int * option[value]]; direct : Table.t[K.t,int];
+  wrappers : Table.t[K.t,int];
+  resolving : Table.t[K.t,unit];
+  reducing : Table.t[K.t,unit];
   shared_cells : ptr[list[N.t * int * int]];
-  host_slots : M.t[N.t,int * int,gc];
+  host_slots : Table.t[N.t,int * int];
 }
 type env = {scope : Co.scope; live : list[int]; ports : list[Regions.place]; marks : list[int]; caller_mark : option[int]; state : state; b : B.t; subst : K.subst; locals : locals; templates : list[N.t * template]}
 type tail = {join : bool; loop : int; out : option[int]; ret : C.t}
@@ -145,12 +145,7 @@ let local e id ty v =
     | Some s -> Co.set_slot e.b s (force e v); Held s in
   local_at e id ty [] value
 let key_id e table key build =
-  match M.find (K.compare (context e)) table.* key with
-  | Some id -> id
-  | None ->
-    let id = fresh e in
-    table.* <- M.add (K.compare (context e)) table.* key id;
-    build id; id
+  K.key_find_or_reserve (context e) table key (fun _ -> fresh e) build
 let static v = match v with
   | Data _ | Held _ | Captured (_,_) | Done -> false
   | Method _ | Global (_,_,_) -> true
@@ -174,10 +169,27 @@ let write_fingerprint ctx w v =
     W.u8 w 5;
     K.write_key ctx w key
   | _ -> W.u8 w 0
-let fingerprint e v =
+let empty_fingerprint =
   let w = Source.Binary.Writer.create () in
-  write_fingerprint (context e) w v;
+  Source.Binary.Writer.u8 w 0;
   Source.Binary.Writer.finish w
+let make_arity_tag n =
+  let w = Source.Binary.Writer.create () in
+  Source.Binary.Writer.u8 w 255;
+  Source.Binary.Writer.uvarint w n;
+  Source.Binary.Writer.finish w
+let arity_tags = Array.of_list (L.init 16 make_arity_tag)
+let arity_tag_of n =
+  match I.ge n 0, I.lt n 16 with
+  | true, true -> arity_tags.[n]
+  | _ -> make_arity_tag n
+let fingerprint e v =
+  match v with
+  | Data _ | Held _ | Captured (_,_) | Done -> empty_fingerprint
+  | _ ->
+    let w = Source.Binary.Writer.create () in
+    write_fingerprint (context e) w v;
+    Source.Binary.Writer.finish w
 let box_value b l v = let p = B.heap b l in B.write b p 0 l v; p
 let regs = B.regs
 let result_slot b ret = match ret with C.Indirect l -> Some (B.stack b l) | _ -> None
@@ -203,7 +215,9 @@ let specialise e outer (b : E.binding) args =
 (* Definition-site bindings win. A projected method also supplies the
    abstract type witnesses used by its sibling templates. *)
 let template_subst e (t : template) =
-  {t.outer with names = K.merge_names t.outer.names e.subst.names}
+  match K.subst_names e.subst with
+  | [] -> t.outer
+  | names -> K.subst_with_names t.outer (K.merge_names (K.subst_names t.outer) names)
 let same_ports a b = L.equal (fun x y -> I.equal (Regions.compare x y) 0) a b
 let var_ports ports (c : E.t) =
   match c.desc.* with
@@ -279,7 +293,7 @@ let snapshot_instance caller (t : template) (args : E.instantiation) =
   let ts = K.witnesses (context caller) caller.subst t.binding.scheme args.type_args in
   let ty = concrete (specialise caller (template_subst caller t) t.binding ts) t.binding.scheme.body in
   let actual = L.map (Regions.resolve caller.ports) args.mode_args in
-  let prefix = match actual with [] -> Regions.defaults t.binding.scheme.body | _ -> actual in
+  let prefix = match actual with [] -> K.defaults (context caller) t.binding.scheme.body | _ -> actual in
   (ty,prefix)
 
 let mentions uses (x : E.t) =
@@ -289,19 +303,19 @@ let mentions uses (x : E.t) =
   hit.*
 
 let follow_binding base outer_of base_ports name (binding : E.binding) uses visit =
-  let seen = Ptr.make M.empty in
+  let ctx = context base in
+  let seen = Table.create 8 in
   let follow caller (args : E.instantiation) =
     let ts = K.witnesses (context caller) caller.subst binding.scheme args.type_args in
     let prefix = match args.mode_args with
-      | [] -> Regions.defaults binding.scheme.body
+      | [] -> K.defaults ctx binding.scheme.body
       | xs -> L.map (Regions.resolve caller.ports) xs in
     let child = specialise base (outer_of caller) binding ts in
-    let key : K.t = {ports = prefix; primitive = ""; binder = Some name; scope = K.Global; args = ts; witnesses = child.subst.names; evidence = []} in
-    let compare = K.compare (context base) in
-    match M.mem compare seen.* key with
+    let key : K.t = {ports = prefix; primitive = ""; binder = Some name; scope = K.Global; args = ts; witnesses = K.subst_names child.subst; evidence = []} in
+    match K.key_mem ctx seen key with
     | true -> ()
     | false ->
-      seen.* <- M.add compare seen.* key ();
+      K.key_set ctx seen key ();
       visit {child with ports = L.append prefix base_ports} (B.cons (name,follow) uses) binding.value in
   follow
 
@@ -360,16 +374,16 @@ let match_structural_children on_pair on_mismatch x y =
   | _ -> false
 
 let index_locality_ports ty witness =
-  let entries = Ptr.make [] in
+  let entries = Table.create 16 in
   let cursor = Ptr.make witness in
   let take3 _ =
     match cursor.* with
     | Cons *(a,Cons *(b,Cons *(c,rest))) -> cursor.* <- rest; [a;b;c]
     | _ -> raise (K.Unsupported "truncated locality witness") in
   T.iter (fun t -> match T.view t with
-    | T.Arrow (_,_) | T.Coroutine _ -> entries.* <- B.cons (t,take3 ()) entries.*
+    | T.Arrow (_,_) | T.Coroutine _ -> K.node_set entries t (take3 ())
     | _ -> ()) ty;
-  entries.*
+  entries
 
 (* Four-element boolean product lattice ({false, true} x {false, true}) matching
    Regions.resolve: has_current (Current) and has_caller (Caller) grow
@@ -454,12 +468,9 @@ let collect_port_context_info ctx root =
   (out.*,has_open_var.*)
 
 let bind_formal_port merge formal_map f_node ps =
-  match L.assoc T.same_node f_node formal_map.* with
-  | Some prev ->
-    let next = merge prev ps in
-    formal_map.* <- L.map (fun p -> match p with k,_ ->
-      match T.same_node k f_node with true -> (k,next) | false -> p) formal_map.*
-  | None -> formal_map.* <- B.cons (f_node,ps) formal_map.*
+  match K.node_find formal_map f_node with
+  | Some prev -> K.node_set formal_map f_node (merge prev ps)
+  | None -> K.node_set formal_map f_node ps
 
 let default_port_subtree zero merge formal_map root =
   T.iter (fun t -> match T.view t with
@@ -470,7 +481,7 @@ let materialize_formal_ports formal formal_map =
   let result = Ptr.make [] in
   T.iter (fun t -> match T.view t with
     | T.Arrow (_,_) | T.Coroutine _ ->
-      (match L.assoc T.same_node t formal_map with
+      (match K.node_find formal_map t with
        | Some ps -> result.* <- L.append result.* ps
        | None -> raise (K.Unsupported "missing aligned locality witness"))
     | _ -> ()) formal;
@@ -481,14 +492,14 @@ let materialize_formal_ports formal formal_map =
    packages, frames, sealed frames, rows, context joins, Fix, and coroutines)
    onto a target formal type into formal_map. *)
 let align_into_map ctx zero merge formal_map formal actual actual_subst actual_map =
-  let seen = Ptr.make [] in
+  let seen = Table.create 16 in
   let expand_alias = expand_port_alias ctx in
   let is_actual_absent = is_actual_context_absent ctx actual_subst in
   let collect_context_info = collect_port_context_info ctx in
   let bind_formal = bind_formal_port merge formal_map in
   let default_subtree = default_port_subtree zero merge formal_map in
   let record f_node a_node =
-    match L.assoc T.same_node a_node actual_map with
+    match K.node_find actual_map a_node with
     | Some ps -> bind_formal f_node ps
     | None -> default_subtree f_node in
   let resolve_self env t =
@@ -500,16 +511,15 @@ let align_into_map ctx zero merge formal_map formal actual actual_subst actual_m
     let a0 = resolve_self a_fix a in
     let fa = expand_alias f0 in
     let aa = expand_alias a0 in
-    let seen_pair pair = match pair with p,q -> match T.same_node p fa,T.same_node q aa with true,true -> true | _ -> false in
-    match L.exists seen_pair seen.* with
+    match K.node_pair_mem seen (fa,aa) with
     | true -> ()
     | false ->
-      seen.* <- B.cons (fa,aa) seen.*;
+      K.node_pair_set seen (fa,aa) ();
       let recur = align f_fix a_fix in
       let record_port_node orig_f orig_a exp_f exp_a =
         match T.same_node orig_a exp_a with
         | true ->
-          (match L.assoc T.same_node orig_a actual_map with
+          (match K.node_find actual_map orig_a with
            | Some ps ->
              bind_formal orig_f ps;
              (match T.same_node orig_f exp_f with false -> bind_formal exp_f ps | true -> ())
@@ -617,9 +627,9 @@ let align_into_map ctx zero merge formal_map formal actual actual_subst actual_m
 
 let align_code_ports ctx zero merge formal actual actual_subst witness =
   let actual_map = index_locality_ports actual witness in
-  let formal_map = Ptr.make [] in
+  let formal_map = Table.create 16 in
   align_into_map ctx zero merge formal_map formal actual actual_subst actual_map;
-  materialize_formal_ports formal formal_map.*
+  materialize_formal_ports formal formal_map
 
 let extract_code_context ctx zero code_ty actual_subst witness =
   let actual_map = index_locality_ports code_ty witness in
@@ -628,9 +638,9 @@ let extract_code_context ctx zero code_ty actual_subst witness =
     let fn_exp = expand_port_alias ctx fn in
     (match T.view fn_exp with
      | T.Arrow (pair,_) ->
-       let dom_loc = match L.assoc T.same_node fn actual_map with
+       let dom_loc = match K.node_find actual_map fn with
          | Some (Cons *(d,_)) -> d
-         | _ -> match L.assoc T.same_node fn_exp actual_map with
+         | _ -> match K.node_find actual_map fn_exp with
            | Some (Cons *(d,_)) -> d
            | _ -> zero in
        (match pair.* with dom,res ->
@@ -643,7 +653,7 @@ let extract_code_context ctx zero code_ty actual_subst witness =
   | _ -> (zero,[],false,None)
 
 let align_own_ports ctx zero merge formal_code_ty dom_loc ctx_env res_opt =
-  let formal_map = Ptr.make [] in
+  let formal_map = Table.create 16 in
   (match T.view (expand_port_alias ctx formal_code_ty) with
    | T.Code fn ->
      let fn_exp = expand_port_alias ctx fn in
@@ -667,7 +677,7 @@ let align_own_ports ctx zero merge formal_code_ty dom_loc ctx_env res_opt =
           | None -> default_port_subtree zero merge formal_map f_res)
       | _ -> default_port_subtree zero merge formal_map formal_code_ty)
    | _ -> default_port_subtree zero merge formal_map formal_code_ty);
-  materialize_formal_ports formal_code_ty formal_map.*
+  materialize_formal_ports formal_code_ty formal_map
 
 (* Walk a published quotation's thunk tracking the exact lexical let-binding
    port prefixes created by Freeze.binding_scope (and call-site instantiations
@@ -752,7 +762,7 @@ let plan_residual outer expected root_witness (root_expr : E.t) =
   let u_arena = T.arena ["Residual"] in
   let next_u = Ptr.make 0 in
   let cells = Ptr.make M.empty in
-  let names = Ptr.make outer.subst.names in
+  let names = Ptr.make (K.subst_names outer.subst) in
   let deferred = Ptr.make [] in
   let progress = Ptr.make 0 in
   let bump _ = progress.* <- I.succ progress.* in
@@ -832,7 +842,7 @@ let plan_residual outer expected root_witness (root_expr : E.t) =
        | true -> conflict "occurs check"
        | false -> cells.* <- M.add I.compare cells.* i cleaned; bump ()) in
   let is_abstract id =
-    match M.find N.compare ctx.table.layout_declarations id with
+    match K.find_declaration ctx id with
     | Some d -> (match d.definition with Types.Signature.Abstract | Types.Signature.Unsized -> true | _ -> false)
     | None -> false in
   let expand_u t =
@@ -1098,7 +1108,7 @@ let plan_residual outer expected root_witness (root_expr : E.t) =
       T.rewrite u_arena (fun _ -> None) (fun i ->
         match is_published with
         | false ->
-          (match L.assoc I.equal i outer.subst.vars with
+          (match L.assoc I.equal i (K.subst_vars outer.subst) with
            | Some concrete_ty -> Some concrete_ty
            | None ->
              match L.assoc I.equal i node_vars.* with
@@ -1340,16 +1350,16 @@ let plan_residual outer expected root_witness (root_expr : E.t) =
         | T.Maybe_present (flag,_) ->
           (match T.view (expand_u flag) with T.Presence false -> false | _ -> true)
         | _ -> true) fs in
-    let allowed = Ptr.make M.empty in
+    let allowed : Table.t[int, list[string]] = Table.create 16 in
     let restrict_labels vs fs =
       let ks = L.map (fun pair -> match pair with k,_ -> k) (only_present fs) in
       L.iter (fun v ->
-        let next = match M.find I.compare allowed.* v with
+        let next = match Table.find_int allowed v with
           | None -> ks
           | Some prev -> L.filter (fun k -> L.mem String.equal k ks) prev in
-        allowed.* <- M.add I.compare allowed.* v next) vs in
+        Table.set_int allowed v next) vs in
     let is_allowed v label =
-      match M.find I.compare allowed.* v with
+      match Table.find_int allowed v with
       | None -> true
       | Some ks -> L.mem String.equal label ks in
     let demands = Ptr.make [] in
@@ -1530,7 +1540,7 @@ let plan_residual outer expected root_witness (root_expr : E.t) =
      and full locality port witnesses bottom-up. *)
   let finalize t =
     let resolved = resolve_all t in
-    K.concrete ctx {K.vars = []; names = names.*; contexts = outer.subst.contexts} resolved in
+    K.concrete ctx (K.make_subst [] names.* (K.subst_contexts outer.subst)) resolved in
   let dedup_context_entry subst (code_ty : T.t) =
     match T.view (K.expand ctx code_ty) with
     | T.Code fn ->
@@ -1559,22 +1569,22 @@ let plan_residual outer expected root_witness (root_expr : E.t) =
   let build_port_node p = match p with
     | Raw_expr e ->
       let mapped = L.map (fun pair -> match pair with i,u -> (i,finalize u)) e.raw_expr_vars in
-      let vars = match e.raw_expr_published with true -> mapped | false -> L.append mapped outer.subst.vars in
+      let vars = match e.raw_expr_published with true -> mapped | false -> L.append mapped (K.subst_vars outer.subst) in
       let base_locals = match e.raw_expr_published with true -> [] | false -> outer.locals in
       let base_templates = match e.raw_expr_published with true -> [] | false -> outer.templates in
       let base_ports = match e.raw_expr_published with true -> [] | false -> outer.ports in
-      let subst = {K.vars = vars; names = names.*; contexts = outer.subst.contexts} in
+      let subst = K.make_subst vars names.* (K.subst_contexts outer.subst) in
       let here = {outer with subst = subst; locals = base_locals; templates = base_templates; ports = base_ports} in
       PNode_expr {expr_node = e.raw_expr; expr_here = here; expr_ty = concrete here e.raw_expr.ty}
     | Raw_code c ->
       let mapped = L.map (fun pair -> match pair with i,u -> (i,finalize u)) c.raw_vars in
-      let vars = match c.raw_published with true -> mapped | false -> L.append mapped outer.subst.vars in
+      let vars = match c.raw_published with true -> mapped | false -> L.append mapped (K.subst_vars outer.subst) in
       let base_locals = match c.raw_published with true -> [] | false -> outer.locals in
       let base_templates = match c.raw_published with true -> [] | false -> outer.templates in
       let base_ports = match c.raw_published with true -> [] | false -> outer.ports in
-      let base_subst = {K.vars = vars; names = names.*; contexts = outer.subst.contexts} in
+      let base_subst = K.make_subst vars names.* (K.subst_contexts outer.subst) in
       let extra_ctx = dedup_context_entry base_subst c.raw_code.ty in
-      let subst = {base_subst with contexts = L.append extra_ctx base_subst.contexts} in
+      let subst = K.subst_with_contexts base_subst (L.append extra_ctx (K.subst_contexts base_subst)) in
       let here = {outer with subst = subst; locals = base_locals; templates = base_templates; ports = base_ports} in
       let step (pair : E.binding * raw_binding) = match pair with binding,rb ->
         match rb with
@@ -1788,7 +1798,7 @@ let walk_uses root uses body =
          (match mentions uses inner.value with
           | false -> visit env uses rest
           | true ->
-            let outer_of caller = {env.subst with names = K.merge_names env.subst.names caller.subst.names} in
+            let outer_of caller = K.subst_with_names env.subst (K.merge_names (K.subst_names env.subst) (K.subst_names caller.subst)) in
             let follow = follow_binding env outer_of env.ports name inner uses visit in
             visit env (B.cons (name,follow) uses) rest)
        | _ -> visit (binding_env env inner) uses inner.value; visit env uses rest)
@@ -1796,56 +1806,62 @@ let walk_uses root uses body =
   visit root uses body
 
 let capture_ids env body =
-  let used = Ptr.make M.empty in
+  let used = Table.create 16 in
   let visit id =
-    match M.mem N.compare used.* id with
+    match K.binder_mem used id with
     | true -> ()
     | false ->
-      used.* <- M.add N.compare used.* id ();
+      K.binder_set used id ();
       match L.assoc N.equal id env.templates with
       | Some t -> (match t.snapshotted with true -> () | false -> E.iter_references visit t.binding.value)
       | None -> ()
   in
   E.iter_references visit body;
-  used.*
+  used
 
 let capture env body =
-  let used = capture_ids env body in
-  L.filter (fun pair -> match pair with id,_ -> M.mem N.compare used id) env.locals
+  match env.locals with
+  | [] -> []
+  | _ ->
+    let used = capture_ids env body in
+    L.filter (fun pair -> match pair with id,_ -> K.binder_mem used id) env.locals
 
 let capture_exact env body =
-  let used = capture_ids env body in
-  let has_snapshot = L.exists (fun pair -> match pair with id,_ ->
-    match M.mem N.compare used id with true -> snapshotted_template env id | false -> false) env.locals in
-  match has_snapshot with
-  | false -> L.filter (fun pair -> match pair with id,_ -> M.mem N.compare used id) env.locals
-  | true ->
-    let needed = Ptr.make [] in
-    let record id t caller (args : E.instantiation) =
-      match snapshot_instance caller t args with ty,prefix ->
-      needed.* <- B.cons (id,ty,prefix) needed.* in
-    let seed uses pair = match pair with id,t ->
-      match t.snapshotted with
-      | true ->
-        (match M.mem N.compare used id with
-         | true -> B.cons (id,record id t) uses
-         | false -> uses)
-      | false ->
-        match mentions uses t.binding.value with
-        | false -> uses
+  match env.locals with
+  | [] -> []
+  | _ ->
+    let used = capture_ids env body in
+    let has_snapshot = L.exists (fun pair -> match pair with id,_ ->
+      match K.binder_mem used id with true -> snapshotted_template env id | false -> false) env.locals in
+    match has_snapshot with
+    | false -> L.filter (fun pair -> match pair with id,_ -> K.binder_mem used id) env.locals
+    | true ->
+      let needed = Ptr.make [] in
+      let record id t caller (args : E.instantiation) =
+        match snapshot_instance caller t args with ty,prefix ->
+        needed.* <- B.cons (id,ty,prefix) needed.* in
+      let seed uses pair = match pair with id,t ->
+        match t.snapshotted with
         | true ->
-          let follow = follow_binding env (fun caller -> template_subst caller t) t.ports id t.binding uses walk_uses in
-          B.cons (id,follow) uses in
-    let uses = L.fold_left seed [] (L.rev env.templates) in
-    walk_uses env uses body;
-    let wanted id ty ps = L.exists (fun item -> match item with name,u,qs ->
-      match N.equal name id,same_ports qs ps with
-      | true,true -> K.same_type (context env) u ty
-      | _ -> false) needed.* in
-    L.filter (fun pair -> match pair with id,(ty,ps,_) ->
-      match M.mem N.compare used id with
-      | false -> false
-      | true -> match snapshotted_template env id with true -> wanted id ty ps | false -> true) env.locals
+          (match K.binder_mem used id with
+           | true -> B.cons (id,record id t) uses
+           | false -> uses)
+        | false ->
+          match mentions uses t.binding.value with
+          | false -> uses
+          | true ->
+            let follow = follow_binding env (fun caller -> template_subst caller t) t.ports id t.binding uses walk_uses in
+            B.cons (id,follow) uses in
+      let uses = L.fold_left seed [] (L.rev env.templates) in
+      walk_uses env uses body;
+      let wanted id ty ps = L.exists (fun item -> match item with name,u,qs ->
+        match N.equal name id,same_ports qs ps with
+        | true,true -> K.same_type (context env) u ty
+        | _ -> false) needed.* in
+      L.filter (fun pair -> match pair with id,(ty,ps,_) ->
+        match K.binder_mem used id with
+        | false -> false
+        | true -> match snapshotted_template env id with true -> wanted id ty ps | false -> true) env.locals
 
 let recipe e (base : K.t) ty expr =
   let x = transparent expr in
@@ -1894,12 +1910,12 @@ let reference e id args = reference_with e [] id args
 let reference_with e witnesses id (args : E.instantiation) =
   let instantiated scheme = K.witnesses (context e) e.subst scheme args.type_args in
   let actual = L.map (Regions.resolve e.ports) args.mode_args in
-  let prefix_for body = match actual with [] -> Regions.defaults body | _ -> actual in
+  let prefix_for body = match actual with [] -> K.defaults (context e) body | _ -> actual in
   let use e scope (outer : K.subst) (binding : E.binding) global =
     let ts = instantiated binding.scheme in
     let prefix = prefix_for binding.scheme.body in
     let ports = L.append prefix e.ports in
-    let key : K.t = {ports = ports; primitive = ""; binder = Some id; scope = scope; args = ts; witnesses = outer.names; evidence = []} in
+    let key : K.t = {ports = ports; primitive = ""; binder = Some id; scope = scope; args = ts; witnesses = K.subst_names outer; evidence = []} in
     let here = specialise {e with ports = ports} outer binding ts in
     let x = binding.value in
     match function_like x,binding.kind with
@@ -1910,14 +1926,13 @@ let reference_with e witnesses id (args : E.instantiation) =
       | false,_,_ -> eval here None x
       | true,E.D.Var (_,_),(Ast.Nonrecursive | Ast.Recursive) ->
         let active = e.state.resolving in
-        let compare = K.compare (context here) in
-        (match M.mem compare active.* key with
+        let ctx = context here in
+        (match K.key_mem ctx active key with
          | true -> global_value here key binding
          | false ->
-           let prior = active.* in
-           active.* <- M.add compare prior key ();
+           K.key_set ctx active key ();
            let result = eval here None x in
-           active.* <- prior;
+           K.key_remove ctx active key;
            result)
       | true,_,(Ast.Nonrecursive | Ast.Recursive) ->
         (match pure x,head here (type_of here x) with
@@ -1929,7 +1944,7 @@ let reference_with e witnesses id (args : E.instantiation) =
   let template = L.assoc N.equal id e.templates in
   let found = match template with
     | Some t ->
-      let defaults = Regions.defaults t.binding.scheme.body in
+      let defaults = K.defaults (context e) t.binding.scheme.body in
       (match t.snapshotted with
        | true ->
          (match snapshot_instance e t args with ty,prefix ->
@@ -1964,22 +1979,25 @@ let reference_with e witnesses id (args : E.instantiation) =
       | _ -> {e with marks = []} in
     let restored = restore owner t in
     use restored t.scope restored.subst t.binding false
-  | _ -> match M.find N.compare e.state.globals id with
-    | Some binding -> use {(bare e.state e.b) with live = e.live; marks = e.marks; caller_mark = e.caller_mark} K.Global {K.empty with names = witnesses} binding true
+  | _ -> match K.binder_find e.state.globals id with
+    | Some binding ->
+      let outer = match witnesses with [] -> K.empty | _ -> K.subst_with_names K.empty witnesses in
+      use {(bare e.state e.b) with live = e.live; marks = e.marks; caller_mark = e.caller_mark} K.Global outer binding true
     | None -> raise (K.Unsupported (String.append "unbound " id.name))
 
 let global_value e (key : K.t) (binding : E.binding) =
+  let ctx = context e in
   let l = match binding.kind with Ast.Mutable -> A.of_shape S.Ptr | _ -> layout e (type_of e binding.value) in
   let addr b id = B.def b B.raw (X.Global_addr id) in
   let table = e.state.cells in
   let ensure _ =
-    let encoded_key = K.encode_key (context e) key in
+    let encoded_key = K.encode_key ctx key in
     let cell = B.global e.b.w "cell" encoded_key l in
     let flag = B.global e.b.w "flag" encoded_key (A.of_shape (S.scalar S.Scalar.I8)) in
     let host_slot =
-      match key.binder with
-      | Some id -> M.find N.compare e.state.host_slots id
-      | None -> None
+      match Table.is_empty e.state.host_slots, key.binder with
+      | false, Some id -> K.binder_find e.state.host_slots id
+      | _ -> None
     in
     (match key.binder, key.args, key.witnesses, key.evidence, key.ports, host_slot with
      | Some id, [], [], [], [], None ->
@@ -1988,7 +2006,7 @@ let global_value e (key : K.t) (binding : E.binding) =
     let init = fresh e in
     match B.seed "init" encoded_key with sym, full_seed ->
     B.register_fn e.b.w init sym full_seed;
-    table.* <- M.add (K.compare (context e)) table.* key (cell,init,None);
+    K.key_set ctx table key (cell,init,None);
     e.state.record_source init binding.value.span;
     let b = B.create e.b.w init full_seed None in
     B.mark b 0;
@@ -2021,16 +2039,18 @@ let global_value e (key : K.t) (binding : E.binding) =
     B.jump b done_ []; B.mark b done_; B.stop b (J.Return None); B.finish b;
     let known = match result with Known (_,_) | Dictionary (_,_,_) -> (match static result with true -> Some result | false -> None) | _ -> None in
     let entry = (cell,init,known) in
-    table.* <- M.add (K.compare (context e)) table.* key entry;
+    K.key_set ctx table key entry;
     entry
   in
-  let item = match M.find (K.compare (context e)) table.* key with None -> ensure () | Some pair -> pair in
+  let item = match K.key_find ctx table key with None -> ensure () | Some pair -> pair in
   match item with cell,init,known ->
     B.effect e.b (X.Direct_call (init,[],None));
     match known with Some result -> result | None -> Data (B.read e.b (addr e.b cell) 0 l)
 
 let binding_env e (binding : E.binding) =
-  {e with ports = L.append (Regions.defaults binding.scheme.body) e.ports}
+  match K.defaults (context e) binding.scheme.body with
+  | [] -> e
+  | ps -> {e with ports = L.append ps e.ports}
 
 (* A closed pure polymorphic value can be regenerated at every use.
    Frame_plan still reserves a ground representative for management.
@@ -2051,7 +2071,7 @@ let frame_value e id =
   | None ->
     let source = match L.assoc N.equal id e.templates with
       | Some t -> (template_subst e t,t.binding)
-      | None -> match M.find N.compare e.state.globals id with
+      | None -> match K.binder_find e.state.globals id with
         | Some b -> (K.empty,b)
         | None -> raise (K.Unsupported (String.append "unbound frame slot " id.name)) in
     match source with outer,binding ->
@@ -2223,11 +2243,12 @@ let apply_known e dest (r : recipe) values =
       match L.for_all static values,L.for_all dictionary r.domains,head e r.result with
       | true,true,T.Arrow (_,_) ->
         let active = e.state.reducing in
+        let ctx = context e in
         let key = {r.key with evidence = L.map (fingerprint e) values} in
-        (match M.mem (K.compare (context e)) active.* key with
+        (match K.key_mem ctx active key with
         | true -> invoke e dest r values
         | false ->
-        active.* <- M.add (K.compare (context e)) active.* key ();
+        K.key_set ctx active key ();
         let add env triple = match triple with
           | (Some (id,ps),ty),v -> local_at env id ty ps v
           | _ -> env in
@@ -2239,7 +2260,7 @@ let apply_known e dest (r : recipe) values =
                             templates = r.templates; locals = []; subst = r.subst} in
         let here = L.fold_left add scope (L.zip_exn (L.zip_exn r.names r.domains) values) in
         let answer = eval (L.fold_left bind here r.prelude) None r.body in
-        active.* <- M.remove (K.compare (context e)) active.* key;
+        K.key_remove ctx active key;
         answer)
       | _ -> invoke e dest r values
 
@@ -2255,12 +2276,7 @@ let closure e (r : recipe) prefix =
   let n = L.length prefix in
   let l = closure_layout e r prefix in
   let place i = closure_field l i in
-  let arity_tag =
-    let w = Source.Binary.Writer.create () in
-    Source.Binary.Writer.u8 w 255;
-    Source.Binary.Writer.uvarint w n;
-    Source.Binary.Writer.finish w
-  in
+  let arity_tag = arity_tag_of n in
   let key = {r.key with evidence = B.cons arity_tag (L.map (fun v -> match static v with true -> fingerprint e v | false -> "") prefix)} in
   let build id =
     let arg = classify e (L.nth_exn r.domains n) in
@@ -2379,8 +2395,8 @@ let project_method ctx ty value = match value with
       match K.member ctx (B.cons r.result formal) actual with
       | [] -> value
       | names ->
-        let subst = {r.subst with names = K.merge_names names r.subst.names} in
-        let key = {r.key with args = L.append r.key.args actual; witnesses = subst.names} in
+        let subst = K.subst_with_names r.subst (K.merge_names names (K.subst_names r.subst)) in
+        let key = {r.key with args = L.append r.key.args actual; witnesses = K.subst_names subst} in
         Known ({r with key = key; domains = L.append (L.map (K.instantiate ctx subst) (L.take n r.domains)) args;
                        result = result; subst = subst},prefix))
   | _ -> value
@@ -2427,7 +2443,7 @@ let dictionary_fields e ty xs =
         let unsupported _ = raise (K.Unsupported (String.append "polymorphic dictionary member " d.member_name)) in
         match (transparent x).desc.* with
         | E.D.Var (name,_) ->
-          (match M.find N.compare e.state.globals name with
+          (match K.binder_find e.state.globals name with
            | Some b ->
              (* Sealing can export a polymorphic alias. Keep its scheme,
                 so reference specialises the forwarding chain at use. *)
@@ -2457,14 +2473,14 @@ let dictionary_fields e ty xs =
 let project e ty value = match value with
   | Method id ->
     let ctx = context e in
-    let binding = match M.find N.compare e.state.globals id with
+    let binding = match K.binder_find e.state.globals id with
       | Some b -> b | None -> raise (Failure "missing method template") in
     let matched = K.match_types ctx [binding.scheme.body] [ty] in
-    let actual (p : Types.Scheme.parameter) = match L.assoc I.equal p.id matched.vars with
+    let actual (p : Types.Scheme.parameter) = match L.assoc I.equal p.id (K.subst_vars matched) with
       | Some t -> t
       | None -> raise (K.Unsupported "unresolved polymorphic method parameter") in
     let args = L.map actual binding.scheme.quantified in
-    project_method ctx ty (reference_with e matched.names id {E.mono with type_args = args})
+    project_method ctx ty (reference_with e (K.subst_names matched) id {E.mono with type_args = args})
   | _ -> project_method (context e) ty value
 
 let get e x = force e (eval e None x)
@@ -2729,14 +2745,10 @@ let coroutine e ty pattern (body : E.t) =
   let ports = match L.exists Regions.local e.ports with true -> e.ports | false -> [] in
   let methods = L.map (fun pair -> match pair with _,(_,_,v) -> fingerprint e v) evidence.* in
   let key = (t,types,e.subst,ports,methods) in
-  let fn = match M.find (K.compare_resume ctx) resumes.* key with
-    | Some id -> id
-    | None ->
-      let id = fresh e in
+  let fn = K.resume_find_or_reserve ctx resumes key (fun _ -> fresh e) (fun id ->
       match B.seed "resume" (K.encode_resume ctx key) with sym, full_seed ->
       B.register_fn e.b.w id sym full_seed;
       e.state.record_source id body.span;
-      resumes.* <- M.add (K.compare_resume ctx) resumes.* key id;
       (match Co.enter e.b.w id full_seed frame co with b,scope ->
         let a = Co.current scope in
         let capture i =
@@ -2755,8 +2767,7 @@ let coroutine e ty pattern (body : E.t) =
           Co.complete b a Co.done_state N.step_return v in
         Patterns.select b e.subst co.arg_ty a.input [arm] resolve (fun _ -> B.stop b J.Unreachable) emit;
         Co.close b a;
-        B.finish b);
-      id in
+        B.finish b)) in
   Data (Co.initialise (B.placed e.b Regions.Managed) frame fn (fun name -> match L.assoc_exn N.equal name captures with _,_,(_,v) -> force e v))
 
 let pure (x : E.t) =
@@ -2773,13 +2784,16 @@ let pure (x : E.t) =
 
 let prepare_with_host bodies selected events host_slots =
   let bindings = Typed.Body.linked_bindings bodies selected in
-  let named (b : E.binding) = match b.name with None -> None | Some k -> Some (k,b) in
   let w = B.world bodies in
   Foreign.prepare w.types bodies bindings selected;
-  let state = {record_source = (fun _ _ -> ()); events = events; w = w; globals = M.of_list N.compare (L.filter_map named bindings);
-    initialisers = Ptr.make M.empty; cells = Ptr.make M.empty; direct = Ptr.make M.empty; wrappers = Ptr.make M.empty;
-    resolving = Ptr.make M.empty; reducing = Ptr.make M.empty;
-    shared_cells = Ptr.make []; host_slots = M.of_list N.compare host_slots} in
+  let globals = Table.create (I.max (L.length bindings) 64) in
+  L.iter (fun (b : E.binding) -> match b.name with None -> () | Some k -> K.binder_set globals k b) bindings;
+  let host_table = Table.create (I.max (L.length host_slots) 4) in
+  L.iter (fun pair -> match pair with k, slot -> K.binder_set host_table k slot) host_slots;
+  let state = {record_source = (fun _ _ -> ()); events = events; w = w; globals = globals;
+    initialisers = Table.create 16; cells = Table.create 256; direct = Table.create 512; wrappers = Table.create 256;
+    resolving = Table.create 32; reducing = Table.create 32;
+    shared_cells = Ptr.make []; host_slots = host_table} in
   B.register_fn w 0 "entry" "entry";
   let b = B.create w 0 "entry" None in B.mark b 0;
   (state,b)
@@ -2794,14 +2808,14 @@ let initialise bodies e =
     | Some id,false,_,_ ->
       (* A mutable literal may only be referenced by a different suite.
          Initialise cells in source order within the linked global set. *)
-      (match M.mem N.compare e.state.globals id with
+      (match K.binder_mem e.state.globals id with
        | true -> let _ = reference e id E.mono in ()
        | false -> ())
     | Some id,true,false,_ ->
       (* Uses in later functions discover concrete initialisers after this
          entry point has already been emitted. Reserve their source-order
          position now and fill it once all specialisations are known. *)
-      (match M.mem N.compare e.state.globals id with
+      (match K.binder_mem e.state.globals id with
        | false -> ()
        | true ->
          let fid = fresh e in
@@ -2812,8 +2826,7 @@ let initialise bodies e =
          let f = B.create e.b.w fid full_seed None in
          e.state.record_source f.id binding.value.span;
          B.mark f 0;
-         let pending = e.state.initialisers in
-         pending.* <- M.add N.compare pending.* id f;
+         K.binder_set e.state.initialisers id f;
          B.effect e.b (X.Direct_call (f.id,[],None)))
     | _ -> ()
   in
@@ -2822,22 +2835,31 @@ let initialise bodies e =
 
 let publish_with_symbols (s : state) =
   let w = s.w in
-  let pending = s.initialisers.* in
-  M.iter (fun (k : K.t) entry -> match k.binder,entry with
-    | Some id,(_,init,_) ->
-      (match M.find N.compare pending id with
-       | None -> ()
-       | Some f -> B.effect f (X.Direct_call (init,[],None)))
-    | _ -> ()) s.cells.*;
-  M.iter (fun _ f -> B.stop f (J.Return None); B.finish f) pending;
+  let pending = s.initialisers in
+  (match Table.is_empty pending with
+   | true -> ()
+   | false ->
+     let matching = Ptr.make [] in
+     Table.iter (fun (k : K.t) entry ->
+       match k.binder, entry with
+       | Some id, (_, init, _) ->
+         (match K.binder_find pending id with
+          | None -> ()
+          | Some f -> matching.* <- B.cons (k, f, init) matching.*)
+       | _ -> ()) s.cells;
+     let ordered_cells = L.sort (fun a b -> match a, b with (ka, _, _), (kb, _, _) -> K.compare w.types ka kb) matching.* in
+     L.iter (fun item -> match item with _, f, init -> B.effect f (X.Direct_call (init, [], None))) ordered_cells;
+     let ordered_pending = L.sort (fun a b -> match a, b with (ka, _), (kb, _) -> N.compare ka kb) (Table.to_list pending) in
+     L.iter (fun pair -> match pair with _, f -> B.stop f (J.Return None); B.finish f) ordered_pending);
   match Exceptions.finalize w (Regions.complete (L.rev w.functions.*)) with
   | functions, exceptions ->
     let p = {G.functions = functions; entry = 0; globals = L.rev w.globals.*;
              statics = L.rev w.statics.*; exceptions = exceptions} in
     (match Native_ir.Verify.program p with Ok () -> () | Error msg -> raise (K.Unsupported msg));
     let fn_syms = Native_ir.Symbols.disambiguate w.fn_seeds.* in
-    let fn_map = M.of_list I.compare fn_syms in
-    let fn_sym id = match M.find I.compare fn_map id with Some name -> name | None -> I.to_string id in
+    let fn_map : Table.t[int, string] = Table.create (I.max (L.length fn_syms) 16) in
+    L.iter (fun pair -> match pair with id, name -> Table.set_int fn_map id name) fn_syms;
+    let fn_sym id = match Table.find_int fn_map id with Some name -> name | None -> I.to_string id in
     let global_syms = Native_ir.Symbols.disambiguate w.global_seeds.* in
     let static_seeds =
       L.map (fun pair ->
@@ -2913,9 +2935,10 @@ let live_expression imports expr_body expr_binder host_slots =
   B.store b (B.def b B.raw (X.Global_addr result_global)) 0 boxed;
   leave e; B.stop b (J.Return None); B.finish b;
   let p = publish state in
-  let gmap = M.of_list I.compare (L.mapi (fun idx (g : G.global) -> (g.id, idx)) p.globals) in
+  let gmap : Table.t[int, int] = Table.create (I.max (L.length p.globals) 16) in
+  L.iteri (fun idx (g : G.global) -> Table.set_int gmap g.id idx) p.globals;
   let idx id =
-    match M.find I.compare gmap id with
+    match Table.find_int gmap id with
     | Some i -> i
     | None -> raise (Failure "missing global index")
   in

@@ -1,6 +1,5 @@
 module I = Core.Int
 module L = Core.List
-module M = Core.Map
 module S = Native_layout.Shape
 module A = Native_layout.Layout
 module Access = Native_layout.Access
@@ -24,37 +23,51 @@ let raw = R.Ptr R.Raw
 let cons x xs = Cons (Box.make (x,xs))
 let fresh p = let n = p.* in p.* <- I.succ n; n
 
+let equal_static_data a b =
+  match a, b with
+  | G.Bytes x, G.Bytes y -> String.equal x y
+  | G.Closure x, G.Closure y -> I.equal x y
+  | _ -> false
+
+let hash_static_data x =
+  match x with
+  | G.Bytes s -> Table.hash_mix 5381 (Table.fast_hash_string s)
+  | G.Closure n -> Table.hash_mix 1 n
+
 type world = {
   types : K.context;
   serial : ptr[int];
   functions : ptr[list[F.t]];
   fn_seeds : ptr[list[int * string * string]];
-  static_ids : ptr[M.t[G.static_data,int,gc]];
+  static_ids : Table.t[G.static_data,int];
   statics : ptr[list[int * G.static_data]];
   globals : ptr[list[G.global]];
   global_seeds : ptr[list[int * string * string]];
   tags : ptr[list[Names.Binder.t * int]];
-  tag_used : ptr[M.t[int,Names.Binder.t,gc]];
+  tag_of : Table.t[Names.Binder.t,int];
+  tag_used : Table.t[int,Names.Binder.t];
   tag_collided : ptr[bool];
-  resumes : ptr[M.t[K.resume_key,int,gc]];
-  projections : ptr[M.t[Types.Ty.t * bool,int,gc]];
+  resumes : Table.t[K.resume_key,int];
+  projections : Table.t[Types.Ty.t * bool,int];
 }
 type t = {
-  w : world; target : Regions.target; id : int; scope_key : string;
+  w : world; target : Regions.target; id : int; scope_key : string; scope_hash : int;
   next_scope : ptr[int]; result : option[R.t];
-  next : ptr[int]; active : ptr[int]; params : ptr[list[int * R.t]];
+  active : ptr[int]; params : ptr[list[int * R.t]];
   code : ptr[list[X.t]]; blocks : ptr[list[Block.t]]; slots : ptr[list[Slot.t]];
   handlers : ptr[list[Native_ir.Exn_slot.t]];
-  regs : ptr[M.t[int,R.t,gc]];
+  regs : array[option[R.t]];
 }
-let world bodies = {
-  types = K.create bodies; serial = Ptr.make 1; functions = Ptr.make [];
-  fn_seeds = Ptr.make [];
-  static_ids = Ptr.make M.empty; statics = Ptr.make []; globals = Ptr.make [];
-  global_seeds = Ptr.make [];
-  tags = Ptr.make []; tag_used = Ptr.make M.empty; tag_collided = Ptr.make false;
-  resumes = Ptr.make M.empty; projections = Ptr.make M.empty;
-}
+let world bodies =
+  let types = K.create bodies in
+  {
+    types = types; serial = Ptr.make 1; functions = Ptr.make [];
+    fn_seeds = Ptr.make [];
+    static_ids = Table.create 256; statics = Ptr.make []; globals = Ptr.make [];
+    global_seeds = Ptr.make [];
+    tags = Ptr.make []; tag_of = Table.create 32; tag_used = Table.create 32; tag_collided = Ptr.make false;
+    resumes = Table.create 32; projections = Table.create 16;
+  }
 let seed kind payload =
   let w = Source.Binary.Writer.create () in
   Source.Binary.Writer.string w kind;
@@ -64,13 +77,18 @@ let seed kind payload =
 let register_fn w id base_sym full_seed =
   w.fn_seeds.* <- cons (id, base_sym, full_seed) w.fn_seeds.*
 let create w id scope_key result =
-  {w = w; target = Regions.Managed; id = id; scope_key = scope_key; next_scope = Ptr.make 1;
-   result = result; next = Ptr.make 1; active = Ptr.make 0; params = Ptr.make [];
-   code = Ptr.make []; blocks = Ptr.make []; slots = Ptr.make []; handlers = Ptr.make []; regs = Ptr.make M.empty}
-let fresh_scope b = K.Local (b.scope_key, fresh b.next_scope)
+  {w = w; target = Regions.Managed; id = id; scope_key = scope_key;
+   scope_hash = Table.fast_hash_string scope_key; next_scope = Ptr.make 1;
+   result = result; active = Ptr.make 0; params = Ptr.make [];
+   code = Ptr.make []; blocks = Ptr.make []; slots = Ptr.make []; handlers = Ptr.make [];
+   regs = [|None|]}
+let fresh_scope b = K.Local (b.scope_key, fresh b.next_scope, b.scope_hash)
 let reg b t =
-  let v = fresh b.next in b.regs.* <- M.add I.compare b.regs.* v t; v
-let ty b v = match M.find I.compare b.regs.* v with Some t -> t | None -> raise (Failure "untyped register")
+  let v = Array.length b.regs in Array.push b.regs (Some t); v
+let ty b v =
+  match I.ge v 0, I.lt v (Array.length b.regs) with
+  | true, true -> (match b.regs.[v] with Some t -> t | None -> raise (Failure "untyped register"))
+  | _ -> raise (Failure "untyped register")
 let emit b i = b.code.* <- cons i b.code.*
 let def b t op = let v = reg b t in emit b (X.def v t op); v
 let effect b op = emit b (X.effect op)
@@ -79,7 +97,8 @@ let runtime b op xs = match X.signature op with _,ret -> result b (Core.Option.m
 let need x = match x with Some v -> v | None -> raise (Failure "missing value register")
 let regs xs = L.filter_map (fun x -> x) xs
 let runtime_value b op xs = need (runtime b op xs)
-let label b = fresh b.next
+let label b =
+  let v = Array.length b.regs in Array.push b.regs None; v
 let start b id types =
   let params = L.map (fun t -> (reg b t,t)) types in
   b.active.* <- id; b.params.* <- params; L.map (fun pair -> match pair with v,_ -> v) params
@@ -94,16 +113,10 @@ let finish b =
                  blocks = L.rev b.blocks.*; uses_caller_region = false} in
   b.w.functions.* <- cons f b.w.functions.*
 let static b item =
-  let compare a c = match a,c with
-    | G.Bytes x,G.Bytes y -> String.compare x y
-    | G.Closure x,G.Closure y -> I.compare x y
-    | G.Bytes _,_ -> -1 | _ -> 1 in
   let ids = b.w.static_ids in
-  let id = match M.find compare ids.* item with
-    | Some id -> id
-    | None -> let id = fresh b.w.serial in
-      ids.* <- M.add compare ids.* item id;
-      b.w.statics.* <- cons (id,item) b.w.statics.*; id in
+  let id = Table.find_or_reserve hash_static_data equal_static_data ids item
+    (fun _ -> fresh b.w.serial)
+    (fun id -> b.w.statics.* <- cons (id,item) b.w.statics.*) in
   def b gc (X.Static_addr id)
 let text b s = static b (G.Bytes s)
 let global w kind payload (l : A.t) =
@@ -140,7 +153,7 @@ let choose b cond t yes no =
   mark b c; let y = no () in jump b join [y];
   L.hd_exn (start b join [t])
 let stack b (l : A.t) =
-  let slot : Slot.t = {id = fresh b.next; size = I.max l.size 1; align = l.align; bitmap = l.bitmap} in
+  let slot : Slot.t = {id = label b; size = I.max l.size 1; align = l.align; bitmap = l.bitmap} in
   b.slots.* <- cons slot b.slots.*; def b raw (X.Stack_slot_addr slot.id)
 (* A terminating expression may have any type. Continue building the
    surrounding expression in a detached, correctly typed block. *)
