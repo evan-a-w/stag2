@@ -38,19 +38,56 @@ module L = Core.List
 module I = Core.Int
 module Pool = Parallel.Pool
 module Opt = Native_ir.Opt
+module Verify = Native_ir.Verify
 module Emit = Native_llvm.Emit
 include .~(W.derive (type Native_ir.Symbols.slice))
 include .~(W.derive (type Native_llvm.Target_os.t))
 include .~(W.derive (type Native_llvm.Text.reference))
 include .~(W.derive (type Native_llvm.Text.fragment))
+include .~(W.derive (type Native_llvm.Units.summary))
+include .~(W.derive (type Verify.slice))
+include .~(W.derive (type Verify.extern_sig))
 include .~(W.derive (type Opt.preparation))
+include .~(W.derive (type Opt.verified_preparation))
 include .~(W.derive (type Opt.finalisation))
+
+type verify_emit_request = {
+  target : Native_llvm.Target_os.t;
+  need_summaries : bool;
+  verify : Verify.slice;
+  symbols : Native_ir.Symbols.slice;
+  functions : list[F.t];
+}
+
+type finish_emit_request = {
+  target : Native_llvm.Target_os.t;
+  need_summaries : bool;
+  verify : Verify.slice;
+  symbols : Native_ir.Symbols.slice;
+  finalisation : Opt.finalisation;
+}
+
+type emit_reply = {
+  fragments : list[Native_llvm.Text.fragment];
+  summaries : list[Native_llvm.Units.summary];
+  externs : list[Verify.extern_sig];
+}
+
+type worker_reply =
+  | Oversized
+  | Payload of string
+  | Invalid of string
+
+include .~(W.derive (type verify_emit_request))
+include .~(W.derive (type finish_emit_request))
+include .~(W.derive (type emit_reply))
+include .~(W.derive (type worker_reply))
 
 (* Bind a concrete task at module initialisation. A function-valued
    dispatcher can be specialised at its first use, after Pool.main has
    frozen the registry in both the parent and its workers. *)
 type batch['a,'b] = {
-  task : Pool.task[int * string,option[string]];
+  task : Pool.task[int * string,worker_reply];
   apply : 'a -> 'b;
 }
 
@@ -66,10 +103,13 @@ let unpack {T : W.S} bytes =
 let bounded {A : W.S} {B : W.S} name (apply : A.t -> B.t) =
   let worker request =
     match request with limit,bytes ->
-    let result = W.encode {B} (apply (unpack {A} bytes)) in
-    match I.gt (String.length result) limit with
-    | true -> None
-    | false -> Some result
+    match apply (unpack {A} bytes) with
+    | exception Invalid_argument msg -> Invalid msg
+    | value ->
+      let result = W.encode {B} value in
+      match I.gt (String.length result) limit with
+      | true -> Oversized
+      | false -> Payload result
   in
   {task = Pool.task name worker; apply = apply}
 
@@ -79,8 +119,9 @@ let distribute {A : W.S} {B : W.S} (batch : batch[A.t,B.t]) pool inputs =
   let finish input reply =
     match reply with
     | Error err -> Workers.fail err
-    | Ok None -> apply input
-    | Ok (Some bytes) -> unpack {B} bytes
+    | Ok Oversized -> apply input
+    | Ok (Invalid msg) -> raise (Invalid_argument msg)
+    | Ok (Payload bytes) -> unpack {B} bytes
   in
   let flush acc batch =
     match batch with
@@ -109,16 +150,45 @@ let distribute {A : W.S} {B : W.S} (batch : batch[A.t,B.t]) pool inputs =
   in
   loop [] [] Workers.input_budget inputs
 
+let emit_verified_iter target symbols vctx need_summaries iter_fns : emit_reply =
+  let externs = Verify.create_extern_collector () in
+  let fragments = Ptr.make [] in
+  let summaries = Ptr.make [] in
+  let process (f : F.t) =
+    Verify.verify_function_collecting externs vctx f;
+    (match need_summaries with
+     | true -> summaries.* <- Cons (Box.make (Native_llvm.Units.describe_summary f, summaries.*))
+     | false -> ());
+    fragments.* <- Cons (Box.make (Emit.fragment_for_standalone target symbols f, fragments.*))
+  in
+  iter_fns process;
+  {
+    fragments = L.rev fragments.*;
+    summaries = L.rev summaries.*;
+    externs = Verify.extern_collector_list externs;
+  }
+
+let verify_and_emit_batch (req : verify_emit_request) : emit_reply =
+  let vctx = Verify.context_of_slice req.verify in
+  let syms = Native_ir.Symbols.of_slice req.symbols in
+  emit_verified_iter req.target syms vctx req.need_summaries
+    (fun process -> L.iter process req.functions)
+
+let finish_verify_and_emit_batch (req : finish_emit_request) : emit_reply =
+  let vctx = Verify.context_of_slice req.verify in
+  let syms = Native_ir.Symbols.of_slice req.symbols in
+  emit_verified_iter req.target syms vctx req.need_summaries
+    (Opt.finish_iter req.finalisation)
+
 let prepare_task = bounded "Native_ir.Opt.prepare" Opt.prepare_batch
+let verify_prepare_task = bounded "Native_ir.Opt.prepare_and_verify" Opt.prepare_and_verify_batch
 let finish_task = bounded "Native_ir.Opt.finish" Opt.finish_batch
+let verify_emit_task = bounded "Native_llvm.Emit.verify_and_emit" verify_and_emit_batch
+let finish_verify_emit_task = bounded "Native_llvm.Emit.finish_verify_and_emit" finish_verify_and_emit_batch
 let emit_task = bounded "Native_llvm.Emit.batch_for" (fun pair ->
   match pair with target, fs -> Emit.batch_for target fs)
 let emit_symbols_task = bounded "Native_llvm.Emit.batch_with_symbols_for" (fun pair ->
   match pair with target, input -> Emit.batch_with_symbols_for target input)
-let export_task = bounded "Native_llvm.Emit.export_batch_for" (fun pair ->
-  match pair with target, fs -> Emit.export_batch_for target fs)
-let export_symbols_task = bounded "Native_llvm.Emit.export_batch_with_symbols_for" (fun pair ->
-  match pair with target, input -> Emit.export_batch_with_symbols_for target input)
 
 let prepare pool inputs = distribute prepare_task pool inputs
 let finish pool inputs = distribute finish_task pool inputs
@@ -127,16 +197,13 @@ let emit_for target pool inputs =
 let emit_symbols_for target pool symbols chunks =
   distribute emit_symbols_task pool
     (L.map (fun fs -> (target, (Native_ir.Symbols.slice_for_functions symbols fs, fs))) chunks)
-let exports_for target pool inputs =
-  distribute export_task pool (L.map (fun fs -> (target, fs)) inputs)
-let exports_symbols_for target pool symbols chunks =
-  distribute export_symbols_task pool
-    (L.map (fun fs -> (target, (Native_ir.Symbols.slice_for_functions symbols fs, fs))) chunks)
+let exports_for = emit_for
+let exports_symbols_for = emit_symbols_for
 
 let emit pool inputs = emit_for (Native_inputs.host_target_os ()) pool inputs
 let emit_symbols pool symbols chunks = emit_symbols_for (Native_inputs.host_target_os ()) pool symbols chunks
-let exports pool inputs = exports_for (Native_inputs.host_target_os ()) pool inputs
-let exports_symbols pool symbols chunks = exports_symbols_for (Native_inputs.host_target_os ()) pool symbols chunks
+let exports = emit
+let exports_symbols = emit_symbols
 
 let canonical_units = Native_llvm.Units.canonical_units
 
@@ -200,37 +267,99 @@ let parallel_for target pool batches enabled (p : Native_ir.Program.t) =
 let parallel pool batches enabled (p : Native_ir.Program.t) =
   parallel_for (Native_inputs.host_target_os ()) pool batches enabled p
 
+let assemble_compiled target symbols enabled count source shell entry_ret_ty summaries fragments =
+  match count with
+  | 1 -> [Emit.assemble_program_with_symbols_for target symbols shell entry_ret_ty fragments]
+  | _ -> Emit.assemble_units_with_symbols_for target symbols enabled count source shell entry_ret_ty summaries fragments
+
+let run_in_pool target pool batches symbols vctx shell need_summaries enabled (p : Native_ir.Program.t) =
+  match enabled with
+  | false ->
+    let requests = L.map (fun fs ->
+      {
+        target = target;
+        need_summaries = need_summaries;
+        verify = Verify.slice_for_functions vctx [] fs;
+        symbols = Native_ir.Symbols.slice_for_functions symbols fs;
+        functions = fs;
+      }) (batches p.functions)
+    in
+    distribute verify_emit_task pool requests
+  | true ->
+    let pctx = Opt.prepare_context vctx p in
+    let prep_requests = L.map (Opt.verified_preparation pctx) (batches p.functions) in
+    let prep_replies = distribute verify_prepare_task pool prep_requests in
+    Verify.merge_externs (L.map (fun pair -> match pair with _, exts -> exts) prep_replies);
+    let first = L.concat (L.map (fun pair -> match pair with fs, _ -> fs) prep_replies) in
+    let fctx = Opt.finish_context shell first in
+    let finish_requests = L.map (fun fs ->
+      let fin = Opt.make_finalisation fctx fs in
+      let all_fns = L.append fin.prepared fin.leaves in
+      {
+        target = target;
+        need_summaries = need_summaries;
+        verify = Verify.slice_for_functions vctx [] all_fns;
+        symbols = Native_ir.Symbols.slice_for_functions symbols all_fns;
+        finalisation = fin;
+      }) (batches first)
+    in
+    distribute finish_verify_emit_task pool finish_requests
+
+let finish_replies target symbols enabled count source shell entry_ret_ty cap replies =
+  Verify.merge_externs (L.map (fun (r : emit_reply) -> r.externs) replies);
+  let fragments = L.concat (L.map (fun (r : emit_reply) -> r.fragments) replies) in
+  let summaries = L.concat (L.map (fun (r : emit_reply) -> r.summaries) replies) in
+  let units =
+    assemble_compiled target symbols enabled count source shell entry_ret_ty summaries fragments
+  in
+  {units = units; capacity = cap}
+
+let compile_with_pool_for target pool batches policy symbols source enabled (p : Native_ir.Program.t) =
+  let vctx = Verify.verify_header p in
+  let entry_ret_ty = Verify.entry_ret_ty vctx in
+  let shell = {p with functions = []} in
+  let size = L.fold_left (fun n f -> I.add n (weight f)) 0 p.functions in
+  let cap = capacity size in
+  let count = unit_count_for policy cap in
+  let need_summaries = I.gt count 1 in
+  let replies = run_in_pool target pool batches symbols vctx shell need_summaries enabled p in
+  finish_replies target symbols enabled count source shell entry_ret_ty cap replies
+
 let compile_for target jobs policy symbols source enabled (p : Native_ir.Program.t) =
   let size = L.fold_left (fun n f -> I.add n (weight f)) 0 p.functions in
   let cap = capacity size in
   let workers = I.min jobs cap in
   let count = unit_count_for policy cap in
-  let batches_for ir_size = split (I.max 1 (I.div ir_size (I.mul 4 workers))) in
-  let units =
-    match I.gt workers 1 with
-    | false ->
-      let ir = Opt.run enabled p in
-      (match count with
-       | 1 -> [Emit.program_with_symbols_for target symbols (Emit.local_batch_for target symbols) ir]
-       | _ -> Emit.units_with_symbols_for target symbols enabled None count source ir)
-    | true ->
-      let plain_ir = match enabled with false -> Some (Opt.run false p) | true -> None in
+  let need_summaries = I.gt count 1 in
+  let vctx = Verify.verify_header p in
+  let entry_ret_ty = Verify.entry_ret_ty vctx in
+  let shell = {p with functions = []} in
+  match I.gt workers 1 with
+  | false ->
+    let reply =
+      emit_verified_iter target symbols vctx need_summaries (fun process ->
+        match enabled with
+        | false -> L.iter process p.functions
+        | true ->
+          let prepared = Opt.prepare_serial vctx p in
+          let fctx = Opt.finish_context shell prepared in
+          Opt.finish_iter_context fctx prepared process)
+    in
+    let units =
+      assemble_compiled target symbols enabled count source shell entry_ret_ty
+        reply.summaries reply.fragments
+    in
+    {units = units; capacity = cap}
+  | true ->
+    let batches fs =
+      let ir_size = L.fold_left (fun n f -> I.add n (weight f)) 0 fs in
+      split (I.max 1 (I.div ir_size (I.mul 4 workers))) fs
+    in
+    let replies =
       Pool.with_pool workers (fun pool ->
-        let ir = match plain_ir with
-          | Some ir -> ir
-          | None -> Opt.run_with (batches_for size) (prepare pool) (finish pool) p
-        in
-        let emit_size = L.fold_left (fun n f -> I.add n (weight f)) 0 ir.functions in
-        let emit_batches = batches_for emit_size in
-        match count with
-        | 1 ->
-          let render fs = L.concat (emit_symbols_for target pool symbols (emit_batches fs)) in
-          [Emit.program_with_symbols_for target symbols render ir]
-        | _ ->
-          let render fs = L.concat (exports_symbols_for target pool symbols (emit_batches fs)) in
-          Emit.units_with_symbols_for target symbols enabled (Some render) count source ir)
-  in
-  {units = units; capacity = cap}
+        run_in_pool target pool batches symbols vctx shell need_summaries enabled p)
+    in
+    finish_replies target symbols enabled count source shell entry_ret_ty cap replies
 
 let compile jobs policy symbols source enabled (p : Native_ir.Program.t) =
   compile_for (Native_inputs.host_target_os ()) jobs policy symbols source enabled p

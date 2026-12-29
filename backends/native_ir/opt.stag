@@ -511,10 +511,23 @@ type preparation = {
   signatures : list[int * (list[Ty.t] * option[Ty.t])];
   closures : list[int * int];
 }
+type verified_preparation = {
+  inputs : list[Func.t];
+  verify : Verify.slice;
+  closures : list[int * int];
+}
 type finalisation = {
   prepared : list[Func.t];
   leaves : list[Func.t];
   effects : list[int];
+}
+type prepare_context = {
+  verify : Verify.context;
+  data : M.t[int, P.static_data, gc];
+}
+type finish_context = {
+  leaves : M.t[int, F.t, gc];
+  effects : M.t[int, unit, gc];
 }
 let prepare_one signature data f =
   devirtualise signature data (simplify (promote (prune f)))
@@ -532,10 +545,21 @@ let prepare_batch (batch : preparation) =
   let data = M.of_list I.compare (L.map (fun pair -> match pair with id, k -> (id, P.Closure k)) batch.closures) in
   L.map (prepare_one signature data) batch.inputs
 
+let prepare_and_verify_batch (batch : verified_preparation) =
+  let vctx = Verify.context_of_slice batch.verify in
+  let externs = Verify.verify_batch vctx batch.inputs in
+  let data = M.of_list I.compare (L.map (fun pair -> match pair with id, k -> (id, P.Closure k)) batch.closures) in
+  (L.map (prepare_one (Verify.fn_signature vctx) data) batch.inputs, externs)
+
 let finish_batch (batch : finalisation) =
   let leaves = M.of_list I.compare (L.map (fun (f : F.t) -> (f.id, f)) batch.leaves) in
   let effects = M.of_list I.compare (L.map (fun id -> (id, ())) batch.effects) in
   L.map (finish_one (get leaves) effects) batch.prepared
+
+let finish_iter (batch : finalisation) visit =
+  let leaves = M.of_list I.compare (L.map (fun (f : F.t) -> (f.id, f)) batch.leaves) in
+  let effects = M.of_list I.compare (L.map (fun id -> (id, ())) batch.effects) in
+  L.iter (fun f -> visit (finish_one (get leaves) effects f)) batch.prepared
 
 let signature_of (f : F.t) = (F.params f, f.ret_ty)
 
@@ -560,6 +584,30 @@ let preparation signature data inputs =
   iter_ops scan inputs;
   {inputs = inputs; signatures = M.to_list signatures.*; closures = M.to_list closures.*}
 
+let prepare_context (verify : Verify.context) (p : P.t) : prepare_context =
+  {verify = verify; data = M.of_list I.compare p.statics}
+
+let verified_preparation (pctx : prepare_context) inputs : verified_preparation =
+  let closures = Ptr.make M.empty in
+  let extra_fns = Ptr.make [] in
+  let scan op = match op with
+    | X.Static_addr id ->
+      (match get pctx.data id with
+       | Some (P.Closure k) ->
+         closures.* <- M.add I.compare closures.* id k;
+         extra_fns.* <- cons k extra_fns.*
+       | _ -> ())
+    | _ -> ()
+  in
+  iter_ops scan inputs;
+  let verify = Verify.slice_for_functions pctx.verify extra_fns.* inputs in
+  {inputs = inputs; verify = verify; closures = M.to_list closures.*}
+
+let prepare_serial (vctx : Verify.context) (p : P.t) =
+  let _ = Verify.verify_batch vctx p.functions in
+  let data = M.of_list I.compare p.statics in
+  L.map (prepare_one (Verify.fn_signature vctx) data) p.functions
+
 let finalisation leaf_of effects prepared =
   let calls = Ptr.make M.empty in
   iter_ops (fun op -> match op with
@@ -568,6 +616,18 @@ let finalisation leaf_of effects prepared =
   let ids = L.map (fun pair -> match pair with id, _ -> id) (M.to_list calls.*) in
   {prepared = prepared; leaves = L.filter_map leaf_of ids;
    effects = L.filter (M.mem I.compare effects) ids}
+
+let finish_context (shell : P.t) prepared : finish_context =
+  let effects = region_effects {shell with functions = prepared} in
+  let leaves = M.of_list I.compare (L.filter_map (fun (f : F.t) ->
+    match leaf f with None -> None | Some g -> Some (g.id, g)) prepared) in
+  {leaves = leaves; effects = effects}
+
+let make_finalisation (fctx : finish_context) prepared =
+  finalisation (get fctx.leaves) fctx.effects prepared
+
+let finish_iter_context (fctx : finish_context) prepared visit =
+  L.iter (fun f -> visit (finish_one (get fctx.leaves) fctx.effects f)) prepared
 
 let optimise workers (p : P.t) =
   let shell = {p with functions = []} in
@@ -583,13 +643,11 @@ let optimise workers (p : P.t) =
     | Some (split, prepare, _) ->
       L.concat (prepare (L.map (preparation signature data) (split orig)))
   in
-  let effects = region_effects {shell with functions = first} in
-  let leaves = M.of_list I.compare (L.filter_map (fun (f : F.t) ->
-    match leaf f with None -> None | Some g -> Some (g.id, g)) first) in
+  let fctx = finish_context shell first in
   let last = match workers with
-    | None -> L.map (finish_one (get leaves) effects) first
+    | None -> L.map (finish_one (get fctx.leaves) fctx.effects) first
     | Some (split, _, finish) ->
-      L.concat (finish (L.map (finalisation (get leaves) effects) (split first)))
+      L.concat (finish (L.map (make_finalisation fctx) (split first)))
   in
   let result = {shell with functions = last} in
   Verify.verify result;

@@ -65,8 +65,6 @@ let terminate c frame (f : F.t) (b : B.t) (paths : list[E.edge * string * bool])
     | (e, via, true) -> R.line c (cat [via; ":"]); line ["br label %"; D.block (e : E.edge).target]
     | _ -> ()) paths
 
-type linkage = Local | Export | Copy
-
 let signature_for target symbols (f : F.t) =
   let entry = L.hd_exn f.blocks in
   match R.partition_for target entry.params with reg_params, overflow_params ->
@@ -74,23 +72,10 @@ let signature_for target symbols (f : F.t) =
   let args = D.comma (Cons (Box.make ("ptr %rt", L.map param reg_params))) in
   (cat ["tailcc "; D.ret f.ret_ty; " "; D.fn_sym symbols f.id; "("; args; ")"], overflow_params)
 
-let function_body symbols target mode linkage (f : F.t) =
+let function_body symbols target mode (f : F.t) =
   let c = R.create_for_target symbols target mode f in
   let entry = L.hd_exn f.blocks in
   match signature_for target symbols f with header, overflow_params ->
-  (* LLVM -O3 ArgumentPromotion iterates to a fixed point on nested pointer
-     loads (even a 4-arg function can promote p -> 2 ptr -> 4 ptr -> 8 i64),
-     which can widen any unpinned internal tailcc callee past AArch64's 8-GPR
-     / 8-FPR cap and re-expose LLVM #247777 (PR #250910). Pin all internal
-     tailcc definitions in @llvm.compiler.used to block signature widening
-     while preserving full inlining. *)
-  let attrs = match linkage with
-    | Local -> ("internal", true)
-    | Export -> ("hidden", true)
-    | Copy -> ("available_externally hidden", false)
-  in
-  match attrs with visibility, pinned ->
-  R.line c (cat ["define "; visibility; " "; header; " {"]);
   R.line c "entry:";
   let frame = R.enter c f overflow_params in
   R.emit c ["br label %"; D.block entry.id];
@@ -120,7 +105,7 @@ let function_body symbols target mode linkage (f : F.t) =
   in
   L.iter block blocks;
   R.line c "}";
-  {D.id = f.id; pinned = pinned; references = Array.to_list c.references;
+  {D.id = f.id; header = header; references = Array.to_list c.references;
    suffix = Core.Buffer.contents c.out}
 
 let valid_prefix prefix =
@@ -146,16 +131,19 @@ let check_module_collisions prefix (p : P.t) =
   L.iter (fun (f : F.t) ->
     L.iter (fun (b : B.t) -> L.iter check_instr b.body) f.blocks) p.functions
 
-let fragment_for symbols target mode linkage (f : F.t) =
-  function_body symbols target mode linkage {f with blocks = Native_ir.Cfg.rpo f}
+let fragment_for symbols target mode (f : F.t) =
+  function_body symbols target mode {f with blocks = Native_ir.Cfg.rpo f}
 
-let fragment target mode linkage (f : F.t) =
-  fragment_for Native_ir.Symbols.empty target mode linkage f
+let fragment_for_standalone target symbols (f : F.t) =
+  fragment_for symbols target D.Standalone f
 
-let batch_for target functions = L.map (fragment target D.Standalone Local) functions
+let fragment target mode (f : F.t) =
+  fragment_for Native_ir.Symbols.empty target mode f
+
+let batch_for target functions = L.map (fragment target D.Standalone) functions
 let batch functions = batch_for Target_os.Unix functions
 
-let local_batch_for target symbols functions = L.map (fragment_for symbols target D.Standalone Local) functions
+let local_batch_for target symbols functions = L.map (fragment_for_standalone target symbols) functions
 let local_batch symbols functions = local_batch_for Target_os.Unix symbols functions
 
 let batch_with_symbols_for target input =
@@ -163,19 +151,28 @@ let batch_with_symbols_for target input =
   local_batch_for target (Native_ir.Symbols.of_slice slice) functions
 let batch_with_symbols input = batch_with_symbols_for Target_os.Unix input
 
+let assemble_program_with_symbols_for target symbols (shell : P.t) entry_ret_ty (fragments : list[D.fragment]) =
+  let m = D.create_for_target symbols target D.Standalone in
+  D.startup_standalone m "private" shell entry_ret_ty;
+  let ordered =
+    L.sort (fun (a : D.fragment) (b : D.fragment) ->
+      match Core.String.compare (Native_ir.Symbols.fn_name symbols a.id) (Native_ir.Symbols.fn_name symbols b.id) with
+      | 0 -> I.compare a.id b.id
+      | c -> c) fragments
+  in
+  L.iter (D.append_fragment_with m D.Local) ordered;
+  D.finish m;
+  Core.Buffer.contents m.output
+
 let program_with_symbols_for target symbols render (p : P.t) =
   Native_ir.Verify.verify p;
-  let m = D.create_for_target symbols target D.Standalone in
-  D.startup m "private" p;
   let ordered_fns =
     L.sort (fun (a : F.t) (b : F.t) ->
       match Core.String.compare (Native_ir.Symbols.fn_name symbols a.id) (Native_ir.Symbols.fn_name symbols b.id) with
       | 0 -> I.compare a.id b.id
       | c -> c) p.functions
   in
-  L.iter (D.append_fragment m) (render ordered_fns);
-  D.finish m;
-  Core.Buffer.contents m.output
+  assemble_program_with_symbols_for target symbols p (P.fn p p.entry).ret_ty (render ordered_fns)
 
 let program_with_symbols symbols render p = program_with_symbols_for Target_os.Unix symbols render p
 
@@ -183,7 +180,7 @@ let program_with_for target render (p : P.t) =
   Native_ir.Verify.verify p;
   let m = D.create_for_target Native_ir.Symbols.empty target D.Standalone in
   D.startup m "private" p;
-  L.iter (D.append_fragment m) (render p.functions);
+  L.iter (D.append_fragment_with m D.Local) (render p.functions);
   D.finish m;
   Core.Buffer.contents m.output
 
@@ -193,7 +190,7 @@ let emit_for target mode p =
   Native_ir.Verify.verify p;
   let m = D.create_for_target Native_ir.Symbols.empty target mode in
   D.startup m "private" p;
-  let emit_fn f = D.append_fragment m (fragment target mode Local f) in
+  let emit_fn f = D.append_fragment_with m D.Local (fragment target mode f) in
   L.iter emit_fn p.functions;
   D.finish m;
   Core.Buffer.contents m.output
@@ -201,47 +198,68 @@ let emit_for target mode p =
 let program_for target p = emit_for target D.Standalone p
 let program p = program_for Target_os.Unix p
 
-let export_batch_for target functions = L.map (fragment target D.Standalone Export) functions
-let export_batch functions = export_batch_for Target_os.Unix functions
+let export_batch_for = batch_for
+let export_batch = batch
+let export_batch_with_symbols_for = batch_with_symbols_for
+let export_batch_with_symbols = batch_with_symbols
 
-let export_batch_with_symbols_for target input =
-  match input with slice, functions ->
-  let symbols = Native_ir.Symbols.of_slice slice in
-  L.map (fragment_for symbols target D.Standalone Export) functions
-let export_batch_with_symbols input = export_batch_with_symbols_for Target_os.Unix input
-
-let units_with_symbols_for target symbols optimise render count source (p : P.t) =
-  Native_ir.Verify.verify p;
-  let definition =
-    match render with
-    | None -> fragment_for symbols target D.Standalone Export
-    | Some batch_render ->
-      let table = Core.Hashtbl.create 64 in
-      L.iter (fun (item : D.fragment) -> Core.Hashtbl.set table item.id item) (batch_render p.functions);
-      fun (f : F.t) ->
-        let item = Core.Hashtbl.find_exn table f.id in
-        Core.Hashtbl.remove table f.id;
-        item
+let assemble_units_with_symbols_for target symbols optimise count source
+    (shell : P.t) entry_ret_ty (summaries : list[Units.summary]) (fragments : list[D.fragment]) =
+  let shards =
+    Units.partition_summaries_with_symbols symbols optimise count source
+      shell.entry shell.globals shell.statics summaries
   in
-  let emit_unit index (shard : Units.shard) =
+  let cap = I.max (L.length fragments) 64 in
+  let table : Core.Hashtbl.t[int, D.fragment] = Core.Hashtbl.create cap in
+  let headers : Core.Hashtbl.t[int, string] = Core.Hashtbl.create cap in
+  L.iter (fun (item : D.fragment) ->
+    Core.Hashtbl.set table item.id item;
+    Core.Hashtbl.set headers item.id item.header) fragments;
+  (* Track remaining Definition/Inline emissions so each fragment is released
+     as soon as its last shard finishes, while keeping lightweight headers
+     available for any remaining Declaration shards. *)
+  let remaining : Core.Hashtbl.t[int, int] = Core.Hashtbl.create cap in
+  L.iter (fun (shard : Units.summary_shard) ->
+    L.iter (fun pair -> match pair with
+      | Units.Definition, id | Units.Inline, id ->
+        let prev = match Core.Hashtbl.find remaining id with None -> 0 | Some k -> k in
+        Core.Hashtbl.set remaining id (I.succ prev)
+      | Units.Declaration, _ -> ()) shard.functions) shards;
+  let take_fragment id =
+    let item = Core.Hashtbl.find_exn table id in
+    let left = I.pred (Core.Hashtbl.find_exn remaining id) in
+    (match left with
+     | 0 -> Core.Hashtbl.remove table id; Core.Hashtbl.remove remaining id
+     | _ -> Core.Hashtbl.set remaining id left);
+    item
+  in
+  let emit_unit index (shard : Units.summary_shard) =
     let m = D.create_for_target symbols target D.Standalone in
     (match index with
-     | 0 -> D.startup m "hidden" p
+     | 0 -> D.startup_standalone m "hidden" shell entry_ret_ty
      | _ -> D.storage_declarations m shard.statics shard.globals);
-    let item pair = match pair with linkage, raw ->
-      let f = (raw : F.t) in
-      let define kind = D.append_fragment m (fragment_for symbols target D.Standalone kind f) in
+    let item pair = match pair with linkage, id ->
       match linkage with
-      | Units.Definition -> D.append_fragment m (definition f)
-      | Units.Inline -> define Copy
+      | Units.Definition -> D.append_fragment_with m D.Export (take_fragment id)
+      | Units.Inline -> D.append_fragment_with m D.Copy (take_fragment id)
       | Units.Declaration ->
-        match signature_for target symbols f with header, _ -> D.line m (cat ["declare hidden "; header])
+        D.line m (cat ["declare hidden "; Core.Hashtbl.find_exn headers id])
     in
     L.iter item shard.functions;
     D.finish m;
     Core.Buffer.contents m.output
   in
-  L.mapi emit_unit (Units.partition_with_symbols symbols optimise count source p)
+  L.mapi emit_unit shards
+
+let units_with_symbols_for target symbols optimise render count source (p : P.t) =
+  Native_ir.Verify.verify p;
+  let summaries = L.map Units.describe_summary p.functions in
+  let fragments =
+    match render with
+    | None -> L.map (fragment_for_standalone target symbols) p.functions
+    | Some batch_render -> batch_render p.functions
+  in
+  assemble_units_with_symbols_for target symbols optimise count source p (P.fn p p.entry).ret_ty summaries fragments
 
 let units_with_symbols symbols optimise render count source p =
   units_with_symbols_for Target_os.Unix symbols optimise render count source p
