@@ -6,16 +6,26 @@ module E = Typed.Expr
 type obligation = (Scope.t -> Scope.t) -> (S.value -> S.value) -> unit
 type defer = list[Names.Binder.t] -> obligation -> unit
 type synth = Scope.t -> Source.Span.t -> S.sealed_frame -> S.frame_witness -> unit
+type supplied_ref =
+  Scope.t ->
+  Source.Span.t ->
+  Names.Binder.t ->
+  Types.Scheme.t ->
+  Types.Scheme.t ->
+  (Types.Ty.t -> Types.Ty.t) ->
+  (Types.Ty.t -> Types.Ty.t) ->
+  Typed.Expr.instantiation ->
+  Typed.Expr.t
 
 type mode =
-  | Generative of synth * (Typed.Expr.binding -> unit)
-  | Package of synth * (Typed.Expr.binding -> unit)
+  | Generative of synth * supplied_ref * (Typed.Expr.binding -> unit)
+  | Package of synth * supplied_ref * (Typed.Expr.binding -> unit)
   | Prototype of synth
   | Non_generative
 
 let check_only mode =
   match mode with
-  | Generative (synth, _) | Package (synth, _) | Prototype synth ->
+  | Generative (synth, _, _) | Package (synth, _, _) | Prototype synth ->
     Prototype synth
   | Non_generative -> Non_generative
 
@@ -66,13 +76,13 @@ let align_under_with_spans
   let solver = scope.services.solver in
   let purpose =
     match mode with
-    | Generative (_, _) -> Correspondence.Seal
-    | Package (_, _) | Prototype _ | Non_generative -> Correspondence.Check
+    | Generative (_, _, _) -> Correspondence.Seal
+    | Package (_, _, _) | Prototype _ | Non_generative -> Correspondence.Check
   in
   let require_sized =
     match mode with
-    | Package (_, _) -> false
-    | Generative (_, _) | Prototype _ | Non_generative -> true
+    | Package (_, _, _) -> false
+    | Generative (_, _, _) | Prototype _ | Non_generative -> true
   in
   let link =
     Correspondence.align_under
@@ -135,7 +145,7 @@ let align_under_with_spans
     in
     let params =
       match exact, mode with
-      | false, (Generative (_, _) | Package (_, _)) -> Evidence.forwarding code_scope span spec
+      | false, (Generative (_, _, _) | Package (_, _, _)) -> Evidence.forwarding code_scope span spec
       | _ -> []
     in
     (* Comparison reveals the implementation's witness names. Forwarding
@@ -280,28 +290,52 @@ let align_under_with_spans
         let nonrec wanted = {wanted with scheme = Solver.local_scheme solver wanted.scheme} in
         let helpers =
           match (exact, mode) with
-          | false, (Generative (_, _) | Package (_, _)) ->
+          | false, (Generative (_, _, _) | Package (_, _, _)) ->
             List.concat_map
               (fun (sf : S.sealed_frame) ->
                  List.filter_map (fun id -> id) [sf.free; sf.copy])
               wanted.sealed_frames
           | _ -> []
         in
+        let supplied =
+          match Scope.supplied code_scope v.binder with
+          | Some (Provider_view.Bound (inputs, witnesses)) ->
+            (match params with
+             | [] -> Some (Provider_view.Bound (inputs, witnesses))
+             | Cons _ -> None)
+          | other -> other
+        in
+        let resolve_supplied =
+          match mode with
+          | Generative (_, f, _) | Package (_, f, _) -> Some f
+          | Prototype _ | Non_generative -> None
+        in
         (* The implementation may still be provisional. Keep its binder
            visible to dependency analysis, then fill the source witness
-           when the deferred signature obligation is discharged. *)
-        let capture = Ptr.make None in
-        let reference ty mode =
+           when the deferred signature obligation is discharged.
+           For supplied provider views, v.binder is synthetic or unapplied
+           and must not appear as a raw Var placeholder; slot starts empty
+           and is always filled when defer discharges check before Freeze. *)
+        let fill = Ptr.make None in
+        let reference ty value_mode =
           Scope.observe_member code_scope (Typed.Template.Implicit item_span) v.binder;
-          let source (args : E.instantiation) =
-            let nonrec args = {args with type_args = public_args args.type_args} in
-            match Closure.lookup solver code_scope.lexical.closure item_span
-                    (E.D.Var (v.binder, args), ty, S.Immutable, mode) with
-            | desc, item, _, held -> Evidence.forward params solver item_span desc item held
-          in
-          let slot = Ptr.make (Some (Flow.reference solver item_span (E.D.Var (v.binder, E.mono)) ty mode)) in
-          capture.* <- Some (fun args -> slot.* <- Some (source args));
-          Flow.reference solver item_span (E.D.Extension (E.X.Deferred slot)) ty mode
+          match supplied, resolve_supplied with
+          | Some _, Some resolve_ref ->
+            let slot = Ptr.make None in
+            fill.* <- Some (fun ref_scope offered_scheme ref_reveal_right (args : E.instantiation) ->
+              let nonrec args = {args with type_args = public_args args.type_args} in
+              slot.* <- Some (resolve_ref ref_scope item_span v.binder offered_scheme wanted.scheme reveal_self ref_reveal_right args));
+            Flow.reference solver item_span (E.D.Extension (E.X.Deferred slot)) ty value_mode
+          | _ ->
+            let source (args : E.instantiation) =
+              let nonrec args = {args with type_args = public_args args.type_args} in
+              match Closure.lookup solver code_scope.lexical.closure item_span
+                      (E.D.Var (v.binder, args), ty, S.Immutable, value_mode) with
+              | desc, item, _, held -> Evidence.forward params solver item_span desc item held
+            in
+            let slot = Ptr.make (Some (Flow.reference solver item_span (E.D.Var (v.binder, E.mono)) ty value_mode)) in
+            fill.* <- Some (fun _ _ _ args -> slot.* <- Some (source args));
+            Flow.reference solver item_span (E.D.Extension (E.X.Deferred slot)) ty value_mode
         in
         let check (rebase : Scope.t -> Scope.t) (resolve : S.value -> S.value) =
           let offered = (resolve v).scheme in
@@ -319,13 +353,40 @@ let align_under_with_spans
               opened
               (reveal ty)
           in
-          Solver.subsumes_with_witness capture.*
+          let captured = Ptr.make None in
+          let witness =
+            match fill.* with
+            | None -> None
+            | Some _ -> Some (fun args -> captured.* <- Some args)
+          in
+          Solver.subsumes_with_witness witness
+            []
             solver
             item_span
             offered_for_check
             wanted.scheme
             reveal_self
             reveal_right;
+          (match (fill.*, captured.*) with
+           | Some complete, Some args ->
+             let ref_scope =
+               Scope.with_resolution
+                 (rebase code_scope)
+                 (fun r -> {r with demand = fun item -> Some (resolve item)})
+             in
+             (* Allocate a fresh opened-frame table for any secondary
+                subsumption check inside resolve_ref so rigid variables
+                from the primary check never collide with fresh ones. *)
+             let ref_opened = Ptr.make [] in
+             let ref_reveal_right ty =
+               Frame_seal.open_wanted
+                 solver
+                 wanted.sealed_frames
+                 ref_opened
+                 (reveal ty)
+             in
+             complete ref_scope offered_for_check ref_reveal_right args
+           | _ -> ());
           let opened_frames = List.rev opened.* in
           match exact with
           | true ->
@@ -379,10 +440,10 @@ let align_under_with_spans
               | None -> None
               | Some witness ->
                 (match mode with
-                 | Generative (synth, _) ->
+                 | Generative (synth, _, _) ->
                    Layout.record_frame eval_scope.modules.layouts witness;
                    synth eval_scope item_span item.sf witness
-                 | Package (synth, _) | Prototype synth ->
+                 | Package (synth, _, _) | Prototype synth ->
                    synth eval_scope item_span item.sf witness
                  | Non_generative -> ());
                 Some witness
@@ -417,14 +478,22 @@ let align_under_with_spans
               "Value mutability does not match signature"
         in
         (* Only the emitted wrapper and helpers depend on this check.
-           An alias of the private implementation does not. *)
+           An alias of the private implementation does not. Supplied
+           provider views must still emit a wrapper even in prelude mode
+           so synthetic or unapplied binders never escape. *)
+        let emit_wrapper =
+          match (exact, mode, scope.options.in_prelude, supplied) with
+          | false, (Generative (_, _, emit) | Package (_, _, emit)), false, _ -> Some emit
+          | false, (Generative (_, _, emit) | Package (_, _, emit)), true, Some _ -> Some emit
+          | _ -> None
+        in
         let wrapper =
-          match (exact, mode, scope.options.in_prelude) with
-          | false, (Generative (_, emit) | Package (_, emit)), false ->
+          match emit_wrapper with
+          | Some raw_emit ->
             let nonrec emit b =
               let binding = Evidence.provide params b in
               Closure.register code_scope.lexical.closure binding;
-              emit binding
+              raw_emit binding
             in
             (match Code_seal.wrap code_scope lookup_decl item_span seal_key v reference access wanted with
              | Some binding ->
@@ -432,10 +501,12 @@ let align_under_with_spans
                binding.name
              | None ->
                (* Provisional implementations have no final quantifier
-                  list yet. Even an atomic type can hide a phantom. *)
+                  list yet. Even an atomic type can hide a phantom.
+                  Supplied provider views have synthetic or unapplied
+                  binders that must never escape without a wrapper. *)
                let transparent =
-                 match v.scheme.quantified, wanted.scheme.quantified with
-                 | [], [] ->
+                 match supplied, v.scheme.quantified, wanted.scheme.quantified with
+                 | None, [], [] ->
                    (match Types.Ty.view v.scheme.body with
                     | Types.Ty.Var _ -> false
                     | _ ->
