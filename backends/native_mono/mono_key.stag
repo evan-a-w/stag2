@@ -8,34 +8,163 @@ module A = Native_layout.Layout
 module Path = Native_layout.Path
 
 exception Unsupported of string
-type subst = {vars : list[int * T.t]; names : list[N.t * T.t]; contexts : list[T.t * T.t]}
-let empty = {vars = []; names = []; contexts = []}
-type scope = Global | Local of string * int
+
+let hash_mix = Table.hash_mix
+let hash_ty_node (t : T.t) =
+  hash_mix (T.Codec.identity_key (T.Codec.node_identity t)) (T.Codec.node_index t)
+
+(* Encapsulate subst so record update [{s with ...}] cannot alias the mutable
+   per-substitution concrete cache across distinct substitutions or [empty]. *)
+module Subst : sig
+  type t
+  val empty : t
+  val make : list[int * T.t] -> list[N.t * T.t] -> list[T.t * T.t] -> t
+  val vars : t -> list[int * T.t]
+  val names : t -> list[N.t * T.t]
+  val contexts : t -> list[T.t * T.t]
+  val with_vars : t -> list[int * T.t] -> t
+  val with_names : t -> list[N.t * T.t] -> t
+  val with_contexts : t -> list[T.t * T.t] -> t
+  val cached_concrete : t -> T.t -> (unit -> T.t) -> T.t
+end = struct
+  type t = {
+    vars : list[int * T.t];
+    names : list[N.t * T.t];
+    contexts : list[T.t * T.t];
+    conc_cache : ptr[option[Table.t[T.t, T.t]]];
+  }
+  let make vars names contexts = {
+    vars = vars; names = names; contexts = contexts;
+    conc_cache = Ptr.make None;
+  }
+  let empty = make [] [] []
+  let vars s = s.vars
+  let names s = s.names
+  let contexts s = s.contexts
+  let with_vars s vars = make vars s.names s.contexts
+  let with_names s names = make s.vars names s.contexts
+  let with_contexts s contexts = make s.vars s.names contexts
+  let cached_concrete s ty compute =
+    match s.vars, s.names, s.contexts with
+    | [], [], [] -> compute ()
+    | _ ->
+      let tbl = match s.conc_cache.* with
+        | Some t -> t
+        | None ->
+          let t = Table.create 16 in
+          s.conc_cache.* <- Some t;
+          t in
+      Table.find_or_add hash_ty_node T.same_node tbl ty compute
+end
+
+type subst = Subst.t
+let make_subst = Subst.make
+let empty = Subst.empty
+let subst_vars = Subst.vars
+let subst_names = Subst.names
+let subst_contexts = Subst.contexts
+let subst_with_vars = Subst.with_vars
+let subst_with_names = Subst.with_names
+let subst_with_contexts = Subst.with_contexts
+type scope = Global | Local of string * int * int
 type t = {primitive : string; binder : option[N.t]; scope : scope; ports : list[Regions.place]; args : list[T.t]; witnesses : list[N.t * T.t]; evidence : list[string]}
 module From = Native_layout.From_type
-type tree = {kind : int; name : option[N.t]; labels : list[string]; children : list[tree]}
-(* Install a lookup on first use so each analysis can use the other
-   context caches. Ty.memoise distinguishes arenas even across revisions. *)
-type cache['a] = ptr[option[T.t -> 'a]]
+type tree = {hash : int; kind : int; name : option[N.t]; labels : list[string]; children : list[tree]}
+
+let hash_string = Table.fast_hash_string
+let hash_string_list h xs = L.fold_left (fun acc s -> hash_mix acc (hash_string s)) h xs
+
+let hash_arg_at depth h (arg : N.argument) =
+  match arg with
+  | N.File xs -> hash_string_list (hash_mix h 1) xs
+  | N.Module n ->
+    match I.le depth 0 with
+    | true -> hash_mix h 2
+    | false -> hash_mix (hash_mix h 2) (hash_binder_at (I.pred depth) (N.value n))
+
+let hash_args_at depth h xs = L.fold_left (hash_arg_at depth) h xs
+
+let hash_binder_at depth (b : N.t) =
+  match b.scope with
+  | N.Ordinary ->
+    hash_string_list (hash_string_list (hash_mix (hash_mix 5381 0) b.slot) b.owner) b.nested
+  | N.Application args ->
+    hash_args_at depth (hash_mix (hash_mix 5381 1) b.slot) args
+  | N.Projection args ->
+    hash_args_at depth (hash_mix (hash_mix 5381 2) b.slot) args
+  | N.Member (args, n) ->
+    let h = hash_args_at depth (hash_mix 5381 3) args in
+    match I.le depth 0 with
+    | true -> h
+    | false -> hash_mix h (hash_binder_at (I.pred depth) (N.value n))
+
+let hash_binder b = hash_binder_at 4 b
+let hash_ty_pair pair = match pair with a, b -> hash_mix (hash_ty_node a) (hash_ty_node b)
+let equal_ty_pair p q = match p, q with (a1, b1), (a2, b2) ->
+  match T.same_node a1 a2 with true -> T.same_node b1 b2 | false -> false
+let hash_tree (t : tree) = t.hash
+let equal_name x y = match x,y with
+  | None,None -> true | Some a,Some b -> N.equal a b | _ -> false
+let equal_tree (a : tree) (b : tree) =
+  match I.equal a.hash b.hash with
+  | false -> false
+  | true ->
+    match I.equal a.kind b.kind with
+    | false -> false
+    | true ->
+      match equal_name a.name b.name with
+      | false -> false
+      | true ->
+        match L.equal String.equal a.labels b.labels with
+        | false -> false
+        | true -> L.equal equal_tree a.children b.children
+
+let binder_find t k = Table.find hash_binder N.equal t k
+let binder_mem t k = Table.mem hash_binder N.equal t k
+let binder_set t k v = Table.set hash_binder N.equal t k v
+let binder_remove t k = Table.remove hash_binder N.equal t k
+
+let node_find t k = Table.find hash_ty_node T.same_node t k
+let node_mem t k = Table.mem hash_ty_node T.same_node t k
+let node_set t k v = Table.set hash_ty_node T.same_node t k v
+
+let node_pair_mem t k = Table.mem hash_ty_pair equal_ty_pair t k
+let node_pair_set t k v = Table.set hash_ty_pair equal_ty_pair t k v
+
+(* Install a hash cache on first use so each analysis can use the other
+   context caches. hash_ty_node / T.same_node distinguish arenas even across revisions. *)
+type cache['a] = ptr[option[Table.t[T.t, 'a]]]
 let cached cell compute node =
-  match cell.* with
-  | Some lookup -> lookup node
-  | None ->
-    let lookup = T.memoise (fun _ -> compute) in
-    cell.* <- Some lookup;
-    lookup node
+  let tbl = match cell.* with
+    | Some t -> t
+    | None ->
+      let t = Table.create 256 in
+      cell.* <- Some t;
+      t in
+  Table.find_or_add hash_ty_node T.same_node tbl node (fun _ -> compute node)
+
+let memo_node compute =
+  let tbl = Table.create 16 in
+  let visit node = Table.find_or_add hash_ty_node T.same_node tbl node (fun _ -> compute visit node) in
+  visit
 (* A formal can acquire a requirement through a recursive occurrence.
    A pending slot lists the other formals that depend on it. *)
 type param_kind = Required of T.desc | Pending of list[ptr[param_kind]]
 type context = {
-  param_kinds : ptr[M.t[N.t,list[ptr[param_kind]],gc]];
-  table : D.layout_table; arena : T.arena; handles : ptr[M.t[N.t,unit,gc]];
+  param_kinds : Table.t[N.t,list[ptr[param_kind]]];
+  table : D.layout_table; arena : T.arena;
+  declarations : Table.t[N.t,D.declaration];
+  dictionaries : Table.t[N.t,D.dictionary_layout];
+  frames : Table.t[N.t,D.frame_witness];
+  handles : ptr[M.t[N.t,unit,gc]];
+  handle_set : Table.t[N.t,unit];
   expanded : cache[T.t]; heads : cache[T.t]; shapes : cache[Native_layout.Shape.t];
-  layouts : cache[A.t]; keys : cache[tree];
-  named_shapes : ptr[M.t[N.t,Native_layout.Shape.t,gc]];
-  named_layouts : ptr[M.t[N.t,A.t,gc]];
-  tree_shapes : ptr[M.t[tree,Native_layout.Shape.t,gc]];
-  tree_layouts : ptr[M.t[tree,A.t,gc]]
+  layouts : cache[A.t]; keys : cache[tree]; defaults_cache : cache[list[Regions.place]];
+  named_shapes : Table.t[N.t,Native_layout.Shape.t];
+  named_layouts : Table.t[N.t,A.t];
+  tree_shapes : Table.t[tree,Native_layout.Shape.t];
+  tree_layouts : Table.t[tree,A.t];
+  ctor_indices : Table.t[N.t,Table.t[N.t,int]]
 }
 
 (* Importing a signature also records its public view in the importing
@@ -58,12 +187,28 @@ let dictionary (old : D.dictionary_layout) (next : D.dictionary_layout) =
           | true -> next | false -> old)
   | n -> match I.lt n 0 with true -> next | false -> old
 
-let of_table table =
-  {table = table; param_kinds = Ptr.make M.empty; arena = T.arena ["Native"]; handles = Ptr.make M.empty;
+let of_table (table : D.layout_table) =
+  let declarations = Table.create 256 in
+  M.iter (fun id d -> binder_set declarations id d) table.layout_declarations;
+  let dictionaries = Table.create 64 in
+  M.iter (fun id d -> binder_set dictionaries id d) table.layout_dictionaries;
+  let frames = Table.create 32 in
+  M.iter (fun id f -> binder_set frames id f) table.layout_frames;
+  {table = table; param_kinds = Table.create 64; arena = T.arena ["Native"];
+   declarations = declarations; dictionaries = dictionaries; frames = frames;
+   handles = Ptr.make M.empty; handle_set = Table.create 16;
    expanded = Ptr.make None; heads = Ptr.make None; shapes = Ptr.make None;
-   layouts = Ptr.make None; keys = Ptr.make None;
-   named_shapes = Ptr.make M.empty; named_layouts = Ptr.make M.empty;
-   tree_shapes = Ptr.make M.empty; tree_layouts = Ptr.make M.empty}
+   layouts = Ptr.make None; keys = Ptr.make None; defaults_cache = Ptr.make None;
+   named_shapes = Table.create 256; named_layouts = Table.create 256;
+   tree_shapes = Table.create 256; tree_layouts = Table.create 256;
+   ctor_indices = Table.create 128}
+
+let find_declaration ctx id = binder_find ctx.declarations id
+let find_dictionary ctx id = binder_find ctx.dictionaries id
+let find_frame ctx id = binder_find ctx.frames id
+let add_handle ctx id =
+  ctx.handles.* <- M.add N.compare ctx.handles.* id ();
+  binder_set ctx.handle_set id ()
 
 let create bodies =
   let tables = Typed.Body.layouts bodies in
@@ -77,6 +222,10 @@ let checked f = match f () with
   | exception Invalid_argument msg -> raise (Unsupported msg)
   | result -> result
 let expand ctx = cached ctx.expanded (fun ty -> checked (fun _ -> From.expand ctx.table ctx.arena ty))
+let defaults ctx ty =
+  match Regions.is_leaf ty with
+  | true -> []
+  | false -> cached ctx.defaults_cache Regions.defaults ty
 let present ctx p = checked (fun _ -> From.expanded_present ctx.arena p)
 let fields_of ctx xs tail = checked (fun _ -> From.expanded_row ctx.arena xs tail)
 let make ctx d = T.make ctx.arena d
@@ -96,7 +245,7 @@ let compute_head ctx mode ty =
        | None -> node
        | Some (_,force) -> force ())
     | T.Named (id,args),_ ->
-      (match M.find N.compare ctx.table.layout_declarations id with
+      (match find_declaration ctx id with
        | Some d -> (match d.definition with
          | D.Alias body ->
            (match L.mem N.equal id aliases,I.equal (L.length d.parameters) (L.length args) with
@@ -124,7 +273,7 @@ let frame ctx ty =
     | T.Coroutine c -> resolve seen c.frame
     | T.Frame (_,_) -> Some (head ctx t)
     | T.Sealed_frame sf ->
-      (match L.mem N.equal sf.id seen,M.find N.compare ctx.table.layout_frames sf.id with
+      (match L.mem N.equal sf.id seen,find_frame ctx sf.id with
        | false,Some w ->
          let args = L.zip_exn w.witness_params sf.sealed_args in
          resolve (Cons (Box.make (sf.id,seen))) (subst ctx args w.witness_body)
@@ -167,16 +316,16 @@ let kind_walk ctx note defer =
     | _ -> ())
 
 let param_kinds_of ctx id =
-  match M.find N.compare ctx.param_kinds.* id with
+  match binder_find ctx.param_kinds id with
   | Some slots -> slots
   | None ->
-    match M.find N.compare ctx.table.layout_declarations id with
+    match find_declaration ctx id with
     | None -> []
     | Some d ->
       let slots = L.map (fun _ -> Ptr.make (Pending [])) d.parameters in
       (* Publish before descending. Each edge propagates at most once,
          including cycles that permute a declaration's parameters. *)
-      ctx.param_kinds.* <- M.add N.compare ctx.param_kinds.* id slots;
+      binder_set ctx.param_kinds id slots;
       match slots with
       | [] -> []
       | _ ->
@@ -204,36 +353,47 @@ let default_kinds ctx t =
     defaults.*
 
 let instantiate ctx env ty =
-  let named id args = match args with [] -> L.assoc N.equal id env.names | _ -> None in
-  let resolve node = L.assoc T.same_node node env.contexts in
-  match env.vars,env.names,env.contexts with
+  let vars = subst_vars env in
+  let names = subst_names env in
+  let contexts = subst_contexts env in
+  match vars,names,contexts with
   | [],[],[] -> ty
+  | _,[],[] ->
+    let e = expand ctx ty in
+    (match T.variables e with
+     | [] -> e
+     | _ -> T.rewrite ctx.arena (fun _ -> None) (fun i -> L.assoc I.equal i vars) (fun _ _ -> None) e)
   | _ ->
     (* An alias can close over an abstract module type or a lexical variable
        without mentioning it in the alias arguments. *)
-    T.rewrite ctx.arena resolve (fun i -> L.assoc I.equal i env.vars) named (expand ctx ty)
+    let named id args = match args with [] -> L.assoc N.equal id names | _ -> None in
+    let resolve node = L.assoc T.same_node node contexts in
+    T.rewrite ctx.arena resolve (fun i -> L.assoc I.equal i vars) named (expand ctx ty)
 
 let merge_names primary fallback =
   let missing pair = match pair with id,_ ->
     match L.assoc N.equal id primary with None -> true | Some _ -> false in
   L.append primary (L.filter missing fallback)
 
-let concrete ctx env ty =
+let concrete_uncached ctx env ty =
   let t = instantiate ctx env ty in
   match T.variables t with
   | [] -> t
   | vars -> subst ctx (L.append (default_kinds ctx t) (L.map (fun i -> (i,make ctx T.Unit)) vars)) t
+
+let concrete ctx env ty =
+  Subst.cached_concrete env ty (fun _ -> concrete_uncached ctx env ty)
 
 (* Frame_plan grounds the scheme at its definition. Quantifiers shadow
    enclosing substitutions even when their numeric IDs coincide. *)
 let ground ctx outer (scheme : Types.Scheme.t) =
   let ids = L.map (fun (p : Types.Scheme.parameter) -> p.id) scheme.quantified in
   let free pair = match pair with i,_ -> Core.Bool.not (L.mem I.equal i ids) in
-  let body = instantiate ctx {outer with vars = L.filter free outer.vars} scheme.body in
+  let body = instantiate ctx (subst_with_vars outer (L.filter free (subst_vars outer))) scheme.body in
   let kinds = default_kinds ctx body in
   let default i = match L.assoc I.equal i kinds with Some t -> t | None -> make ctx T.Unit in
   let args = L.map default ids in
-  (concrete ctx {empty with vars = L.zip_exn ids args} body,args)
+  (concrete ctx (subst_with_vars empty (L.zip_exn ids args)) body,args)
 
 (* A bare unsolved witness loses its row/presence kind when viewed apart
    from the scheme. Default it using the original quantified position. *)
@@ -267,11 +427,16 @@ let uses ctx id =
     | _,T.Fix (inner,body) -> (match T.same_node inner id with true -> false | false -> visit body)
     | _,T.Maybe_present (p,x) -> (match present ctx p with true -> visit x | false -> false)
     | _ -> children () in
-  T.memoise check
+  memo_node check
 
-let normal ctx bound = T.memoise (normal_node ctx bound)
+let normal ctx bound = memo_node (normal_node ctx bound)
 let normal_node ctx bound sub ty =
-  let node kind name labels children = {kind = kind; name = name; labels = labels; children = children} in
+  let node kind name labels children =
+    let h0 = hash_mix 5381 kind in
+    let h1 = match name with None -> h0 | Some id -> hash_mix h0 (hash_binder id) in
+    let h2 = hash_string_list h1 labels in
+    let h3 = L.fold_left (fun h (c : tree) -> hash_mix h c.hash) h2 children in
+    {hash = h3; kind = kind; name = name; labels = labels; children = children} in
   let simple kind xs = node kind None [] (L.map sub xs) in
   let named kind id xs = node kind (Some id) [] (L.map sub xs) in
   let fields kind id xs = node kind id (L.map (fun p -> match p with k,_ -> k) xs)
@@ -314,24 +479,22 @@ let canonical ctx = cached ctx.keys (fun t -> normal ctx [] (expand ctx t))
 (* Share representations across arenas only within one linked program.
    Foreign.prepare collects all handles before the first shape query.
    Keep both key construction and map lookup off the node-cache hit path. *)
-let intern cmp entries key compute ty =
-  match M.find cmp entries.* key with
-  | Some value -> value
-  | None ->
-    let value = compute ty in
-    entries.* <- M.add cmp entries.* key value;
-    value
+let intern_binder entries key compute ty =
+  Table.find_or_add hash_binder N.equal entries key (fun _ -> compute ty)
+
+let intern_tree entries key compute ty =
+  Table.find_or_add hash_tree equal_tree entries key (fun _ -> compute ty)
 
 let representation ctx nodes named trees compute =
   cached nodes (fun ty ->
     let general _ = match T.variables ty with
-      | [] -> intern compare_tree trees (canonical ctx ty) compute ty
+      | [] -> intern_tree trees (canonical ctx ty) compute ty
       | _ -> compute ty in
     match T.view (head ctx ty) with
-    | T.Named (id,[]) -> intern N.compare named id compute ty
+    | T.Named (id,[]) -> intern_binder named id compute ty
     | T.Named (id,_) ->
-      (match M.mem N.compare ctx.handles.* id with
-       | true -> intern N.compare named id compute ty
+      (match binder_mem ctx.handle_set id with
+       | true -> intern_binder named id compute ty
        | false -> general ())
     | _ -> general ())
 
@@ -343,18 +506,69 @@ let layout ctx =
   representation ctx ctx.layouts ctx.named_layouts ctx.tree_layouts
     (fun t -> A.of_shape (shape ctx t))
 
+let hash_type ctx ty = (canonical ctx ty).hash
+let equal_type ctx a b =
+  match T.same_node a b with true -> true | false -> equal_tree (canonical ctx a) (canonical ctx b)
 let compare_type ctx a b =
   match T.same_node a b with true -> 0 | false -> compare_tree (canonical ctx a) (canonical ctx b)
-let same_type ctx x y = I.equal (compare_type ctx x y) 0
+let same_type ctx x y = equal_type ctx x y
 let compare_entry ctx cmp x y = match x,y with (i,t),(j,u) ->
   match cmp i j with 0 -> compare_type ctx t u | n -> n
+let equal_entry ctx eq x y = match x,y with (i,t),(j,u) ->
+  match eq i j with true -> equal_type ctx t u | false -> false
+let equal_place a b = I.equal (Regions.rank a) (Regions.rank b)
+let hash_scope h s =
+  match s with
+  | Global -> hash_mix h 0
+  | Local (_, o, sh) -> hash_mix (hash_mix (hash_mix h 1) o) sh
+let equal_scope a b =
+  match a, b with
+  | Global, Global -> true
+  | Local (pa, oa, ha), Local (pb, ob, hb) ->
+    (match I.equal oa ob, I.equal ha hb with true, true -> String.equal pa pb | _ -> false)
+  | _ -> false
 let compare_scope a b =
   match a, b with
   | Global, Global -> 0
-  | Global, Local (_, _) -> -1
-  | Local (_, _), Global -> 1
-  | Local (pa, oa), Local (pb, ob) ->
+  | Global, Local (_, _, _) -> -1
+  | Local (_, _, _), Global -> 1
+  | Local (pa, oa, _), Local (pb, ob, _) ->
     match String.compare pa pb with 0 -> I.compare oa ob | n -> n
+
+let hash_key ctx (k : t) =
+  let h0 = hash_mix 5381 (hash_string k.primitive) in
+  let h1 = hash_scope h0 k.scope in
+  let h2 = match k.binder with None -> hash_mix h1 0 | Some id -> hash_mix (hash_mix h1 1) (hash_binder id) in
+  let h3 = L.fold_left (fun h s -> hash_mix h (hash_string s)) h2 k.evidence in
+  let h4 = L.fold_left (fun h p -> hash_mix h (Regions.rank p)) h3 k.ports in
+  let h5 = L.fold_left (fun h ty -> hash_mix h (hash_type ctx ty)) h4 k.args in
+  L.fold_left (fun h pair -> match pair with id, ty -> hash_mix (hash_mix h (hash_binder id)) (hash_type ctx ty)) h5 k.witnesses
+
+let equal_key ctx (a : t) (b : t) =
+  match String.equal a.primitive b.primitive with
+  | false -> false
+  | true ->
+    match equal_scope a.scope b.scope with
+    | false -> false
+    | true ->
+      match equal_name a.binder b.binder with
+      | false -> false
+      | true ->
+        match L.equal String.equal a.evidence b.evidence with
+        | false -> false
+        | true ->
+          match L.equal equal_place a.ports b.ports with
+          | false -> false
+          | true ->
+            match L.equal (equal_type ctx) a.args b.args with
+            | false -> false
+            | true -> L.equal (equal_entry ctx N.equal) a.witnesses b.witnesses
+
+let key_find ctx t k = Table.find_ctx hash_key equal_key ctx t k
+let key_mem ctx t k = Table.mem_ctx hash_key equal_key ctx t k
+let key_set ctx t k v = Table.set_ctx hash_key equal_key ctx t k v
+let key_remove ctx t k = Table.remove_ctx hash_key equal_key ctx t k
+let key_find_or_reserve ctx t k fresh build = Table.find_or_reserve_ctx hash_key equal_key ctx t k fresh build
 
 let compare ctx (a : t) (b : t) =
   match String.compare a.primitive b.primitive with
@@ -387,11 +601,23 @@ let constructor ctx ty id =
   match T.view (head ctx ty) with
   | T.List _ -> (match N.equal id N.nil with true -> 0 | false -> 1)
   | T.Named (key,_) ->
-    (match M.find N.compare ctx.table.layout_declarations key with
-     | Some d -> (match d.definition with
-       | D.Variant cases -> index (fun (c : D.constructor) -> N.equal c.tag id) cases
-       | _ -> raise (Unsupported "expected nominal variant"))
-     | None -> raise (Unsupported key.name))
+    (match binder_find ctx.ctor_indices key with
+     | Some ctors ->
+       (match binder_find ctors id with
+        | Some i -> i
+        | None -> raise (Unsupported "unknown field or constructor"))
+     | None ->
+       match find_declaration ctx key with
+       | Some d -> (match d.definition with
+         | D.Variant cases ->
+           let ctors = Table.create (I.max (L.length cases) 4) in
+           L.iteri (fun i (c : D.constructor) -> binder_set ctors c.tag i) cases;
+           binder_set ctx.ctor_indices key ctors;
+           (match binder_find ctors id with
+            | Some i -> i
+            | None -> raise (Unsupported "unknown field or constructor"))
+         | _ -> raise (Unsupported "expected nominal variant"))
+       | None -> raise (Unsupported key.name))
   | _ -> raise (Unsupported "dynamic constructor")
 let arrow ctx ty = match T.view (head ctx ty) with
   | T.Arrow (pair,_) -> pair.* | _ -> raise (Unsupported "expected arrow")
@@ -423,7 +649,7 @@ let match_types ctx formal actual =
     match T.view x,T.view y with
     | T.Var i,_ -> vars.* <- Cons (Box.make ((i,y),vars.*))
     | T.Named (id,[]),_ ->
-      (match T.variables y,M.find N.compare ctx.table.layout_declarations id with
+      (match T.variables y,find_declaration ctx id with
        | [],Some d -> (match d.definition with
          | D.Abstract | D.Unsized ->
            (match L.assoc N.equal id names.*,same_type ctx x y with
@@ -472,36 +698,66 @@ let match_types ctx formal actual =
   in
   L.iter (fun pair -> match pair with x,y -> visit (expand ctx x) (expand ctx y))
     (L.zip_exn formal actual);
-  {vars = vars.*; names = names.*; contexts = []}
+  make_subst vars.* names.* []
 
-let member ctx formal actual = (match_types ctx formal actual).names
+let member ctx formal actual = subst_names (match_types ctx formal actual)
 
 let binding_subst outer (binding : Typed.Expr.binding) args =
-  let ids = L.map (fun (p : Types.Scheme.parameter) -> p.id) binding.scheme.quantified in
-  {outer with vars = L.append (L.zip_exn ids args) outer.vars}
+  match binding.scheme.quantified with
+  | [] -> outer
+  | qs ->
+    let ids = L.map (fun (p : Types.Scheme.parameter) -> p.id) qs in
+    subst_with_vars outer (L.append (L.zip_exn ids args) (subst_vars outer))
 
 (* Capture representations and the lexical type environment can affect
    generated code even when the frame layout is identical. Keep the whole
    environment to include dependencies through local templates. *)
 type resume_key = T.t * list[T.t] * subst * list[Regions.place] * list[string]
-let compare_resume ctx (a : resume_key) (b : resume_key) =
-  match a,b with (x,xs,s,px,ex),(y,ys,r,py,ey) ->
-    match compare_type ctx x y with
-    | 0 -> (match L.compare (compare_type ctx) xs ys with
-      | 0 -> (match L.compare (compare_entry ctx I.compare) s.vars r.vars with
-        | 0 -> (match L.compare Regions.compare px py with
-          | 0 -> (match L.compare String.compare ex ey with
-            | 0 -> (match L.compare (compare_entry ctx N.compare) s.names r.names with
-              | 0 -> L.compare (fun p q -> match p,q with (_,u),(_,v) -> compare_type ctx u v) s.contexts r.contexts
-              | n -> n)
-            | n -> n)
-          | n -> n)
-        | n -> n)
-      | n -> n)
-    | n -> n
 
-let compare_projection ctx a b = match a,b with (x,i),(y,j) ->
-  match compare_type ctx x y with 0 -> Core.Bool.compare i j | n -> n
+let hash_resume ctx (a : resume_key) =
+  match a with x, xs, s, px, ex ->
+  let h0 = hash_mix 5381 (hash_type ctx x) in
+  let h1 = L.fold_left (fun h ty -> hash_mix h (hash_type ctx ty)) h0 xs in
+  let h2 = L.fold_left (fun h pair -> match pair with i, ty -> hash_mix (hash_mix h i) (hash_type ctx ty)) h1 (subst_vars s) in
+  let h3 = L.fold_left (fun h p -> hash_mix h (Regions.rank p)) h2 px in
+  let h4 = L.fold_left (fun h str -> hash_mix h (hash_string str)) h3 ex in
+  let h5 = L.fold_left (fun h pair -> match pair with id, ty -> hash_mix (hash_mix h (hash_binder id)) (hash_type ctx ty)) h4 (subst_names s) in
+  L.fold_left (fun h pair -> match pair with _, ty -> hash_mix h (hash_type ctx ty)) h5 (subst_contexts s)
+
+let equal_resume ctx (a : resume_key) (b : resume_key) =
+  match a, b with (x, xs, s, px, ex), (y, ys, r, py, ey) ->
+  match equal_type ctx x y with
+  | false -> false
+  | true ->
+    match L.equal (equal_type ctx) xs ys with
+    | false -> false
+    | true ->
+      match L.equal (equal_entry ctx I.equal) (subst_vars s) (subst_vars r) with
+      | false -> false
+      | true ->
+        match L.equal equal_place px py with
+        | false -> false
+        | true ->
+          match L.equal String.equal ex ey with
+          | false -> false
+          | true ->
+            match L.equal (equal_entry ctx N.equal) (subst_names s) (subst_names r) with
+            | false -> false
+            | true -> L.equal (fun p q -> match p, q with (_, u), (_, v) -> equal_type ctx u v) (subst_contexts s) (subst_contexts r)
+
+let resume_find ctx t k = Table.find_ctx hash_resume equal_resume ctx t k
+let resume_find_or_reserve ctx t k fresh build = Table.find_or_reserve_ctx hash_resume equal_resume ctx t k fresh build
+
+let hash_projection ctx a =
+  match a with x, i -> hash_mix (hash_type ctx x) (match i with true -> 1 | false -> 0)
+
+let equal_projection ctx a b =
+  match a, b with (x, i), (y, j) ->
+  match Core.Bool.equal i j with
+  | false -> false
+  | true -> equal_type ctx x y
+
+let projection_find_or_reserve ctx t k fresh build = Table.find_or_reserve_ctx hash_projection equal_projection ctx t k fresh build
 
 module W = Source.Binary.Writer
 
@@ -516,7 +772,7 @@ let write_type ctx w ty = write_tree w (canonical ctx ty)
 let write_scope w s =
   match s with
   | Global -> W.u8 w 0
-  | Local (parent, ord) -> W.u8 w 1; W.string w parent; W.uvarint w ord
+  | Local (parent, ord, _) -> W.u8 w 1; W.string w parent; W.uvarint w ord
 
 let write_ports w ports =
   W.list w (fun w p -> W.u8 w (Regions.rank p)) ports
@@ -540,11 +796,11 @@ let encode_resume ctx (rk : resume_key) =
   let w = W.create () in
   write_type ctx w t;
   W.list w (write_type ctx) ts;
-  W.list w (fun w pair -> match pair with i, ty -> W.svarint w i; write_type ctx w ty) s.vars;
+  W.list w (fun w pair -> match pair with i, ty -> W.svarint w i; write_type ctx w ty) (subst_vars s);
   write_ports w ports;
   W.list w W.string ev;
-  W.list w (fun w pair -> match pair with id, ty -> N.identity_writer w id; write_type ctx w ty) s.names;
-  W.list w (fun w pair -> match pair with _, ty -> write_type ctx w ty) s.contexts;
+  W.list w (fun w pair -> match pair with id, ty -> N.identity_writer w id; write_type ctx w ty) (subst_names s);
+  W.list w (fun w pair -> match pair with _, ty -> write_type ctx w ty) (subst_contexts s);
   W.finish w
 
 let encode_projection ctx (t : T.t) (copying : bool) =
@@ -557,7 +813,7 @@ let field_type ctx ty i = match T.view (head ctx ty) with
       | T.Tuple xs -> L.nth_exn xs i
       | T.Poly_record (_,_) -> (match L.nth_exn (row ctx ty) i with _,t -> t)
       | T.Named (id,args) ->
-        (match M.find N.compare ctx.table.layout_declarations id with
+        (match find_declaration ctx id with
          | Some d -> (match d.definition with
            | D.Record fields -> subst ctx (L.zip_exn d.parameters args) (L.nth_exn fields i).field_ty
            | _ -> raise (Unsupported "record offset"))

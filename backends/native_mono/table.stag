@@ -1,0 +1,247 @@
+module I = Core.Int
+
+(* Monomorphised separate-chaining hash table.
+   Pass [hash] and [equal] as static function arguments so Native_mono
+   specialises each call site with direct calls, zero curried closure
+   allocations, and power-of-two bitmask indexing.
+   Iteration order is hash-bucket order: never emit IR directly from
+   iter/to_list without sorting or maintaining an insertion-order list. *)
+type link['k, 'v] = End | Cell of ptr[entry['k, 'v]]
+type entry['k, 'v] = {code : int; key : 'k; value : 'v; next : link['k, 'v]}
+
+type t['k, 'v] = {
+  buckets : ptr[array[link['k, 'v]]];
+  size : ptr[int];
+}
+
+let hash_mix h x = I.bxor (I.mul h 16777619) x
+let hash_int (x : int) = x
+
+(* Bounded O(1) string hash for long strings (> 16 bytes) so large literals
+   and serialised keys never incur O(len) per-byte runtime length checks. *)
+let fast_hash_string s =
+  let len = String.length s in
+  let h0 = hash_mix 5381 len in
+  match I.le len 16 with
+  | true ->
+    let loop i h =
+      match I.lt i len with
+      | false -> h
+      | true -> loop (I.succ i) (hash_mix h (Core.Char.code (String.get s i)))
+    in
+    loop 0 h0
+  | false ->
+    let h1 = hash_mix h0 (Core.Char.code (String.get s 0)) in
+    let h2 = hash_mix h1 (Core.Char.code (String.get s 1)) in
+    let h3 = hash_mix h2 (Core.Char.code (String.get s 3)) in
+    let h4 = hash_mix h3 (Core.Char.code (String.get s (I.div len 4))) in
+    let h5 = hash_mix h4 (Core.Char.code (String.get s (I.div len 2))) in
+    let h6 = hash_mix h5 (Core.Char.code (String.get s (I.sub len 4))) in
+    let h7 = hash_mix h6 (Core.Char.code (String.get s (I.sub len 2))) in
+    hash_mix h7 (Core.Char.code (String.get s (I.pred len)))
+
+let max_pow2 = 1073741824
+
+let next_pow2 n =
+  let loop cap =
+    match I.ge cap n, I.ge cap max_pow2 with
+    | true, _ | _, true -> cap
+    | false, false -> loop (I.mul cap 2)
+  in
+  loop 4
+
+let create capacity =
+  {
+    buckets = Ptr.make (Array.make (next_pow2 (I.max capacity 4)) End);
+    size = Ptr.make 0;
+  }
+
+let length t = t.size.*
+let is_empty t = I.equal t.size.* 0
+
+let index a code = I.band code (I.pred (Array.length a))
+
+let grow t =
+  let a = t.buckets.* in
+  let b = Array.make (I.mul 2 (Array.length a)) End in
+  let move link =
+    match link with
+    | End -> ()
+    | Cell p ->
+      let next = p.*.next in
+      let i = index b p.*.code in
+      p.*.next <- b.[i];
+      b.[i] <- link;
+      move next
+  in
+  Array.iter move a;
+  t.buckets.* <- b
+
+let insert_with_code t k v code =
+  (match I.ge (I.mul t.size.* 4) (I.mul (Array.length t.buckets.*) 3) with
+   | true -> grow t
+   | false -> ());
+  let a = t.buckets.* in
+  let i = index a code in
+  a.[i] <- Cell (Ptr.make {code = code; key = k; value = v; next = a.[i]});
+  t.size.* <- I.succ t.size.*
+
+let lookup equal t k code =
+  let a = t.buckets.* in
+  let walk link =
+    match link with
+    | End -> End
+    | Cell p ->
+      match I.equal p.*.code code with
+      | false -> walk p.*.next
+      | true ->
+        match equal k p.*.key with
+        | true -> link
+        | false -> walk p.*.next
+  in
+  walk a.[index a code]
+
+let find hash equal t k =
+  match lookup equal t k (hash k) with
+  | End -> None
+  | Cell p -> Some p.*.value
+
+let mem hash equal t k =
+  match lookup equal t k (hash k) with
+  | End -> false
+  | Cell _ -> true
+
+let set hash equal t k v =
+  let code = hash k in
+  match lookup equal t k code with
+  | End -> insert_with_code t k v code
+  | Cell p -> p.*.value <- v
+
+let remove hash equal t k =
+  let code = hash k in
+  let a = t.buckets.* in
+  let i = index a code in
+  let walk prev link =
+    match link with
+    | End -> ()
+    | Cell p ->
+      match I.equal p.*.code code with
+      | false -> walk link p.*.next
+      | true ->
+        match equal k p.*.key with
+        | false -> walk link p.*.next
+        | true ->
+          (match prev with
+           | End -> a.[i] <- p.*.next
+           | Cell q -> q.*.next <- p.*.next);
+          t.size.* <- I.pred t.size.*
+  in
+  walk End a.[i]
+
+(* Single-hash lookup; on a miss, reserve the value via [fresh ()] and insert
+   it BEFORE calling [build v] so recursive lookups inside [build] see the
+   entry. Precondition: [fresh] must not mutate [t]. *)
+let find_or_reserve hash equal t k fresh build =
+  let code = hash k in
+  match lookup equal t k code with
+  | Cell p -> p.*.value
+  | End ->
+    let v = fresh () in
+    insert_with_code t k v code;
+    build v;
+    v
+
+let find_or_add hash equal t k compute =
+  let code = hash k in
+  match lookup equal t k code with
+  | Cell p -> p.*.value
+  | End ->
+    let v = compute () in
+    (match lookup equal t k code with
+     | Cell p -> p.*.value <- v
+     | End -> insert_with_code t k v code);
+    v
+
+(* Context-parameterised variants keep [hash] and [equal] static for
+   monomorphisation without allocating per-table closures over [ctx]. *)
+let lookup_ctx equal ctx t k code =
+  let a = t.buckets.* in
+  let walk link =
+    match link with
+    | End -> End
+    | Cell p ->
+      match I.equal p.*.code code with
+      | false -> walk p.*.next
+      | true ->
+        match equal ctx k p.*.key with
+        | true -> link
+        | false -> walk p.*.next
+  in
+  walk a.[index a code]
+
+let find_ctx hash equal ctx t k =
+  match lookup_ctx equal ctx t k (hash ctx k) with
+  | End -> None
+  | Cell p -> Some p.*.value
+
+let mem_ctx hash equal ctx t k =
+  match lookup_ctx equal ctx t k (hash ctx k) with
+  | End -> false
+  | Cell _ -> true
+
+let set_ctx hash equal ctx t k v =
+  let code = hash ctx k in
+  match lookup_ctx equal ctx t k code with
+  | End -> insert_with_code t k v code
+  | Cell p -> p.*.value <- v
+
+let remove_ctx hash equal ctx t k =
+  let code = hash ctx k in
+  let a = t.buckets.* in
+  let i = index a code in
+  let walk prev link =
+    match link with
+    | End -> ()
+    | Cell p ->
+      match I.equal p.*.code code with
+      | false -> walk link p.*.next
+      | true ->
+        match equal ctx k p.*.key with
+        | false -> walk link p.*.next
+        | true ->
+          (match prev with
+           | End -> a.[i] <- p.*.next
+           | Cell q -> q.*.next <- p.*.next);
+          t.size.* <- I.pred t.size.*
+  in
+  walk End a.[i]
+
+(* Single-hash context-parameterised reserve; [fresh] must not mutate [t]. *)
+let find_or_reserve_ctx hash equal ctx t k fresh build =
+  let code = hash ctx k in
+  match lookup_ctx equal ctx t k code with
+  | Cell p -> p.*.value
+  | End ->
+    let v = fresh () in
+    insert_with_code t k v code;
+    build v;
+    v
+
+let find_int t k = find hash_int I.equal t k
+let mem_int t k = mem hash_int I.equal t k
+let set_int t k v = set hash_int I.equal t k v
+
+let iter f t =
+  let walk link =
+    match link with
+    | End -> ()
+    | Cell p ->
+      f p.*.key p.*.value;
+      walk p.*.next
+  in
+  Array.iter walk t.buckets.*
+
+let to_list t =
+  let acc = Ptr.make [] in
+  iter (fun k v -> acc.* <- Cons (Box.make ((k, v), acc.*))) t;
+  acc.*

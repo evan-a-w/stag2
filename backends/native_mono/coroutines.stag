@@ -1,6 +1,5 @@
 module I = Core.Int
 module L = Core.List
-module M = Core.Map
 module N = Names.Binder
 module T = Types.Ty
 module E = Typed.Expr
@@ -72,7 +71,7 @@ let set_slot b s v = B.write b s.address 0 s.repr v
 type entry = {label : int; emitted : ptr[bool]}
 type activation = {
   frame : frame; cell : int; input : option[int]; out : option[int]; step_ty : T.t;
-  slots : array[slot]; entries : list[int * entry]; cleanup : H.handler;
+  slots : array[slot]; slot_map : Table.t[N.t, slot]; entries : array[option[entry]]; cleanup : H.handler;
   yield_ty : T.t; arg_ty : T.t;
 }
 type scope = {
@@ -84,28 +83,30 @@ let current scope = match scope.active with
   | Some a -> a | None -> raise (Failure "suspension outside resume")
 let lookup scope id = match scope.active with
   | None -> None
-  | Some a ->
-    let find i = match I.lt i (Array.length a.slots) with
-      | false -> None
-      | true -> match N.equal a.frame.held.[i].binder id with
-        | true -> Some a.slots.[i] | false -> find (I.succ i) in
-    find 0
+  | Some a -> K.binder_find a.slot_map id
 let transition b a i =
   let values = L.map (fun j -> read_slot b a.slots.[j]) (L.nth_exn a.frame.cases i) in
   write b a.frame a.cell i values
 
+let entry_at entries i =
+  match entries.[i] with
+  | Some e -> e
+  | None -> raise (Failure "missing coroutine entry")
+
 let mark_entry b a i =
-  let entry = L.assoc_exn I.equal i a.entries in
+  let entry = entry_at a.entries i in
   entry.emitted.* <- true;
   B.mark b entry.label
 
 (* Dispatch is built from the frozen frame. A pruned arm may never
    lower its suspension, but the dispatch edge still needs a target. *)
 let close b a =
-  L.iter (fun pair -> match pair with _,entry ->
-    match entry.emitted.* with
-    | true -> ()
-    | false -> B.mark b entry.label; B.stop b J.Unreachable) a.entries
+  Array.iter (fun item -> match item with
+    | None -> ()
+    | Some entry ->
+      match entry.emitted.* with
+      | true -> ()
+      | false -> B.mark b entry.label; B.stop b J.Unreachable) a.entries
 
 let enter (w : B.world) fn scope_key frame (co : T.coroutine) =
   let ctx = w.types in
@@ -120,14 +121,22 @@ let enter (w : B.world) fn scope_key frame (co : T.coroutine) =
   let reserve s =
     let l = slot_layout ctx s in {address = B.stack b l; repr = l} in
   let slots = Array.of_list (L.map reserve frame.info.held) in
-  let entries = L.filter_map (fun i ->
+  let slot_map = Table.create (I.max (Array.length slots) 4) in
+  let fill_slots i =
+    match I.lt i (Array.length slots) with
+    | false -> ()
+    | true ->
+      let id = frame.held.[i].binder in
+      (match K.binder_mem slot_map id with true -> () | false -> K.binder_set slot_map id slots.[i]);
+      fill_slots (I.succ i) in
+  fill_slots 0;
+  let entries = Array.of_list (L.init (L.length frame.cases) (fun i ->
     match I.equal i done_state,I.equal i running with
     | true,_ | _,true -> None
-    | _ -> Some (i,{label = B.label b; emitted = Ptr.make false}))
-    (L.init (L.length frame.cases) (fun i -> i)) in
+    | _ -> Some {label = B.label b; emitted = Ptr.make false})) in
   let cleanup = H.handler b in
   let a = {frame = frame; cell = cell; input = input; out = out; step_ty = st;
-           slots = slots; entries = entries; cleanup = cleanup; yield_ty = co.yield_ty; arg_ty = co.arg_ty} in
+           slots = slots; slot_map = slot_map; entries = entries; cleanup = cleanup; yield_ty = co.yield_ty; arg_ty = co.arg_ty} in
   dispatch b frame cell (fun i indices read ->
     match I.equal i done_state with
     | true -> H.throw b N.coroutine_done
@@ -135,7 +144,7 @@ let enter (w : B.world) fn scope_key frame (co : T.coroutine) =
       L.iteri (fun j k -> set_slot b slots.[k] (read j)) indices;
       transition b a running;
       H.push b cleanup;
-      B.jump b (L.assoc_exn I.equal i entries).label []);
+      B.jump b (entry_at entries i).label []);
   let exn = H.catch b cleanup in
   transition b a done_state;
   B.stop b (J.Raise exn);
@@ -179,7 +188,7 @@ let resume (b : B.t) live ptr_ty p arg result =
         let types = L.filter_map capture frame.info.captures in
         match I.equal (L.length types) (L.length frame.info.captures) with
         | false -> None
-        | true -> M.find (K.compare_resume ctx) b.w.resumes.* (t,types,K.empty,[],[]))
+        | true -> K.resume_find ctx b.w.resumes (t,types,K.empty,[],[]))
     | _ -> None in
   let op = match target with
     | Some id -> X.Direct_call (id,args,C.ret_ty ret)
@@ -229,11 +238,13 @@ let project (b : B.t) t index p fn_ty =
     let actions = K.layout ctx domain in
     let params = B.start f 0 (C.apply_param_tys [C.classify actions] (C.classify (K.layout ctx result))) in
     let src = B.offset f (L.hd_exn params) (B.field env 1).offset in
-    let managed = L.mapi (fun i item -> match item with k,u -> (k,(i,u))) (F.managed frame.info) in
+    let managed = Array.make (Array.length frame.held) None in
+    L.iteri (fun i item -> match item with k,u ->
+      match managed.[k] with None -> managed.[k] <- Some (i,u) | Some _ -> ()) (F.managed frame.info);
     dispatch f frame src (fun i indices read ->
       let visit j k =
         let value = read j in
-        match L.assoc I.equal k managed with
+        match managed.[k] with
         | None -> value
         | Some (action,ty) ->
           let fn = B.need (B.get f (L.nth_exn params 1) (B.field actions action)) in
@@ -255,15 +266,8 @@ let project (b : B.t) t index p fn_ty =
       B.stop f (J.Return None));
     B.finish f in
   let cache = b.w.projections in
-  let cmp = K.compare_projection ctx in
   let key = (t,copying) in
-  let id = match M.find cmp cache.* key with
-    | Some id -> id
-    | None ->
-      let id = B.fresh b.w.serial in
-      cache.* <- M.add cmp cache.* key id;
-      build id;
-      id in
+  let id = K.projection_find_or_reserve ctx cache key (fun _ -> B.fresh b.w.serial) build in
   let closure = B.heap (B.placed b Regions.Managed) env in
   B.store b closure 0 (B.def b B.raw (X.Fn_addr id));
   B.put b closure (B.field env 1) p;
