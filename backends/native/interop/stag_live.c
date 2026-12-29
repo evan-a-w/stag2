@@ -1,4 +1,6 @@
+#ifndef _WIN32
 #define _GNU_SOURCE
+#endif
 #include "stag_live.h"
 #include "stag_bg_jit.h"
 #include "stag_interop.h"
@@ -15,6 +17,15 @@
 /* ============================================================================
  * Helpers for strings and error formatting
  * ============================================================================ */
+
+static char *dup_cstr(const char *s) {
+    if (!s) return NULL;
+    size_t n = strlen(s);
+    char *copy = (char *)malloc(n + 1u);
+    if (!copy) return NULL;
+    memcpy(copy, s, n + 1u);
+    return copy;
+}
 
 static stag_str_t make_str(const char *s) {
     if (!s || !*s) return (stag_str_t)(uintptr_t)stag_rt_empty_bytes();
@@ -184,13 +195,13 @@ static live_engine_t *ensure_engine(char **err_out) {
     if (err_out) *err_out = NULL;
     stag_rt_t *rt = stag_rt_current();
     if (!rt) {
-        if (err_out) *err_out = strdup("stag_live: no active stag_rt_current()");
+        if (err_out) *err_out = dup_cstr("stag_live: no active stag_rt_current()");
         return NULL;
     }
     live_engine_t *existing = (live_engine_t *)stag_rt_get_live_state(rt);
     if (existing) {
         if (existing->rt != rt) {
-            if (err_out) *err_out = strdup("stag_live: active stag_rt_t mismatch");
+            if (err_out) *err_out = dup_cstr("stag_live: active stag_rt_t mismatch");
             return NULL;
         }
         return existing;
@@ -198,7 +209,7 @@ static live_engine_t *ensure_engine(char **err_out) {
 
     live_engine_t *live = (live_engine_t *)calloc(1u, sizeof *live);
     if (!live) {
-        if (err_out) *err_out = strdup("stag_live: out of memory");
+        if (err_out) *err_out = dup_cstr("stag_live: out of memory");
         return NULL;
     }
 
@@ -214,7 +225,7 @@ static live_engine_t *ensure_engine(char **err_out) {
                                                    host_syms, 3, &err);
     if (!orc) {
         free(live);
-        if (err_out) *err_out = err ? err : strdup("stag_live: stag_orc_create_with_symbols failed");
+        if (err_out) *err_out = err ? err : dup_cstr("stag_live: stag_orc_create_with_symbols failed");
         else free(err);
         return NULL;
     }
@@ -223,7 +234,7 @@ static live_engine_t *ensure_engine(char **err_out) {
                                (void *)(uintptr_t)&stag_live_host_get_ptr, &err) != 0) {
         stag_orc_destroy(orc);
         free(live);
-        if (err_out) *err_out = err ? err : strdup("stag_live: failed to define internal host slot symbol in ORC");
+        if (err_out) *err_out = err ? err : dup_cstr("stag_live: failed to define internal host slot symbol in ORC");
         else free(err);
         return NULL;
     }
@@ -232,7 +243,7 @@ static live_engine_t *ensure_engine(char **err_out) {
     if (stag_interop_create(rt, orc, &session, &err) != STAG_INTEROP_OK) {
         stag_orc_destroy(orc);
         free(live);
-        if (err_out) *err_out = err ? err : strdup("stag_live: stag_interop_create failed");
+        if (err_out) *err_out = err ? err : dup_cstr("stag_live: stag_interop_create failed");
         else free(err);
         return NULL;
     }
@@ -242,7 +253,7 @@ static live_engine_t *ensure_engine(char **err_out) {
         stag_interop_destroy(session);
         stag_orc_destroy(orc);
         free(live);
-        if (err_out) *err_out = err ? err : strdup("stag_live: stag_bg_jit_create failed");
+        if (err_out) *err_out = err ? err : dup_cstr("stag_live: stag_bg_jit_create failed");
         else free(err);
         return NULL;
     }
@@ -406,7 +417,7 @@ static shared_global_t *ensure_shared_global(live_engine_t *live,
     size_t alloc_size = (size_t)stag_words_for_bytes(size) * STAG_WORD_BYTES;
     if (alloc_size < STAG_WORD_BYTES) alloc_size = STAG_WORD_BYTES;
 
-    char *kcopy = strdup(key);
+    char *kcopy = dup_cstr(key);
     void *val_mem = calloc(1u, alloc_size);
     uint8_t *flag_mem = (uint8_t *)calloc(1u, STAG_WORD_BYTES);
     uint32_t *pwords = num_ptrs > 0u ? (uint32_t *)malloc(num_ptrs * sizeof(uint32_t)) : NULL;
@@ -446,7 +457,7 @@ static uint32_t ensure_shared_exn(live_engine_t *live, live_instance_t *inst, co
         inst->exns = nv;
         inst->exn_cap = next;
     }
-    char *copy = strdup(name);
+    char *copy = dup_cstr(name);
     if (!copy) return 0u;
     uint32_t tag = stag_rt_alloc_exn_tag(live->rt, name);
     inst->exns[inst->exn_count].name = copy;
@@ -833,7 +844,7 @@ int64_t stag_live_load_expr(int64_t inst_id,
         size_t ir_len = stag_str_len(tiered_ir);
         if (!prefix_c) {
             expr->sync_jit_failed = true;
-            expr->sync_jit_err = strdup("out of memory");
+            expr->sync_jit_err = dup_cstr("out of memory");
         } else if (inst->engine_kind == STAG_LIVE_ENGINE_BACKGROUND_JIT) {
             stag_interop_status_t bst;
             if (inst->hot_threshold == 0u) {
@@ -850,7 +861,7 @@ int64_t stag_live_load_expr(int64_t inst_id,
             }
             if (bst != STAG_INTEROP_OK) {
                 expr->sync_jit_failed = true;
-                expr->sync_jit_err = err ? err : strdup("background JIT submission failed");
+                expr->sync_jit_err = err ? err : dup_cstr("background JIT submission failed");
                 err = NULL;
             }
         } else {
@@ -859,7 +870,7 @@ int64_t stag_live_load_expr(int64_t inst_id,
                                      inst->opt_level, &err) != 0) {
                 free(prefix_c);
                 expr->sync_jit_failed = true;
-                expr->sync_jit_err = err ? err : strdup("stag_orc_load_ir_opt failed");
+                expr->sync_jit_err = err ? err : dup_cstr("stag_orc_load_ir_opt failed");
                 if (err_out) *err_out = make_str(expr->sync_jit_err);
                 /* Retain mod until teardown so session->vm_mods never dangles. */
                 expr->id = (int64_t)(live->expr_count + 1u);
@@ -869,7 +880,7 @@ int64_t stag_live_load_expr(int64_t inst_id,
             if (stag_interop_tier_up_module(live->session, mod, orc_name, prefix_c, &err) != STAG_INTEROP_OK) {
                 free(prefix_c);
                 expr->sync_jit_failed = true;
-                expr->sync_jit_err = err ? err : strdup("stag_interop_tier_up_module failed");
+                expr->sync_jit_err = err ? err : dup_cstr("stag_interop_tier_up_module failed");
                 if (err_out) *err_out = make_str(expr->sync_jit_err);
                 expr->id = (int64_t)(live->expr_count + 1u);
                 live->exprs[live->expr_count++] = expr;
@@ -1220,7 +1231,7 @@ int64_t stag_live_run_program(stag_str_t vm_bytes,
         if (err_out) *err_out = make_str("stag_live_run_program: out of memory");
         return -1;
     }
-    guest_argv[0] = strdup("stag2");
+    guest_argv[0] = dup_cstr("stag2");
     if (!guest_argv[0]) {
         free(guest_argv);
         if (err_out) *err_out = make_str("stag_live_run_program: out of memory");

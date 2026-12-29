@@ -1,26 +1,19 @@
+#ifndef _WIN32
 #define _GNU_SOURCE
+#endif
 #include "stag_bg_jit.h"
 #include "stag_interop_internal.h"
+#include "stag_sync.h"
 
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
-#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #define STAG_BG_JIT_MAX_WORKERS 64u
-
-#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
-#define STAG_BG_WAIT_CLOCK CLOCK_MONOTONIC
-#define STAG_BG_USE_MONOTONIC_COND 1
-#else
-#define STAG_BG_WAIT_CLOCK CLOCK_REALTIME
-#define STAG_BG_USE_MONOTONIC_COND 0
-#endif
 
 /* ============================================================================
  * Owned string / error formatting helpers
@@ -124,16 +117,16 @@ struct stag_bg_jit {
     stag_orc_t *orc;
     stag_rt_t *rt; /* checked ONLY on mutator thread in submit/register_threshold */
 
-    pthread_mutex_t mu;
-    pthread_cond_t work_cond;
-    pthread_cond_t done_cond;
-    pthread_cond_t drain_cond;
+    stag_mutex_t mu;
+    stag_cond_t work_cond;
+    stag_cond_t done_cond;
+    stag_cond_t drain_cond;
     bool shutdown;
     bool workers_joining;
     bool workers_joined;
     size_t active_waiters;
 
-    pthread_t *workers;
+    stag_thread_t *workers;
     uint32_t num_workers;
 
     /* All jobs ever created (index == id - 1; pointer-stable per job). */
@@ -315,29 +308,29 @@ static bool cancel_matching_jobs_locked(stag_bg_jit_t *bg,
 static void *bg_jit_worker_main(void *arg) {
     stag_bg_jit_t *bg = (stag_bg_jit_t *)arg;
     for (;;) {
-        pthread_mutex_lock(&bg->mu);
+        stag_mutex_lock(&bg->mu);
         while (!bg->shutdown && bg->queue_head == NULL) {
-            pthread_cond_wait(&bg->work_cond, &bg->mu);
+            stag_cond_wait(&bg->work_cond, &bg->mu);
         }
         if (bg->shutdown) {
-            pthread_mutex_unlock(&bg->mu);
+            stag_mutex_unlock(&bg->mu);
             return NULL;
         }
         stag_bg_jit_job_t *job = queue_pop_locked(bg);
         if (!job) {
-            pthread_mutex_unlock(&bg->mu);
+            stag_mutex_unlock(&bg->mu);
             continue;
         }
         if (job->cancelled || is_job_superseded_locked(bg, job)) {
             job->cancelled = true;
             job->status = STAG_BG_JIT_CANCELLED;
             free_job_payload(job);
-            pthread_cond_broadcast(&bg->done_cond);
-            pthread_mutex_unlock(&bg->mu);
+            stag_cond_broadcast(&bg->done_cond);
+            stag_mutex_unlock(&bg->mu);
             continue;
         }
         job->status = STAG_BG_JIT_COMPILING;
-        pthread_mutex_unlock(&bg->mu);
+        stag_mutex_unlock(&bg->mu);
 
         /* Heavy compilation runs completely outside bg->mu (and IR parsing +
            PassBuilder optimization run lock-free outside orc->mu!). */
@@ -411,22 +404,22 @@ static void *bg_jit_worker_main(void *arg) {
         ok = true;
 
     finish_compile:
-        pthread_mutex_lock(&bg->mu);
+        stag_mutex_lock(&bg->mu);
         if (bg->shutdown || job->cancelled) {
             free(err);
             job->cancelled = true;
             job->status = STAG_BG_JIT_CANCELLED;
             free_job_payload(job);
-            pthread_cond_broadcast(&bg->done_cond);
-            pthread_mutex_unlock(&bg->mu);
+            stag_cond_broadcast(&bg->done_cond);
+            stag_mutex_unlock(&bg->mu);
             continue;
         }
         if (!ok) {
             job->err_msg = err ? err : dup_cstr("stag_bg_jit: compilation failed");
             job->status = STAG_BG_JIT_FAILED;
             free_job_payload(job);
-            pthread_cond_broadcast(&bg->done_cond);
-            pthread_mutex_unlock(&bg->mu);
+            stag_cond_broadcast(&bg->done_cond);
+            stag_mutex_unlock(&bg->mu);
             continue;
         }
 
@@ -459,8 +452,8 @@ static void *bg_jit_worker_main(void *arg) {
         }
 
         free_job_payload(job);
-        pthread_cond_broadcast(&bg->done_cond);
-        pthread_mutex_unlock(&bg->mu);
+        stag_cond_broadcast(&bg->done_cond);
+        stag_mutex_unlock(&bg->mu);
     }
 }
 
@@ -501,56 +494,31 @@ stag_bg_jit_t *stag_bg_jit_create(stag_interop_session_t *session,
         return NULL;
     }
 
-    if (pthread_mutex_init(&bg->mu, NULL) != 0) {
+    if (stag_mutex_init(&bg->mu) != 0) {
         stag_interop_release_bg_jit(session, bg);
         free(bg);
         set_err(err_out, "stag_bg_jit_create: mutex init failed");
         return NULL;
     }
-    if (pthread_cond_init(&bg->work_cond, NULL) != 0) {
-        pthread_mutex_destroy(&bg->mu);
+    if (stag_cond_init(&bg->work_cond) != 0) {
+        stag_mutex_destroy(&bg->mu);
         stag_interop_release_bg_jit(session, bg);
         free(bg);
         set_err(err_out, "stag_bg_jit_create: work_cond init failed");
         return NULL;
     }
-
-#if STAG_BG_USE_MONOTONIC_COND
-    pthread_condattr_t cond_attr;
-    if (pthread_condattr_init(&cond_attr) != 0) {
-        pthread_cond_destroy(&bg->work_cond);
-        pthread_mutex_destroy(&bg->mu);
-        stag_interop_release_bg_jit(session, bg);
-        free(bg);
-        set_err(err_out, "stag_bg_jit_create: condattr init failed");
-        return NULL;
-    }
-    bool done_cond_ok = (pthread_condattr_setclock(&cond_attr, CLOCK_MONOTONIC) == 0 &&
-                         pthread_cond_init(&bg->done_cond, &cond_attr) == 0);
-    pthread_condattr_destroy(&cond_attr);
-    if (!done_cond_ok) {
-        pthread_cond_destroy(&bg->work_cond);
-        pthread_mutex_destroy(&bg->mu);
+    if (stag_cond_init_monotonic(&bg->done_cond) != 0) {
+        stag_cond_destroy(&bg->work_cond);
+        stag_mutex_destroy(&bg->mu);
         stag_interop_release_bg_jit(session, bg);
         free(bg);
         set_err(err_out, "stag_bg_jit_create: done_cond init failed");
         return NULL;
     }
-#else
-    if (pthread_cond_init(&bg->done_cond, NULL) != 0) {
-        pthread_cond_destroy(&bg->work_cond);
-        pthread_mutex_destroy(&bg->mu);
-        stag_interop_release_bg_jit(session, bg);
-        free(bg);
-        set_err(err_out, "stag_bg_jit_create: done_cond init failed");
-        return NULL;
-    }
-#endif
-
-    if (pthread_cond_init(&bg->drain_cond, NULL) != 0) {
-        pthread_cond_destroy(&bg->done_cond);
-        pthread_cond_destroy(&bg->work_cond);
-        pthread_mutex_destroy(&bg->mu);
+    if (stag_cond_init(&bg->drain_cond) != 0) {
+        stag_cond_destroy(&bg->done_cond);
+        stag_cond_destroy(&bg->work_cond);
+        stag_mutex_destroy(&bg->mu);
         stag_interop_release_bg_jit(session, bg);
         free(bg);
         set_err(err_out, "stag_bg_jit_create: drain_cond init failed");
@@ -559,10 +527,10 @@ stag_bg_jit_t *stag_bg_jit_create(stag_interop_session_t *session,
 
     bg->workers = calloc(num_workers, sizeof *bg->workers);
     if (!bg->workers) {
-        pthread_cond_destroy(&bg->drain_cond);
-        pthread_cond_destroy(&bg->done_cond);
-        pthread_cond_destroy(&bg->work_cond);
-        pthread_mutex_destroy(&bg->mu);
+        stag_cond_destroy(&bg->drain_cond);
+        stag_cond_destroy(&bg->done_cond);
+        stag_cond_destroy(&bg->work_cond);
+        stag_mutex_destroy(&bg->mu);
         stag_interop_release_bg_jit(session, bg);
         free(bg);
         set_err(err_out, "stag_bg_jit_create: out of memory");
@@ -571,19 +539,19 @@ stag_bg_jit_t *stag_bg_jit_create(stag_interop_session_t *session,
 
     uint32_t started = 0u;
     for (uint32_t i = 0; i < num_workers; ++i) {
-        if (pthread_create(&bg->workers[i], NULL, bg_jit_worker_main, bg) != 0) {
-            pthread_mutex_lock(&bg->mu);
+        if (stag_thread_create(&bg->workers[i], bg_jit_worker_main, bg) != 0) {
+            stag_mutex_lock(&bg->mu);
             bg->shutdown = true;
-            pthread_cond_broadcast(&bg->work_cond);
-            pthread_mutex_unlock(&bg->mu);
+            stag_cond_broadcast(&bg->work_cond);
+            stag_mutex_unlock(&bg->mu);
             for (uint32_t j = 0; j < started; ++j) {
-                pthread_join(bg->workers[j], NULL);
+                (void)stag_thread_join(bg->workers[j]);
             }
             free(bg->workers);
-            pthread_cond_destroy(&bg->drain_cond);
-            pthread_cond_destroy(&bg->done_cond);
-            pthread_cond_destroy(&bg->work_cond);
-            pthread_mutex_destroy(&bg->mu);
+            stag_cond_destroy(&bg->drain_cond);
+            stag_cond_destroy(&bg->done_cond);
+            stag_cond_destroy(&bg->work_cond);
+            stag_mutex_destroy(&bg->mu);
             stag_interop_release_bg_jit(session, bg);
             free(bg);
             set_err(err_out, "stag_bg_jit_create: failed to create worker thread");
@@ -598,7 +566,7 @@ stag_bg_jit_t *stag_bg_jit_create(stag_interop_session_t *session,
 void stag_bg_jit_shutdown(stag_bg_jit_t *bg) {
     if (!bg) return;
 
-    pthread_mutex_lock(&bg->mu);
+    stag_mutex_lock(&bg->mu);
     if (!bg->shutdown) {
         bg->shutdown = true;
         while (bg->pending_head) {
@@ -619,8 +587,8 @@ void stag_bg_jit_shutdown(stag_bg_jit_t *bg) {
                 bg->jobs[i]->cancelled = true;
             }
         }
-        pthread_cond_broadcast(&bg->work_cond);
-        pthread_cond_broadcast(&bg->done_cond);
+        stag_cond_broadcast(&bg->work_cond);
+        stag_cond_broadcast(&bg->done_cond);
     }
 
     bool do_join = false;
@@ -629,19 +597,19 @@ void stag_bg_jit_shutdown(stag_bg_jit_t *bg) {
         do_join = true;
     } else {
         while (!bg->workers_joined) {
-            pthread_cond_wait(&bg->drain_cond, &bg->mu);
+            stag_cond_wait(&bg->drain_cond, &bg->mu);
         }
     }
-    pthread_mutex_unlock(&bg->mu);
+    stag_mutex_unlock(&bg->mu);
 
     if (do_join) {
         for (uint32_t i = 0; i < bg->num_workers; ++i) {
-            pthread_join(bg->workers[i], NULL);
+            (void)stag_thread_join(bg->workers[i]);
         }
-        pthread_mutex_lock(&bg->mu);
+        stag_mutex_lock(&bg->mu);
         bg->workers_joined = true;
-        pthread_cond_broadcast(&bg->drain_cond);
-        pthread_mutex_unlock(&bg->mu);
+        stag_cond_broadcast(&bg->drain_cond);
+        stag_mutex_unlock(&bg->mu);
     }
 }
 
@@ -650,11 +618,11 @@ void stag_bg_jit_destroy(stag_bg_jit_t *bg) {
 
     stag_bg_jit_shutdown(bg);
 
-    pthread_mutex_lock(&bg->mu);
+    stag_mutex_lock(&bg->mu);
     while (bg->active_waiters > 0u) {
-        pthread_cond_wait(&bg->drain_cond, &bg->mu);
+        stag_cond_wait(&bg->drain_cond, &bg->mu);
     }
-    pthread_mutex_unlock(&bg->mu);
+    stag_mutex_unlock(&bg->mu);
 
     stag_interop_release_bg_jit(bg->session, bg);
 
@@ -663,10 +631,10 @@ void stag_bg_jit_destroy(stag_bg_jit_t *bg) {
     }
     free(bg->jobs);
     free(bg->workers);
-    pthread_cond_destroy(&bg->drain_cond);
-    pthread_cond_destroy(&bg->done_cond);
-    pthread_cond_destroy(&bg->work_cond);
-    pthread_mutex_destroy(&bg->mu);
+    stag_cond_destroy(&bg->drain_cond);
+    stag_cond_destroy(&bg->done_cond);
+    stag_cond_destroy(&bg->work_cond);
+    stag_mutex_destroy(&bg->mu);
     free(bg);
 }
 
@@ -815,9 +783,9 @@ static stag_interop_status_t bg_jit_enqueue_impl(stag_bg_jit_t *bg,
     }
     memcpy(job->stub_ptrs, vm_stubs, (size_t)fn_count * sizeof *job->stub_ptrs);
 
-    pthread_mutex_lock(&bg->mu);
+    stag_mutex_lock(&bg->mu);
     if (bg->shutdown) {
-        pthread_mutex_unlock(&bg->mu);
+        stag_mutex_unlock(&bg->mu);
         free_job_all(job);
         set_err(err_out, "stag_bg_jit: background JIT is shutting down");
         return STAG_INTEROP_ERR_INVALID_ARG;
@@ -826,7 +794,7 @@ static stag_interop_status_t bg_jit_enqueue_impl(stag_bg_jit_t *bg,
     /* Pre-reserve job slot BEFORE reserving orc_module_name so an OOM failure
        never leaks a reserved name in bg->orc! */
     if (!reserve_job_slot_locked(bg)) {
-        pthread_mutex_unlock(&bg->mu);
+        stag_mutex_unlock(&bg->mu);
         free_job_all(job);
         set_err(err_out, "stag_bg_jit: out of memory");
         return STAG_INTEROP_ERR_OOM;
@@ -836,7 +804,7 @@ static stag_interop_status_t bg_jit_enqueue_impl(stag_bg_jit_t *bg,
        lifetime (persists across stag_bg_jit destroy/recreate and also checks
        modules already loaded into bg->orc; lock order: bg->mu -> orc->mu). */
     if (stag_orc_reserve_module_name(bg->orc, orc_module_name) != 0) {
-        pthread_mutex_unlock(&bg->mu);
+        stag_mutex_unlock(&bg->mu);
         free_job_all(job);
         set_err(err_out, "stag_bg_jit: duplicate orc_module_name: %s", orc_module_name);
         return STAG_INTEROP_ERR_ALREADY_REGISTERED;
@@ -857,9 +825,9 @@ static stag_interop_status_t bg_jit_enqueue_impl(stag_bg_jit_t *bg,
     } else {
         job->status = STAG_BG_JIT_QUEUED;
         queue_push_locked(bg, job);
-        pthread_cond_signal(&bg->work_cond);
+        stag_cond_signal(&bg->work_cond);
     }
-    pthread_mutex_unlock(&bg->mu);
+    stag_mutex_unlock(&bg->mu);
 
     if (handle_out) *handle_out = id;
     return STAG_INTEROP_OK;
@@ -903,7 +871,7 @@ uint32_t stag_bg_jit_poll_hot(stag_bg_jit_t *bg) {
     uint32_t enqueued = 0u;
     bool cancelled_any = false;
 
-    pthread_mutex_lock(&bg->mu);
+    stag_mutex_lock(&bg->mu);
     if (!bg->shutdown) {
         stag_bg_jit_job_t *j = bg->pending_head;
         while (j) {
@@ -935,21 +903,21 @@ uint32_t stag_bg_jit_poll_hot(stag_bg_jit_t *bg) {
             j = next;
         }
         if (enqueued == 1u) {
-            pthread_cond_signal(&bg->work_cond);
+            stag_cond_signal(&bg->work_cond);
         } else if (enqueued > 1u) {
-            pthread_cond_broadcast(&bg->work_cond);
+            stag_cond_broadcast(&bg->work_cond);
         }
         if (cancelled_any) {
-            pthread_cond_broadcast(&bg->done_cond);
+            stag_cond_broadcast(&bg->done_cond);
         }
     }
-    pthread_mutex_unlock(&bg->mu);
+    stag_mutex_unlock(&bg->mu);
     return enqueued;
 }
 
 void stag_bg_jit_cancel(stag_bg_jit_t *bg, stag_bg_jit_handle_t handle) {
     if (!bg || handle == 0u) return;
-    pthread_mutex_lock(&bg->mu);
+    stag_mutex_lock(&bg->mu);
     stag_bg_jit_job_t *job = find_job_locked(bg, handle);
     if (job) {
         if (job->status == STAG_BG_JIT_PENDING_HOT) {
@@ -957,35 +925,35 @@ void stag_bg_jit_cancel(stag_bg_jit_t *bg, stag_bg_jit_handle_t handle) {
             job->cancelled = true;
             job->status = STAG_BG_JIT_CANCELLED;
             free_job_payload(job);
-            pthread_cond_broadcast(&bg->done_cond);
+            stag_cond_broadcast(&bg->done_cond);
         } else if (job->status == STAG_BG_JIT_QUEUED) {
             queue_remove_locked(bg, job);
             job->cancelled = true;
             job->status = STAG_BG_JIT_CANCELLED;
             free_job_payload(job);
-            pthread_cond_broadcast(&bg->done_cond);
+            stag_cond_broadcast(&bg->done_cond);
         } else if (job->status == STAG_BG_JIT_COMPILING) {
             job->cancelled = true;
         }
     }
-    pthread_mutex_unlock(&bg->mu);
+    stag_mutex_unlock(&bg->mu);
 }
 
 stag_interop_status_t stag_bg_jit_supersede(stag_bg_jit_t *bg,
                                             stag_vm_module_t *vm_mod,
                                             uint64_t min_revision) {
     if (!bg || !vm_mod) return STAG_INTEROP_ERR_INVALID_ARG;
-    pthread_mutex_lock(&bg->mu);
+    stag_mutex_lock(&bg->mu);
     stag_interop_status_t st =
         stag_interop_supersede_vm_mod(bg->session, vm_mod, min_revision);
     if (st != STAG_INTEROP_OK) {
-        pthread_mutex_unlock(&bg->mu);
+        stag_mutex_unlock(&bg->mu);
         return st;
     }
     if (cancel_matching_jobs_locked(bg, vm_mod, min_revision, /*inclusive=*/false, 0u)) {
-        pthread_cond_broadcast(&bg->done_cond);
+        stag_cond_broadcast(&bg->done_cond);
     }
-    pthread_mutex_unlock(&bg->mu);
+    stag_mutex_unlock(&bg->mu);
     return STAG_INTEROP_OK;
 }
 
@@ -1010,16 +978,16 @@ stag_bg_jit_status_t stag_bg_jit_status(stag_bg_jit_t *bg,
         set_err(err_copy_out, "stag_bg_jit_status: invalid handle");
         return STAG_BG_JIT_FAILED;
     }
-    pthread_mutex_lock(&bg->mu);
+    stag_mutex_lock(&bg->mu);
     stag_bg_jit_job_t *job = find_job_locked(bg, handle);
     if (!job) {
-        pthread_mutex_unlock(&bg->mu);
+        stag_mutex_unlock(&bg->mu);
         set_err(err_copy_out, "stag_bg_jit_status: unknown job handle");
         return STAG_BG_JIT_FAILED;
     }
     stag_bg_jit_status_t st = job->status;
     copy_job_error_locked(job, err_copy_out);
-    pthread_mutex_unlock(&bg->mu);
+    stag_mutex_unlock(&bg->mu);
     return st;
 }
 
@@ -1032,10 +1000,10 @@ stag_bg_jit_status_t stag_bg_jit_wait(stag_bg_jit_t *bg,
         set_err(err_copy_out, "stag_bg_jit_wait: invalid handle");
         return STAG_BG_JIT_FAILED;
     }
-    pthread_mutex_lock(&bg->mu);
+    stag_mutex_lock(&bg->mu);
     stag_bg_jit_job_t *job = find_job_locked(bg, handle);
     if (!job) {
-        pthread_mutex_unlock(&bg->mu);
+        stag_mutex_unlock(&bg->mu);
         set_err(err_copy_out, "stag_bg_jit_wait: unknown job handle");
         return STAG_BG_JIT_FAILED;
     }
@@ -1044,21 +1012,13 @@ stag_bg_jit_status_t stag_bg_jit_wait(stag_bg_jit_t *bg,
 
     if (timeout_ms == 0u) {
         while (!status_is_terminal(job->status) && !bg->shutdown) {
-            pthread_cond_wait(&bg->done_cond, &bg->mu);
+            stag_cond_wait(&bg->done_cond, &bg->mu);
         }
     } else if (!status_is_terminal(job->status) && !bg->shutdown) {
-        struct timespec deadline;
-        if (clock_gettime(STAG_BG_WAIT_CLOCK, &deadline) == 0) {
-            uint64_t add_sec = timeout_ms / 1000u;
-            uint64_t add_nsec = (timeout_ms % 1000u) * UINT64_C(1000000);
-            uint64_t total_nsec = (uint64_t)deadline.tv_nsec + add_nsec;
-            add_sec += total_nsec / UINT64_C(1000000000);
-            deadline.tv_nsec = (long)(total_nsec % UINT64_C(1000000000));
-            deadline.tv_sec += (time_t)add_sec;
-
-            while (!status_is_terminal(job->status) && !bg->shutdown) {
-                int rc = pthread_cond_timedwait(&bg->done_cond, &bg->mu, &deadline);
-                if (rc != 0) break;
+        stag_deadline_t deadline = stag_deadline_after_ms(timeout_ms);
+        while (!status_is_terminal(job->status) && !bg->shutdown) {
+            if (!stag_cond_timedwait_until(&bg->done_cond, &bg->mu, deadline)) {
+                break;
             }
         }
     }
@@ -1072,16 +1032,16 @@ stag_bg_jit_status_t stag_bg_jit_wait(stag_bg_jit_t *bg,
     }
     bg->active_waiters--;
     if (bg->active_waiters == 0u && bg->shutdown) {
-        pthread_cond_broadcast(&bg->drain_cond);
+        stag_cond_broadcast(&bg->drain_cond);
     }
-    pthread_mutex_unlock(&bg->mu);
+    stag_mutex_unlock(&bg->mu);
     return st;
 }
 
 size_t stag_bg_jit_active_waiters_for_test(stag_bg_jit_t *bg) {
     if (!bg) return 0u;
-    pthread_mutex_lock(&bg->mu);
+    stag_mutex_lock(&bg->mu);
     size_t n = bg->active_waiters;
-    pthread_mutex_unlock(&bg->mu);
+    stag_mutex_unlock(&bg->mu);
     return n;
 }

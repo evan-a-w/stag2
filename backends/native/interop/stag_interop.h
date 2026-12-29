@@ -50,8 +50,9 @@ typedef struct stag_dispatch_slot {
 } stag_dispatch_slot_t;
 
 /* C-callable (`ccc`) bridge invoking a Stag `tailcc` function pointer using
-   the exact PR #30 ABI (<= 7 user GPRs + <= 8 FPRs + `rt->call_args` /
-   `stag_rt_call_args` overflow). */
+   the target `Native_llvm.Frame.partition_for` ABI (<= 7 user GPRs + <= 8 FPRs
+   on Unix; <= 3 positional user args on Win64; remaining args in
+   `rt->call_args` / `stag_rt_call_args`). */
 typedef void (*stag_interop_bridge_fn)(void *fn,
                                        stag_rt_t *rt,
                                        const uint64_t *args,

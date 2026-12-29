@@ -1,11 +1,14 @@
+#ifndef _WIN32
 #define _GNU_SOURCE
+#endif
 #include "stag_interop.h"
 #include "stag_rt_internal.h"
+#include "stag_sync.h"
+#include "stag_tailcc_abi.h"
 
 #include <assert.h>
 #include <inttypes.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,10 +75,17 @@ static void put_header(buf_t *b, uint32_t entry_fn, uint8_t entry_ret_kind,
 static uint8_t *read_entire_file(const char *path, size_t *len_out) {
     FILE *f = fopen(path, "rb");
     assert(f != NULL);
+#ifdef _WIN32
+    assert(_fseeki64(f, 0, SEEK_END) == 0);
+    int64_t sz = _ftelli64(f);
+    assert(sz >= 0);
+    assert(_fseeki64(f, 0, SEEK_SET) == 0);
+#else
     assert(fseek(f, 0, SEEK_END) == 0);
     long sz = ftell(f);
     assert(sz >= 0);
     assert(fseek(f, 0, SEEK_SET) == 0);
+#endif
     uint8_t *buf = malloc((size_t)sz + 1u);
     assert(buf != NULL);
     if (sz > 0) assert(fread(buf, 1, (size_t)sz, f) == (size_t)sz);
@@ -465,7 +475,17 @@ static void test_mixed_abi_and_indirect_return(int opt_level) {
         "declare i64 @stag_rt_str_new(ptr, ptr, i64)\n"
         "@desc2 = private constant [3 x i64] [i64 2, i64 2, i64 3], align 8\n"
         "@msg = private constant [13 x i8] c\"from_compiled\"\n"
+#ifdef _WIN32
+        "define tailcc double @compiled_mixed(ptr %%rt, i8 %%a0, float %%a1, i16 %%a2) {\n"
+        "  %%p3 = getelementptr i8, ptr %%rt, i64 32\n  %%a3 = load double, ptr %%p3, align 8\n"
+        "  %%p4 = getelementptr i8, ptr %%rt, i64 40\n  %%a4 = load i32, ptr %%p4, align 8\n"
+        "  %%p5 = getelementptr i8, ptr %%rt, i64 48\n  %%a5 = load ptr, ptr %%p5, align 8\n"
+        "  %%p6 = getelementptr i8, ptr %%rt, i64 56\n  %%a6 = load i64, ptr %%p6, align 8\n"
+        "  %%p7 = getelementptr i8, ptr %%rt, i64 64\n  %%a7 = load float, ptr %%p7, align 8\n"
+        "  %%p8 = getelementptr i8, ptr %%rt, i64 72\n  %%a8 = load double, ptr %%p8, align 8\n"
+#else
         "define tailcc double @compiled_mixed(ptr %%rt, i8 %%a0, float %%a1, i16 %%a2, double %%a3, i32 %%a4, ptr %%a5, i64 %%a6, float %%a7, double %%a8) {\n"
+#endif
         "  %%sh = call ptr @stag_rt_shadow_push(ptr %%rt, ptr @desc2)\n"
         "  store ptr %%a5, ptr %%sh, align 8\n"
         "  call void @stag_rt_collect(ptr %%rt)\n"
@@ -786,6 +806,58 @@ static void test_wide_calls_and_wide_tier_up(int opt_level) {
        - @comp_gpr10, @comp_fpr10, @comp_gpr40 (returning +100000 / +1000.0 / +1000000 so we prove tier-up!)
        - @call_gpr10(rt, target), @call_fpr10(rt, target), @call_gpr40(rt, target) */
     const char *ir_head =
+#ifdef _WIN32
+        "declare ptr @stag_rt_call_args(ptr, i64)\n"
+        "define tailcc i64 @comp_gpr10(ptr %rt, i64 %a0, i64 %a1, i64 %a2) {\n"
+        "  %p3 = getelementptr i8, ptr %rt, i64 32\n  %a3 = load i64, ptr %p3, align 8\n"
+        "  %p4 = getelementptr i8, ptr %rt, i64 40\n  %a4 = load i64, ptr %p4, align 8\n"
+        "  %p5 = getelementptr i8, ptr %rt, i64 48\n  %a5 = load i64, ptr %p5, align 8\n"
+        "  %p6 = getelementptr i8, ptr %rt, i64 56\n  %a6 = load i64, ptr %p6, align 8\n"
+        "  %p7 = getelementptr i8, ptr %rt, i64 64\n  %a7 = load i64, ptr %p7, align 8\n"
+        "  %p8 = getelementptr i8, ptr %rt, i64 72\n  %a8 = load i64, ptr %p8, align 8\n"
+        "  %p9 = getelementptr i8, ptr %rt, i64 80\n  %a9 = load i64, ptr %p9, align 8\n"
+        "  %t0 = mul i64 %a0, 1\n  %t1 = mul i64 %a1, 2\n  %t2 = mul i64 %a2, 3\n"
+        "  %t3 = mul i64 %a3, 4\n  %t4 = mul i64 %a4, 5\n  %t5 = mul i64 %a5, 6\n"
+        "  %t6 = mul i64 %a6, 7\n  %t7 = mul i64 %a7, 8\n  %t8 = mul i64 %a8, 9\n  %t9 = mul i64 %a9, 10\n"
+        "  %s0 = add i64 %t0, %t1\n  %s1 = add i64 %s0, %t2\n  %s2 = add i64 %s1, %t3\n"
+        "  %s3 = add i64 %s2, %t4\n  %s4 = add i64 %s3, %t5\n  %s5 = add i64 %s4, %t6\n"
+        "  %s6 = add i64 %s5, %t7\n  %s7 = add i64 %s6, %t8\n  %s8 = add i64 %s7, %t9\n"
+        "  %res = add i64 %s8, 100000\n"
+        "  ret i64 %res\n}\n"
+        "define tailcc double @comp_fpr10(ptr %rt, double %a0, double %a1, double %a2) {\n"
+        "  %p3 = getelementptr i8, ptr %rt, i64 32\n  %a3 = load double, ptr %p3, align 8\n"
+        "  %p4 = getelementptr i8, ptr %rt, i64 40\n  %a4 = load double, ptr %p4, align 8\n"
+        "  %p5 = getelementptr i8, ptr %rt, i64 48\n  %a5 = load double, ptr %p5, align 8\n"
+        "  %p6 = getelementptr i8, ptr %rt, i64 56\n  %a6 = load double, ptr %p6, align 8\n"
+        "  %p7 = getelementptr i8, ptr %rt, i64 64\n  %a7 = load double, ptr %p7, align 8\n"
+        "  %p8 = getelementptr i8, ptr %rt, i64 72\n  %a8 = load double, ptr %p8, align 8\n"
+        "  %p9 = getelementptr i8, ptr %rt, i64 80\n  %a9 = load double, ptr %p9, align 8\n"
+        "  %s0 = fadd double %a0, %a1\n  %s1 = fadd double %s0, %a2\n  %s2 = fadd double %s1, %a3\n"
+        "  %s3 = fadd double %s2, %a4\n  %s4 = fadd double %s3, %a5\n  %s5 = fadd double %s4, %a6\n"
+        "  %s6 = fadd double %s5, %a7\n  %s7 = fadd double %s6, %a8\n  %s8 = fadd double %s7, %a9\n"
+        "  %res = fadd double %s8, 1000.0\n"
+        "  ret double %res\n}\n"
+        "define tailcc i64 @call_gpr10(ptr %rt, ptr %fn) {\n"
+        "  %p3 = getelementptr i8, ptr %rt, i64 32\n  store i64 4, ptr %p3, align 8\n"
+        "  %p4 = getelementptr i8, ptr %rt, i64 40\n  store i64 5, ptr %p4, align 8\n"
+        "  %p5 = getelementptr i8, ptr %rt, i64 48\n  store i64 6, ptr %p5, align 8\n"
+        "  %p6 = getelementptr i8, ptr %rt, i64 56\n  store i64 7, ptr %p6, align 8\n"
+        "  %p7 = getelementptr i8, ptr %rt, i64 64\n  store i64 8, ptr %p7, align 8\n"
+        "  %p8 = getelementptr i8, ptr %rt, i64 72\n  store i64 9, ptr %p8, align 8\n"
+        "  %p9 = getelementptr i8, ptr %rt, i64 80\n  store i64 10, ptr %p9, align 8\n"
+        "  %r = call tailcc i64 %fn(ptr %rt, i64 1, i64 2, i64 3)\n"
+        "  ret i64 %r\n}\n"
+        "define tailcc double @call_fpr10(ptr %rt, ptr %fn) {\n"
+        "  %p3 = getelementptr i8, ptr %rt, i64 32\n  store double 2.0, ptr %p3, align 8\n"
+        "  %p4 = getelementptr i8, ptr %rt, i64 40\n  store double 2.5, ptr %p4, align 8\n"
+        "  %p5 = getelementptr i8, ptr %rt, i64 48\n  store double 3.0, ptr %p5, align 8\n"
+        "  %p6 = getelementptr i8, ptr %rt, i64 56\n  store double 3.5, ptr %p6, align 8\n"
+        "  %p7 = getelementptr i8, ptr %rt, i64 64\n  store double 4.0, ptr %p7, align 8\n"
+        "  %p8 = getelementptr i8, ptr %rt, i64 72\n  store double 4.5, ptr %p8, align 8\n"
+        "  %p9 = getelementptr i8, ptr %rt, i64 80\n  store double 5.0, ptr %p9, align 8\n"
+        "  %r = call tailcc double %fn(ptr %rt, double 0.5, double 1.0, double 1.5)\n"
+        "  ret double %r\n}\n";
+#else
         "declare ptr @stag_rt_call_args(ptr, i64)\n"
         "define tailcc i64 @comp_gpr10(ptr %rt, i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6) {\n"
         "  %p7 = getelementptr i8, ptr %rt, i64 32\n  %a7 = load i64, ptr %p7, align 8\n"
@@ -818,17 +890,26 @@ static void test_wide_calls_and_wide_tier_up(int opt_level) {
         "  %p9 = getelementptr i8, ptr %rt, i64 40\n  store double 5.0, ptr %p9, align 8\n"
         "  %r = call tailcc double %fn(ptr %rt, double 0.5, double 1.0, double 1.5, double 2.0, double 2.5, double 3.0, double 3.5, double 4.0)\n"
         "  ret double %r\n}\n";
+#endif
 
     /* Build @comp_gpr40 and @call_gpr40 dynamically for cleanliness */
     char ir_buf[16384];
     size_t pos = (size_t)snprintf(ir_buf, sizeof ir_buf, "%s", ir_head);
+#ifdef _WIN32
+    const int gpr40_reg = 3;
+    pos += (size_t)snprintf(ir_buf + pos, sizeof ir_buf - pos,
+        "define tailcc i64 @comp_gpr40(ptr %%rt, i64 %%a0, i64 %%a1, i64 %%a2) {\n"
+        "  %%ovf = call ptr @stag_rt_call_args(ptr %%rt, i64 37)\n");
+#else
+    const int gpr40_reg = 7;
     pos += (size_t)snprintf(ir_buf + pos, sizeof ir_buf - pos,
         "define tailcc i64 @comp_gpr40(ptr %%rt, i64 %%a0, i64 %%a1, i64 %%a2, i64 %%a3, i64 %%a4, i64 %%a5, i64 %%a6) {\n"
         "  %%ovf = call ptr @stag_rt_call_args(ptr %%rt, i64 33)\n");
-    for (int i = 7; i < 40; ++i) {
+#endif
+    for (int i = gpr40_reg; i < 40; ++i) {
         pos += (size_t)snprintf(ir_buf + pos, sizeof ir_buf - pos,
             "  %%p%d = getelementptr i8, ptr %%ovf, i64 %d\n"
-            "  %%a%d = load i64, ptr %%p%d, align 8\n", i, (i - 7) * 8, i, i);
+            "  %%a%d = load i64, ptr %%p%d, align 8\n", i, (i - gpr40_reg) * 8, i, i);
     }
     pos += (size_t)snprintf(ir_buf + pos, sizeof ir_buf - pos, "  %%acc0 = mul i64 %%a0, 1\n");
     for (int i = 1; i < 40; ++i) {
@@ -840,14 +921,18 @@ static void test_wide_calls_and_wide_tier_up(int opt_level) {
         "  %%res = add i64 %%acc39, 1000000\n"
         "  ret i64 %%res\n}\n"
         "define tailcc i64 @call_gpr40(ptr %%rt, ptr %%fn) {\n"
-        "  %%ovf = call ptr @stag_rt_call_args(ptr %%rt, i64 33)\n");
-    for (int i = 7; i < 40; ++i) {
+        "  %%ovf = call ptr @stag_rt_call_args(ptr %%rt, i64 %d)\n", 40 - gpr40_reg);
+    for (int i = gpr40_reg; i < 40; ++i) {
         pos += (size_t)snprintf(ir_buf + pos, sizeof ir_buf - pos,
             "  %%p%d = getelementptr i8, ptr %%ovf, i64 %d\n"
-            "  store i64 %d, ptr %%p%d, align 8\n", i, (i - 7) * 8, i + 1, i);
+            "  store i64 %d, ptr %%p%d, align 8\n", i, (i - gpr40_reg) * 8, i + 1, i);
     }
     pos += (size_t)snprintf(ir_buf + pos, sizeof ir_buf - pos,
+#ifdef _WIN32
+        "  %%r = call tailcc i64 %%fn(ptr %%rt, i64 1, i64 2, i64 3)\n"
+#else
         "  %%r = call tailcc i64 %%fn(ptr %%rt, i64 1, i64 2, i64 3, i64 4, i64 5, i64 6, i64 7)\n"
+#endif
         "  ret i64 %%r\n}\n");
     assert(pos < sizeof ir_buf);
 
@@ -1209,7 +1294,11 @@ static void test_exceptions_across_tiers(int opt_level) {
         "declare void @stag_rt_region_exit(ptr, i64)\n"
         "declare void @stag_rt_exn_push(ptr, ptr)\n"
         "declare void @stag_rt_exn_pop(ptr, ptr)\n"
+#ifdef _WIN32
+        "declare i32 @_setjmp(ptr, ptr) returns_twice\n"
+#else
         "declare i32 @_setjmp(ptr) returns_twice\n"
+#endif
         "declare ptr @stag_rt_take_exn(ptr)\n"
         "declare void @stag_rt_raise(ptr, ptr) noreturn\n"
         "declare ptr @stag_rt_shadow_push(ptr, ptr)\n"
@@ -1226,7 +1315,11 @@ static void test_exceptions_across_tiers(int opt_level) {
         "  %%sh = call ptr @stag_rt_shadow_push(ptr %%rt, ptr @desc1)\n"
         "  %%m = call i64 @stag_rt_region_enter(ptr %%rt)\n"
         "  call void @stag_rt_exn_push(ptr %%rt, ptr %%exn_buf)\n"
+#ifdef _WIN32
+        "  %%sj = call i32 @_setjmp(ptr %%exn_buf, ptr null) returns_twice\n"
+#else
         "  %%sj = call i32 @_setjmp(ptr %%exn_buf) returns_twice\n"
+#endif
         "  %%caught = icmp ne i32 %%sj, 0\n"
         "  br i1 %%caught, label %%on_catch, label %%on_try\n"
         "on_try:\n"
@@ -1247,7 +1340,13 @@ static void test_exceptions_across_tiers(int opt_level) {
         "  call void @stag_rt_shadow_pop(ptr %%rt)\n"
         "  ret i64 %%sum\n"
         "}\n"
+#ifdef _WIN32
+        "define tailcc i64 @compiled_outer(ptr %%rt, ptr %%vm_mid, ptr %%c_raiser, i64 %%tag) {\n"
+        "  %%pp = getelementptr i8, ptr %%rt, i64 32\n"
+        "  %%payload = load i64, ptr %%pp, align 8\n"
+#else
         "define tailcc i64 @compiled_outer(ptr %%rt, ptr %%vm_mid, ptr %%c_raiser, i64 %%tag, i64 %%payload) {\n"
+#endif
         "  %%m = call i64 @stag_rt_region_enter(ptr %%rt)\n"
         "  %%r = call tailcc i64 %%vm_mid(ptr %%rt, ptr %%c_raiser, i64 %%tag, i64 %%payload)\n"
         "  call void @stag_rt_region_exit(ptr %%rt, i64 %%m)\n"
@@ -1265,7 +1364,11 @@ static void test_exceptions_across_tiers(int opt_level) {
         "define tailcc i64 @compiled_try_fuel(ptr %%rt, ptr %%vm_loop, i64 %%n) {\n"
         "  %%exn_buf = alloca [512 x i8], align 16\n"
         "  call void @stag_rt_exn_push(ptr %%rt, ptr %%exn_buf)\n"
+#ifdef _WIN32
+        "  %%sj = call i32 @_setjmp(ptr %%exn_buf, ptr null) returns_twice\n"
+#else
         "  %%sj = call i32 @_setjmp(ptr %%exn_buf) returns_twice\n"
+#endif
         "  %%caught = icmp ne i32 %%sj, 0\n"
         "  br i1 %%caught, label %%on_catch, label %%on_try\n"
         "on_try:\n"
@@ -1558,9 +1661,9 @@ static void test_lifecycle_ownership_and_thread_guards(int opt_level) {
     /* Worker thread trying to stag_vm_init(mod, other_rt) MUST fail with STAG_VM_ERR_INVALID_ARG! */
     wrong_thread_arg_t w1 = { .session = NULL, .fn_ptr = NULL, .mod_to_init = mod,
                               .call_st = STAG_INTEROP_OK, .init_st = STAG_VM_OK };
-    pthread_t th1;
-    assert(pthread_create(&th1, NULL, wrong_thread_worker, &w1) == 0);
-    assert(pthread_join(th1, NULL) == 0);
+    stag_thread_t th1;
+    assert(stag_thread_create(&th1, wrong_thread_worker, &w1) == 0);
+    assert(stag_thread_join(th1) == 0);
     assert(w1.init_st == STAG_VM_ERR_INVALID_ARG);
     assert(!stag_vm_is_initialized(mod));
 
@@ -1572,9 +1675,9 @@ static void test_lifecycle_ownership_and_thread_guards(int opt_level) {
     /* Worker thread calling stag_interop_call_native MUST fail with STAG_INTEROP_ERR_INVALID_ARG! */
     wrong_thread_arg_t w2 = { .session = s1, .fn_ptr = slot1->stub_ptr, .mod_to_init = NULL,
                               .call_st = STAG_INTEROP_OK, .init_st = STAG_VM_OK };
-    pthread_t th2;
-    assert(pthread_create(&th2, NULL, wrong_thread_worker, &w2) == 0);
-    assert(pthread_join(th2, NULL) == 0);
+    stag_thread_t th2;
+    assert(stag_thread_create(&th2, wrong_thread_worker, &w2) == 0);
+    assert(stag_thread_join(th2) == 0);
     assert(w2.call_st == STAG_INTEROP_ERR_INVALID_ARG);
 
     /* On owner thread, call succeeds! */
@@ -2307,7 +2410,11 @@ static void test_q7_audit_regressions(int opt_level) {
         }
         char *stub1000_ir = stag_interop_format_stub_ir(1000u, wide1000, TY_I64);
         assert(stub1000_ir != NULL);
+#ifdef _WIN32
+        assert(strstr(stub1000_ir, "alloca [3 x i64], align 8") != NULL);
+#else
         assert(strstr(stub1000_ir, "alloca [15 x i64], align 8") != NULL);
+#endif
         assert(strstr(stub1000_ir, "alloca [1000 x i64]") == NULL);
         assert(strstr(stub1000_ir, "stag_rt_call_args") == NULL);
         free(stub1000_ir);
@@ -2450,7 +2557,7 @@ static void test_q7_audit_regressions(int opt_level) {
         stag_exn_frame_t ef;
         stag_rt_exn_push(rt, &ef);
         volatile int caught = 0;
-        if (_setjmp(ef.state.env) == 0) {
+        if (STAG_SETJMP(ef.state.env) == 0) {
             (void)stag_interop_call_native(session, s_wide->stub_ptr, NARGS, args, ptys, TY_I64, &rv, &err);
             assert(0 && "expected Stag exception to unwind through wide slow stub");
         } else {
@@ -2790,11 +2897,661 @@ static void dump_arm64_ir(const char *stub_path, const char *bridge_path) {
     free(b42);
 }
 
+#ifdef STAG_TEST_MOCK_ORC
+/* Minimal thread-safe mock stag_orc_t for cross-compiled Windows verification
+   without cross-compiled LLVM 21 C++ libraries. Captures stag_interop_vm_enter
+   so real LLVM-21-compiled Win64 tailcc dispatch stubs can call straight into
+   stag_interop.c's real stag_interop_vm_enter -> stag_vm_call_split -> VM. */
+typedef void (*mock_interop_vm_enter_fn)(stag_rt_t *, stag_dispatch_slot_t *,
+                                         const uint64_t *, uint64_t *);
+
+static mock_interop_vm_enter_fn g_captured_vm_enter = NULL;
+
+void stag_interop_vm_enter(stag_rt_t *rt,
+                           stag_dispatch_slot_t *slot,
+                           const uint64_t *reg_args,
+                           uint64_t *ret_out) {
+    assert(g_captured_vm_enter != NULL);
+    g_captured_vm_enter(rt, slot, reg_args, ret_out);
+}
+
+struct stag_orc {
+    stag_mutex_t mu;
+    void *owner;
+    uint64_t stub_seq;
+};
+
+stag_orc_t *stag_orc_create_with_symbols(int opt_level,
+                                         const stag_rt_symbol_t *rt_syms,
+                                         size_t rt_count,
+                                         const stag_rt_symbol_t *host_syms,
+                                         size_t host_count,
+                                         char **err_out) {
+    (void)opt_level; (void)rt_syms; (void)rt_count; (void)host_syms; (void)host_count;
+    if (err_out) *err_out = NULL;
+    stag_orc_t *orc = (stag_orc_t *)calloc(1, sizeof *orc);
+    assert(orc != NULL);
+    assert(stag_mutex_init(&orc->mu) == 0);
+    return orc;
+}
+stag_orc_t *stag_orc_create(int opt_level, char **err_out) {
+    return stag_orc_create_with_symbols(opt_level, NULL, 0, NULL, 0, err_out);
+}
+int stag_orc_define_symbol(stag_orc_t *orc, const char *name, void *addr, char **err_out) {
+    if (err_out) *err_out = NULL;
+    if (!orc || !name || !addr) return -1;
+    if (strcmp(name, "stag_interop_vm_enter") == 0) {
+        memcpy(&g_captured_vm_enter, &addr, sizeof g_captured_vm_enter);
+    }
+    return 0;
+}
+int stag_orc_claim_owner(stag_orc_t *orc, void *owner) {
+    if (!orc || !owner) return -1;
+    stag_mutex_lock(&orc->mu);
+    int rc = -1;
+    if (!orc->owner) { orc->owner = owner; rc = 0; }
+    stag_mutex_unlock(&orc->mu);
+    return rc;
+}
+int stag_orc_release_owner(stag_orc_t *orc, void *owner) {
+    if (!orc || !owner) return -1;
+    stag_mutex_lock(&orc->mu);
+    int rc = -1;
+    if (orc->owner == owner) { orc->owner = NULL; rc = 0; }
+    stag_mutex_unlock(&orc->mu);
+    return rc;
+}
+int stag_orc_claim_bind_addr(stag_orc_t *orc, void *bind_addr) {
+    (void)orc; (void)bind_addr;
+    return 0;
+}
+int stag_orc_reserve_module_name(stag_orc_t *orc, const char *module_name) {
+    (void)orc; (void)module_name;
+    return 0;
+}
+int stag_orc_load_ir_opt(stag_orc_t *orc, const char *module_name,
+                         const char *ir_text, size_t ir_len,
+                         int opt_level, char **err_out) {
+    (void)orc; (void)module_name; (void)ir_text; (void)ir_len; (void)opt_level;
+    if (err_out) *err_out = NULL;
+    return 0;
+}
+int stag_orc_load_ir(stag_orc_t *orc, const char *module_name,
+                     const char *ir_text, size_t ir_len, char **err_out) {
+    return stag_orc_load_ir_opt(orc, module_name, ir_text, ir_len, 2, err_out);
+}
+void *stag_orc_lookup(stag_orc_t *orc, const char *module_name,
+                      const char *symbol, char **err_out) {
+    (void)module_name; (void)symbol;
+    if (err_out) *err_out = NULL;
+    stag_mutex_lock(&orc->mu);
+    void *p = (void *)(uintptr_t)(0x100000u + (++orc->stub_seq) * 16u);
+    stag_mutex_unlock(&orc->mu);
+    return p;
+}
+void stag_orc_destroy(stag_orc_t *orc) {
+    if (!orc) return;
+    stag_mutex_destroy(&orc->mu);
+    free(orc);
+}
+#endif /* STAG_TEST_MOCK_ORC */
+
+static const uint32_t k_win64_boundary_argcs[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 40};
+
+static void fill_boundary_sig(uint32_t argc, uint8_t *ptys) {
+    static const uint8_t base10[10] = {
+        TY_I64, TY_F64, TY_PTR_GC, TY_F32, TY_I8,
+        TY_PTR_GC, TY_I16, TY_F64, TY_I32, TY_I64
+    };
+    for (uint32_t i = 0; i < argc; ++i) {
+        if (i < 10u) {
+            ptys[i] = base10[i];
+        } else if (i == 35u) {
+            ptys[i] = TY_PTR_GC;
+        } else {
+            ptys[i] = (i % 3u == 0u) ? TY_F64 : TY_I64;
+        }
+    }
+}
+
+/* Build a Tier-0 VM module with fn 1(ptys[0..argc-1]) -> i64:
+   - roots ALL TY_PTR_GC params in its shadow frame,
+   - triggers stag_rt_collect(rt),
+   - returns sum_i ((i + 1) * val_i) where floats are truncated via fptosi and
+     GC ptrs are dereferenced (load i64 from offset 0). */
+static stag_vm_module_t *build_boundary_vm_mod(uint32_t argc, const uint8_t *ptys) {
+    uint32_t gc_count = 0u;
+    uint32_t gc_params[8];
+    for (uint32_t i = 0; i < argc; ++i) {
+        if (ptys[i] == TY_PTR_GC) {
+            assert(gc_count < 8u);
+            gc_params[gc_count++] = i;
+        }
+    }
+
+    buf_t b = {0};
+    put_header(&b, 0, 0, gc_count > 0u ? 1u : 0u);
+    if (gc_count > 0u) {
+        uint64_t bmap = (UINT64_C(1) << gc_count) - 1u;
+        put_u64(&b, gc_count); put_u64(&b, gc_count); put_u32(&b, 1u); put_u64(&b, bmap);
+    }
+    put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
+    put_u32(&b, 2); /* fn 0 (void entry), fn 1 (boundary fn) */
+
+    /* fn 0 */
+    put_u32(&b, 0); put_u16(&b, 0); put_u8(&b, TY_VOID); put_u8(&b, 0);
+    put_u32(&b, VM_NO_SHADOW_DESC); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
+    put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
+    put_u32(&b, 1); put_instr(&b, OP_RET, 0, 0, 0, 0, 0);
+
+    /* fn 1: regs 0..argc-1 = params; r_acc = argc; r_tmp = argc+1; r_w = argc+2; r_prod = argc+3 */
+    uint32_t r_acc = argc, r_tmp = argc + 1u, r_w = argc + 2u, r_prod = argc + 3u;
+    put_u32(&b, argc + 4u); put_u16(&b, (uint16_t)argc); put_u8(&b, TY_I64); put_u8(&b, 0);
+    if (argc > 0u) put_bytes(&b, ptys, argc);
+    put_u32(&b, gc_count > 0u ? 0u : VM_NO_SHADOW_DESC);
+    put_u32(&b, gc_count);
+    for (uint32_t g = 0; g < gc_count; ++g) {
+        put_u32(&b, gc_params[g]);
+        put_u32(&b, g);
+    }
+    put_u32(&b, 0); put_u32(&b, 0);
+    put_u32(&b, argc);
+    for (uint32_t i = 0; i < argc; ++i) put_u64(&b, (uint64_t)(i + 1u));
+    put_u32(&b, 0); put_u32(&b, 0);
+
+    buf_t code = {0};
+    uint32_t nins = 0u;
+    put_instr(&code, OP_RUNTIME_CALL, RT_COLLECT, 0, 0, 0, 0); nins++;
+    put_instr(&code, OP_CONST32, 8, 0, r_acc, 0, 0); nins++;
+    for (uint32_t i = 0; i < argc; ++i) {
+        uint32_t src = i;
+        if (ptys[i] == TY_PTR_GC) {
+            put_instr(&code, OP_LOAD, 8, 0, r_tmp, i, 0); nins++;
+            src = r_tmp;
+        } else if (ptys[i] == TY_F32) {
+            put_instr(&code, OP_CAST, CAST_FPTOSI, (4u << 8) | 8u, r_tmp, i, 0); nins++;
+            src = r_tmp;
+        } else if (ptys[i] == TY_F64) {
+            put_instr(&code, OP_CAST, CAST_FPTOSI, (8u << 8) | 8u, r_tmp, i, 0); nins++;
+            src = r_tmp;
+        }
+        put_instr(&code, OP_CONST64, 0, 0, r_w, i, 0); nins++;
+        put_instr(&code, OP_BINOP, BIN_MUL, 8, r_prod, src, r_w); nins++;
+        put_instr(&code, OP_BINOP, BIN_ADD, 8, r_acc, r_acc, r_prod); nins++;
+    }
+    put_instr(&code, OP_RET, 1, 0, 0, r_acc, 0); nins++;
+
+    put_u32(&b, nins);
+    put_bytes(&b, code.data, code.len);
+    free(code.data);
+
+    stag_vm_module_t *mod = NULL;
+    char *err = NULL;
+    assert(stag_vm_load(b.data, b.len, &mod, &err) == STAG_VM_OK);
+    free(b.data);
+    return mod;
+}
+
+static uint64_t fill_boundary_args(stag_rt_t *rt, uint32_t argc, const uint8_t *ptys,
+                                   uint64_t *args, void **gc_boxes, uint32_t *ngc_out) {
+    uint32_t ngc = 0u;
+    uint64_t expected = 0u;
+    for (uint32_t i = 0; i < argc; ++i) {
+        uint64_t w = (uint64_t)(i + 1u);
+        if (ptys[i] == TY_PTR_GC) {
+            void *box = stag_rt_gc_alloc(rt, stag_header_inline(1, 0));
+            uint64_t v = 100u * (uint64_t)(ngc + 1u) + i;
+            stag_store_word(box, v);
+            gc_boxes[ngc++] = box;
+            args[i] = (uint64_t)(uintptr_t)box;
+            expected += w * v;
+        } else if (ptys[i] == TY_F64) {
+            double d = (double)(i + 2u) + 0.25;
+            args[i] = f64_bits(d);
+            expected += w * (uint64_t)(int64_t)d;
+        } else if (ptys[i] == TY_F32) {
+            float f = (float)(i + 2u) + 0.5f;
+            args[i] = f32_bits(f);
+            expected += w * (uint64_t)(int64_t)f;
+        } else if (ptys[i] == TY_I8) {
+            uint64_t v = (i + 7u) & 0x7fu;
+            args[i] = v;
+            expected += w * v;
+        } else if (ptys[i] == TY_I16) {
+            uint64_t v = 250u + i;
+            args[i] = v;
+            expected += w * v;
+        } else if (ptys[i] == TY_I32) {
+            uint64_t v = 400u + i;
+            args[i] = v;
+            expected += w * v;
+        } else {
+            uint64_t v = 10u + i;
+            args[i] = v;
+            expected += w * v;
+        }
+    }
+    *ngc_out = ngc;
+    return expected;
+}
+
+static void test_win64_3arg_tailcc_boundary(void) {
+    stag_rt_t *rt = stag_rt_init();
+
+    for (size_t ci = 0; ci < sizeof k_win64_boundary_argcs / sizeof *k_win64_boundary_argcs; ++ci) {
+        uint32_t argc = k_win64_boundary_argcs[ci];
+        uint8_t ptys[40];
+        fill_boundary_sig(argc, ptys);
+
+        uint32_t reg_idx[STAG_TAILCC_MAX_REG_ARGS];
+        uint32_t ovf_idx[40];
+        uint32_t nreg = 0u, novf = 0u;
+        stag_tailcc_partition_params(argc, ptys, reg_idx, &nreg, ovf_idx, &novf);
+#ifdef _WIN32
+        uint32_t want_reg = argc < 3u ? argc : 3u;
+        assert(nreg == want_reg);
+        assert(novf == argc - want_reg);
+#endif
+
+        /* 1. Verify emitted stub & bridge IR match exact target tailcc partition. */
+        char *stub_ir = stag_interop_format_stub_ir(argc, argc ? ptys : NULL, TY_I64);
+        char *bridge_ir = stag_interop_format_bridge_ir(argc, argc ? ptys : NULL, TY_I64);
+        assert(stub_ir != NULL && bridge_ir != NULL);
+        if (nreg > 0u) {
+            char expected_alloca[64];
+            snprintf(expected_alloca, sizeof expected_alloca, "alloca [%" PRIu32 " x i64], align 8", nreg);
+            assert(strstr(stub_ir, expected_alloca) != NULL);
+        } else {
+            assert(strstr(stub_ir, "%reg_buf = alloca") == NULL);
+        }
+        if (novf > STAG_INLINE_CALL_ARGS) {
+            char expected_ovf[64];
+            snprintf(expected_ovf, sizeof expected_ovf, "@stag_rt_call_args(ptr %%rt, i64 %" PRIu32 ")", novf);
+            assert(strstr(bridge_ir, expected_ovf) != NULL);
+        } else if (novf > 0u) {
+            assert(strstr(bridge_ir, "getelementptr i8, ptr %rt, i64 32") != NULL);
+            assert(strstr(bridge_ir, "@stag_rt_call_args") == NULL);
+        } else {
+            assert(strstr(bridge_ir, "@stag_rt_call_args") == NULL);
+        }
+        free(stub_ir);
+        free(bridge_ir);
+
+        /* 2. Exercise stag_vm_call_split across reg + poisoned overflow + GC collect! */
+        stag_vm_module_t *mod = build_boundary_vm_mod(argc, ptys);
+        assert(stag_vm_init(mod, rt) == STAG_VM_OK);
+
+        void *gc_boxes[8] = {0};
+        stag_rt_register_roots(rt, gc_boxes, 8u);
+        uint32_t ngc = 0u;
+        uint64_t args[40] = {0};
+        uint64_t expected = fill_boundary_args(rt, argc, ptys, args, gc_boxes, &ngc);
+        (void)ngc;
+
+        uint64_t reg_args[STAG_TAILCC_MAX_REG_ARGS] = {0};
+        for (uint32_t j = 0; j < nreg; ++j) reg_args[j] = args[reg_idx[j]];
+
+        uint64_t *ovf_buf = NULL;
+        if (novf > 0u) {
+            ovf_buf = stag_rt_call_args(rt, novf);
+            memset(ovf_buf, 0xff, (size_t)novf * sizeof(uint64_t));
+            for (uint32_t j = 0; j < novf; ++j) {
+                uint32_t orig = ovf_idx[j];
+                switch (ptys[orig]) {
+                case TY_I8: { uint8_t v = (uint8_t)args[orig]; memcpy(&ovf_buf[j], &v, 1); break; }
+                case TY_I16: { uint16_t v = (uint16_t)args[orig]; memcpy(&ovf_buf[j], &v, 2); break; }
+                case TY_I32:
+                case TY_F32: { uint32_t v = (uint32_t)args[orig]; memcpy(&ovf_buf[j], &v, 4); break; }
+                default: ovf_buf[j] = args[orig]; break;
+                }
+            }
+        }
+
+        uint64_t rv = 0u;
+        if (novf == 0u) {
+            assert(stag_vm_call(mod, 1u, argc, argc ? reg_args : NULL, NULL, &rv) == STAG_VM_OK);
+        } else {
+            assert(stag_vm_call_split(mod, 1u, nreg, reg_args, novf, ovf_buf, NULL, &rv) == STAG_VM_OK);
+        }
+        assert(rv == expected);
+
+#ifdef _WIN32
+        /* Win64 strictly enforces 3-user-arg cap: Unix-style >3 reg_count must be rejected! */
+        if (argc >= 4u) {
+            uint64_t bad_regs[4] = {args[0], args[1], args[2], args[3]};
+            assert(stag_vm_call_split(mod, 1u, 4u, bad_regs, argc - 4u,
+                                      argc > 4u ? ovf_buf : NULL, NULL, &rv) == STAG_VM_ERR_INVALID_ARG);
+        }
+#endif
+
+        stag_rt_unregister_roots(rt, gc_boxes);
+        stag_vm_unlink(mod, rt);
+        stag_vm_destroy(mod);
+    }
+
+    stag_rt_collect(rt);
+    assert(stag_rt_gc_check_invariants(rt));
+    stag_rt_destroy(rt);
+    puts("  [ok] Win64/target tailcc 0..10 mixed + 40-arg overflow boundary & stag_vm_call_split");
+}
+
+static void write_replaced(FILE *out, const char *s, const char *needle, const char *repl) {
+    size_t nlen = strlen(needle);
+    const char *p = s;
+    const char *hit;
+    while ((hit = strstr(p, needle)) != NULL) {
+        fwrite(p, 1, (size_t)(hit - p), out);
+        fputs(repl, out);
+        p = hit + nlen;
+    }
+    fputs(p, out);
+}
+
+static const char *test_llvm_ty(uint8_t t) {
+    switch (t) {
+    case TY_I8: return "i8";
+    case TY_I16: return "i16";
+    case TY_I32: return "i32";
+    case TY_I64: return "i64";
+    case TY_F32: return "float";
+    case TY_F64: return "double";
+    case TY_PTR_RAW:
+    case TY_PTR_GC: return "ptr";
+    default: abort();
+    }
+}
+
+/* Emit a self-contained LLVM IR module containing REAL emitted stubs, REAL
+   emitted bridges, REAL Win64 tailcc callees, and REAL Win64 tailcc callers
+   for argc in {0..10, 40}, compiled with LLVM 21 for live Win64 ABI testing. */
+static void dump_win64_boundary_ir(const char *path) {
+    FILE *f = fopen(path, "wb");
+    assert(f != NULL);
+    fputs(
+        "declare void @stag_interop_vm_enter(ptr, ptr, ptr, ptr)\n"
+        "declare zeroext i1 @stag_rt_ffi_suspend(ptr)\n"
+        "declare void @stag_rt_ffi_resume(ptr, i1 zeroext)\n"
+        "declare ptr @stag_rt_call_args(ptr, i64)\n"
+        "declare void @stag_rt_collect(ptr)\n"
+        "declare ptr @stag_rt_shadow_push(ptr, ptr)\n"
+        "declare void @stag_rt_shadow_pop(ptr)\n\n", f);
+
+    for (size_t ci = 0; ci < sizeof k_win64_boundary_argcs / sizeof *k_win64_boundary_argcs; ++ci) {
+        uint32_t argc = k_win64_boundary_argcs[ci];
+        uint8_t ptys[40];
+        fill_boundary_sig(argc, ptys);
+        uint32_t reg_idx[STAG_TAILCC_MAX_REG_ARGS];
+        uint32_t ovf_idx[40];
+        uint32_t nreg = 0u, novf = 0u;
+        stag_tailcc_partition_params(argc, ptys, reg_idx, &nreg, ovf_idx, &novf);
+
+        /* 1. Exact stub IR emitted by stag_interop_format_stub_ir */
+        char *raw_stub = stag_interop_format_stub_ir(argc, argc ? ptys : NULL, TY_I64);
+        assert(raw_stub != NULL);
+        const char *stub_body = strstr(raw_stub, "@stag_interop_slot_1");
+        assert(stub_body != NULL);
+        char slot_name[64], stub_name[64];
+        snprintf(slot_name, sizeof slot_name, "@win64_slot_%" PRIu32, argc);
+        snprintf(stub_name, sizeof stub_name, "@win64_stub_%" PRIu32, argc);
+        /* Two-pass replacement via temp buffer */
+        size_t cap = strlen(stub_body) * 2u + 256u;
+        char *tmp = (char *)malloc(cap);
+        assert(tmp != NULL);
+        {
+            const char *p = stub_body;
+            char *d = tmp;
+            const char *hit;
+            while ((hit = strstr(p, "@stag_interop_slot_1")) != NULL) {
+                memcpy(d, p, (size_t)(hit - p));
+                d += (size_t)(hit - p);
+                memcpy(d, slot_name, strlen(slot_name));
+                d += strlen(slot_name);
+                p = hit + strlen("@stag_interop_slot_1");
+            }
+            strcpy(d, p);
+        }
+        write_replaced(f, tmp, "@stag_interop_stub_1", stub_name);
+        free(tmp);
+        free(raw_stub);
+
+        /* 2. Exact bridge IR emitted by stag_interop_format_bridge_ir */
+        char *raw_bridge = stag_interop_format_bridge_ir(argc, argc ? ptys : NULL, TY_I64);
+        assert(raw_bridge != NULL);
+        const char *br_body = strstr(raw_bridge, "define void @stag_interop_bridge_1");
+        assert(br_body != NULL);
+        char br_name[64];
+        snprintf(br_name, sizeof br_name, "@win64_bridge_%" PRIu32, argc);
+        write_replaced(f, br_body, "@stag_interop_bridge_1", br_name);
+        fputc('\n', f);
+        free(raw_bridge);
+
+        /* 3. Compiled tailcc callee matching target partition (returns expected + 100000) */
+        fprintf(f, "define tailcc i64 @win64_callee_%" PRIu32 "(ptr %%rt", argc);
+        for (uint32_t j = 0; j < nreg; ++j) {
+            uint32_t orig = reg_idx[j];
+            fprintf(f, ", %s %%a%" PRIu32, test_llvm_ty(ptys[orig]), orig);
+        }
+        fputs(") {\nentry:\n", f);
+        if (novf > 0u) {
+            const char *base = "%rt";
+            uint64_t off0 = STAG_CALL_ARGS_OFFSET;
+            if (novf > STAG_INLINE_CALL_ARGS) {
+                fprintf(f, "  %%ovf = call ptr @stag_rt_call_args(ptr %%rt, i64 %" PRIu32 ")\n", novf);
+                base = "%ovf";
+                off0 = 0u;
+            }
+            for (uint32_t j = 0; j < novf; ++j) {
+                uint32_t orig = ovf_idx[j];
+                fprintf(f, "  %%op%" PRIu32 " = getelementptr i8, ptr %s, i64 %" PRIu64 "\n",
+                        j, base, off0 + (uint64_t)j * 8u);
+                fprintf(f, "  %%a%" PRIu32 " = load %s, ptr %%op%" PRIu32 ", align 8\n",
+                        orig, test_llvm_ty(ptys[orig]), j);
+            }
+        }
+        fputs("  %acc0 = add i64 0, 100000\n", f);
+        for (uint32_t i = 0; i < argc; ++i) {
+            switch (ptys[i]) {
+            case TY_I8:
+            case TY_I16:
+            case TY_I32:
+                fprintf(f, "  %%v%" PRIu32 " = zext %s %%a%" PRIu32 " to i64\n", i, test_llvm_ty(ptys[i]), i);
+                break;
+            case TY_I64:
+                fprintf(f, "  %%v%" PRIu32 " = add i64 %%a%" PRIu32 ", 0\n", i, i);
+                break;
+            case TY_F32:
+                fprintf(f, "  %%v%" PRIu32 " = fptosi float %%a%" PRIu32 " to i64\n", i, i);
+                break;
+            case TY_F64:
+                fprintf(f, "  %%v%" PRIu32 " = fptosi double %%a%" PRIu32 " to i64\n", i, i);
+                break;
+            case TY_PTR_GC:
+            case TY_PTR_RAW:
+                fprintf(f, "  %%v%" PRIu32 " = load i64, ptr %%a%" PRIu32 ", align 8\n", i, i);
+                break;
+            default: abort();
+            }
+            fprintf(f, "  %%m%" PRIu32 " = mul i64 %%v%" PRIu32 ", %" PRIu32 "\n", i, i, i + 1u);
+            fprintf(f, "  %%acc%" PRIu32 " = add i64 %%acc%" PRIu32 ", %%m%" PRIu32 "\n", i + 1u, i, i);
+        }
+        fprintf(f, "  ret i64 %%acc%" PRIu32 "\n}\n\n", argc);
+
+        /* 4. Compiled C-callable caller that invokes tailcc target (stub or callee) */
+        fprintf(f, "define i64 @win64_call_tailcc_%" PRIu32 "(ptr %%fn, ptr %%rt, ptr %%args) {\nentry:\n", argc);
+        for (uint32_t i = 0; i < argc; ++i) {
+            fprintf(f, "  %%ap%" PRIu32 " = getelementptr i64, ptr %%args, i64 %" PRIu32 "\n", i, i);
+            fprintf(f, "  %%aw%" PRIu32 " = load i64, ptr %%ap%" PRIu32 ", align 8\n", i, i);
+            switch (ptys[i]) {
+            case TY_I8:
+            case TY_I16:
+            case TY_I32:
+                fprintf(f, "  %%c%" PRIu32 " = trunc i64 %%aw%" PRIu32 " to %s\n", i, i, test_llvm_ty(ptys[i]));
+                break;
+            case TY_I64:
+                fprintf(f, "  %%c%" PRIu32 " = add i64 %%aw%" PRIu32 ", 0\n", i, i);
+                break;
+            case TY_F32:
+                fprintf(f, "  %%ct%" PRIu32 " = trunc i64 %%aw%" PRIu32 " to i32\n", i, i);
+                fprintf(f, "  %%c%" PRIu32 " = bitcast i32 %%ct%" PRIu32 " to float\n", i, i);
+                break;
+            case TY_F64:
+                fprintf(f, "  %%c%" PRIu32 " = bitcast i64 %%aw%" PRIu32 " to double\n", i, i);
+                break;
+            case TY_PTR_GC:
+            case TY_PTR_RAW:
+                fprintf(f, "  %%c%" PRIu32 " = inttoptr i64 %%aw%" PRIu32 " to ptr\n", i, i);
+                break;
+            default: abort();
+            }
+        }
+        if (novf > 0u) {
+            const char *base = "%rt";
+            uint64_t off0 = STAG_CALL_ARGS_OFFSET;
+            if (novf > STAG_INLINE_CALL_ARGS) {
+                fprintf(f, "  %%ovf = call ptr @stag_rt_call_args(ptr %%rt, i64 %" PRIu32 ")\n", novf);
+                base = "%ovf";
+                off0 = 0u;
+            }
+            for (uint32_t j = 0; j < novf; ++j) {
+                uint32_t orig = ovf_idx[j];
+                fprintf(f, "  %%sp%" PRIu32 " = getelementptr i8, ptr %s, i64 %" PRIu64 "\n",
+                        j, base, off0 + (uint64_t)j * 8u);
+                fprintf(f, "  store %s %%c%" PRIu32 ", ptr %%sp%" PRIu32 ", align 8\n",
+                        test_llvm_ty(ptys[orig]), orig, j);
+            }
+        }
+        fputs("  %r = call tailcc i64 %fn(ptr %rt", f);
+        for (uint32_t j = 0; j < nreg; ++j) {
+            uint32_t orig = reg_idx[j];
+            fprintf(f, ", %s %%c%" PRIu32, test_llvm_ty(ptys[orig]), orig);
+        }
+        fputs(")\n  ret i64 %r\n}\n\n", f);
+    }
+
+    fclose(f);
+}
+
+#ifdef STAG_TEST_WIN64_LIVE_ABI
+#define DECL_WIN64_LIVE(N) \
+    stag_dispatch_slot_t win64_slot_##N; \
+    extern void win64_stub_##N(void); \
+    extern void win64_callee_##N(void); \
+    extern void win64_bridge_##N(void *fn, stag_rt_t *rt, const uint64_t *args, uint64_t *ret_out); \
+    extern int64_t win64_call_tailcc_##N(void *fn, stag_rt_t *rt, const uint64_t *args);
+
+DECL_WIN64_LIVE(0)  DECL_WIN64_LIVE(1)  DECL_WIN64_LIVE(2)  DECL_WIN64_LIVE(3)
+DECL_WIN64_LIVE(4)  DECL_WIN64_LIVE(5)  DECL_WIN64_LIVE(6)  DECL_WIN64_LIVE(7)
+DECL_WIN64_LIVE(8)  DECL_WIN64_LIVE(9)  DECL_WIN64_LIVE(10) DECL_WIN64_LIVE(40)
+
+static void test_win64_live_tailcc_abi(void) {
+    typedef struct {
+        uint32_t argc;
+        stag_dispatch_slot_t *slot;
+        void (*stub)(void);
+        void (*callee)(void);
+        stag_interop_bridge_fn bridge;
+        int64_t (*caller)(void *, stag_rt_t *, const uint64_t *);
+    } live_case_t;
+
+#define LIVE_CASE(N) { N, &win64_slot_##N, win64_stub_##N, win64_callee_##N, win64_bridge_##N, win64_call_tailcc_##N }
+    live_case_t cases[] = {
+        LIVE_CASE(0), LIVE_CASE(1), LIVE_CASE(2), LIVE_CASE(3),
+        LIVE_CASE(4), LIVE_CASE(5), LIVE_CASE(6), LIVE_CASE(7),
+        LIVE_CASE(8), LIVE_CASE(9), LIVE_CASE(10), LIVE_CASE(40),
+    };
+
+    char *err = NULL;
+    stag_rt_t *rt = stag_rt_init();
+    stag_interop_session_t *session = NULL;
+    assert(stag_interop_create(rt, NULL, &session, &err) == STAG_INTEROP_OK);
+
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        uint32_t argc = cases[i].argc;
+        uint8_t ptys[40];
+        fill_boundary_sig(argc, ptys);
+        stag_vm_module_t *mod = build_boundary_vm_mod(argc, ptys);
+        assert(stag_vm_init(mod, rt) == STAG_VM_OK);
+
+        stag_dispatch_slot_t *slot = cases[i].slot;
+        memset(slot, 0, sizeof *slot);
+        stag_atomic_ptr_init(&slot->target, NULL);
+        stag_atomic_u64_init(&slot->calls, 0u);
+        slot->vm_mod = mod;
+        slot->vm_fn_idx = 1u;
+        slot->sig = (stag_interop_sig_t){(uint16_t)argc, argc ? ptys : NULL, TY_I64};
+        slot->session = session;
+
+        void *gc_boxes[8] = {0};
+        stag_rt_register_roots(rt, gc_boxes, 8u);
+        uint32_t ngc = 0u;
+        uint64_t args[40] = {0};
+        uint64_t expected = fill_boundary_args(rt, argc, ptys, args, gc_boxes, &ngc);
+        (void)ngc;
+
+        void *stub_p = NULL, *callee_p = NULL;
+        memcpy(&stub_p, &cases[i].stub, sizeof stub_p);
+        memcpy(&callee_p, &cases[i].callee, sizeof callee_p);
+
+        /* 1. Direction B: VM/C -> real emitted Win64 bridge -> real Win64 tailcc callee */
+        uint64_t rv = 0u;
+        cases[i].bridge(callee_p, rt, args, &rv);
+        assert(rv == expected + 100000u);
+
+        /* 2. Direction A Slow Path: real Win64 tailcc caller -> real emitted stub ->
+              real stag_interop_vm_enter -> real stag_vm_call_split -> Tier-0 VM + GC collect! */
+        int64_t slow_rv = cases[i].caller(stub_p, rt, args);
+        assert((uint64_t)slow_rv == expected);
+
+        /* 3. Direction A Fast Path (musttail!): publish compiled callee into slot->target,
+              real Win64 tailcc caller -> real emitted stub -> musttail -> real Win64 callee! */
+        stag_atomic_ptr_store(&slot->target, callee_p);
+        int64_t fast_rv = cases[i].caller(stub_p, rt, args);
+        assert((uint64_t)fast_rv == expected + 100000u);
+
+        stag_rt_unregister_roots(rt, gc_boxes);
+        stag_vm_unlink(mod, rt);
+        stag_vm_destroy(mod);
+    }
+
+    stag_rt_collect(rt);
+    assert(stag_rt_gc_check_invariants(rt));
+    stag_rt_destroy(rt);
+    stag_interop_destroy(session);
+    puts("  [ok] LIVE LLVM-21 Win64 tailcc 0..10 mixed + 40-arg VM<->JIT & musttail fast-path!");
+}
+#endif /* STAG_TEST_WIN64_LIVE_ABI */
+
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--dump-arm64-ir") == 0) {
         dump_arm64_ir(argv[2], argv[3]);
         return 0;
     }
+    if (argc == 3 && strcmp(argv[1], "--dump-win64-boundary-ir") == 0) {
+        dump_win64_boundary_ir(argv[2]);
+        return 0;
+    }
+#ifdef STAG_TEST_MOCK_ORC
+    (void)test_api_and_lifecycle;
+    (void)test_reentry_closures_and_gc_stress;
+    (void)test_mixed_abi_and_indirect_return;
+    (void)test_wide_calls_and_wide_tier_up;
+    (void)test_regions_across_tiers;
+    (void)test_exceptions_across_tiers;
+    (void)test_atomic_tier_up_and_closure_identity;
+    (void)test_lifecycle_ownership_and_thread_guards;
+    (void)test_tier_up_sig_validation_and_meta_checks;
+    (void)test_bounded_mixed_tier_tail_recursion;
+    (void)test_tiered_shared_state_and_closure_identity;
+    (void)test_q7_audit_regressions;
+    (void)run_real_stag_test;
+    puts("Running Win64/mock-ORC interop boundary tests...");
+    test_win64_3arg_tailcc_boundary();
+#ifdef STAG_TEST_WIN64_LIVE_ABI
+    test_win64_live_tailcc_abi();
+#endif
+    puts("All Win64/mock-ORC interop boundary tests passed!");
+    return 0;
+#else
     if (argc == 6 && strcmp(argv[1], "--real-stag") == 0) {
         int opt = atoi(argv[2]);
         run_real_stag_test(opt, argv[3], argv[4], argv[5], /*full_module_mode=*/false);
@@ -2810,6 +3567,7 @@ int main(int argc, char **argv) {
         opt = atoi(argv[2]);
     }
     printf("Running Milestone I3 cross-tier interop tests (ORC -O%d)...\n", opt);
+    test_win64_3arg_tailcc_boundary();
     test_api_and_lifecycle(opt);
     test_reentry_closures_and_gc_stress(opt);
     test_mixed_abi_and_indirect_return(opt);
@@ -2824,4 +3582,5 @@ int main(int argc, char **argv) {
     test_q7_audit_regressions(opt);
     printf("All Milestone I3 unit & stress interop tests passed (ORC -O%d)!\n", opt);
     return 0;
+#endif
 }

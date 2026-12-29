@@ -1,19 +1,29 @@
+#ifndef _WIN32
 #define _GNU_SOURCE
+#endif
 #include "stag_vm.h"
 #include "stag_vm_format.h"
 #include "stag_rt_internal.h"
+#include "stag_sync.h"
 
 #include <assert.h>
 #include <math.h>
-#include <pthread.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#include <signal.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 /* ============================================================================
  * Minimal bytecode emitter helpers for self-contained C unit tests
@@ -850,7 +860,7 @@ static void test_uncaught_exn_to_c_handler(void) {
 
     stag_exn_frame_t frame;
     stag_rt_exn_push(rt, &frame);
-    if (_setjmp(frame.state.env) == 0) {
+    if (STAG_SETJMP(frame.state.env) == 0) {
         (void)stag_vm_run_entry(mod, NULL, NULL);
         abort();
     }
@@ -1565,15 +1575,15 @@ static void *concurrency_worker(void *arg) {
 }
 
 static void test_pthread_multi_runtime_concurrency(void) {
-    pthread_t threads[4];
+    stag_thread_t threads[4];
     int tids[4] = {0, 1, 2, 3};
     for (int i = 0; i < 4; ++i) {
-        assert(pthread_create(&threads[i], NULL, concurrency_worker, &tids[i]) == 0);
+        assert(stag_thread_create(&threads[i], concurrency_worker, &tids[i]) == 0);
     }
     for (int i = 0; i < 4; ++i) {
-        assert(pthread_join(threads[i], NULL) == 0);
+        assert(stag_thread_join(threads[i]) == 0);
     }
-    puts("  [ok] H1 multi-runtime pthread concurrency (4 threads x 20 iters)");
+    puts("  [ok] H1 multi-runtime thread concurrency (4 threads x 20 iters)");
 }
 
 /* ============================================================================
@@ -1949,9 +1959,9 @@ static void test_pointer_conflicts_and_mutator_guards(void) {
 
     /* Wrong-thread guard */
     wrong_thread_arg_t w = {mod_a, &stub3, &native2, STAG_VM_OK, STAG_VM_OK, STAG_VM_OK};
-    pthread_t th;
-    assert(pthread_create(&th, NULL, wrong_thread_worker, &w) == 0);
-    assert(pthread_join(th, NULL) == 0);
+    stag_thread_t th;
+    assert(stag_thread_create(&th, wrong_thread_worker, &w) == 0);
+    assert(stag_thread_join(th) == 0);
     assert(w.set_st == STAG_VM_ERR_INVALID_ARG);
     assert(w.tier_st == STAG_VM_ERR_INVALID_ARG);
     assert(w.call_st == STAG_VM_ERR_INVALID_ARG);
@@ -2373,6 +2383,322 @@ static int64_t host_call_str_new_for_test(int64_t len) {
     return (int64_t)stag_str_len(s);
 }
 
+static int64_t host_abi0(void) { return 11; }
+static int64_t host_abi1(int64_t a0) { return a0 * 3; }
+static double host_abi2(int64_t a0, double a1) { return (double)a0 + a1 * 2.0; }
+static double host_abi3(double a0, const int64_t *a1, float a2) {
+    return a0 * 4.0 + (double)(*a1) + (double)a2 * 8.0;
+}
+static double host_abi4(int64_t a0, double a1, const int64_t *a2, float a3) {
+    return (double)a0 + a1 * 2.0 + (double)(*a2) + (double)a3 * 4.0;
+}
+static double host_abi5(int64_t a0, double a1, int64_t a2, float a3, const int64_t *a4) {
+    return (double)a0 + a1 * 2.0 + (double)a2 * 3.0 + (double)a3 * 4.0 + (double)(*a4);
+}
+static double host_abi6(double a0, int64_t a1, double a2, int64_t a3, double a4, const int64_t *a5) {
+    return a0 + (double)a1 * 2.0 + a2 * 3.0 + (double)a3 * 4.0 + a4 * 5.0 + (double)(*a5);
+}
+static double host_abi7(int64_t a0, double a1, int64_t a2, double a3,
+                        const int64_t *a4, float a5, int64_t a6) {
+    return (double)a0 + a1 * 2.0 + (double)a2 * 3.0 + a3 * 4.0 +
+           (double)(*a4) + (double)a5 * 6.0 + (double)a6 * 7.0;
+}
+static double host_abi8(double a0, float a1, int64_t a2, const int64_t *a3,
+                        double a4, int64_t a5, float a6, int64_t a7) {
+    return a0 + (double)a1 * 2.0 + (double)a2 * 3.0 + (double)(*a3) +
+           a4 * 5.0 + (double)a5 * 6.0 + (double)a6 * 7.0 + (double)a7 * 8.0;
+}
+static double host_abi9(int64_t a0, double a1, int64_t a2, double a3, int64_t a4,
+                        const int64_t *a5, float a6, double a7, int64_t a8) {
+    return (double)a0 + a1 * 2.0 + (double)a2 * 3.0 + a3 * 4.0 + (double)a4 * 5.0 +
+           (double)(*a5) + (double)a6 * 7.0 + a7 * 8.0 + (double)a8 * 9.0;
+}
+static double host_abi10(double a0, int64_t a1, float a2, const int64_t *a3, int64_t a4,
+                         double a5, int64_t a6, float a7, double a8, int64_t a9) {
+    return a0 + (double)a1 * 2.0 + (double)a2 * 3.0 + (double)(*a3) + (double)a4 * 5.0 +
+           a5 * 6.0 + (double)a6 * 7.0 + (double)a7 * 8.0 + a8 * 9.0 + (double)a9 * 10.0;
+}
+
+static uint64_t run_single_extern_call(const char *name,
+                                       void *fn_ptr,
+                                       uint8_t num_params,
+                                       const uint8_t *param_abis,
+                                       const uint8_t *param_tys,
+                                       uint8_t ret_abi,
+                                       uint8_t ret_ty,
+                                       const uint64_t *arg_vals) {
+    buf_t b = {0};
+    put_header(&b, 0, 0, 0);
+    put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
+    put_u32(&b, 1); /* 1 extern */
+    uint32_t nlen = (uint32_t)strlen(name);
+    put_u32(&b, nlen); put_bytes(&b, name, nlen);
+    put_u8(&b, num_params); put_u8(&b, ret_abi); put_u8(&b, 0u);
+    for (uint8_t i = 0; i < num_params; ++i) put_u8(&b, param_abis[i]);
+
+    put_u32(&b, 2); /* fn 0: entry void; fn 1: calls extern -> ret_ty */
+    put_u32(&b, 0); put_u16(&b, 0); put_u8(&b, TY_VOID); put_u8(&b, 0);
+    put_u32(&b, NO_SHADOW); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
+    put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
+    put_u32(&b, 1); put_instr(&b, OP_RET, 0, 0, 0, 0, 0);
+
+    put_u32(&b, (uint32_t)num_params + 1u);
+    put_u16(&b, num_params);
+    put_u8(&b, ret_ty);
+    put_u8(&b, 0);
+    for (uint8_t i = 0; i < num_params; ++i) put_u8(&b, param_tys[i]);
+    put_u32(&b, NO_SHADOW); put_u32(&b, 0); put_u32(&b, 0); put_u32(&b, 0);
+    put_u32(&b, 0);
+    put_u32(&b, num_params);
+    for (uint32_t i = 0; i < num_params; ++i) put_u32(&b, i);
+    for (uint32_t i = 0; i < num_params; ++i) put_u8(&b, param_tys[i]);
+    put_u32(&b, 0);
+    put_u32(&b, 2);
+    put_instr(&b, OP_EXTERN_C_CALL, 1, num_params, num_params, 0, 0);
+    put_instr(&b, OP_RET, 1, 0, 0, num_params, 0);
+
+    stag_vm_module_t *mod = NULL;
+    char *err = NULL;
+    assert(stag_vm_load(b.data, b.len, &mod, &err) == STAG_VM_OK);
+    free(b.data);
+    if (fn_ptr) {
+        assert(stag_vm_register_extern(mod, name, fn_ptr) == STAG_VM_OK);
+    }
+    stag_rt_t *rt = stag_rt_init();
+    assert(stag_vm_init(mod, rt) == STAG_VM_OK);
+    uint64_t rv = 0;
+    assert(stag_vm_call(mod, 1, num_params, arg_vals, NULL, &rv) == STAG_VM_OK);
+    stag_rt_destroy(rt);
+    stag_vm_destroy(mod);
+    return rv;
+}
+
+static uint64_t vm_f64_bits(double d) {
+    uint64_t u = 0;
+    memcpy(&u, &d, 8);
+    return u;
+}
+
+static double vm_bits_f64(uint64_t u) {
+    double d = 0.0;
+    memcpy(&d, &u, 8);
+    return d;
+}
+
+static uint64_t vm_f32_bits(float f) {
+    uint32_t u = 0;
+    memcpy(&u, &f, 4);
+    return (uint64_t)u;
+}
+
+static void test_ffi_mixed_0_to_10_and_reserved_setjmp(void) {
+    /* Reserved setjmp / longjmp symbols must be rejected at load time. */
+    {
+        uint8_t p[1] = {ABI_PLAIN_PTR_RAW};
+        buf_t b1 = make_single_extern_mod_flags("setjmp", ABI_PLAIN_I32, 0u, 1, p);
+        expect_load_fail(b1.data, b1.len, STAG_VM_ERR_FORMAT);
+        free(b1.data);
+        buf_t b2 = make_single_extern_mod_flags("longjmp", ABI_NONE, 0u, 1, p);
+        expect_load_fail(b2.data, b2.len, STAG_VM_ERR_FORMAT);
+        free(b2.data);
+    }
+
+    static int64_t pv = 700;
+    const uint64_t p_addr = (uint64_t)(uintptr_t)&pv;
+    void *fp = NULL;
+
+    /* 0 args */
+    {
+        int64_t (*f)(void) = host_abi0;
+        memcpy(&fp, &f, sizeof fp);
+        uint64_t rv = run_single_extern_call("host_abi0", fp, 0, NULL, NULL, ABI_PLAIN_I64, TY_I64, NULL);
+        assert((int64_t)rv == host_abi0());
+    }
+    /* 1 arg */
+    {
+        int64_t (*f)(int64_t) = host_abi1;
+        memcpy(&fp, &f, sizeof fp);
+        uint8_t abis[1] = {ABI_PLAIN_I64};
+        uint8_t tys[1] = {TY_I64};
+        uint64_t args[1] = {19};
+        uint64_t rv = run_single_extern_call("host_abi1", fp, 1, abis, tys, ABI_PLAIN_I64, TY_I64, args);
+        assert((int64_t)rv == host_abi1(19));
+    }
+    /* 2 args */
+    {
+        double (*f)(int64_t, double) = host_abi2;
+        memcpy(&fp, &f, sizeof fp);
+        uint8_t abis[2] = {ABI_PLAIN_I64, ABI_PLAIN_F64};
+        uint8_t tys[2] = {TY_I64, TY_F64};
+        uint64_t args[2] = {10, vm_f64_bits(3.5)};
+        uint64_t rv = run_single_extern_call("host_abi2", fp, 2, abis, tys, ABI_PLAIN_F64, TY_F64, args);
+        assert(vm_bits_f64(rv) == host_abi2(10, 3.5));
+    }
+    /* 3 args */
+    {
+        double (*f)(double, const int64_t *, float) = host_abi3;
+        memcpy(&fp, &f, sizeof fp);
+        uint8_t abis[3] = {ABI_PLAIN_F64, ABI_PLAIN_PTR_RAW, ABI_PLAIN_F32};
+        uint8_t tys[3] = {TY_F64, TY_PTR_RAW, TY_F32};
+        uint64_t args[3] = {vm_f64_bits(2.25), p_addr, vm_f32_bits(1.5f)};
+        uint64_t rv = run_single_extern_call("host_abi3", fp, 3, abis, tys, ABI_PLAIN_F64, TY_F64, args);
+        assert(vm_bits_f64(rv) == host_abi3(2.25, &pv, 1.5f));
+    }
+    /* 4 args (fills Win64 slots 0..3) */
+    {
+        double (*f)(int64_t, double, const int64_t *, float) = host_abi4;
+        memcpy(&fp, &f, sizeof fp);
+        uint8_t abis[4] = {ABI_PLAIN_I64, ABI_PLAIN_F64, ABI_PLAIN_PTR_RAW, ABI_PLAIN_F32};
+        uint8_t tys[4] = {TY_I64, TY_F64, TY_PTR_RAW, TY_F32};
+        uint64_t args[4] = {12, vm_f64_bits(1.5), p_addr, vm_f32_bits(2.5f)};
+        uint64_t rv = run_single_extern_call("host_abi4", fp, 4, abis, tys, ABI_PLAIN_F64, TY_F64, args);
+        assert(vm_bits_f64(rv) == host_abi4(12, 1.5, &pv, 2.5f));
+    }
+    /* 5 args (first Win64 stack arg at [rsp+32]) */
+    {
+        double (*f)(int64_t, double, int64_t, float, const int64_t *) = host_abi5;
+        memcpy(&fp, &f, sizeof fp);
+        uint8_t abis[5] = {ABI_PLAIN_I64, ABI_PLAIN_F64, ABI_PLAIN_I64, ABI_PLAIN_F32, ABI_PLAIN_PTR_RAW};
+        uint8_t tys[5] = {TY_I64, TY_F64, TY_I64, TY_F32, TY_PTR_RAW};
+        uint64_t args[5] = {1, vm_f64_bits(2.5), 3, vm_f32_bits(4.5f), p_addr};
+        uint64_t rv = run_single_extern_call("host_abi5", fp, 5, abis, tys, ABI_PLAIN_F64, TY_F64, args);
+        assert(vm_bits_f64(rv) == host_abi5(1, 2.5, 3, 4.5f, &pv));
+    }
+    /* 6 args */
+    {
+        double (*f)(double, int64_t, double, int64_t, double, const int64_t *) = host_abi6;
+        memcpy(&fp, &f, sizeof fp);
+        uint8_t abis[6] = {ABI_PLAIN_F64, ABI_PLAIN_I64, ABI_PLAIN_F64, ABI_PLAIN_I64, ABI_PLAIN_F64, ABI_PLAIN_PTR_RAW};
+        uint8_t tys[6] = {TY_F64, TY_I64, TY_F64, TY_I64, TY_F64, TY_PTR_RAW};
+        uint64_t args[6] = {vm_f64_bits(1.25), 2, vm_f64_bits(3.5), 4, vm_f64_bits(5.75), p_addr};
+        uint64_t rv = run_single_extern_call("host_abi6", fp, 6, abis, tys, ABI_PLAIN_F64, TY_F64, args);
+        assert(vm_bits_f64(rv) == host_abi6(1.25, 2, 3.5, 4, 5.75, &pv));
+    }
+    /* 7 args */
+    {
+        double (*f)(int64_t, double, int64_t, double, const int64_t *, float, int64_t) = host_abi7;
+        memcpy(&fp, &f, sizeof fp);
+        uint8_t abis[7] = {ABI_PLAIN_I64, ABI_PLAIN_F64, ABI_PLAIN_I64, ABI_PLAIN_F64,
+                           ABI_PLAIN_PTR_RAW, ABI_PLAIN_F32, ABI_PLAIN_I64};
+        uint8_t tys[7] = {TY_I64, TY_F64, TY_I64, TY_F64, TY_PTR_RAW, TY_F32, TY_I64};
+        uint64_t args[7] = {10, vm_f64_bits(2.5), 30, vm_f64_bits(4.25), p_addr, vm_f32_bits(0.5f), 70};
+        uint64_t rv = run_single_extern_call("host_abi7", fp, 7, abis, tys, ABI_PLAIN_F64, TY_F64, args);
+        assert(vm_bits_f64(rv) == host_abi7(10, 2.5, 30, 4.25, &pv, 0.5f, 70));
+    }
+    /* 8 args */
+    {
+        double (*f)(double, float, int64_t, const int64_t *, double, int64_t, float, int64_t) = host_abi8;
+        memcpy(&fp, &f, sizeof fp);
+        uint8_t abis[8] = {ABI_PLAIN_F64, ABI_PLAIN_F32, ABI_PLAIN_I64, ABI_PLAIN_PTR_RAW,
+                           ABI_PLAIN_F64, ABI_PLAIN_I64, ABI_PLAIN_F32, ABI_PLAIN_I64};
+        uint8_t tys[8] = {TY_F64, TY_F32, TY_I64, TY_PTR_RAW, TY_F64, TY_I64, TY_F32, TY_I64};
+        uint64_t args[8] = {vm_f64_bits(1.5), vm_f32_bits(2.5f), 3, p_addr,
+                            vm_f64_bits(5.5), 6, vm_f32_bits(7.5f), 8};
+        uint64_t rv = run_single_extern_call("host_abi8", fp, 8, abis, tys, ABI_PLAIN_F64, TY_F64, args);
+        assert(vm_bits_f64(rv) == host_abi8(1.5, 2.5f, 3, &pv, 5.5, 6, 7.5f, 8));
+    }
+    /* 9 args */
+    {
+        double (*f)(int64_t, double, int64_t, double, int64_t, const int64_t *, float, double, int64_t) = host_abi9;
+        memcpy(&fp, &f, sizeof fp);
+        uint8_t abis[9] = {ABI_PLAIN_I64, ABI_PLAIN_F64, ABI_PLAIN_I64, ABI_PLAIN_F64, ABI_PLAIN_I64,
+                           ABI_PLAIN_PTR_RAW, ABI_PLAIN_F32, ABI_PLAIN_F64, ABI_PLAIN_I64};
+        uint8_t tys[9] = {TY_I64, TY_F64, TY_I64, TY_F64, TY_I64, TY_PTR_RAW, TY_F32, TY_F64, TY_I64};
+        uint64_t args[9] = {1, vm_f64_bits(2.5), 3, vm_f64_bits(4.5), 5,
+                            p_addr, vm_f32_bits(6.5f), vm_f64_bits(7.5), 9};
+        uint64_t rv = run_single_extern_call("host_abi9", fp, 9, abis, tys, ABI_PLAIN_F64, TY_F64, args);
+        assert(vm_bits_f64(rv) == host_abi9(1, 2.5, 3, 4.5, 5, &pv, 6.5f, 7.5, 9));
+    }
+    /* 10 args */
+    {
+        double (*f)(double, int64_t, float, const int64_t *, int64_t, double, int64_t, float, double, int64_t) = host_abi10;
+        memcpy(&fp, &f, sizeof fp);
+        uint8_t abis[10] = {ABI_PLAIN_F64, ABI_PLAIN_I64, ABI_PLAIN_F32, ABI_PLAIN_PTR_RAW, ABI_PLAIN_I64,
+                            ABI_PLAIN_F64, ABI_PLAIN_I64, ABI_PLAIN_F32, ABI_PLAIN_F64, ABI_PLAIN_I64};
+        uint8_t tys[10] = {TY_F64, TY_I64, TY_F32, TY_PTR_RAW, TY_I64,
+                           TY_F64, TY_I64, TY_F32, TY_F64, TY_I64};
+        uint64_t args[10] = {vm_f64_bits(1.5), 2, vm_f32_bits(3.5f), p_addr, 5,
+                             vm_f64_bits(6.5), 7, vm_f32_bits(8.5f), vm_f64_bits(9.5), 10};
+        uint64_t rv = run_single_extern_call("host_abi10", fp, 10, abis, tys, ABI_PLAIN_F64, TY_F64, args);
+        assert(vm_bits_f64(rv) == host_abi10(1.5, 2, 3.5f, &pv, 5, 6.5, 7, 8.5f, 9.5, 10));
+    }
+    puts("  [ok] C FFI trampoline 0..10 mixed int/float/double/ptr args & setjmp/longjmp guard");
+}
+
+static void test_dll_symbol_lookup(const char *dll_path) {
+#ifdef _WIN32
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, dll_path, -1, NULL, 0);
+    assert(wlen > 0);
+    wchar_t *wpath = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));
+    assert(wpath != NULL);
+    assert(MultiByteToWideChar(CP_UTF8, 0, dll_path, -1, wpath, wlen) > 0);
+    HMODULE h = LoadLibraryW(wpath);
+    free(wpath);
+    assert(h != NULL);
+#else
+    void *h = dlopen(dll_path, RTLD_NOW | RTLD_GLOBAL);
+    assert(h != NULL);
+#endif
+    static int64_t pv = 500;
+    uint8_t abis[6] = {ABI_PLAIN_I64, ABI_PLAIN_F64, ABI_PLAIN_PTR_RAW,
+                       ABI_PLAIN_F32, ABI_PLAIN_I64, ABI_PLAIN_F64};
+    uint8_t tys[6] = {TY_I64, TY_F64, TY_PTR_RAW, TY_F32, TY_I64, TY_F64};
+    uint64_t args[6] = {10, vm_f64_bits(2.5), (uint64_t)(uintptr_t)&pv,
+                        vm_f32_bits(1.5f), 20, vm_f64_bits(3.25)};
+    /* fn_ptr == NULL: resolved dynamically via K32EnumProcessModules+GetProcAddress / dlsym! */
+    uint64_t rv = run_single_extern_call("stag_test_dll_mix6", NULL, 6, abis, tys,
+                                         ABI_PLAIN_F64, TY_F64, args);
+    /* Expected: 10 + 2.5*2 + 500 + 1.5*4 + 20*5 + 3.25*8 = 10 + 5 + 500 + 6 + 100 + 26 = 647.0 */
+    assert(vm_bits_f64(rv) == 647.0);
+#ifdef _WIN32
+    FreeLibrary(h);
+#else
+    dlclose(h);
+#endif
+    puts("  [ok] dynamic DLL/shared-library symbol lookup via LoadLibraryW/dlopen");
+}
+
+static void run_bad_noalloc_child(void) {
+#ifdef _WIN32
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
+    buf_t bad_call = {0};
+    put_header(&bad_call, 0, 1, 0);
+    put_u32(&bad_call, 0); put_u32(&bad_call, 0); put_u32(&bad_call, 0); put_u32(&bad_call, 0);
+    put_u32(&bad_call, 1);
+    put_u32(&bad_call, 11); put_bytes(&bad_call, "bad_noalloc", 11);
+    put_u8(&bad_call, 1); put_u8(&bad_call, ABI_PLAIN_I64); put_u8(&bad_call, VM_EXTERN_NOALLOC);
+    put_u8(&bad_call, ABI_PLAIN_I64);
+    put_u32(&bad_call, 1);
+    put_u32(&bad_call, 3); put_u16(&bad_call, 0); put_u8(&bad_call, TY_I32); put_u8(&bad_call, 0);
+    put_u32(&bad_call, NO_SHADOW); put_u32(&bad_call, 0); put_u32(&bad_call, 0); put_u32(&bad_call, 0);
+    put_u32(&bad_call, 1); put_u64(&bad_call, 0);
+    put_u32(&bad_call, 1); put_u32(&bad_call, 0);
+    put_u8(&bad_call, TY_I64);
+    put_u32(&bad_call, 0);
+    put_u32(&bad_call, 4);
+    put_instr(&bad_call, OP_CONST64, 0, 0, 0, 0, 0);
+    put_instr(&bad_call, OP_EXTERN_C_CALL, 1, 1, 1, 0, 0);
+    put_instr(&bad_call, OP_CAST, CAST_TRUNC, (8 << 8) | 4, 2, 1, 0);
+    put_instr(&bad_call, OP_RET, 1, 0, 0, 2, 0);
+
+    stag_rt_t *rt = stag_rt_init();
+    size_t outer_mark = stag_rt_ffi_enter(rt);
+    (void)outer_mark;
+    stag_vm_module_t *bmod = NULL;
+    char *err = NULL;
+    assert(stag_vm_load(bad_call.data, bad_call.len, &bmod, &err) == STAG_VM_OK);
+    free(bad_call.data);
+    void *bad_ptr = NULL;
+    int64_t (*bfp)(int64_t) = host_call_str_new_for_test;
+    memcpy(&bad_ptr, &bfp, sizeof bad_ptr);
+    assert(stag_vm_register_extern(bmod, "bad_noalloc", bad_ptr) == STAG_VM_OK);
+    assert(stag_vm_init(bmod, rt) == STAG_VM_OK);
+    int32_t rc = 0;
+    (void)stag_vm_run_entry(bmod, NULL, &rc);
+    _exit(0);
+}
+
 static void test_noalloc_extern_and_flags(void) {
     /* Invalid extern flags and reserved stag_host_ prefix must be rejected at load time. */
     {
@@ -2461,51 +2787,37 @@ static void test_noalloc_extern_and_flags(void) {
     assert(stag_str_len(outer_pin) == 6 && !memcmp(stag_str_data(outer_pin), "pinned", 6));
 
     /* Inside outer FFI -> VM re-entry, a misannotated noalloc extern calling
-       stag_str_new (even with len == 0) must abort with SIGABRT. */
+       stag_str_new (even with len == 0) must abort. */
     {
-        buf_t bad_call = {0};
-        put_header(&bad_call, 0, 1, 0);
-        put_u32(&bad_call, 0); put_u32(&bad_call, 0); put_u32(&bad_call, 0); put_u32(&bad_call, 0);
-        put_u32(&bad_call, 1);
-        put_u32(&bad_call, 11); put_bytes(&bad_call, "bad_noalloc", 11);
-        put_u8(&bad_call, 1); put_u8(&bad_call, ABI_PLAIN_I64); put_u8(&bad_call, VM_EXTERN_NOALLOC);
-        put_u8(&bad_call, ABI_PLAIN_I64);
-        put_u32(&bad_call, 1);
-        put_u32(&bad_call, 3); put_u16(&bad_call, 0); put_u8(&bad_call, TY_I32); put_u8(&bad_call, 0);
-        put_u32(&bad_call, NO_SHADOW); put_u32(&bad_call, 0); put_u32(&bad_call, 0); put_u32(&bad_call, 0);
-        put_u32(&bad_call, 1); put_u64(&bad_call, 0);
-        put_u32(&bad_call, 1); put_u32(&bad_call, 0);
-        put_u8(&bad_call, TY_I64);
-        put_u32(&bad_call, 0);
-        put_u32(&bad_call, 4);
-        put_instr(&bad_call, OP_CONST64, 0, 0, 0, 0, 0);
-        put_instr(&bad_call, OP_EXTERN_C_CALL, 1, 1, 1, 0, 0);
-        put_instr(&bad_call, OP_CAST, CAST_TRUNC, (8 << 8) | 4, 2, 1, 0);
-        put_instr(&bad_call, OP_RET, 1, 0, 0, 2, 0);
-
-        stag_vm_module_t *bmod = NULL;
-        assert(stag_vm_load(bad_call.data, bad_call.len, &bmod, &err) == STAG_VM_OK);
-        free(bad_call.data);
-        void *bad_ptr = NULL;
-        int64_t (*bfp)(int64_t) = host_call_str_new_for_test;
-        memcpy(&bad_ptr, &bfp, sizeof bad_ptr);
-        assert(stag_vm_register_extern(bmod, "bad_noalloc", bad_ptr) == STAG_VM_OK);
-        assert(stag_vm_init(bmod, rt) == STAG_VM_OK);
-
         fflush(stdout);
+#ifdef _WIN32
+        wchar_t exe[MAX_PATH];
+        DWORD elen = GetModuleFileNameW(NULL, exe, MAX_PATH);
+        assert(elen > 0 && elen < MAX_PATH);
+        wchar_t cmd[MAX_PATH + 64];
+        swprintf(cmd, sizeof cmd / sizeof cmd[0], L"\"%ls\" --child-bad-noalloc", exe);
+        STARTUPINFOW si = {0};
+        si.cb = sizeof si;
+        PROCESS_INFORMATION pi = {0};
+        assert(CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+        assert(WaitForSingleObject(pi.hProcess, INFINITE) == WAIT_OBJECT_0);
+        DWORD code = 0;
+        assert(GetExitCodeProcess(pi.hProcess, &code));
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        assert(code != 0);
+#else
         pid_t pid = fork();
         assert(pid >= 0);
         if (pid == 0) {
             struct rlimit core = {0, 0};
             if (setrlimit(RLIMIT_CORE, &core)) _exit(2);
-            int32_t rc = 0;
-            (void)stag_vm_run_entry(bmod, NULL, &rc);
-            _exit(0);
+            run_bad_noalloc_child();
         }
         int status = 0;
         assert(waitpid(pid, &status, 0) == pid);
         assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
-        stag_vm_destroy(bmod);
+#endif
     }
 
     stag_rt_ffi_leave(rt, outer_mark);
@@ -2514,7 +2826,20 @@ static void test_noalloc_extern_and_flags(void) {
     puts("  [ok] VM_EXTERN_NOALLOC, duplicate extern rejection, and suspended re-entry guard");
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--child-bad-noalloc") == 0) {
+        run_bad_noalloc_child();
+        return 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "--emit-smoke-svm") == 0) {
+        buf_t b = make_simple_ret42();
+        FILE *f = fopen(argv[2], "wb");
+        assert(f != NULL);
+        assert(fwrite(b.data, 1, b.len, f) == b.len);
+        fclose(f);
+        free(b.data);
+        return 0;
+    }
     puts("Running C11 Tier-0 VM unit & stress tests...");
     test_malformed_bytecode();
     test_lifecycle_and_double_init();
@@ -2532,11 +2857,15 @@ int main(void) {
     test_pthread_multi_runtime_concurrency();
     test_deep_nontail_and_region_exit_guard();
     test_ffi_trampoline_full_abi();
+    test_ffi_mixed_0_to_10_and_reserved_setjmp();
     test_pointer_conflicts_and_mutator_guards();
     test_same_frame_region_exit_and_depth_limit();
     test_nested_reentry_exn_rethrow();
     test_fn_sig_and_atomic_tier_slot();
     test_noalloc_extern_and_flags();
+    if (argc == 3 && strcmp(argv[1], "--test-dll") == 0) {
+        test_dll_symbol_lookup(argv[2]);
+    }
     puts("All C11 Tier-0 VM unit & stress tests passed!");
     return 0;
 }

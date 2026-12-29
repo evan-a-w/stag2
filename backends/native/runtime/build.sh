@@ -18,7 +18,10 @@ case "${STAG_TARGET:-}" in
     flags+=(--target="$STAG_TARGET")
     ;;
   "")
-    flags+=(-fPIC)
+    case "$(uname -s)" in
+      MSYS*|MINGW*|CYGWIN*) ;;
+      *) flags+=(-fPIC) ;;
+    esac
     ;;
   *)
     flags+=(--target="$STAG_TARGET" -fPIC)
