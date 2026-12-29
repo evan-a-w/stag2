@@ -131,10 +131,120 @@ let run (_ : unit) =
         let ir = Native_ir.Opt.run enabled Samples.suite in
         let render fs = Core.List.concat (Jobs.exports_symbols_for target pool syms (Jobs.split 20 fs)) in
         let units r = Native_llvm.Emit.units_with_symbols_for target syms enabled r 4 source ir in
-        match Core.List.equal String.equal (units None) (units (Some render)) with
-        | true -> ()
-        | false -> raise (Failure "Parallel emission with symbols changed split LLVM modules"))
+        let expected_multi = units None in
+        (match Core.List.equal String.equal expected_multi (units (Some render)) with
+         | true -> ()
+         | false -> raise (Failure "Parallel emission with symbols changed split LLVM modules"));
+        let expected_single =
+          [Native_llvm.Emit.program_with_symbols_for target syms
+             (Native_llvm.Emit.local_batch_for target syms) ir]
+        in
+        let serial_single = Jobs.compile_for target 1 (Jobs.Fixed 1) syms source enabled Samples.suite in
+        let parallel_single =
+          Jobs.compile_with_pool_for target pool (Jobs.split 20) (Jobs.Fixed 1) syms source enabled Samples.suite
+        in
+        (match Core.List.equal String.equal expected_single serial_single.units,
+               Core.List.equal String.equal expected_single parallel_single.units with
+         | true, true -> ()
+         | _ -> raise (Failure "Fused single-unit compile_for changed LLVM output"));
+        let serial_multi = Jobs.compile_for target 1 (Jobs.Fixed 4) syms source enabled Samples.suite in
+        let parallel_multi =
+          Jobs.compile_with_pool_for target pool (Jobs.split 20) (Jobs.Fixed 4) syms source enabled Samples.suite
+        in
+        (match Core.List.equal String.equal expected_multi serial_multi.units,
+               Core.List.equal String.equal expected_multi parallel_multi.units with
+         | true, true -> ()
+         | _ -> raise (Failure "Fused multi-unit compile_for changed split LLVM modules")))
         [false; true])
-      [Native_llvm.Target_os.Unix; Native_llvm.Target_os.Windows])
+      [Native_llvm.Target_os.Unix; Native_llvm.Target_os.Windows];
+    (* Verify that both serial and parallel fused compile_for reject invalid IR
+       (per-function SSA errors and cross-batch C extern ABI mismatches) with Invalid_argument. *)
+    let module X = Native_ir.Instr in
+    let module T = Native_ir.Ty in
+    let module E = Native_ir.Terminator in
+    let module B = Native_ir.Block in
+    let module F = Native_ir.Func in
+    let module P = Native_ir.Program in
+    let mk_fn id ret blocks : F.t =
+      {id = id; blocks = blocks; ret_ty = ret; slots = []; exceptions = []; uses_caller_region = false}
+    in
+    let mk_block id params body term : B.t = {id = id; params = params; body = body; term = term} in
+    let bad_ssa : P.t = {
+      functions = [mk_fn 0 (Some T.I32) [mk_block 0 [] [] (E.Return (Some 99))]];
+      entry = 0; statics = []; globals = []; exceptions = [];
+    } in
+    let sig1 : X.c_sig = {params = [X.Plain T.I32]; result = Some (X.Plain T.I32); noalloc = false} in
+    let sig2 : X.c_sig = {params = [X.Plain T.I64]; result = Some (X.Plain T.I32); noalloc = false} in
+    let bad_extern : P.t = {
+      functions = [
+        mk_fn 0 (Some T.I32) [mk_block 0 [] [X.def 0 T.I32 (X.Const_i32 0)] (E.Return (Some 0))];
+        mk_fn 1 (Some T.I32) [mk_block 0 [(0, T.I32)] [X.def 1 T.I32 (X.Extern_c_call ("conflict_c", sig1, [0]))] (E.Return (Some 1))];
+        mk_fn 2 (Some T.I32) [mk_block 0 [(0, T.I64)] [X.def 1 T.I32 (X.Extern_c_call ("conflict_c", sig2, [0]))] (E.Return (Some 1))];
+      ];
+      entry = 0; statics = []; globals = []; exceptions = [];
+    } in
+    let must_reject label prog =
+      Core.List.iter (fun enabled ->
+        (match Jobs.compile_for Native_llvm.Target_os.Unix 1 (Jobs.Fixed 1) Native_ir.Symbols.empty source enabled prog with
+         | _ -> raise (Failure (Core.String.append "Serial compile_for accepted invalid IR: " label))
+         | exception Invalid_argument _ -> ());
+        (match Jobs.compile_with_pool_for Native_llvm.Target_os.Unix pool (Jobs.split 1) (Jobs.Fixed 1) Native_ir.Symbols.empty source enabled prog with
+         | _ -> raise (Failure (Core.String.append "Parallel compile_for accepted invalid IR: " label))
+         | exception Invalid_argument _ -> ()))
+        [false; true]
+    in
+    must_reject "undefined register" bad_ssa;
+    must_reject "cross-batch extern conflict" bad_extern;
+    (* Verify cross-batch leaf inlining slices both Verify and Symbols over
+       (fin.prepared + fin.leaves): caller in batch A calls inlinable leaf in
+       batch B whose body references Global_addr, Static_addr, Fn_addr, and
+       Exn_tag absent from batch A, using custom canonical Symbols.t. *)
+    let leaf_prog : P.t = {
+      functions = [
+        mk_fn 0 (Some T.I32) [
+          mk_block 0 [] [X.def 0 T.I32 (X.Direct_call (1, [], Some T.I32))] (E.Return (Some 0))];
+        mk_fn 1 (Some T.I32) [
+          mk_block 0 [] [
+            X.def 0 (T.Ptr T.Raw) (X.Global_addr 0);
+            X.def 1 (T.Ptr T.Gc) (X.Static_addr 0);
+            X.def 2 (T.Ptr T.Raw) (X.Fn_addr 2);
+            X.def 3 T.I64 (X.Exn_tag X.first_user_exn_tag);
+            X.effect (X.Opaque 0);
+            X.effect (X.Opaque 1);
+            X.effect (X.Opaque 2);
+            X.effect (X.Opaque 3);
+            X.def 4 T.I32 (X.Const_i32 7);
+          ] (E.Return (Some 4))];
+        mk_fn 2 None [mk_block 0 [] [] (E.Return None)];
+      ];
+      entry = 0;
+      globals = [{id = 0; size = 8; bitmap = Native_layout.Bitmap.empty}];
+      statics = [(0, P.Bytes "leaf_static_payload")];
+      exceptions = [(X.first_user_exn_tag, "LeafExn")];
+    } in
+    let leaf_syms =
+      Native_ir.Symbols.of_lists
+        [(0, "caller_entry"); (1, "inlined_leaf"); (2, "leaf_only_target")]
+        [(0, "leaf_only_global")]
+        [(0, "leaf_only_static")]
+    in
+    let leaf_ir = Native_ir.Opt.run true leaf_prog in
+    let leaf_expected_single =
+      [Native_llvm.Emit.program_with_symbols_for Native_llvm.Target_os.Unix leaf_syms
+         (Native_llvm.Emit.local_batch_for Native_llvm.Target_os.Unix leaf_syms) leaf_ir]
+    in
+    let leaf_expected_multi =
+      Native_llvm.Emit.units_with_symbols_for Native_llvm.Target_os.Unix leaf_syms true None 2 source leaf_ir
+    in
+    let leaf_par_single =
+      Jobs.compile_with_pool_for Native_llvm.Target_os.Unix pool (Jobs.split 1) (Jobs.Fixed 1) leaf_syms source true leaf_prog
+    in
+    let leaf_par_multi =
+      Jobs.compile_with_pool_for Native_llvm.Target_os.Unix pool (Jobs.split 1) (Jobs.Fixed 2) leaf_syms source true leaf_prog
+    in
+    (match Core.List.equal String.equal leaf_expected_single leaf_par_single.units,
+           Core.List.equal String.equal leaf_expected_multi leaf_par_multi.units with
+     | true, true -> ()
+     | _ -> raise (Failure "Cross-batch leaf inlining changed LLVM output under custom Symbols")))
 
 let _ = Parallel.Pool.main run

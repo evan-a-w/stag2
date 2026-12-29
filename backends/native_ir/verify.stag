@@ -18,13 +18,15 @@ let returns a b = match a, b with
   | _ -> invalid "return type"
 let unique label ids =
   require label (I.equal (L.length ids) (L.length (L.dedup I.compare ids)))
-let index key xs =
+let index_with key value xs =
   let add m x =
     let id = key x in
     require "negative id" (I.ge id 0);
     require "duplicate id" (Core.Bool.not (M.mem I.compare m id));
-    M.add I.compare m id x
+    M.add I.compare m id (value x)
   in L.fold_left add M.empty xs
+let index key xs = index_with key (fun x -> x) xs
+let index_unit key xs = index_with key (fun _ -> ()) xs
 let storage bytes bitmap =
   require "storage size" (I.gt bytes 0);
   require "bitmap out of bounds" (I.le (Bits.ptrdata_words bitmap) (I.div bytes 8))
@@ -74,29 +76,146 @@ let check_extern seen name (abi : X.c_sig) =
 let check_handlers (f : F.t) =
   let _ = Cfg.analyze_handlers true f in ()
 
-let verify (p : P.t) =
-  let seen = Ptr.make M.empty in
+type fn_sig = list[T.t] * option[T.t]
+
+type context = {
+  entry : int;
+  entry_ret_ty : option[T.t];
+  functions : M.t[int, fn_sig, gc];
+  globals : M.t[int, unit, gc];
+  statics : M.t[int, unit, gc];
+  exceptions : M.t[int, unit, gc];
+}
+
+type slice = {
+  entry : int;
+  functions : list[int * fn_sig];
+  globals : list[int];
+  statics : list[int];
+  exceptions : list[int];
+}
+
+type extern_sig = {
+  name : string;
+  abi : X.c_sig;
+}
+
+type extern_collector = ptr[M.t[string, X.c_sig, gc]]
+
+let create_extern_collector (_ : unit) : extern_collector = Ptr.make M.empty
+
+let extern_collector_list (seen : extern_collector) =
+  L.map (fun pair -> match pair with name, abi -> {name = name; abi = abi}) (M.to_list seen.*)
+
+let verify_header (p : P.t) : context =
   let functions = index (fun (f : F.t) -> f.id) p.functions in
   let fn id =
     match M.find I.compare functions id with
     | None -> invalid "unknown function"
     | Some f -> require "missing entry block" (Core.Bool.not (L.is_empty f.blocks)); f
   in
-  let globals = index (fun (g : P.global) -> storage g.size g.bitmap; g.id) p.globals in
-  let statics = index (fun pair -> match pair with
+  let globals = index_unit (fun (g : P.global) -> storage g.size g.bitmap; g.id) p.globals in
+  let statics = index_unit (fun pair -> match pair with
     | id, P.Bytes _ -> id
     | id, P.Closure k ->
       (match F.params (fn k) with Cons *(T.Ptr T.Gc, _) -> () | _ -> invalid "missing closure parameter");
       id) p.statics in
-  let exceptions = index (fun pair -> match pair with id, _ -> require "builtin exception" (I.ge id X.first_user_exn_tag);
+  let exceptions = index_unit (fun pair -> match pair with id, _ -> require "builtin exception" (I.ge id X.first_user_exn_tag);
     require "exception id" (I.le id 4294967295); id) p.exceptions in
   let entry = fn p.entry in
   require "entry caller region" (Core.Bool.not entry.uses_caller_region);
   require "entry arguments" (L.is_empty (F.params entry));
   (match entry.ret_ty with None | Some T.I32 -> () | _ -> invalid "entry result");
-  let check (f : F.t) =
+  let fn_sigs = M.of_list I.compare (L.map (fun (f : F.t) ->
     require "missing entry block" (Core.Bool.not (L.is_empty f.blocks));
-    let slots = index (fun (s : Stack_slot.t) ->
+    (f.id, (F.params f, f.ret_ty))) p.functions) in
+  {
+    entry = p.entry;
+    entry_ret_ty = entry.ret_ty;
+    functions = fn_sigs;
+    globals = globals;
+    statics = statics;
+    exceptions = exceptions;
+  }
+
+let entry_ret_ty (ctx : context) = ctx.entry_ret_ty
+
+let fn_signature (ctx : context) id =
+  match M.find I.compare ctx.functions id with
+  | None -> invalid "unknown function"
+  | Some sig_ -> sig_
+
+let slice_for_functions (ctx : context) extra_fns functions : slice =
+  let fns = Ptr.make M.empty in
+  let globals = Ptr.make M.empty in
+  let statics = Ptr.make M.empty in
+  let exceptions = Ptr.make M.empty in
+  let add_fn id =
+    match M.mem I.compare fns.* id with
+    | true -> ()
+    | false ->
+      match M.find I.compare ctx.functions id with
+      | None -> ()
+      | Some sig_ -> fns.* <- M.add I.compare fns.* id sig_
+  in
+  let add_unit src dst id =
+    match M.mem I.compare dst.* id with
+    | true -> ()
+    | false ->
+      match M.mem I.compare src id with
+      | false -> ()
+      | true -> dst.* <- M.add I.compare dst.* id ()
+  in
+  L.iter add_fn extra_fns;
+  L.iter (fun (f : F.t) ->
+    add_fn f.id;
+    L.iter (fun (b : B.t) ->
+      L.iter (fun (i : X.t) ->
+        match i.op with
+        | X.Fn_addr id | X.Direct_call (id, _, _) -> add_fn id
+        | X.Global_addr id -> add_unit ctx.globals globals id
+        | X.Static_addr id -> add_unit ctx.statics statics id
+        | X.Exn_tag id -> add_unit ctx.exceptions exceptions id
+        | _ -> ()) b.body;
+      match b.term with
+      | E.Tail_call (E.Direct id, _) -> add_fn id
+      | _ -> ()) f.blocks) functions;
+  let keys m = L.map (fun pair -> match pair with id, _ -> id) (M.to_list m) in
+  {
+    entry = ctx.entry;
+    functions = M.to_list fns.*;
+    globals = keys globals.*;
+    statics = keys statics.*;
+    exceptions = keys exceptions.*;
+  }
+
+let context_of_slice (s : slice) : context =
+  let functions = M.of_list I.compare s.functions in
+  let entry_ret_ty =
+    match M.find I.compare functions s.entry with
+    | Some (_, rt) -> rt
+    | None -> None
+  in
+  let unit_map xs = M.of_list I.compare (L.map (fun id -> (id, ())) xs) in
+  {
+    entry = s.entry;
+    entry_ret_ty = entry_ret_ty;
+    functions = functions;
+    globals = unit_map s.globals;
+    statics = unit_map s.statics;
+    exceptions = unit_map s.exceptions;
+  }
+
+let verify_function_collecting (seen : extern_collector) (ctx : context) (f : F.t) =
+  require "missing entry block" (Core.Bool.not (L.is_empty f.blocks));
+  (match fn_signature ctx f.id with
+   | expected_params, expected_ret ->
+     require "function parameters" (L.equal T.equal expected_params (F.params f));
+     returns expected_ret f.ret_ty);
+  (match I.equal f.id ctx.entry with
+   | true -> require "entry caller region" (Core.Bool.not f.uses_caller_region)
+   | false -> ());
+  let slots = index (fun (s : Stack_slot.t) ->
       storage s.size s.bitmap;
       require "alignment" (I.gt s.align 0);
       require "alignment" (I.equal 0 (I.band s.align (I.pred s.align)));
@@ -165,14 +284,14 @@ let verify (p : P.t) =
           | X.Const_f32 n -> require "float bits" (I.ge n 0); require "float bits" (I.le n (T.mask T.I32)); Some T.F32
           | X.Const_f64 _ -> Some T.F64
           | X.Null_ptr a -> Some (T.Ptr a)
-          | X.Fn_addr id -> let _ = fn id in Some raw
-          | X.Static_addr id -> require "static" (M.mem I.compare statics id); Some gc
-          | X.Global_addr id -> require "global" (M.mem I.compare globals id); Some raw
+          | X.Fn_addr id -> let _ = fn_signature ctx id in Some raw
+          | X.Static_addr id -> require "static" (M.mem I.compare ctx.statics id); Some gc
+          | X.Global_addr id -> require "global" (M.mem I.compare ctx.globals id); Some raw
           | X.Exn_tag id ->
             require "exception tag" (I.ge id 0);
             (match I.lt id X.first_user_exn_tag with
              | true -> ()
-             | false -> require "unknown exception" (M.mem I.compare exceptions id));
+             | false -> require "unknown exception" (M.mem I.compare ctx.exceptions id));
             Some T.I64
           | X.Stack_slot_addr id -> require "slot" (M.mem I.compare slots id); Some raw
           | X.Exn_slot_addr id -> require "handler" (M.mem I.compare handlers id); Some raw
@@ -207,7 +326,7 @@ let verify (p : P.t) =
           | X.Checkpoint x -> same (ty x) T.I64; None
           | X.Region_exit x -> same (ty x) T.I64; None
           | X.Direct_call (id, xs, t) ->
-            let target = fn id in call (F.params target) (L.map ty xs); returns target.ret_ty t; t
+            (match fn_signature ctx id with ps, rt -> call ps (L.map ty xs); returns rt t; t)
           | X.Indirect_call (x, xs, t) -> same (ty x) raw; let _ = L.map ty xs in t
           | X.Runtime_call (r, xs) ->
             (match X.signature r with ts, t -> call (L.map X.abi_ty ts) (L.map ty xs); Core.Option.map X.abi_ty t)
@@ -252,12 +371,27 @@ let verify (p : P.t) =
         L.iter escape args;
         let ts = L.map ty args in
         match callee with
-        | E.Direct id -> let target = fn id in call (F.params target) ts; returns target.ret_ty f.ret_ty
+        | E.Direct id ->
+          (match fn_signature ctx id with ps, rt -> call ps ts; returns rt f.ret_ty)
         | E.Indirect (x, t) -> escape x; same (ty x) raw; returns t f.ret_ty
     in
     L.iter block f.blocks;
     check_handlers f
-  in
-  L.iter check p.functions
+
+let verify_batch (ctx : context) functions =
+  let seen = create_extern_collector () in
+  L.iter (verify_function_collecting seen ctx) functions;
+  extern_collector_list seen
+
+let verify_function (ctx : context) (f : F.t) = verify_batch ctx [f]
+
+let merge_externs (groups : list[list[extern_sig]]) =
+  let seen = create_extern_collector () in
+  L.iter (L.iter (fun (e : extern_sig) -> check_extern seen e.name e.abi)) groups
+
+let verify (p : P.t) =
+  let ctx = verify_header p in
+  let _ = verify_batch ctx p.functions in
+  ()
 
 let program p = match verify p with () -> Ok () | exception Invalid_argument msg -> Error msg

@@ -9,9 +9,20 @@ module P = Native_ir.Program
 
 type linkage = Definition | Inline | Declaration
 
-type info = {
-  fn : F.t; weight : int; calls : list[int]; addresses : list[int];
-  globals : list[int]; statics : list[int]; foreign : bool;
+type summary = {
+  id : int;
+  weight : int;
+  calls : list[int];
+  addresses : list[int];
+  globals : list[int];
+  statics : list[int];
+  foreign : bool;
+}
+
+type summary_shard = {
+  functions : list[linkage * int];
+  globals : list[P.global];
+  statics : list[int * P.static_data];
 }
 
 type shard = {
@@ -20,10 +31,15 @@ type shard = {
   statics : list[int * P.static_data];
 }
 
+let inline_weight_limit = 26
+
+let is_inline_candidate (s : summary) =
+  match s.foreign with true -> false | false -> I.le s.weight inline_weight_limit
+
 let block_weight (b : B.t) = I.succ (L.length b.body)
 let weight (fn : F.t) = L.fold_left (fun total b -> I.add total (block_weight b)) 1 fn.blocks
 
-let describe (fn : F.t) =
+let describe_summary (fn : F.t) : summary =
   let calls = Ptr.make [] in
   let addresses = Ptr.make [] in
   let globals = Ptr.make [] in
@@ -45,8 +61,8 @@ let describe (fn : F.t) =
     I.add total (block_weight b)
   in
   let w = L.fold_left block 1 fn.blocks in
-  {fn = fn; weight = w; calls = L.rev calls.*; addresses = addresses.*;
-   globals = globals.*; statics = statics.*; foreign = foreign.*}
+  {id = fn.id; weight = w; calls = L.dedup I.compare calls.*; addresses = L.dedup I.compare addresses.*;
+   globals = L.dedup I.compare globals.*; statics = L.dedup I.compare statics.*; foreign = foreign.*}
 
 (* Bound object-file fanout and linker argument size on every host. *)
 let max_units = 256
@@ -64,8 +80,8 @@ let bucket_of key modulus =
    the entry point (and foreign calls when optimising, for C bitcode inlining).
    Empty buckets are omitted, and every shard sorts definitions and references
    by canonical symbol string for DFS-order-independent LLVM IR. *)
-let partition_with_symbols (symbols : Native_ir.Symbols.t) optimise requested (source : int -> string) (p : P.t) =
-  let items = L.map describe p.functions in
+let partition_summaries_with_symbols (symbols : Native_ir.Symbols.t) optimise requested
+    (source : int -> string) entry p_globals p_statics (items : list[summary]) : list[summary_shard] =
   (match I.gt requested 0 with
    | true -> ()
    | false -> raise (Invalid_argument "codegen unit count must be positive"));
@@ -74,15 +90,15 @@ let partition_with_symbols (symbols : Native_ir.Symbols.t) optimise requested (s
   let global_sym id = Native_ir.Symbols.global_name symbols id in
   let static_sym id = Native_ir.Symbols.static_name symbols id in
   let owners : H.t[int,int] = H.create 64 in
-  let index : H.t[int,info] = H.create 64 in
-  let place unit_id (x : info) = H.set owners x.fn.id unit_id in
-  let modules : H.t[string,list[info]] = H.create 64 in
-  let collect (x : info) =
-    H.set index x.fn.id x;
-    match I.equal count 1, I.equal p.entry x.fn.id, optimise, x.foreign with
+  let index : H.t[int,summary] = H.create 64 in
+  let place unit_id (x : summary) = H.set owners x.id unit_id in
+  let modules : H.t[string,list[summary]] = H.create 64 in
+  let collect (x : summary) =
+    H.set index x.id x;
+    match I.equal count 1, I.equal entry x.id, optimise, x.foreign with
     | true, _, _, _ | _, true, _, _ | _, _, true, true -> place 0 x
     | _ ->
-      let key = source x.fn.id in
+      let key = source x.id in
       let rest = match H.find modules key with None -> [] | Some xs -> xs in
       H.set modules key (Cons (Box.make (x, rest)))
   in
@@ -95,27 +111,27 @@ let partition_with_symbols (symbols : Native_ir.Symbols.t) optimise requested (s
      let assign pair =
        match pair with file_key, xs ->
        let base = bucket_of file_key worker_buckets in
-       let file_weight = L.fold_left (fun n (x : info) -> I.add n x.weight) 0 xs in
+       let file_weight = L.fold_left (fun n (x : summary) -> I.add n x.weight) 0 xs in
        match I.gt file_weight split_threshold, I.gt worker_buckets 1 with
        | false, _ | _, false ->
          let bucket = I.succ base in
          L.iter (place bucket) xs
        | true, true ->
          let k = I.min worker_buckets (I.div (I.add file_weight (I.pred file_split_target)) file_split_target) in
-         L.iter (fun (x : info) ->
-           let sub = bucket_of (fn_sym x.fn.id) k in
+         L.iter (fun (x : summary) ->
+           let sub = bucket_of (fn_sym x.id) k in
            let bucket = I.succ (I.rem (I.add base sub) worker_buckets) in
            place bucket x) xs
      in
      L.iter assign (H.to_list modules));
   let owned = Array.init count (fun _ -> []) in
-  L.iter (fun (x : info) ->
-    let i = H.find_exn owners x.fn.id in
+  L.iter (fun (x : summary) ->
+    let i = H.find_exn owners x.id in
     owned.[i] <- Cons (Box.make (x, owned.[i]))) items;
   let globals = H.create 64 in
   let statics = H.create 64 in
-  L.iter (fun (g : P.global) -> H.set globals g.id g) p.globals;
-  L.iter (fun pair -> match pair with id,value -> H.set statics id value) p.statics;
+  L.iter (fun (g : P.global) -> H.set globals g.id g) p_globals;
+  L.iter (fun pair -> match pair with id,value -> H.set statics id value) p_statics;
   let ordered_by key_of table =
     L.sort (fun a b ->
       match a, b with (i, _), (j, _) ->
@@ -123,7 +139,7 @@ let partition_with_symbols (symbols : Native_ir.Symbols.t) optimise requested (s
       | 0 -> I.compare i j
       | c -> c) (H.to_list table)
   in
-  let build i definitions =
+  let build i definitions : summary_shard =
     let functions : H.t[int,linkage] = H.create 64 in
     let data = H.create 16 in
     let storage = H.create 16 in
@@ -132,28 +148,28 @@ let partition_with_symbols (symbols : Native_ir.Symbols.t) optimise requested (s
       | true -> ()
       | false -> H.set functions id Declaration
     in
-    let scan (x : info) =
+    let scan (x : summary) =
       L.iter reference x.calls;
       L.iter reference x.addresses;
       L.iter (fun id -> H.set data id (H.find_exn statics id)) x.statics;
       L.iter (fun id -> H.set storage id (H.find_exn globals id)) x.globals
     in
-    L.iter (fun (x : info) -> H.set functions x.fn.id Definition) definitions;
+    L.iter (fun (x : summary) -> H.set functions x.id Definition) definitions;
     (match i with
      | 0 -> L.iter (fun pair -> match pair with
          | _, P.Closure id -> reference id
-         | _, P.Bytes _ -> ()) p.statics
+         | _, P.Bytes _ -> ()) p_statics
      | _ -> ());
     (* Copy only direct callees of real definitions. Copies add references
        but never trigger another round of copying. *)
     let candidate id =
       let x = H.find_exn index id in
-      match H.find functions id, x.foreign, I.le x.weight 26 with
-      | Some Declaration, false, true -> H.set functions id Inline; scan x
+      match H.find functions id, is_inline_candidate x with
+      | Some Declaration, true -> H.set functions id Inline; scan x
       | _ -> ()
     in
-    L.iter (fun (x : info) -> scan x; match optimise with true -> L.iter candidate x.calls | false -> ()) definitions;
-    let entry pair = match pair with id,kind -> (kind, (H.find_exn index id).fn) in
+    L.iter (fun (x : summary) -> scan x; match optimise with true -> L.iter candidate x.calls | false -> ()) definitions;
+    let entry pair = match pair with id,kind -> (kind, id) in
     {functions = L.map entry (ordered_by fn_sym functions);
      globals = L.map (fun pair -> match pair with _,g -> g) (ordered_by global_sym storage);
      statics = ordered_by static_sym data}
@@ -162,6 +178,15 @@ let partition_with_symbols (symbols : Native_ir.Symbols.t) optimise requested (s
     match owned.[i] with [] -> None | xs -> Some (build i xs)
   in
   L.filter_map unit_at (L.init count (fun i -> i))
+
+let partition_with_symbols (symbols : Native_ir.Symbols.t) optimise requested (source : int -> string) (p : P.t) =
+  let fns : H.t[int, F.t] = H.create (I.max (L.length p.functions) 64) in
+  let summaries = L.map (fun (f : F.t) -> H.set fns f.id f; describe_summary f) p.functions in
+  let shards = partition_summaries_with_symbols symbols optimise requested source p.entry p.globals p.statics summaries in
+  L.map (fun (s : summary_shard) ->
+    {functions = L.map (fun pair -> match pair with kind, id -> (kind, H.find_exn fns id)) s.functions;
+     globals = s.globals;
+     statics = s.statics}) shards
 
 let partition optimise requested source (p : P.t) =
   partition_with_symbols Native_ir.Symbols.empty optimise requested (fun id -> I.to_string (source id)) p
