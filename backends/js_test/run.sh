@@ -806,6 +806,6 @@ check_stdin "$host" "$compiler" run stdin_io.stag
   cd "$project"
   touch stag-project
   printf '(executable (name stdin_io))\n' > stag
-  check_stdin "$host" "$build_driver" exec stdin_io
+  check_stdin "$host" "$build_driver" exec --interpreter stdin_io
 )
 echo 'JS byte strings, overflow, deep calls, alternative bindings and collections passed'

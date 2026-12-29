@@ -21,6 +21,9 @@ for source in runtime/stag_{heap,stack,gc,exn,prim,rt_symbols}.c jit/host.c; do
     objects+=("$object")
     modules+=("$module")
 done
+# Checkpoint harness is AOT-only; ORC JIT supplies its own stag2_checkpoint symbol.
+clang "${flags[@]}" -c runtime/stag_checkpoint.c -o "$tmp/stag_checkpoint.o"
+objects+=("$tmp/stag_checkpoint.o")
 llvm-ar rcsD "$tmp/libstag_rt.a" "${objects[@]}"
 llvm-link "${modules[@]}" -o "$tmp/stag_rt.bc"
 mv "$tmp/libstag_rt.a" "$tmp/stag_rt.bc" "$out/"

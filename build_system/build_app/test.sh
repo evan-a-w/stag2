@@ -131,7 +131,7 @@ run_build promote
   reject invalid-project test
   printf '(test_timeout slow interpreter 1ms)\n' > stag-project
   printf 'let loop n = match Int.equal n 0 with true -> () | false -> loop (Int.sub n 1)\nlet%%expect_test "bounded" = loop 100000\n' > slow/example.stag
-  reject test-timeout test slow
+  reject test-timeout test --interpreter slow
   run_build test --js slow
 
   # A finite worker delay also bounds the test if the coordinator loses the deadline.
@@ -278,8 +278,10 @@ STAG
   run_build test both
   test ! -e _stag/both/b.stag.corrected
   echo '(library (name shared) (compiled_only))' > shared/stag
-  run_build test shared | grep -Fq 'tests skipped'
+  run_build test --interpreter shared | grep -Fq 'tests skipped'
   cmp expected-library _stag/shared/values.stag.corrected
+  # Default --native runs (compiled_only) tests instead of skipping them.
+  reject 'expect-mismatch' test shared
 )
 
 # A stale generated interface follows the same guarded promotion as tests.
@@ -341,6 +343,8 @@ let arg x = Int.add x 1
 let%bench "cases" n in [arg 2; js_only 3] = Int.mul n 2
 let%bench "other" = 1
 STAG
+  run_build exec --interpreter demo > actual
+  test "$(cat actual)" = 123
   run_build exec demo > actual
   test "$(cat actual)" = 123
   run_build compile --target=llvm -o demo.ll demo
@@ -357,8 +361,13 @@ STAG
     reject 'main.stag:2:17: unsupported-external:' bench 'cases/js_only 3'
     check_entries 1
   done
+  run_build bench --jit 'cases/arg 2' >out
+  grep -Fq 'demo/cases/arg 2 ' out
+  run_build bench --interpreter 'cases/arg 2' >out
+  grep -Fq 'demo/cases/arg 2 ' out
   echo 'let final = print_int (js_only 42)' >>main.stag
   run_build compile --target=js -o demo.mjs demo
+  reject 'main.stag:2:17: unsupported-external:' exec --interpreter demo
   reject 'main.stag:2:17: unsupported-external:' exec demo
   test ! -s out
   reject 'main.stag:2:17: unsupported-external:' compile --target=llvm -o bad.ll demo
@@ -368,6 +377,7 @@ STAG
 external foreign : int -> int = "identity" [@@js]
 let%expect_test "use js" = print_int (foreign 42); [%expect {| 42 |}]
 STAG
+  reject 'main.stag:2:39: unsupported-external:' test --interpreter checks
   reject 'main.stag:2:39: unsupported-external:' test checks
   reject 'main.stag:2:39: unsupported-external:' test --jit checks
   run_build test --js checks
@@ -530,7 +540,7 @@ STAG
     echo 'let%expect_test "b" = print_int 2; [%expect {| 2 |}]' > "$target/b.stag"
   done
   printf 'late\nearly\n' > expected
-  for backend in '' --js --jit; do
+  for backend in '' --native --interpreter --js --jit; do
     for jobs in 2 4; do
       run_build test $backend -j "$jobs" late early >actual
       cmp expected actual
@@ -541,12 +551,12 @@ STAG
   for target in early late; do
     echo 'let%expect_test "mismatch" = print_int 7; [%expect {| 0 |}]' > "$target/b.stag"
   done
-  reject expect-mismatch test -j 1 late early
+  reject expect-mismatch test --interpreter -j 1 late early
   cp err serial-errors
   for target in early late; do
     mv "_stag/$target/b.stag.corrected" "$target/serial"
   done
-  reject expect-mismatch test -j 4 late early
+  reject expect-mismatch test --interpreter -j 4 late early
   cmp serial-errors err
   for target in early late; do
     cmp "$target/serial" "_stag/$target/b.stag.corrected"
@@ -561,6 +571,7 @@ STAG
   cd "$scratch"
   mkdir deadlines delay
   echo '(test_timeout deadlines jit 2s)' >stag-project
+  echo '(test_timeout deadlines native 2s)' >>stag-project
   echo '(library (name delay) (c_sources delay.c))' >delay/stag
   echo '(test (name deadlines) (libraries delay))' >deadlines/stag
   cat >delay/delay.c <<'C'
@@ -575,12 +586,14 @@ C
 let%expect_test "bounded" = print_int (Delay.Api.finite_delay 5000); [%expect {| 0 |}]
 STAG
   echo 'let%expect_test "mismatch" = print_int 7; [%expect {| 0 |}]' >deadlines/b.stag
-  for jobs in 1 2; do
-    reject 'timed out' test --jit -j "$jobs" deadlines
-    grep -q 'expect-mismatch' err
-    mv _stag/deadlines/b.stag.corrected "correction-$jobs"
+  for backend in --jit --native; do
+    for jobs in 1 2; do
+      reject 'timed out' test "$backend" -j "$jobs" deadlines
+      grep -q 'expect-mismatch' err
+      mv _stag/deadlines/b.stag.corrected "correction-$jobs"
+    done
+    cmp correction-1 correction-2
   done
-  cmp correction-1 correction-2
 )
 
 # A native cache hit replays both files with one visible setup, even
@@ -807,7 +820,7 @@ let advise (tree : Stag.Located.t) =
 let answer = let%apply.advise total = 42 in total
 let _ = print_int answer
 STAG
-  cold=$(run_build exec located 2>cold.err)
+  cold=$(run_build exec --interpreter located 2>cold.err)
   test "$cold" = 42
   grep -Eq 'main\.stag:8:39: macro-warning: check value$' cold.err
   grep -Eq 'main\.stag:8:31: note: binding here$' cold.err
@@ -829,7 +842,12 @@ STAG
       test "$entry" -ef "retained/${entry##*/}"
     done
   }
-  check_warm t2 exec located
+  check_warm t2 exec --interpreter located
+  test "$(cat warm.out)" = "$cold"
+  run_build exec located >native.out 2>native.err
+  test "$(cat native.out)" = "$cold"
+  cmp cold.err native.err
+  check_warm t3 exec located
   test "$(cat warm.out)" = "$cold"
   for target in js llvm; do
     export STAG_CACHE_DIR="$PWD/cache-$target"
@@ -853,16 +871,21 @@ STAG
   test "$(wc -l < cold.err)" -eq 2
   for action in test bench; do
     export STAG_CACHE_DIR="$PWD/cache-$action"
-    args=("$action")
-    if [[ $action == bench ]]; then args+=(--interpreter); fi
+    args=("$action" --interpreter)
     run_build "${args[@]}" >out 2>first.err
     cmp cold.err first.err
     check_warm t2 "${args[@]}"
   done
+  export STAG_CACHE_DIR="$PWD/cache-native-bench"
+  run_build bench >out 2>first.err
+  cmp cold.err first.err
+  check_warm t3 bench
   export STAG_CACHE_DIR="$PWD/cache-jit"
   run_build test --jit checks >out 2>first.err
   cmp cold.err first.err
   check_warm t3 test --jit checks
+  # Single-unit native test shares the exact same t3 entry with --jit.
+  check_warm t3 test checks
 
   # Both test targets own a Check module. Their shared dependency reports once.
   mkdir other
@@ -871,12 +894,12 @@ STAG
     echo 'let result = let%apply.Measures.Values.advise x = 42 in x' >"$dir/check.stag"
   done
   export STAG_CACHE_DIR="$PWD/cache-tests"
-  run_build test checks others 2>cold.err
+  run_build test --interpreter checks others 2>cold.err
   test "$(grep -c 'macro-warning:' cold.err)" -eq 3
   for path in tests/check other/check lib/values; do
     grep -F "$path.stag:" cold.err | grep -Fq 'macro-warning:'
   done
-  check_warm t2 test checks others
+  check_warm t2 test --interpreter checks others
 
   # Reassign the first target's old name to a newly checked client.
   echo '(test (name renamed) (libraries measures))' >tests/stag
@@ -908,14 +931,15 @@ STAG
 let x = .~(Stag.Expr.Lit (Stag.Lit.F32 (-0f32)))
 let _ = print_int (U32.to_int (F32.to_bits x))
 STAG
-  cold=$(run_build exec scalar)
+  cold=$(run_build exec --interpreter scalar)
   test "$cold" = 2147483648
   entries=(cache/v1/t2/*/*.s2bc)
   test "${#entries[@]}" -eq 1
   ln "${entries[0]}" cold-program
-  warm=$(run_build exec scalar)
+  warm=$(run_build exec --interpreter scalar)
   test "$warm" = "$cold"
   test "${entries[0]}" -ef cold-program
+  test "$(run_build exec scalar)" = 2147483648
   cat > main.stag <<'STAG'
 let x = .~(
   let bad = Stag.Pattern.Lit (Stag.Lit.F64 (F64.div 0f64 0f64)) in
@@ -1127,18 +1151,18 @@ STAG
     run_build test $bad suite >/dev/null 2>bad.err || st=$?
     test "$st" -eq 2
   done
-  run_build test -j 2 pure
+  run_build test --interpreter -j 2 pure
   run_build test --jobs=2 -fuel 100000 pure
 
   # prerr_endline parity between interpreter and --js
-  run_build test pure
+  run_build test --interpreter pure
   run_build test --js pure
   # Sandboxed read_file parity between interpreter and --js
   cat > pure/p.stag <<'STAG'
 let%expect_test "fs sandbox" =
   let _ = read_file "stag-project" in ()
 STAG
-  reject 'File I/O is not allowed during compile-time evaluation' test pure
+  reject 'File I/O is not allowed during compile-time evaluation' test --interpreter pure
   reject 'File I/O is not allowed during compile-time evaluation' test --js pure
 
   # Cold and warm runs with --js (-j 1 verifies stateful js_externals isolation!) and -js -j 2
@@ -1199,7 +1223,7 @@ STAG
   test ! -e _stag/tests/a.stag.corrected
 
   printf '(test (name suite) (libraries extlib) (compiled_only))\n' > tests/stag
-  run_build test suite | grep -Fq 'tests skipped (compiled_only)'
+  run_build test --interpreter suite | grep -Fq 'tests skipped (compiled_only)'
   reject 'Uncaught exception A.E' test --js suite
 
   # Initialisation failure
@@ -1243,5 +1267,101 @@ STAG
   test "$st" -eq 2
 )
 rm -rf "$fuel_proj"
+
+# Cached AOT native test/bench/exec, c_sources header invalidation, uniform -j, auto mkdir -p
+(
+  aot_proj=$(mktemp -d)
+  trap 'rm -rf "$aot_proj"' EXIT
+  cd "$aot_proj"
+  export STAG_CACHE=1 STAG_CACHE_DIR="$PWD/cache"
+  touch stag-project
+  mkdir -p clib suite app jsapp
+  cat > clib/val.h <<'H'
+#define C_VAL 100
+H
+  cat > clib/helper.c <<'C'
+#include <stdint.h>
+#include "val.h"
+int64_t get_c_val(void) { return C_VAL; }
+C
+  echo '(library (name clib) (c_sources helper.c))' > clib/stag
+  echo 'external get_c_val : unit -> int = "get_c_val" [@@noalloc]' > clib/api.stag
+
+  echo '(test (name suite) (libraries clib) (compiled_only))' > suite/stag
+  cat > suite/a.stag <<'STAG'
+let%expect_test "c val" = print_int (Clib.Api.get_c_val ()); [%expect {| 100 |}]
+let%bench "c bench" = Clib.Api.get_c_val ()
+STAG
+
+  echo '(executable (name app) (libraries clib))' > app/stag
+  cat > app/main.stag <<'STAG'
+let _ =
+  match argv () with
+  | ["exit"; code] -> exit (match Core.Int.of_string code with Some n -> n | None -> 1)
+  | args -> print_int (Clib.Api.get_c_val ()); Core.List.iter (fun s -> print_string ":"; print_string s) args
+STAG
+
+  echo '(executable (name jsapp) (js_externals ext.mjs))' > jsapp/stag
+  echo 'export const jsVal = 77n' > jsapp/ext.mjs
+  cat > jsapp/main.stag <<'STAG'
+external js_val : int = "jsVal" [@@js]
+let _ =
+  match argv () with
+  | ["exit"; code] -> exit (match Core.Int.of_string code with Some n -> n | None -> 1)
+  | args -> print_int js_val; Core.List.iter (fun s -> print_string ":"; print_string s) args
+STAG
+
+  # 1. Warm AOT test hits native/bin with 0 relink (same inode!)
+  run_build build -j 2
+  run_build test suite
+  bins=("$STAG_CACHE_DIR"/native/bin/*/*)
+  test "${#bins[@]}" -eq 1
+  ln "${bins[0]}" cold-test-bin
+  run_build test suite
+  bins2=("$STAG_CACHE_DIR"/native/bin/*/*)
+  test "${#bins2[@]}" -eq 1
+  test "${bins2[0]}" -ef cold-test-bin
+
+  # 2. Editing a C #include header invalidates the cached AOT binary!
+  echo '#define C_VAL 200' > clib/val.h
+  reject 'expect-mismatch' test suite
+  grep -Fq '200' _stag/suite/a.stag.corrected
+  run_build promote
+  run_build test suite
+
+  # 3. Cached AOT bench + bench --jit + bench -- -Ofoo
+  run_build bench -j 2 'c bench' > bench-aot.out
+  grep -Eq '^suite/c bench [0-9]+ ns/op' bench-aot.out
+  run_build bench --jit -j 2 'c bench' > bench-jit.out
+  grep -Eq '^suite/c bench [0-9]+ ns/op' bench-jit.out
+  run_build bench -- -Ofoo > bench-dash.out
+  test ! -s bench-dash.out
+
+  # 4. Cached AOT exec + exit-code forwarding + exec --js + exec --jit + exec --interpreter + no temp-dir leak
+  test "$(run_build exec -j 2 app -- hi there)" = "200:hi:there"
+  test "$(run_build exec --jit -j 2 app -- hi)" = "200:hi"
+  exec_tmp="$aot_proj/exec-tmp"
+  mkdir -p "$exec_tmp"
+  rc=0
+  STAG_CACHE=0 TMPDIR="$exec_tmp" run_build exec app -- exit 19 || rc=$?
+  test "$rc" -eq 19
+  test -z "$(find "$exec_tmp" -mindepth 1 -maxdepth 1 -name 'stag-exec-*')"
+  test "$(run_build exec --js -j 2 jsapp -- world)" = "77:world"
+  rc=0
+  TMPDIR="$exec_tmp" run_build exec --js jsapp -- exit 23 || rc=$?
+  test "$rc" -eq 23
+  test -z "$(find "$exec_tmp" -mindepth 1 -maxdepth 1 -name 'stag-exec-*')"
+  rc=0
+  run_build exec --js jsapp -- || rc=$?
+  test "$rc" -eq 0
+
+  # 5. Auto mkdir -p for -o on compile --target=native|js|llvm
+  run_build compile --target=native -O0 --codegen-units=1 --lto=thin -o nested/nat/dir/app app
+  test "$(./nested/nat/dir/app)" = 200
+  run_build compile --target=llvm -o nested/ll/dir/app.ll app
+  test -s nested/ll/dir/app.ll
+  run_build compile --target=js -o nested/js/dir/jsapp.mjs jsapp
+  test "$(node nested/js/dir/jsapp.mjs)" = 77
+)
 
 echo 'Project discovery, checking, execution and JS compilation passed'

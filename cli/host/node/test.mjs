@@ -473,6 +473,35 @@ try {
     assert.equal(reapedLive._0[0], pLive)
     assert.equal(reapedLive._0[1].$tag, 'Signaled')
   }
+
+  // spawn_async_env: overrides and adds child env vars without mutating parent.
+  {
+    const envOut = join(dir, 'env.out')
+    const envCmd = mkArray([process.execPath, '-e',
+      'process.stdout.write((process.env.STAG_NODE_ENV_A || "") + "|" + (process.env.STAG_NODE_ENV_B || ""))'
+    ].map(encode))
+    const prevA = process.env.STAG_NODE_ENV_A
+    process.env.STAG_NODE_ENV_A = 'parent'
+    delete process.env.STAG_NODE_ENV_B
+    try {
+      const overrides = mkList([
+        [encode('STAG_NODE_ENV_A'), encode('overrideA')],
+        [encode('STAG_NODE_ENV_B'), encode('addedB')],
+      ])
+      const pid = ok(host.spawn_async_env(envCmd, overrides, { $tag: 'Null' }, { $tag: 'File', _0: encode(envOut) }, { $tag: 'Null' }))
+      const res = ok(host.wait_any(mkList([pid]), 5000n))
+      assert.equal(res.$tag, 'Some')
+      assert.deepEqual(res._0[1], { $tag: 'Exited', _0: 0n })
+      assert.equal(readFileSync(envOut, 'utf8'), 'overrideA|addedB')
+      assert.equal(process.env.STAG_NODE_ENV_A, 'parent')
+      assert.equal(process.env.STAG_NODE_ENV_B, undefined)
+      const bad = host.spawn_async_env(envCmd, mkList([[encode('A=B'), encode('v')]]), { $tag: 'Null' }, { $tag: 'Null' }, { $tag: 'Null' })
+      assert.equal(bad.$tag, 'Error')
+    } finally {
+      if (prevA === undefined) delete process.env.STAG_NODE_ENV_A
+      else process.env.STAG_NODE_ENV_A = prevA
+    }
+  }
 } finally {
   if (previous === undefined) delete process.env.TMPDIR
   else process.env.TMPDIR = previous

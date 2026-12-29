@@ -81,13 +81,17 @@
           pkgs = packagesFor system;
           runtime = "${runtimeFor pkgs}/lib/stag2/runtime";
           llvm = pkgs.llvmPackages_21;
+          isLinux = pkgs.stdenv.hostPlatform.isLinux;
         in {
-          default = pkgs.mkShellNoCC {
-            packages = [ pkgs.git pkgs.gnumake pkgs.nodejs_24 llvm.clang llvm.llvm llvm.llvm.dev ];
+          default = pkgs.mkShellNoCC ({
+            packages = [ pkgs.git pkgs.gnumake pkgs.nodejs_24 llvm.clang llvm.llvm llvm.llvm.dev ]
+              ++ pkgs.lib.optionals isLinux [ llvm.bintools ];
             STAG2_RUNTIME_A = "${runtime}/libstag_rt.a";
             STAG2_RUNTIME_BC = "${runtime}/stag_rt.bc";
             STAG2_JIT = "${workerFor pkgs}/bin/stag-jit";
-          };
+          } // pkgs.lib.optionalAttrs isLinux {
+            STAG2_LD = "${llvm.bintools}/bin/ld.lld";
+          });
         });
 
       checks = eachSystem (system:
@@ -115,6 +119,8 @@
               STAG2_RUNTIME_BC = "${runtimeFor pkgs}/lib/stag2/runtime/stag_rt.bc";
               STAG2_JIT = "${workerFor pkgs}/bin/stag-jit";
               STAG2_CLANG = "${pkgs.llvmPackages_21.clang}/bin/clang";
+            } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+              STAG2_LD = "${pkgs.llvmPackages_21.bintools}/bin/ld.lld";
             };
 
             postPatch = ''
@@ -141,7 +147,8 @@
                 install -m755 "_build/$tool" "$out/lib/stag2/bin/$tool"
                 makeWrapper "$out/lib/stag2/bin/$tool" "$out/bin/$tool" \
                   --set-default STAG2_JIT "$STAG2_JIT" \
-                  --set-default STAG2_CLANG "$STAG2_CLANG"
+                  --set-default STAG2_CLANG "$STAG2_CLANG" ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''\
+                  --set-default STAG2_LD "$STAG2_LD"''}
               done
               ln -s stag2 "$out/bin/stag"
               ln -s stag2_build "$out/bin/stag-build"

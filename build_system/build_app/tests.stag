@@ -15,66 +15,72 @@ module R = Expect_runner.Run
 module Cli = Driver.Cli
 
 type executable_backend = Interpret of option[int] | Js
-type backend = Executable of executable_backend | Jit of Driver.Opt_level.t
+type backend =
+  | Executable of executable_backend
+  | Jit of Driver.Opt_level.t
+  | Native of Flags.native_options
 
 type t = {names : list[string]; backend : backend; jobs : int}
 
-let parse_jobs count =
-  match Core.Int.of_string count with
-  | Some n ->
-    (match Int.ge n 1 with
-     | true -> Some n
-     | false -> None)
-  | None -> None
+type requested_backend = Req_native | Req_jit | Req_js | Req_interpreter
 
 let parse args =
-  let loop opt rest names backend_opt jobs_opt =
+  let loop raw rest names backend_opt fuel_opt =
     match rest with
     | [] ->
-      let jobs = match jobs_opt with None -> 1 | Some n -> n in
-      let finish backend = Ok {names = L.rev names; backend = backend; jobs = jobs} in
-      (match opt, backend_opt with
-       | _, Some (Jit _) -> finish (Jit (Driver.Opt_level.default Driver.Opt_level.O0 opt))
-       | None, Some b -> finish b
-       | None, None -> finish (Executable (Interpret None))
-       | Some _, _ -> Error None)
+      let finish backend jobs = Ok {names = L.rev names; backend = backend; jobs = jobs} in
+      (match backend_opt, fuel_opt with
+       | None, None | Some Req_native, None ->
+         let opts = Flags.require_native Driver.Opt_level.O0 raw in
+         finish (Native opts) opts.jobs
+       | Some Req_jit, None ->
+         (match Flags.require_jit Driver.Opt_level.O0 raw with
+          | Some (jobs, opt) -> finish (Jit opt) jobs
+          | None -> Error None)
+       | Some Req_js, None ->
+         (match Flags.require_no_codegen raw with
+          | Some jobs -> finish (Executable Js) jobs
+          | None -> Error None)
+       | None, Some _ | Some Req_interpreter, _ ->
+         (match Flags.require_no_codegen raw with
+          | Some jobs -> finish (Executable (Interpret fuel_opt)) jobs
+          | None -> Error None)
+       | _ -> Error None)
+    | Cons *("--native", tail) ->
+      (match backend_opt with
+       | Some _ -> Error None
+       | None -> loop raw tail names (Some Req_native) fuel_opt)
     | Cons *("--js", tail) | Cons *("-js", tail) ->
       (match backend_opt with
        | Some _ -> Error None
-       | None -> loop opt tail names (Some (Executable Js)) jobs_opt)
+       | None -> loop raw tail names (Some Req_js) fuel_opt)
     | Cons *("--jit", tail) ->
       (match backend_opt with
        | Some _ -> Error None
-       | None -> loop opt tail names (Some (Jit Driver.Opt_level.O0)) jobs_opt)
+       | None -> loop raw tail names (Some Req_jit) fuel_opt)
+    | Cons *("--interpreter", tail) ->
+      (match backend_opt with
+       | Some _ -> Error None
+       | None -> loop raw tail names (Some Req_interpreter) fuel_opt)
     | Cons *("-fuel", Cons *(count, tail)) ->
-      (match (backend_opt, Core.Int.of_string count) with
-       | None, Some n ->
-         (match Int.lt n 0 with
-          | true -> Error None
-          | false -> loop opt tail names (Some (Executable (Interpret (Some n)))) jobs_opt)
+      (match fuel_opt, Flags.parse_non_negative count with
+       | None, Some n -> loop raw tail names backend_opt (Some n)
        | _ -> Error None)
-    | Cons *("-j", Cons *(count, tail))
-    | Cons *("--jobs", Cons *(count, tail)) ->
-      (match (jobs_opt, parse_jobs count) with
-       | None, Some n -> loop opt tail names backend_opt (Some n)
-       | _ -> Error None)
-    | Cons *(arg, tail) ->
-      match Driver.Opt_level.parse arg, opt with
-      | Some x, None -> loop (Some x) tail names backend_opt jobs_opt
-      | _ -> match S.starts_with "--jobs=" arg with
-      | true ->
-        let count = String.sub arg 7 (Int.sub (String.length arg) 7) in
-        (match (jobs_opt, parse_jobs count) with
-         | None, Some n -> loop opt tail names backend_opt (Some n)
-         | _ -> Error None)
-      | false ->
-        match (S.starts_with "-" arg, L.mem S.equal arg names) with
-        | true, _ -> Error None
-        | _, true -> loop opt tail names backend_opt jobs_opt
-        | _, false ->
-          loop opt tail (Cons (Box.make (arg, names))) backend_opt jobs_opt
+    | Cons *("-fuel", []) -> Error None
+    | _ ->
+      match Flags.step raw rest with
+      | Flags.Consumed (next_raw, tail) -> loop next_raw tail names backend_opt fuel_opt
+      | Flags.Invalid -> Error None
+      | Flags.Unmatched ->
+        match rest with
+        | [] -> Error None
+        | Cons *(arg, tail) ->
+          match S.starts_with "-" arg, L.mem S.equal arg names with
+          | true, _ -> Error None
+          | _, true -> loop raw tail names backend_opt fuel_opt
+          | _, false -> loop raw tail (Cons (Box.make (arg, names))) backend_opt fuel_opt
   in
-  loop None args [] None None
+  loop Flags.empty args [] None None
 
 let targets (project : Discovery.t) names report =
   let manifest = project.manifest in
@@ -119,7 +125,7 @@ let targets (project : Discovery.t) names report =
 let platform (options : t) =
   match options.backend with
   | Executable Js -> Project.Platform.Node
-  | Jit _ -> Project.Platform.Native_posix
+  | Jit _ | Native _ -> Project.Platform.Native_posix
   | Executable (Interpret _) -> Project.Platform.Interpreter
 
 let run (project : Discovery.t) cache files make_plan options =
@@ -237,7 +243,12 @@ let run (project : Discovery.t) cache files make_plan options =
   let is_compiled =
     match options.backend with
     | Executable (Interpret _) -> false
-    | Jit _ | Executable Js -> true
+    | Jit _ | Native _ | Executable Js -> true
+  in
+  let allow_parallel =
+    match Cache.enabled cache with
+    | true -> true
+    | false -> Int.equal (L.length selected) 1
   in
   (* All targets share one queue. Replay checks and results in selection order
      so that diagnostics and correction conflicts are independent of timing. *)
@@ -283,8 +294,22 @@ let run (project : Discovery.t) cache files make_plan options =
         let with_program use =
           ensure_loaded p;
           let sub = F.project_report files p in
-          Cli.settle files;
-          match Cli.current sub with
+          let parallel =
+            match allow_parallel, Int.gt options.jobs 1, P.targets p with
+            | true, true, Cons *(_, Cons _) ->
+              (match F.batch_groups sub p (Cache.file_digest cache) with
+               | None -> None
+               | Some entries ->
+                 Driver.Check_batch.run options.jobs project.root
+                   (Cache.workspace_store cache) (Cache.read_source cache) entries)
+            | _ -> None
+          in
+          let result =
+            match parallel with
+            | Some program -> F.close sub; Ok program
+            | None -> Cli.settle files; Cli.current sub
+          in
+          match result with
           | Error (warnings, failures) ->
             defer (fun _ ->
               report_warnings warnings;
@@ -297,6 +322,66 @@ let run (project : Discovery.t) cache files make_plan options =
         in
         let hit warnings = defer (fun _ -> checked p []; report_warnings warnings) in
         match options.backend with
+        | Native opts ->
+          let policy = Driver.Function_jobs.policy opts.jobs opts.opt opts.units in
+          let single_key = Core.Option.map (fun k -> Cache.jit_suite_key cache k opts.opt) suite_key_opt in
+          let multi_key = Core.Option.map (fun k -> Cache.native_suite_key cache k opts.opt policy) suite_key_opt in
+          let lift_jit (res : Cache.jit_suites) : Cache.native_suites =
+            Core.Option.map (fun pair ->
+              match pair with first, groups ->
+              (first, L.map (fun g -> match g with cases, ir, events -> (cases, [ir], events)) groups)) res
+          in
+          let lower_jit (res : Cache.native_suites) : Cache.jit_suites =
+            Core.Option.map (fun pair ->
+              match pair with first, groups ->
+              (first, L.map (fun g -> match g with cases, us, events -> (cases, L.hd_exn us, events)) groups)) res
+          in
+          let read_single (_ : unit) =
+            match single_key with
+            | None -> None
+            | Some k ->
+              Core.Option.map (fun (item : Executable.Codec.cached[Cache.jit_suites]) ->
+                {Executable.Codec.value = lift_jit item.value; warnings = item.warnings})
+                (Cache.read_jit cache k)
+          in
+          let read_multi (_ : unit) =
+            match multi_key with
+            | None -> None
+            | Some k -> Cache.read_native_suites cache k
+          in
+          let cached =
+            match policy with
+            | Driver.Function_jobs.Fixed 1 -> read_single ()
+            | Driver.Function_jobs.Fixed _ -> read_multi ()
+            | Driver.Function_jobs.Automatic _ ->
+              match read_multi () with
+              | Some item -> Some item
+              | None -> read_single ()
+          in
+          let run result = match result with
+            | None -> defer (fun _ -> clear_tests target)
+            | Some (first, bundles) ->
+              let inputs = {Discovery.native_inputs opts.opt project.root (Cache.native_dir cache) p with jobs = opts.jobs} in
+              let timeout = Project.Settings.timeout_ms project.settings Project.Settings.Native (T.directory target) in
+              let collect = Jit.schedule_native batch inputs opts.lto timeout first bundles in
+              defer (fun _ -> report_result target (collect ()))
+          in
+          (match cached with
+           | Some item -> hit item.warnings; run item.value
+           | None -> with_program (fun program warnings ->
+             match Jit.lower_units opts.jobs policy opts.opt program files_sel with
+             | Error d -> defer (fun _ -> errors [d])
+             | Ok (res, max_cap) ->
+               (match Int.equal (Driver.Function_jobs.unit_count_for policy max_cap) 1 with
+                | true ->
+                  (match single_key with
+                   | None -> ()
+                   | Some k -> Cache.write_jit cache k {Executable.Codec.value = lower_jit res; warnings = warnings})
+                | false ->
+                  (match multi_key with
+                   | None -> ()
+                   | Some k -> Cache.write_native_suites cache k {Executable.Codec.value = res; warnings = warnings}));
+               run res))
         | Jit opt ->
           let key = Core.Option.map (fun k -> Cache.jit_suite_key cache k opt) suite_key_opt in
           let run result = match result with

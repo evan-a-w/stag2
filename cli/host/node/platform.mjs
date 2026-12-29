@@ -586,7 +586,13 @@ function handleSpawnAsync(cmd) {
   const doSpawn = () => {
     let child;
     try {
-      child = spawn(cmd.argv[0], cmd.argv.slice(1), { stdio, detached: process.platform !== 'win32' });
+      const opts = { stdio, detached: process.platform !== 'win32' };
+      if (cmd.env && cmd.env.length > 0) {
+        const childEnv = Object.assign(Object.create(null), process.env);
+        for (const [k, v] of cmd.env) childEnv[k] = v;
+        opts.env = childEnv;
+      }
+      child = spawn(cmd.argv[0], cmd.argv.slice(1), opts);
     } catch (err) {
       fail(err);
       return;
@@ -910,7 +916,7 @@ function encodeStdioSpec(stream) {
   return { kind: 'file', path: stream._0 }
 }
 
-export function spawn_async(args, input, output, error) {
+function spawnAsyncWithEnv(args, env, input, output, error) {
   return attempt(() => {
     const rawArgs = args.$buf.slice(0, args.$len)
     if (!rawArgs.length || !rawArgs[0]) throw Error('Expected a non-empty command')
@@ -926,6 +932,7 @@ export function spawn_async(args, input, output, error) {
       op: 'spawn_async',
       id,
       argv,
+      env,
       stdio: [encodeStdioSpec(input), encodeStdioSpec(output), encodeStdioSpec(error)],
     })
     if (!res.ok) {
@@ -934,6 +941,24 @@ export function spawn_async(args, input, output, error) {
     }
     activeCoordHandles++
     return BigInt(res.id)
+  })
+}
+
+export function spawn_async(args, input, output, error) {
+  return spawnAsyncWithEnv(args, null, input, output, error)
+}
+
+export function spawn_async_env(args, envList, input, output, error) {
+  return attempt(() => {
+    const env = []
+    for (const pair of fromList(envList)) {
+      const [k, v] = pair
+      if (!k || k.includes('\0') || k.includes('=') || v.includes('\0')) throw Error('EINVAL')
+      env.push([decode(k), decode(v)])
+    }
+    const res = spawnAsyncWithEnv(args, env.length > 0 ? env : null, input, output, error)
+    if (res.$tag === 'Error') throw Error(res._0)
+    return res._0
   })
 }
 

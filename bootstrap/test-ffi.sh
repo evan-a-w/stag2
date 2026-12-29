@@ -31,7 +31,7 @@ packaged=false
 if [[ $1 == --packaged ]]; then packaged=true; shift; fi
 driver() {
   if "$packaged"; then
-    (unset STAG2_JIT STAG2_CLANG STAG2_LIBDIR STAG2_NODE STAG2_RUNTIME_A STAG2_RUNTIME_BC; export PATH=/no-system-tools; "$@")
+    (unset STAG2_JIT STAG2_CLANG STAG2_LD STAG2_LIBDIR STAG2_NODE STAG2_RUNTIME_A STAG2_RUNTIME_BC; export PATH=/no-system-tools; "$@")
   else
     "$@"
   fi
@@ -258,8 +258,8 @@ echo 'let _ = Core.List.iter print_endline (argv ())' >guest/main.stag
 test "$(driver "$@" exec --jit -O2 guest -- -O4)" = -O4
 driver "$@" compile --target=llvm -o guest.ll guest
 test -s guest.ll
-driver "$@" bench -Ofoo
-for flags in 'compile --target=js --fast-build app' 'compile --target=native --fast-build --codegen-units 2 app' 'compile --target=native --fast-build --fast-build app' 'compile --target=native --codegen-units 0 app' 'compile --target=js --codegen-units 2 app' 'compile --target=native --lto=full app' 'compile --target=native --lto=none --lto=thin app' 'compile -j 0 --target=native app' 'compile -j 2 --jobs=3 --target=native app' 'compile --target=llvm -O2 guest' 'compile --target -O2 native app' '-O2 exec --jit app' 'compile --target=browser -O2 guest' 'test --js -O2 suite' 'test --jit -O4' 'exec --jit -O4 app' 'compile -O4 --target=native app' 'test -O1' 'exec -O0 app' 'compile --target=js -O3 app'; do
+driver "$@" bench -- -Ofoo
+for flags in 'compile --target=js --fast-build app' 'compile --target=native --fast-build --codegen-units 2 app' 'compile --target=native --fast-build --fast-build app' 'compile --target=native --codegen-units 0 app' 'compile --target=js --codegen-units 2 app' 'compile --target=native --lto=full app' 'compile --target=native --lto full app' 'compile --target=native --lto=none --lto=thin app' 'compile -j 0 --target=native app' 'compile -j 2 --jobs=3 --target=native app' 'compile --target=llvm -O2 guest' 'compile --target -O2 native app' '-O2 exec --jit app' 'compile --target=browser -O2 guest' 'test --js -O2 suite' 'test --jit -O4' 'exec --jit -O4 app' 'compile -O4 --target=native app' 'test --interpreter -O1' 'exec --interpreter -O0 app' 'exec --js -O0 app' 'bench --interpreter -O2' 'bench -Ofoo' 'test --jit --lto=thin suite' 'test --jit --codegen-units 2 suite' 'exec --jit --fast-build app' 'build -O2' 'build --lto=thin' 'compile --target=js -O3 app'; do
   status=0
   driver "$@" $flags 2>err || status=$?
   test "$status" = 2
@@ -345,14 +345,19 @@ for jobs in 1 2; do
 done
 cmp split-1 split-2
 split_binaries=(split-2)
-# ThinLTO requires a linker with the LLVM plugin or native bitcode support.
-if ! "$packaged" && printf 'int main(void) { return 0; }\n' |
-    "${STAG2_CLANG:-clang}" -x c - -flto=thin -flto-jobs=2 -o thin-probe 2>/dev/null; then
+# ThinLTO uses Nix-wrapped LLD on Linux (including --packaged) or Apple ld on Darwin.
+if [[ $(uname) = Linux || $(uname) = Darwin ]] ||
+    printf 'int main(void) { return 0; }\n' |
+      "${STAG2_CLANG:-clang}" -x c - -flto=thin -flto-jobs=2 -o thin-probe 2>/dev/null; then
   driver "$@" compile --target=native -O2 --codegen-units 2 --lto=thin -j 2 -o split-thin inline_app
   test "$(./split-thin)" = 889
   split_binaries+=(split-thin)
+  driver "$@" compile --target=native -O2 --codegen-units auto --lto thin -j 2 -o split-auto-thin inline_app
+  test "$(./split-auto-thin)" = 889
+  driver "$@" compile --target=native -O2 --codegen-units 1 --lto=thin -j 2 -o single-thin inline_app
+  test "$(./single-thin)" = 889
 else
-  echo 'Skipping ThinLTO inlining check (packaged test or unsupported linker)' >&2
+  echo 'Skipping ThinLTO inlining check (unsupported linker)' >&2
 fi
 for binary in "${split_binaries[@]}"; do
   objdump -d "$binary" > "$binary.dis"
@@ -686,12 +691,14 @@ let _ = print_int (f 1)
 EOF
 reject "$@" compile --target=js mismatch
 reject "$@" compile --target=browser mismatch
-reject "$@" exec mismatch
+reject "$@" exec --interpreter mismatch
+reject "$@" exec --js mismatch
 cat > mismatch/main.stag <<'EOF'
 external f : int -> int = "f" [@@js]
 let _ = print_int (f 1)
 EOF
 reject "$@" compile --target=native mismatch
+reject "$@" exec mismatch
 reject "$@" exec --jit mismatch
 
 cat > mismatch/main.stag <<'EOF'
@@ -733,6 +740,8 @@ echo 'long offset(void) { return 2; }' > lib/base.c
 echo '#include <stdio.h>' >> lib/base.c
 echo '__attribute__((destructor)) static void stray(void) { putchar(65); }' >> lib/base.c
 if driver "$@" test --jit suite 2>diagnostics; then exit 1; fi
+grep -F 'Unexpected guest output after the last test checkpoint' diagnostics
+if driver "$@" test suite 2>diagnostics; then exit 1; fi
 grep -F 'Unexpected guest output after the last test checkpoint' diagnostics
 
 # Reject process-wide callbacks introduced by a C translation unit in batch mode.
