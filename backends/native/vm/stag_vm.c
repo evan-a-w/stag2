@@ -1,12 +1,22 @@
+#ifndef _WIN32
 #define _GNU_SOURCE
+#endif
 #include "stag_vm.h"
 #include "stag_rt_internal.h"
+#include "stag_sync.h"
+#include "stag_tailcc_abi.h"
 #include "stag_vm_format.h"
 
+#ifdef _WIN32
+#ifndef PSAPI_VERSION
+#define PSAPI_VERSION 2
+#endif
+#include <psapi.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <inttypes.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,11 +65,20 @@ uint64_t stag_atomic_u64_load(const stag_atomic_u64_t *slot) {
 /* Arch-specific non-variadic C ABI trampoline (backends/native/vm/stag_vm_abi.S). */
 _Static_assert(VM_MAX_EXTERN_GPRS == 8u, "stag_vm_abi.S expects 8 GPR argument slots");
 _Static_assert(VM_MAX_EXTERN_FPRS == 8u, "stag_vm_abi.S expects 8 FPR argument slots");
+#if defined(_WIN32) && defined(__x86_64__)
+_Static_assert(VM_MAX_EXTERN_GPRS + VM_MAX_EXTERN_FPRS == 16u,
+               "Win64 stag_vm_abi.S expects 16 positional argument slots");
+extern void stag_vm_abi_call(void *fn,
+                             const uint64_t *slots,
+                             uint64_t *ret_gpr,
+                             uint64_t *ret_fpr);
+#else
 extern void stag_vm_abi_call(void *fn,
                              const uint64_t *gprs,
                              const uint64_t *fprs,
                              uint64_t *ret_gpr,
                              uint64_t *ret_fpr);
+#endif
 
 /* ============================================================================
  * Module data structures
@@ -240,7 +259,7 @@ struct stag_vm_module {
     struct stag_vm_module *list_next;
 };
 
-static pthread_mutex_t vm_modules_mu = PTHREAD_MUTEX_INITIALIZER;
+static stag_mutex_t vm_modules_mu = STAG_MUTEX_INITIALIZER;
 
 /* The directory expires with the runtime. Ordinary module destruction
    after teardown never follows links into other retired modules. */
@@ -476,7 +495,7 @@ static bool str_starts_with(const char *s, const char *prefix) {
 
 static bool reserved_extern_symbol(const char *name) {
     static const char *const exact[] = {
-        "main", "_setjmp", "_longjmp",
+        "main", "setjmp", "longjmp", "_setjmp", "_longjmp",
         "stag_input", "stag_output", "stag_write_file",
         "__stag_live_host_slot"
     };
@@ -1630,13 +1649,13 @@ void stag_vm_destroy(stag_vm_module_t *mod) {
 
 void stag_vm_unlink(stag_vm_module_t *mod, stag_rt_t *owner) {
     if (!mod) return;
-    pthread_mutex_lock(&vm_modules_mu);
+    stag_mutex_lock(&vm_modules_mu);
     if (mod->state != VM_MOD_INITIALIZED) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return;
     }
     if (!owner || owner != stag_rt_current() || owner != mod->rt) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         abort();
     }
     if (mod->list_prev) mod->list_prev->list_next = mod->list_next;
@@ -1646,7 +1665,7 @@ void stag_vm_unlink(stag_vm_module_t *mod, stag_rt_t *owner) {
     mod->list_next = NULL;
     mod->rt = NULL;
     mod->state = VM_MOD_UNLINKED;
-    pthread_mutex_unlock(&vm_modules_mu);
+    stag_mutex_unlock(&vm_modules_mu);
     for (uint32_t i = 0; i < mod->num_globals; ++i) {
         vm_global_t *g = &mod->globals[i];
         if (g->external_mem || !g->mem) continue;
@@ -1744,9 +1763,9 @@ uint32_t stag_vm_entry_fn(const stag_vm_module_t *mod) {
 
 bool stag_vm_is_initialized(const stag_vm_module_t *mod) {
     if (!mod) return false;
-    pthread_mutex_lock(&vm_modules_mu);
+    stag_mutex_lock(&vm_modules_mu);
     bool init = (mod->state == VM_MOD_INITIALIZED);
-    pthread_mutex_unlock(&vm_modules_mu);
+    stag_mutex_unlock(&vm_modules_mu);
     return init;
 }
 
@@ -1924,42 +1943,42 @@ stag_vm_status_t stag_vm_bind_tier_slot(stag_vm_module_t *mod,
                                         stag_atomic_ptr_t *target_slot,
                                         stag_atomic_u64_t *calls_slot) {
     if (!mod || fn_idx >= mod->num_fns) return STAG_VM_ERR_INVALID_ARG;
-    pthread_mutex_lock(&vm_modules_mu);
+    stag_mutex_lock(&vm_modules_mu);
     if (mod->state == VM_MOD_UNLINKED) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_INVALID_ARG;
     }
     if (mod->state == VM_MOD_INITIALIZING || mod->interop_state != VM_INTEROP_NONE) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_BUSY;
     }
     if (mod->state == VM_MOD_INITIALIZED) {
         if (stag_rt_current() != mod->rt) {
-            pthread_mutex_unlock(&vm_modules_mu);
+            stag_mutex_unlock(&vm_modules_mu);
             return STAG_VM_ERR_INVALID_ARG;
         }
         if (stag_vm_is_executing()) {
-            pthread_mutex_unlock(&vm_modules_mu);
+            stag_mutex_unlock(&vm_modules_mu);
             return STAG_VM_ERR_BUSY;
         }
     }
     if (!mod->tier_targets && target_slot) {
         mod->tier_targets = calloc(mod->num_fns, sizeof *mod->tier_targets);
         if (!mod->tier_targets) {
-            pthread_mutex_unlock(&vm_modules_mu);
+            stag_mutex_unlock(&vm_modules_mu);
             return STAG_VM_ERR_OOM;
         }
     }
     if (!mod->tier_calls && calls_slot) {
         mod->tier_calls = calloc(mod->num_fns, sizeof *mod->tier_calls);
         if (!mod->tier_calls) {
-            pthread_mutex_unlock(&vm_modules_mu);
+            stag_mutex_unlock(&vm_modules_mu);
             return STAG_VM_ERR_OOM;
         }
     }
     if (mod->tier_targets) mod->tier_targets[fn_idx] = target_slot;
     if (mod->tier_calls) mod->tier_calls[fn_idx] = calls_slot;
-    pthread_mutex_unlock(&vm_modules_mu);
+    stag_mutex_unlock(&vm_modules_mu);
     return STAG_VM_OK;
 }
 
@@ -2041,9 +2060,9 @@ static void vm_update_static_closures_locked(stag_vm_module_t *mod, uint32_t fn_
 
 bool stag_vm_owns_entry_ptr(const stag_vm_module_t *mod, void *ptr) {
     if (!mod || !ptr) return false;
-    pthread_mutex_lock(&vm_modules_mu);
+    stag_mutex_lock(&vm_modules_mu);
     bool owned = vm_module_owns_ptr(mod, ptr, NULL, 0u, /*check_native_targets=*/false);
-    pthread_mutex_unlock(&vm_modules_mu);
+    stag_mutex_unlock(&vm_modules_mu);
     return owned;
 }
 
@@ -2051,39 +2070,39 @@ stag_vm_status_t stag_vm_claim_interop_owner(stag_vm_module_t *mod,
                                              void *owner,
                                              stag_rt_t *expected_rt) {
     if (!mod || !owner || !expected_rt) return STAG_VM_ERR_INVALID_ARG;
-    pthread_mutex_lock(&vm_modules_mu);
+    stag_mutex_lock(&vm_modules_mu);
     if (mod->state == VM_MOD_INITIALIZED || mod->state == VM_MOD_UNLINKED) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_ALREADY_INIT;
     }
     if (mod->state == VM_MOD_INITIALIZING || mod->interop_state != VM_INTEROP_NONE) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_BUSY;
     }
     mod->interop_state = VM_INTEROP_PENDING;
     mod->interop_owner = owner;
     mod->interop_expected_rt = expected_rt;
-    pthread_mutex_unlock(&vm_modules_mu);
+    stag_mutex_unlock(&vm_modules_mu);
     return STAG_VM_OK;
 }
 
 stag_vm_status_t stag_vm_release_interop_owner(stag_vm_module_t *mod, void *owner) {
     if (!mod || !owner) return STAG_VM_ERR_INVALID_ARG;
-    pthread_mutex_lock(&vm_modules_mu);
+    stag_mutex_lock(&vm_modules_mu);
     if (mod->interop_state == VM_INTEROP_INSTALLED) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_BUSY;
     }
     if (mod->interop_state != VM_INTEROP_PENDING ||
         mod->interop_owner != owner ||
         mod->state != VM_MOD_UNINIT) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_INVALID_ARG;
     }
     mod->interop_state = VM_INTEROP_NONE;
     mod->interop_owner = NULL;
     mod->interop_expected_rt = NULL;
-    pthread_mutex_unlock(&vm_modules_mu);
+    stag_mutex_unlock(&vm_modules_mu);
     return STAG_VM_OK;
 }
 
@@ -2097,29 +2116,29 @@ stag_vm_status_t stag_vm_install_interop(stag_vm_module_t *mod,
     if (!mod || !owner || !stub_ptrs || !target_slots || !calls_slots || !hook) {
         return STAG_VM_ERR_INVALID_ARG;
     }
-    pthread_mutex_lock(&vm_modules_mu);
+    stag_mutex_lock(&vm_modules_mu);
     if (mod->state == VM_MOD_INITIALIZED) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_ALREADY_INIT;
     }
     if (mod->interop_state == VM_INTEROP_INSTALLED) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_BUSY;
     }
     if (mod->state != VM_MOD_UNINIT ||
         mod->interop_state != VM_INTEROP_PENDING ||
         mod->interop_owner != owner) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_INVALID_ARG;
     }
     /* Require a clean freshly-loaded VM module with no pre-installed custom stubs. */
     if (mod->custom_ptrs.count != 0u || mod->retired_ptrs.count != 0u) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_INVALID_ARG;
     }
     for (uint32_t i = 0; i < mod->num_fns; ++i) {
         if (mod->is_native[i] || mod->fn_code_ptrs[i] != &mod->fn_entries[i]) {
-            pthread_mutex_unlock(&vm_modules_mu);
+            stag_mutex_unlock(&vm_modules_mu);
             return STAG_VM_ERR_INVALID_ARG;
         }
     }
@@ -2131,7 +2150,7 @@ stag_vm_status_t stag_vm_install_interop(stag_vm_module_t *mod,
     if (!new_targets || !new_calls) {
         free(new_targets);
         free(new_calls);
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_OOM;
     }
 
@@ -2153,7 +2172,7 @@ stag_vm_status_t stag_vm_install_interop(stag_vm_module_t *mod,
         free(new_custom.slots);
         free(new_targets);
         free(new_calls);
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return st;
     }
 
@@ -2171,7 +2190,7 @@ stag_vm_status_t stag_vm_install_interop(stag_vm_module_t *mod,
     mod->native_call_hook = hook;
     mod->native_call_ctx = hook_ctx;
     mod->interop_state = VM_INTEROP_INSTALLED;
-    pthread_mutex_unlock(&vm_modules_mu);
+    stag_mutex_unlock(&vm_modules_mu);
     return STAG_VM_OK;
 }
 
@@ -2179,28 +2198,28 @@ stag_vm_status_t stag_vm_set_fn_code_ptr(stag_vm_module_t *mod,
                                          uint32_t fn_idx, void *code_ptr) {
     if (!mod || fn_idx >= mod->num_fns || !code_ptr) return STAG_VM_ERR_INVALID_ARG;
 
-    pthread_mutex_lock(&vm_modules_mu);
+    stag_mutex_lock(&vm_modules_mu);
     if (mod->state == VM_MOD_UNLINKED) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_INVALID_ARG;
     }
     if (mod->state == VM_MOD_INITIALIZING || mod->interop_state != VM_INTEROP_NONE) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_BUSY;
     }
     if (mod->state == VM_MOD_INITIALIZED) {
         if (stag_rt_current() != mod->rt) {
-            pthread_mutex_unlock(&vm_modules_mu);
+            stag_mutex_unlock(&vm_modules_mu);
             return STAG_VM_ERR_INVALID_ARG;
         }
         if (stag_vm_is_executing()) {
-            pthread_mutex_unlock(&vm_modules_mu);
+            stag_mutex_unlock(&vm_modules_mu);
             return STAG_VM_ERR_BUSY;
         }
     }
     if (vm_rt_ptr_conflict_locked(mod, mod->state == VM_MOD_INITIALIZED ? mod->rt : NULL, code_ptr,
                                   mod, fn_idx, /*check_native_targets=*/true)) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_INVALID_ARG;
     }
 
@@ -2212,7 +2231,7 @@ stag_vm_status_t stag_vm_set_fn_code_ptr(stag_vm_module_t *mod,
     if (!is_default && (was_native || old_ptr != code_ptr)) {
         stag_vm_status_t ist = vm_ptr_map_insert(&mod->custom_ptrs, (uintptr_t)code_ptr, fn_idx);
         if (ist != STAG_VM_OK) {
-            pthread_mutex_unlock(&vm_modules_mu);
+            stag_mutex_unlock(&vm_modules_mu);
             return ist;
         }
         inserted_new = true;
@@ -2221,7 +2240,7 @@ stag_vm_status_t stag_vm_set_fn_code_ptr(stag_vm_module_t *mod,
         stag_vm_status_t rst = vm_ptr_map_insert(&mod->retired_ptrs, (uintptr_t)old_ptr, 0u);
         if (rst != STAG_VM_OK) {
             if (inserted_new) vm_ptr_map_remove(&mod->custom_ptrs, (uintptr_t)code_ptr);
-            pthread_mutex_unlock(&vm_modules_mu);
+            stag_mutex_unlock(&vm_modules_mu);
             return rst;
         }
         if (!was_native) {
@@ -2231,7 +2250,7 @@ stag_vm_status_t stag_vm_set_fn_code_ptr(stag_vm_module_t *mod,
     mod->fn_code_ptrs[fn_idx] = code_ptr;
     mod->is_native[fn_idx] = false;
     vm_update_static_closures_locked(mod, fn_idx, code_ptr);
-    pthread_mutex_unlock(&vm_modules_mu);
+    stag_mutex_unlock(&vm_modules_mu);
     return STAG_VM_OK;
 }
 
@@ -2239,22 +2258,22 @@ stag_vm_status_t stag_vm_tier_up_fn(stag_vm_module_t *mod,
                                     uint32_t fn_idx, void *native_code_ptr) {
     if (!mod || fn_idx >= mod->num_fns || !native_code_ptr) return STAG_VM_ERR_INVALID_ARG;
 
-    pthread_mutex_lock(&vm_modules_mu);
+    stag_mutex_lock(&vm_modules_mu);
     if (mod->state == VM_MOD_UNLINKED) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_INVALID_ARG;
     }
     if (mod->state == VM_MOD_INITIALIZING || mod->interop_state != VM_INTEROP_NONE) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_BUSY;
     }
     if (mod->state == VM_MOD_INITIALIZED) {
         if (stag_rt_current() != mod->rt) {
-            pthread_mutex_unlock(&vm_modules_mu);
+            stag_mutex_unlock(&vm_modules_mu);
             return STAG_VM_ERR_INVALID_ARG;
         }
         if (stag_vm_is_executing()) {
-            pthread_mutex_unlock(&vm_modules_mu);
+            stag_mutex_unlock(&vm_modules_mu);
             return STAG_VM_ERR_BUSY;
         }
     }
@@ -2262,7 +2281,7 @@ stag_vm_status_t stag_vm_tier_up_fn(stag_vm_module_t *mod,
        retired native_code_ptr as a VM entry, custom stub, or retired target. */
     if (vm_rt_ptr_conflict_locked(mod, mod->state == VM_MOD_INITIALIZED ? mod->rt : NULL,
                                   native_code_ptr, NULL, 0u, /*check_native_targets=*/false)) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_INVALID_ARG;
     }
 
@@ -2270,7 +2289,7 @@ stag_vm_status_t stag_vm_tier_up_fn(stag_vm_module_t *mod,
     if (old_ptr != &mod->fn_entries[fn_idx] && old_ptr != native_code_ptr) {
         stag_vm_status_t rst = vm_ptr_map_insert(&mod->retired_ptrs, (uintptr_t)old_ptr, 0u);
         if (rst != STAG_VM_OK) {
-            pthread_mutex_unlock(&vm_modules_mu);
+            stag_mutex_unlock(&vm_modules_mu);
             return rst;
         }
         if (!mod->is_native[fn_idx]) {
@@ -2280,7 +2299,7 @@ stag_vm_status_t stag_vm_tier_up_fn(stag_vm_module_t *mod,
     mod->fn_code_ptrs[fn_idx] = native_code_ptr;
     mod->is_native[fn_idx] = true;
     vm_update_static_closures_locked(mod, fn_idx, native_code_ptr);
-    pthread_mutex_unlock(&vm_modules_mu);
+    stag_mutex_unlock(&vm_modules_mu);
     return STAG_VM_OK;
 }
 
@@ -2294,42 +2313,42 @@ stag_vm_status_t stag_vm_init(stag_vm_module_t *mod, stag_rt_t *rt) {
     /* 0. Atomically verify state, mutator ownership, quiescence, and pre-init
           pointer conflicts with peer modules on rt, then transition to
           VM_MOD_INITIALIZING before mutating mod or rt. */
-    pthread_mutex_lock(&vm_modules_mu);
+    stag_mutex_lock(&vm_modules_mu);
     if (mod->state == VM_MOD_INITIALIZED || mod->state == VM_MOD_UNLINKED) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_ALREADY_INIT;
     }
     if (mod->state == VM_MOD_INITIALIZING || mod->interop_state == VM_INTEROP_PENDING) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_BUSY;
     }
     if (stag_rt_current() != rt) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_INVALID_ARG;
     }
     if (mod->interop_state == VM_INTEROP_INSTALLED && mod->interop_expected_rt != rt) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_INVALID_ARG;
     }
     if (stag_vm_is_executing()) {
-        pthread_mutex_unlock(&vm_modules_mu);
+        stag_mutex_unlock(&vm_modules_mu);
         return STAG_VM_ERR_BUSY;
     }
     for (const stag_vm_module_t *m = rt->vm_modules; m; m = m->list_next) {
         for (uint32_t i = 0; i < mod->num_fns; ++i) {
             if (vm_module_owns_ptr(m, &mod->fn_entries[i], NULL, 0u, true)) {
-                pthread_mutex_unlock(&vm_modules_mu);
+                stag_mutex_unlock(&vm_modules_mu);
                 return STAG_VM_ERR_INVALID_ARG;
             }
             void *cp = mod->fn_code_ptrs[i];
             if (!mod->is_native[i]) {
                 if (cp != &mod->fn_entries[i] && vm_module_owns_ptr(m, cp, NULL, 0u, true)) {
-                    pthread_mutex_unlock(&vm_modules_mu);
+                    stag_mutex_unlock(&vm_modules_mu);
                     return STAG_VM_ERR_INVALID_ARG;
                 }
             } else {
                 if (vm_module_owns_ptr(m, cp, NULL, 0u, false)) {
-                    pthread_mutex_unlock(&vm_modules_mu);
+                    stag_mutex_unlock(&vm_modules_mu);
                     return STAG_VM_ERR_INVALID_ARG;
                 }
             }
@@ -2337,13 +2356,13 @@ stag_vm_status_t stag_vm_init(stag_vm_module_t *mod, stag_rt_t *rt) {
         for (size_t s = 0; s < mod->retired_ptrs.cap; ++s) {
             uintptr_t k = mod->retired_ptrs.slots[s].key;
             if (k != 0u && vm_module_owns_ptr(m, (void *)k, NULL, 0u, true)) {
-                pthread_mutex_unlock(&vm_modules_mu);
+                stag_mutex_unlock(&vm_modules_mu);
                 return STAG_VM_ERR_INVALID_ARG;
             }
         }
     }
     mod->state = VM_MOD_INITIALIZING;
-    pthread_mutex_unlock(&vm_modules_mu);
+    stag_mutex_unlock(&vm_modules_mu);
 
     /* 1. Allocate all static blocks and global storage up front so any OOM
           leaves both mod and rt completely untouched. */
@@ -2411,11 +2430,11 @@ stag_vm_status_t stag_vm_init(stag_vm_module_t *mod, stag_rt_t *rt) {
     }
 
     /* 3. Publish module to runtime list ONLY after rt & state are ready. */
-    pthread_mutex_lock(&vm_modules_mu);
+    stag_mutex_lock(&vm_modules_mu);
     mod->rt = rt;
     mod->state = VM_MOD_INITIALIZED;
     vm_module_list_add_locked(mod);
-    pthread_mutex_unlock(&vm_modules_mu);
+    stag_mutex_unlock(&vm_modules_mu);
     return STAG_VM_OK;
 
 oom:
@@ -2431,9 +2450,9 @@ oom:
             mod->globals[i].mem = NULL;
         }
     }
-    pthread_mutex_lock(&vm_modules_mu);
+    stag_mutex_lock(&vm_modules_mu);
     mod->state = VM_MOD_UNINIT;
-    pthread_mutex_unlock(&vm_modules_mu);
+    stag_mutex_unlock(&vm_modules_mu);
     return STAG_VM_ERR_OOM;
 }
 
@@ -2849,6 +2868,55 @@ static void vm_builtin_free(uint64_t p) {
     free((void *)(uintptr_t)p);
 }
 
+static void *vm_lookup_process_symbol(const char *name) {
+#ifdef _WIN32
+    HMODULE exe = GetModuleHandleW(NULL);
+    if (exe) {
+        FARPROC p = GetProcAddress(exe, name);
+        if (p) {
+            void *res = NULL;
+            memcpy(&res, &p, sizeof res);
+            return res;
+        }
+    }
+    HANDLE proc = GetCurrentProcess();
+    HMODULE stack_mods[128];
+    HMODULE *mods = stack_mods;
+    DWORD cap = (DWORD)sizeof(stack_mods);
+    DWORD needed = 0;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        if (!K32EnumProcessModules(proc, mods, cap, &needed)) {
+            if (mods != stack_mods) free(mods);
+            return NULL;
+        }
+        if (needed <= cap || attempt == 3) break;
+        HMODULE *grown = (HMODULE *)malloc(needed);
+        if (!grown) {
+            if (mods != stack_mods) free(mods);
+            return NULL;
+        }
+        if (mods != stack_mods) free(mods);
+        mods = grown;
+        cap = needed;
+    }
+    DWORD used = needed < cap ? needed : cap;
+    size_t count = (size_t)used / sizeof(HMODULE);
+    void *found = NULL;
+    for (size_t i = 0; i < count; ++i) {
+        if (mods[i] == exe) continue;
+        FARPROC p = GetProcAddress(mods[i], name);
+        if (p) {
+            memcpy(&found, &p, sizeof found);
+            break;
+        }
+    }
+    if (mods != stack_mods) free(mods);
+    return found;
+#else
+    return dlsym(RTLD_DEFAULT, name);
+#endif
+}
+
 static void *resolve_extern(stag_vm_module_t *mod, vm_extern_t *ex) {
     if (ex->resolved_ptr) return ex->resolved_ptr;
     for (size_t i = 0; i < mod->num_overrides; ++i) {
@@ -2867,75 +2935,91 @@ static void *resolve_extern(stag_vm_module_t *mod, vm_extern_t *ex) {
         memcpy(&ex->resolved_ptr, &fn, sizeof ex->resolved_ptr);
         return ex->resolved_ptr;
     }
-    void *sym = dlsym(RTLD_DEFAULT, ex->name);
+    void *sym = vm_lookup_process_symbol(ex->name);
     if (sym) ex->resolved_ptr = sym;
     return sym;
 }
 
 /* Exact-ABI C FFI dispatch via explicit assembly trampoline (stag_vm_abi_call).
-   Supports up to 8 GPR and 8 FPR arguments in any interleaving with zero C UB,
-   matching Native_llvm parameter extension (Signed -> signext, Unsigned/Bool ->
-   zeroext, Plain -> zero-extended narrow / full-width 64-bit). */
+   Supports up to 8 GPR and 8 FPR arguments (up to 16 total) in any interleaving
+   with zero C UB, matching Native_llvm parameter extension (Signed -> signext,
+   Unsigned/Bool -> zeroext, Plain -> zero-extended narrow / full-width 64-bit). */
 static stag_vm_status_t vm_invoke_c_abi(void *fn_ptr,
                                         const vm_extern_t *ex,
                                         const uint64_t *raw_args,
                                         uint64_t *ret_out) {
+#if defined(_WIN32) && defined(__x86_64__)
+    uint64_t slots[VM_MAX_EXTERN_GPRS + VM_MAX_EXTERN_FPRS] = {0};
+#else
     uint64_t gprs[VM_MAX_EXTERN_GPRS] = {0};
     uint64_t fprs[VM_MAX_EXTERN_FPRS] = {0};
     uint8_t n_gpr = 0, n_fpr = 0;
+#endif
 
     for (uint8_t i = 0; i < ex->num_params; ++i) {
         uint8_t abi = ex->param_abis[i];
         uint64_t v = raw_args[i];
+        uint64_t val = 0u;
+        bool is_fp = false;
         switch (abi) {
         case ABI_PLAIN_F32:
-            if (n_fpr >= VM_MAX_EXTERN_FPRS) return STAG_VM_ERR_RUNTIME;
-            fprs[n_fpr++] = (uint64_t)(uint32_t)v;
+            val = (uint64_t)(uint32_t)v;
+            is_fp = true;
             break;
         case ABI_PLAIN_F64:
-            if (n_fpr >= VM_MAX_EXTERN_FPRS) return STAG_VM_ERR_RUNTIME;
-            fprs[n_fpr++] = v;
+            val = v;
+            is_fp = true;
             break;
         case ABI_SIGNED_I8:
-            if (n_gpr >= VM_MAX_EXTERN_GPRS) return STAG_VM_ERR_RUNTIME;
-            gprs[n_gpr++] = (uint64_t)(int64_t)(int8_t)(uint8_t)v;
+            val = (uint64_t)(int64_t)(int8_t)(uint8_t)v;
             break;
         case ABI_PLAIN_I8:
         case ABI_UNSIGNED_I8:
-            if (n_gpr >= VM_MAX_EXTERN_GPRS) return STAG_VM_ERR_RUNTIME;
-            gprs[n_gpr++] = (uint64_t)(uint8_t)v;
+            val = (uint64_t)(uint8_t)v;
             break;
         case ABI_BOOL:
-            if (n_gpr >= VM_MAX_EXTERN_GPRS) return STAG_VM_ERR_RUNTIME;
-            gprs[n_gpr++] = (v & 0xffu) != 0u ? 1u : 0u;
+            val = (v & 0xffu) != 0u ? 1u : 0u;
             break;
         case ABI_SIGNED_I16:
-            if (n_gpr >= VM_MAX_EXTERN_GPRS) return STAG_VM_ERR_RUNTIME;
-            gprs[n_gpr++] = (uint64_t)(int64_t)(int16_t)(uint16_t)v;
+            val = (uint64_t)(int64_t)(int16_t)(uint16_t)v;
             break;
         case ABI_PLAIN_I16:
         case ABI_UNSIGNED_I16:
-            if (n_gpr >= VM_MAX_EXTERN_GPRS) return STAG_VM_ERR_RUNTIME;
-            gprs[n_gpr++] = (uint64_t)(uint16_t)v;
+            val = (uint64_t)(uint16_t)v;
             break;
         case ABI_PLAIN_I32:
-            if (n_gpr >= VM_MAX_EXTERN_GPRS) return STAG_VM_ERR_RUNTIME;
-            gprs[n_gpr++] = (uint64_t)(uint32_t)v;
+            val = (uint64_t)(uint32_t)v;
             break;
         case ABI_PLAIN_I64:
         case ABI_PLAIN_PTR_RAW:
         case ABI_PLAIN_PTR_GC:
-            if (n_gpr >= VM_MAX_EXTERN_GPRS) return STAG_VM_ERR_RUNTIME;
-            gprs[n_gpr++] = v;
+            val = v;
             break;
         default:
             return STAG_VM_ERR_RUNTIME;
         }
+#if defined(_WIN32) && defined(__x86_64__)
+        (void)is_fp;
+        if (i >= VM_MAX_EXTERN_GPRS + VM_MAX_EXTERN_FPRS) return STAG_VM_ERR_RUNTIME;
+        slots[i] = val;
+#else
+        if (is_fp) {
+            if (n_fpr >= VM_MAX_EXTERN_FPRS) return STAG_VM_ERR_RUNTIME;
+            fprs[n_fpr++] = val;
+        } else {
+            if (n_gpr >= VM_MAX_EXTERN_GPRS) return STAG_VM_ERR_RUNTIME;
+            gprs[n_gpr++] = val;
+        }
+#endif
     }
 
     uint64_t ret_gpr = 0u;
     uint64_t ret_fpr = 0u;
+#if defined(_WIN32) && defined(__x86_64__)
+    stag_vm_abi_call(fn_ptr, slots, &ret_gpr, &ret_fpr);
+#else
     stag_vm_abi_call(fn_ptr, gprs, fprs, &ret_gpr, &ret_fpr);
+#endif
 
     switch (ex->ret_abi) {
     case ABI_NONE:
@@ -3114,7 +3198,7 @@ static VM_NOINLINE vm_match_kind_t vm_resolve_callee(stag_vm_module_t *cur_mod, 
         *mod_out = cur_mod;
         return mk;
     }
-    pthread_mutex_lock(&vm_modules_mu);
+    stag_mutex_lock(&vm_modules_mu);
     for (stag_vm_module_t *m = cur_mod->rt->vm_modules; m; m = m->list_next) {
         if (m == cur_mod) continue;
         mk = vm_match_in_module(m, callee_ptr_io, fn_idx_out);
@@ -3123,7 +3207,7 @@ static VM_NOINLINE vm_match_kind_t vm_resolve_callee(stag_vm_module_t *cur_mod, 
             break;
         }
     }
-    pthread_mutex_unlock(&vm_modules_mu);
+    stag_mutex_unlock(&vm_modules_mu);
     return mk;
 }
 
@@ -3986,16 +4070,9 @@ static stag_vm_status_t vm_call_internal(stag_vm_module_t *mod,
         if ((reg_count > 0u && !reg_args) || (ovf_count > 0u && !ovf_args)) {
             return STAG_VM_ERR_INVALID_ARG;
         }
-        uint32_t exp_gpr = 0u, exp_fpr = 0u;
-        for (uint32_t i = 0u; i < argc; ++i) {
-            uint8_t t = fn->param_tys[i];
-            if (t == TY_F32 || t == TY_F64) {
-                if (exp_fpr < 8u) exp_fpr++;
-            } else {
-                if (exp_gpr < 7u) exp_gpr++;
-            }
-        }
-        if (reg_count != exp_gpr + exp_fpr || ovf_count != argc - reg_count) {
+        uint32_t exp_reg = 0u, exp_ovf = 0u;
+        stag_tailcc_partition_params(argc, fn->param_tys, NULL, &exp_reg, NULL, &exp_ovf);
+        if (reg_count != exp_reg || ovf_count != exp_ovf) {
             return STAG_VM_ERR_INVALID_ARG;
         }
     }
@@ -4044,10 +4121,7 @@ static stag_vm_status_t vm_call_internal(stag_vm_module_t *mod,
             uint32_t gpr = 0u, fpr = 0u, r_i = 0u, o_i = 0u;
             for (uint32_t i = 0u; i < argc; ++i) {
                 uint8_t t = fn->param_tys[i];
-                bool is_flt = (t == TY_F32 || t == TY_F64);
-                bool in_reg = is_flt ? (fpr < 8u) : (gpr < 7u);
-                if (in_reg) {
-                    if (is_flt) fpr++; else gpr++;
+                if (stag_tailcc_take_reg(i, t, &gpr, &fpr)) {
                     assembled[i] = reg_args[r_i++];
                 } else {
                     assembled[i] = vm_read_overflow_arg(&ovf_args[o_i++], t);

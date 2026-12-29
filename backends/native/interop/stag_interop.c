@@ -1,10 +1,13 @@
+#ifndef _WIN32
 #define _GNU_SOURCE
+#endif
 #include "stag_interop_internal.h"
 #include "host.h"
 #include "stag_rt_symbols.h"
+#include "stag_sync.h"
+#include "stag_tailcc_abi.h"
 
 #include <inttypes.h>
-#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,8 +18,6 @@ _Static_assert(offsetof(stag_dispatch_slot_t, target) == 0,
 _Static_assert(sizeof(stag_atomic_ptr_t) == sizeof(void *),
                "stag_atomic_ptr_t must match pointer size");
 
-#define INTEROP_MAX_REG_GPRS 7u
-#define INTEROP_MAX_REG_FPRS 8u
 #define INTEROP_MAX_PARAMS 65535u
 
 static _Atomic(uint64_t) interop_uid_seq = 1u;
@@ -37,7 +38,7 @@ typedef struct {
     unsigned bits;
 } global_stub_set_t;
 
-static pthread_mutex_t g_stub_registry_mu = PTHREAD_MUTEX_INITIALIZER;
+static stag_mutex_t g_stub_registry_mu = STAG_MUTEX_INITIALIZER;
 static global_stub_set_t g_stub_set = {0};
 
 static inline size_t stub_ptr_hash(uintptr_t key, unsigned bits) {
@@ -75,10 +76,10 @@ static bool global_stub_set_grow_locked(size_t min_entries) {
 
 static bool global_stub_set_insert_many(void *const *ptrs, uint32_t count) {
     if (count == 0u) return true;
-    pthread_mutex_lock(&g_stub_registry_mu);
+    stag_mutex_lock(&g_stub_registry_mu);
     if (count > SIZE_MAX - g_stub_set.count ||
         !global_stub_set_grow_locked(g_stub_set.count + (size_t)count)) {
-        pthread_mutex_unlock(&g_stub_registry_mu);
+        stag_mutex_unlock(&g_stub_registry_mu);
         return false;
     }
     size_t mask = g_stub_set.cap - 1u;
@@ -94,7 +95,7 @@ static bool global_stub_set_insert_many(void *const *ptrs, uint32_t count) {
         g_stub_set.count++;
     next_ptr:;
     }
-    pthread_mutex_unlock(&g_stub_registry_mu);
+    stag_mutex_unlock(&g_stub_registry_mu);
     return true;
 }
 
@@ -131,28 +132,28 @@ static void global_stub_set_remove_one_locked(uintptr_t k) {
 
 static void global_stub_set_remove_many(void *const *ptrs, uint32_t count) {
     if (count == 0u) return;
-    pthread_mutex_lock(&g_stub_registry_mu);
+    stag_mutex_lock(&g_stub_registry_mu);
     for (uint32_t n = 0u; n < count; ++n) {
         global_stub_set_remove_one_locked((uintptr_t)ptrs[n]);
     }
-    pthread_mutex_unlock(&g_stub_registry_mu);
+    stag_mutex_unlock(&g_stub_registry_mu);
 }
 
 static void global_stub_set_remove_slots(stag_dispatch_slot_t *const *slots, uint32_t count) {
     if (count == 0u) return;
-    pthread_mutex_lock(&g_stub_registry_mu);
+    stag_mutex_lock(&g_stub_registry_mu);
     for (uint32_t n = 0u; n < count; ++n) {
         if (slots[n]) {
             global_stub_set_remove_one_locked((uintptr_t)slots[n]->stub_ptr);
         }
     }
-    pthread_mutex_unlock(&g_stub_registry_mu);
+    stag_mutex_unlock(&g_stub_registry_mu);
 }
 
 static bool global_stub_set_contains(void *ptr) {
     uintptr_t k = (uintptr_t)ptr;
     if (k == 0u) return false;
-    pthread_mutex_lock(&g_stub_registry_mu);
+    stag_mutex_lock(&g_stub_registry_mu);
     bool found = false;
     if (g_stub_set.count > 0u) {
         size_t mask = g_stub_set.cap - 1u;
@@ -165,7 +166,7 @@ static bool global_stub_set_contains(void *ptr) {
             i = (i + 1u) & mask;
         }
     }
-    pthread_mutex_unlock(&g_stub_registry_mu);
+    stag_mutex_unlock(&g_stub_registry_mu);
     return found;
 }
 
@@ -269,10 +270,6 @@ static inline bool vm_ty_is_valid_ret(uint8_t t) {
     return t <= TY_PTR_GC;
 }
 
-static inline bool vm_ty_is_float(uint8_t t) {
-    return t == TY_F32 || t == TY_F64;
-}
-
 static const char *llvm_ty_name(uint8_t t) {
     switch (t) {
     case TY_VOID:    return "void";
@@ -312,35 +309,17 @@ static uint64_t hash_str(const char *s, size_t len) {
     return h ? h : 1u;
 }
 
-/* Partition parameter indices [0..argc-1] into register-passed indices
-   (<= 7 user GPRs + <= 8 FPRs, preserving relative order) and overflow
-   indices (preserving relative order), identical to Native_llvm.Frame.partition. */
+/* Partition parameter indices [0..argc-1] into register-passed indices and
+   overflow indices, identical to Native_llvm.Frame.partition_for (<= 7 GPRs +
+   <= 8 FPRs on Unix; <= 3 positional user args on Win64). */
 static void partition_params(uint32_t argc,
                              const uint8_t *param_tys,
                              uint32_t *reg_indices,
                              uint32_t *reg_count_out,
                              uint32_t *ovf_indices,
                              uint32_t *ovf_count_out) {
-    uint32_t gpr = 0, fpr = 0, nreg = 0, novf = 0;
-    for (uint32_t i = 0; i < argc; ++i) {
-        if (vm_ty_is_float(param_tys[i])) {
-            if (fpr < INTEROP_MAX_REG_FPRS) {
-                reg_indices[nreg++] = i;
-                fpr++;
-            } else {
-                ovf_indices[novf++] = i;
-            }
-        } else {
-            if (gpr < INTEROP_MAX_REG_GPRS) {
-                reg_indices[nreg++] = i;
-                gpr++;
-            } else {
-                ovf_indices[novf++] = i;
-            }
-        }
-    }
-    *reg_count_out = nreg;
-    *ovf_count_out = novf;
+    stag_tailcc_partition_params(argc, param_tys, reg_indices, reg_count_out,
+                                 ovf_indices, ovf_count_out);
 }
 
 /* Emit LLVM IR converting typed SSA value `src_name` (of `ty`) to `i64` in `dst_name`. */
@@ -429,7 +408,7 @@ struct stag_interop_session {
 
     /* Protects registered VM modules, slot storage, and bound-module tracking.
        Never held across execution of VM/compiled Stag code. */
-    pthread_mutex_t mu;
+    stag_mutex_t mu;
 
     /* Pointer-stable slot storage: each module's slots live in their own
        heap-allocated block kept in `slot_blocks` until stag_interop_destroy
@@ -451,7 +430,7 @@ struct stag_interop_session {
     void *bg_jit_owner;
 
     /* Thread-safe bridge cache (always unlocked before calling any bridge!) */
-    pthread_mutex_t bridge_mu;
+    stag_mutex_t bridge_mu;
     bridge_entry_t *bridges;
     size_t bridge_cap;
     size_t bridge_count;
@@ -473,10 +452,10 @@ static const char *vm_status_message(stag_vm_status_t st) {
 }
 
 /* Called by generated tailcc dispatch stubs when slot->target == NULL.
-   `reg_args` holds ONLY the <= 15 register-passed arguments (<= 120 bytes on
-   the stub's stack); any overflow arguments remain in `rt->call_args` or
-   `stag_rt_call_args(rt, novf)` and are unpacked straight into the VM's
-   arena-backed execution frame by `stag_vm_call_split`.
+   `reg_args` holds ONLY the <= STAG_TAILCC_MAX_REG_ARGS register-passed
+   arguments (<= 15 on Unix / <= 3 on Win64); any overflow arguments remain in
+   `rt->call_args` or `stag_rt_call_args(rt, novf)` and are unpacked straight
+   into the VM's arena-backed execution frame by `stag_vm_call_split`.
    GC-safety: zero Stag GC allocations occur before `stag_vm_call`/`stag_vm_call_split`
    roots all parameters in the callee's shadow frame.
    Exception-safety: owns zero heap allocations; if the VM raises an uncaught
@@ -493,16 +472,8 @@ static void stag_interop_vm_enter(stag_rt_t *rt,
     stag_interop_session_t *session = slot->session;
     uint32_t argc = slot->sig.param_count;
     const uint8_t *ptys = slot->sig.param_tys;
-    uint32_t gpr = 0u, fpr = 0u;
-    for (uint32_t i = 0u; i < argc; ++i) {
-        if (vm_ty_is_float(ptys[i])) {
-            if (fpr < INTEROP_MAX_REG_FPRS) fpr++;
-        } else {
-            if (gpr < INTEROP_MAX_REG_GPRS) gpr++;
-        }
-    }
-    uint32_t nreg = gpr + fpr;
-    uint32_t novf = argc - nreg;
+    uint32_t nreg = 0u, novf = 0u;
+    stag_tailcc_partition_params(argc, ptys, NULL, &nreg, NULL, &novf);
 
     stag_vm_status_t st;
     if (novf == 0u) {
@@ -698,21 +669,9 @@ static bool emit_dispatch_stub_ir(ir_buf_t *b,
                                   uint64_t uid,
                                   const stag_interop_sig_t *sig) {
     uint32_t argc = sig->param_count;
-    uint32_t reg_idx[INTEROP_MAX_REG_GPRS + INTEROP_MAX_REG_FPRS];
-    uint32_t gpr = 0u, fpr = 0u, nreg = 0u;
-    for (uint32_t i = 0u; i < argc; ++i) {
-        if (vm_ty_is_float(sig->param_tys[i])) {
-            if (fpr < INTEROP_MAX_REG_FPRS) {
-                reg_idx[nreg++] = i;
-                fpr++;
-            }
-        } else {
-            if (gpr < INTEROP_MAX_REG_GPRS) {
-                reg_idx[nreg++] = i;
-                gpr++;
-            }
-        }
-    }
+    uint32_t reg_idx[STAG_TAILCC_MAX_REG_ARGS];
+    uint32_t nreg = 0u;
+    stag_tailcc_partition_params(argc, sig->param_tys, reg_idx, &nreg, NULL, NULL);
 
     const char *ret_ll = llvm_ty_name(sig->ret_ty);
     ir_printf(b, "@stag_interop_slot_%" PRIu64 " = external global ptr\n", uid);
@@ -750,10 +709,10 @@ static bool emit_dispatch_stub_ir(ir_buf_t *b,
         ir_printf(b, ")\n  ret %s %%fr\n", ret_ll);
     }
 
-    /* Slow path: pack ONLY the <= 15 register args into %reg_buf (<= 120 bytes
-       constant stack frame regardless of argc) and enter Tier-0 VM; any
-       overflow args stay in rt->call_args / stag_rt_call_args and are unpacked
-       directly into the VM arena by stag_vm_call_split. */
+    /* Slow path: pack ONLY the <= STAG_TAILCC_MAX_REG_ARGS register args into
+       %reg_buf (constant stack frame regardless of argc) and enter Tier-0 VM;
+       any overflow args stay in rt->call_args / stag_rt_call_args and are
+       unpacked directly into the VM arena by stag_vm_call_split. */
     ir_puts(b, "slow:\n");
     for (uint32_t j = 0; j < nreg; ++j) {
         uint32_t orig = reg_idx[j];
@@ -789,7 +748,7 @@ static bool emit_call_bridge_ir(ir_buf_t *b,
                                 uint32_t argc,
                                 const uint8_t *arg_tys,
                                 uint8_t ret_ty) {
-    uint32_t stack_reg[16];
+    uint32_t stack_reg[STAG_TAILCC_MAX_REG_ARGS];
     uint32_t stack_ovf[64];
     uint32_t *reg_idx = stack_reg;
     uint32_t *ovf_idx = stack_ovf;
@@ -881,13 +840,13 @@ stag_interop_status_t stag_interop_create(stag_rt_t *rt,
     }
     s->rt = rt;
     atomic_init(&s->last_vm_status, (int)STAG_VM_OK);
-    if (pthread_mutex_init(&s->mu, NULL) != 0) {
+    if (stag_mutex_init(&s->mu) != 0) {
         free(s);
         set_err(err_out, "stag_interop_create: mutex init failed");
         return STAG_INTEROP_ERR_OOM;
     }
-    if (pthread_mutex_init(&s->bridge_mu, NULL) != 0) {
-        pthread_mutex_destroy(&s->mu);
+    if (stag_mutex_init(&s->bridge_mu) != 0) {
+        stag_mutex_destroy(&s->mu);
         free(s);
         set_err(err_out, "stag_interop_create: mutex init failed");
         return STAG_INTEROP_ERR_OOM;
@@ -896,8 +855,8 @@ stag_interop_status_t stag_interop_create(stag_rt_t *rt,
     if (orc) {
         if (stag_orc_claim_owner(orc, s) != 0) {
             set_err(err_out, "stag_interop_create: ORC instance is already owned by another interop session");
-            pthread_mutex_destroy(&s->bridge_mu);
-            pthread_mutex_destroy(&s->mu);
+            stag_mutex_destroy(&s->bridge_mu);
+            stag_mutex_destroy(&s->mu);
             free(s);
             return STAG_INTEROP_ERR_ALREADY_REGISTERED;
         }
@@ -917,15 +876,15 @@ stag_interop_status_t stag_interop_create(stag_rt_t *rt,
         if (!s->orc) {
             set_err(err_out, "stag_interop_create: %s", orc_err ? orc_err : "failed to create ORC");
             free(orc_err);
-            pthread_mutex_destroy(&s->bridge_mu);
-            pthread_mutex_destroy(&s->mu);
+            stag_mutex_destroy(&s->bridge_mu);
+            stag_mutex_destroy(&s->mu);
             free(s);
             return STAG_INTEROP_ERR_ORC;
         }
         if (stag_orc_claim_owner(s->orc, s) != 0) {
             stag_orc_destroy(s->orc);
-            pthread_mutex_destroy(&s->bridge_mu);
-            pthread_mutex_destroy(&s->mu);
+            stag_mutex_destroy(&s->bridge_mu);
+            stag_mutex_destroy(&s->mu);
             free(s);
             set_err(err_out, "stag_interop_create: failed to claim internal ORC ownership");
             return STAG_INTEROP_ERR_ORC;
@@ -947,8 +906,8 @@ stag_interop_status_t stag_interop_create(stag_rt_t *rt,
         } else {
             (void)stag_orc_release_owner(s->orc, s);
         }
-        pthread_mutex_destroy(&s->bridge_mu);
-        pthread_mutex_destroy(&s->mu);
+        stag_mutex_destroy(&s->bridge_mu);
+        stag_mutex_destroy(&s->mu);
         free(s);
         return STAG_INTEROP_ERR_ORC;
     }
@@ -975,8 +934,8 @@ void stag_interop_destroy(stag_interop_session_t *session) {
         free(session->bridges[i].key);
     }
     free(session->bridges);
-    pthread_mutex_destroy(&session->bridge_mu);
-    pthread_mutex_destroy(&session->mu);
+    stag_mutex_destroy(&session->bridge_mu);
+    stag_mutex_destroy(&session->mu);
     free(session);
 }
 
@@ -1022,10 +981,10 @@ stag_interop_status_t stag_interop_register_vm_module(stag_interop_session_t *se
         return STAG_INTEROP_ERR_INVALID_ARG;
     }
 
-    pthread_mutex_lock(&session->mu);
+    stag_mutex_lock(&session->mu);
     for (uint32_t i = 0; i < session->vm_mod_count; ++i) {
         if (session->vm_mods[i].vm_mod == vm_mod) {
-            pthread_mutex_unlock(&session->mu);
+            stag_mutex_unlock(&session->mu);
             set_err(err_out, "stag_interop_register_vm_module: VM module already registered");
             return STAG_INTEROP_ERR_ALREADY_REGISTERED;
         }
@@ -1033,7 +992,7 @@ stag_interop_status_t stag_interop_register_vm_module(stag_interop_session_t *se
 
     stag_vm_status_t claim_st = stag_vm_claim_interop_owner(vm_mod, session, session->rt);
     if (claim_st != STAG_VM_OK) {
-        pthread_mutex_unlock(&session->mu);
+        stag_mutex_unlock(&session->mu);
         if (claim_st == STAG_VM_ERR_ALREADY_INIT) {
             set_err(err_out, "stag_interop_register_vm_module: VM module must be registered before stag_vm_init");
             return STAG_INTEROP_ERR_VM;
@@ -1049,7 +1008,7 @@ stag_interop_status_t stag_interop_register_vm_module(stag_interop_session_t *se
     uint32_t fn_count = stag_vm_fn_count(vm_mod);
     if (fn_count == 0u || fn_count > UINT32_MAX - session->slot_count) {
         stag_vm_release_interop_owner(vm_mod, session);
-        pthread_mutex_unlock(&session->mu);
+        stag_mutex_unlock(&session->mu);
         set_err(err_out, "stag_interop_register_vm_module: invalid function count");
         return STAG_INTEROP_ERR_INVALID_ARG;
     }
@@ -1059,7 +1018,7 @@ stag_interop_status_t stag_interop_register_vm_module(stag_interop_session_t *se
         !reserve_slot_index_locked(session, fn_count) ||
         !reserve_vm_mods_locked(session, 1u)) {
         stag_vm_release_interop_owner(vm_mod, session);
-        pthread_mutex_unlock(&session->mu);
+        stag_mutex_unlock(&session->mu);
         set_err(err_out, "stag_interop_register_vm_module: out of memory");
         return STAG_INTEROP_ERR_OOM;
     }
@@ -1076,7 +1035,7 @@ stag_interop_status_t stag_interop_register_vm_module(stag_interop_session_t *se
         free(target_slots);
         free(calls_slots);
         stag_vm_release_interop_owner(vm_mod, session);
-        pthread_mutex_unlock(&session->mu);
+        stag_mutex_unlock(&session->mu);
         set_err(err_out, "stag_interop_register_vm_module: out of memory");
         return STAG_INTEROP_ERR_OOM;
     }
@@ -1191,7 +1150,7 @@ stag_interop_status_t stag_interop_register_vm_module(stag_interop_session_t *se
         .max_published_revision = 0u,
         .max_known_revision = 0u,
     };
-    pthread_mutex_unlock(&session->mu);
+    stag_mutex_unlock(&session->mu);
 
     free(uids);
     free(stub_ptrs);
@@ -1217,24 +1176,24 @@ fail:
         free(mod_slots);
     }
     (void)stag_vm_release_interop_owner(vm_mod, session);
-    pthread_mutex_unlock(&session->mu);
+    stag_mutex_unlock(&session->mu);
     return fail_st;
 }
 
 uint32_t stag_interop_slot_count(const stag_interop_session_t *session) {
     if (!session) return 0u;
     stag_interop_session_t *s = (stag_interop_session_t *)session;
-    pthread_mutex_lock(&s->mu);
+    stag_mutex_lock(&s->mu);
     uint32_t n = s->slot_count;
-    pthread_mutex_unlock(&s->mu);
+    stag_mutex_unlock(&s->mu);
     return n;
 }
 
 stag_dispatch_slot_t *stag_interop_slot(stag_interop_session_t *session, uint32_t slot_idx) {
     if (!session) return NULL;
-    pthread_mutex_lock(&session->mu);
+    stag_mutex_lock(&session->mu);
     stag_dispatch_slot_t *slot = slot_idx < session->slot_count ? session->slot_index[slot_idx] : NULL;
-    pthread_mutex_unlock(&session->mu);
+    stag_mutex_unlock(&session->mu);
     return slot;
 }
 
@@ -1242,7 +1201,7 @@ stag_dispatch_slot_t *stag_interop_find_vm_slot(stag_interop_session_t *session,
                                                 const stag_vm_module_t *vm_mod,
                                                 uint32_t vm_fn_idx) {
     if (!session || !vm_mod) return NULL;
-    pthread_mutex_lock(&session->mu);
+    stag_mutex_lock(&session->mu);
     stag_dispatch_slot_t *res = NULL;
     for (uint32_t i = 0; i < session->vm_mod_count; ++i) {
         if (session->vm_mods[i].vm_mod == vm_mod) {
@@ -1252,7 +1211,7 @@ stag_dispatch_slot_t *stag_interop_find_vm_slot(stag_interop_session_t *session,
             break;
         }
     }
-    pthread_mutex_unlock(&session->mu);
+    stag_mutex_unlock(&session->mu);
     return res;
 }
 
@@ -1262,13 +1221,13 @@ stag_interop_status_t stag_interop_tier_up(stag_interop_session_t *session,
     if (!session || !slot || slot->session != session || !compiled_tailcc_ptr) {
         return STAG_INTEROP_ERR_INVALID_ARG;
     }
-    pthread_mutex_lock(&session->mu);
+    stag_mutex_lock(&session->mu);
     if (is_known_stub_or_vm_entry_locked(session, compiled_tailcc_ptr)) {
-        pthread_mutex_unlock(&session->mu);
+        stag_mutex_unlock(&session->mu);
         return STAG_INTEROP_ERR_INVALID_ARG;
     }
     stag_atomic_ptr_store(&slot->target, compiled_tailcc_ptr);
-    pthread_mutex_unlock(&session->mu);
+    stag_mutex_unlock(&session->mu);
     return STAG_INTEROP_OK;
 }
 
@@ -1411,15 +1370,15 @@ static stag_interop_status_t bind_or_tier_up_module(stag_interop_session_t *sess
     }
     free(sym_buf);
 
-    pthread_mutex_lock(&session->mu);
+    stag_mutex_lock(&session->mu);
     registered_vm_mod_t *reg = find_registered_vm_mod_locked(session, vm_mod);
     if (!reg) {
-        pthread_mutex_unlock(&session->mu);
+        stag_mutex_unlock(&session->mu);
         set_err(err_out, "stag_interop_tier_up_module: VM module not registered in session");
         return STAG_INTEROP_ERR_INVALID_ARG;
     }
     if (!stag_vm_is_initialized(vm_mod)) {
-        pthread_mutex_unlock(&session->mu);
+        stag_mutex_unlock(&session->mu);
         set_err(err_out, "stag_interop_tier_up_module: VM module must be initialized before binding/tier-up");
         return STAG_INTEROP_ERR_VM;
     }
@@ -1440,7 +1399,7 @@ static stag_interop_status_t bind_or_tier_up_module(stag_interop_session_t *sess
         meta->static_count != vm_static_count ||
         meta->exn_count != vm_exn_count ||
         vm_code_count != vm_fn_count) {
-        pthread_mutex_unlock(&session->mu);
+        stag_mutex_unlock(&session->mu);
         set_err(err_out,
                 "stag_interop_tier_up_module: metadata mismatch "
                 "(got hash=0x%" PRIx64 " fns=%" PRIu32 " g=%" PRIu32 " s=%" PRIu32 " e=%" PRIu32
@@ -1454,7 +1413,7 @@ static stag_interop_status_t bind_or_tier_up_module(stag_interop_session_t *sess
     if (vm_global_count > 0u) {
         globals_ptrs = malloc((size_t)vm_global_count * sizeof *globals_ptrs);
         if (!globals_ptrs) {
-            pthread_mutex_unlock(&session->mu);
+            stag_mutex_unlock(&session->mu);
             set_err(err_out, "stag_interop_tier_up_module: out of memory");
             return STAG_INTEROP_ERR_OOM;
         }
@@ -1462,7 +1421,7 @@ static stag_interop_status_t bind_or_tier_up_module(stag_interop_session_t *sess
             globals_ptrs[i] = stag_vm_global_ptr(vm_mod, i);
             if (!globals_ptrs[i]) {
                 free(globals_ptrs);
-                pthread_mutex_unlock(&session->mu);
+                stag_mutex_unlock(&session->mu);
                 set_err(err_out, "stag_interop_tier_up_module: missing VM global pointer %" PRIu32, i);
                 return STAG_INTEROP_ERR_VM;
             }
@@ -1475,7 +1434,7 @@ static stag_interop_status_t bind_or_tier_up_module(stag_interop_session_t *sess
         globals_ptrs, statics_ptrs, exn_ids, stub_ptrs,
         "stag_interop_tier_up_module", NULL, err_out);
     free(globals_ptrs);
-    pthread_mutex_unlock(&session->mu);
+    stag_mutex_unlock(&session->mu);
 
     if (st != STAG_INTEROP_OK) return st;
 
@@ -1542,10 +1501,10 @@ stag_interop_status_t stag_interop_get_bridge(stag_interop_session_t *session,
     key[key_len] = '\0';
     uint64_t h = hash_str(key, key_len);
 
-    pthread_mutex_lock(&session->bridge_mu);
+    stag_mutex_lock(&session->bridge_mu);
     stag_interop_bridge_fn cached = bridge_map_find_locked(session, key, key_len, h);
     if (cached) {
-        pthread_mutex_unlock(&session->bridge_mu);
+        stag_mutex_unlock(&session->bridge_mu);
         if (heap_key) free(key);
         *out = cached;
         return STAG_INTEROP_OK;
@@ -1554,7 +1513,7 @@ stag_interop_status_t stag_interop_get_bridge(stag_interop_session_t *session,
     uint64_t uid = atomic_fetch_add_explicit(&interop_uid_seq, 1u, memory_order_relaxed);
     ir_buf_t ir = {0};
     if (!emit_call_bridge_ir(&ir, uid, argc, arg_tys, ret_ty)) {
-        pthread_mutex_unlock(&session->bridge_mu);
+        stag_mutex_unlock(&session->bridge_mu);
         free(ir.data);
         if (heap_key) free(key);
         set_err(err_out, "stag_interop_get_bridge: out of memory emitting bridge");
@@ -1567,7 +1526,7 @@ stag_interop_status_t stag_interop_get_bridge(stag_interop_session_t *session,
 
     char *orc_err = NULL;
     if (stag_orc_load_ir(session->orc, mod_name, ir.data, ir.len, &orc_err) != 0) {
-        pthread_mutex_unlock(&session->bridge_mu);
+        stag_mutex_unlock(&session->bridge_mu);
         free(ir.data);
         if (heap_key) free(key);
         set_err(err_out, "stag_interop_get_bridge: %s", orc_err ? orc_err : "ORC load failed");
@@ -1578,7 +1537,7 @@ stag_interop_status_t stag_interop_get_bridge(stag_interop_session_t *session,
 
     void *addr = stag_orc_lookup(session->orc, mod_name, fn_name, &orc_err);
     if (!addr) {
-        pthread_mutex_unlock(&session->bridge_mu);
+        stag_mutex_unlock(&session->bridge_mu);
         if (heap_key) free(key);
         set_err(err_out, "stag_interop_get_bridge: %s", orc_err ? orc_err : "ORC lookup failed");
         free(orc_err);
@@ -1588,12 +1547,12 @@ stag_interop_status_t stag_interop_get_bridge(stag_interop_session_t *session,
     stag_interop_bridge_fn fn = NULL;
     memcpy(&fn, &addr, sizeof fn);
     if (!bridge_map_insert_locked(session, key, key_len, h, fn)) {
-        pthread_mutex_unlock(&session->bridge_mu);
+        stag_mutex_unlock(&session->bridge_mu);
         if (heap_key) free(key);
         set_err(err_out, "stag_interop_get_bridge: out of memory caching bridge");
         return STAG_INTEROP_ERR_OOM;
     }
-    pthread_mutex_unlock(&session->bridge_mu);
+    stag_mutex_unlock(&session->bridge_mu);
     if (heap_key) free(key);
 
     *out = fn;
@@ -1665,23 +1624,23 @@ char *stag_interop_format_bridge_ir(uint32_t argc, const uint8_t *arg_tys, uint8
 
 bool stag_interop_claim_bg_jit(stag_interop_session_t *session, void *owner) {
     if (!session || !owner) return false;
-    pthread_mutex_lock(&session->mu);
+    stag_mutex_lock(&session->mu);
     if (session->bg_jit_owner != NULL) {
-        pthread_mutex_unlock(&session->mu);
+        stag_mutex_unlock(&session->mu);
         return false;
     }
     session->bg_jit_owner = owner;
-    pthread_mutex_unlock(&session->mu);
+    stag_mutex_unlock(&session->mu);
     return true;
 }
 
 void stag_interop_release_bg_jit(stag_interop_session_t *session, void *owner) {
     if (!session || !owner) return;
-    pthread_mutex_lock(&session->mu);
+    stag_mutex_lock(&session->mu);
     if (session->bg_jit_owner == owner) {
         session->bg_jit_owner = NULL;
     }
-    pthread_mutex_unlock(&session->mu);
+    stag_mutex_unlock(&session->mu);
 }
 
 bool stag_interop_lookup_vm_mod_slots(stag_interop_session_t *session,
@@ -1691,7 +1650,7 @@ bool stag_interop_lookup_vm_mod_slots(stag_interop_session_t *session,
     if (slots_out) *slots_out = NULL;
     if (fn_count_out) *fn_count_out = 0u;
     if (!session || !vm_mod) return false;
-    pthread_mutex_lock(&session->mu);
+    stag_mutex_lock(&session->mu);
     bool found = false;
     for (uint32_t i = 0; i < session->vm_mod_count; ++i) {
         if (session->vm_mods[i].vm_mod == vm_mod) {
@@ -1701,7 +1660,7 @@ bool stag_interop_lookup_vm_mod_slots(stag_interop_session_t *session,
             break;
         }
     }
-    pthread_mutex_unlock(&session->mu);
+    stag_mutex_unlock(&session->mu);
     return found;
 }
 
@@ -1718,10 +1677,10 @@ bool stag_interop_check_revision_stale(stag_interop_session_t *session,
                                        uint64_t revision,
                                        bool record_if_active) {
     if (!session || !vm_mod) return true;
-    pthread_mutex_lock(&session->mu);
+    stag_mutex_lock(&session->mu);
     registered_vm_mod_t *reg = find_registered_vm_mod_locked(session, vm_mod);
     if (!reg) {
-        pthread_mutex_unlock(&session->mu);
+        stag_mutex_unlock(&session->mu);
         return true;
     }
     bool stale = (revision < reg->min_allowed_revision) ||
@@ -1729,7 +1688,7 @@ bool stag_interop_check_revision_stale(stag_interop_session_t *session,
     if (!stale && record_if_active && revision > reg->max_known_revision) {
         reg->max_known_revision = revision;
     }
-    pthread_mutex_unlock(&session->mu);
+    stag_mutex_unlock(&session->mu);
     return stale;
 }
 
@@ -1737,10 +1696,10 @@ stag_interop_status_t stag_interop_supersede_vm_mod(stag_interop_session_t *sess
                                                     const stag_vm_module_t *vm_mod,
                                                     uint64_t min_revision) {
     if (!session || !vm_mod) return STAG_INTEROP_ERR_INVALID_ARG;
-    pthread_mutex_lock(&session->mu);
+    stag_mutex_lock(&session->mu);
     registered_vm_mod_t *reg = find_registered_vm_mod_locked(session, vm_mod);
     if (!reg) {
-        pthread_mutex_unlock(&session->mu);
+        stag_mutex_unlock(&session->mu);
         return STAG_INTEROP_ERR_INVALID_ARG;
     }
     if (min_revision > reg->min_allowed_revision) {
@@ -1749,7 +1708,7 @@ stag_interop_status_t stag_interop_supersede_vm_mod(stag_interop_session_t *sess
     if (min_revision > reg->max_known_revision) {
         reg->max_known_revision = min_revision;
     }
-    pthread_mutex_unlock(&session->mu);
+    stag_mutex_unlock(&session->mu);
     return STAG_INTEROP_OK;
 }
 
@@ -1776,10 +1735,10 @@ stag_interop_status_t stag_interop_commit_tiered_module(
         set_err(err_out, "%s: invalid arguments", pfx);
         return STAG_INTEROP_ERR_INVALID_ARG;
     }
-    pthread_mutex_lock(&session->mu);
+    stag_mutex_lock(&session->mu);
     registered_vm_mod_t *reg = find_registered_vm_mod_locked(session, vm_mod);
     if (!reg) {
-        pthread_mutex_unlock(&session->mu);
+        stag_mutex_unlock(&session->mu);
         set_err(err_out, "%s: VM module not registered in session", pfx);
         return STAG_INTEROP_ERR_INVALID_ARG;
     }
@@ -1788,6 +1747,6 @@ stag_interop_status_t stag_interop_commit_tiered_module(
         bind_addr, compiled_fns, fn_count,
         globals_ptrs, statics_ptrs, exn_ids, stub_ptrs,
         pfx, stale_out, err_out);
-    pthread_mutex_unlock(&session->mu);
+    stag_mutex_unlock(&session->mu);
     return st;
 }

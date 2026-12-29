@@ -1,17 +1,444 @@
+#ifndef _WIN32
 #define _GNU_SOURCE
+#endif
 #include "stag_bg_jit.h"
 #include "stag_interop_internal.h"
 #include "stag_rt_internal.h"
+#include "stag_sync.h"
 
 #include <assert.h>
 #include <inttypes.h>
-#include <pthread.h>
-#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
+
+#ifdef STAG_TEST_MOCK_ORC
+/* Thread-safe C11 mock stag_orc_t for cross-compiled Windows verification
+   without cross-compiled LLVM 21 C++ libraries. Runs the real stag_bg_jit
+   Win32 CreateThread worker pool, SRWLOCK, CONDITION_VARIABLE, and
+   SleepConditionVariableSRW timed waits against stag_interop & stag_vm. */
+typedef void (*mock_vm_enter_fn)(stag_rt_t *, stag_dispatch_slot_t *,
+                                 const uint64_t *, uint64_t *);
+
+typedef struct {
+    uint64_t magic;
+    stag_dispatch_slot_t *slot;
+    mock_vm_enter_fn vm_enter;
+} mock_stub_t;
+
+typedef struct {
+    uint64_t magic;
+    int64_t add_const;
+} mock_compiled_fn_t;
+
+#define MOCK_STUB_MAGIC UINT64_C(0x535441474d535442)
+#define MOCK_COMP_MAGIC UINT64_C(0x535441474d434d50)
+
+typedef struct {
+    char *name;
+    void *addr;
+} mock_sym_t;
+
+typedef struct {
+    char *name;
+    mock_sym_t *syms;
+    size_t sym_count;
+    size_t sym_cap;
+    stag_tiered_meta_t *meta;
+    void *fns[2];
+    mock_compiled_fn_t *comp0;
+    mock_compiled_fn_t *comp1;
+    mock_stub_t *stubs;
+    size_t stub_count;
+} mock_mod_t;
+
+struct stag_orc {
+    stag_mutex_t mu;
+    void *owner;
+    mock_vm_enter_fn vm_enter;
+    mock_sym_t *host_syms;
+    size_t host_count;
+    size_t host_cap;
+    mock_mod_t **mods;
+    size_t mod_count;
+    size_t mod_cap;
+    char **reserved;
+    size_t res_count;
+    size_t res_cap;
+    void **claimed_binds;
+    size_t bind_count;
+    size_t bind_cap;
+    size_t bind_fn_seq;
+};
+
+static char *mock_dup(const char *s) {
+    size_t n = strlen(s);
+    char *p = (char *)malloc(n + 1u);
+    assert(p != NULL);
+    memcpy(p, s, n + 1u);
+    return p;
+}
+
+#define DEF_MOCK_BIND(N) \
+    static void mock_noop_bind_##N(void *const *g, void *const *s, \
+                                   const uint32_t *e, void *const *st) { \
+        (void)g; (void)s; (void)e; (void)st; \
+    }
+#define DEF_MOCK_BIND_8(B) \
+    DEF_MOCK_BIND(B##0) DEF_MOCK_BIND(B##1) DEF_MOCK_BIND(B##2) DEF_MOCK_BIND(B##3) \
+    DEF_MOCK_BIND(B##4) DEF_MOCK_BIND(B##5) DEF_MOCK_BIND(B##6) DEF_MOCK_BIND(B##7)
+DEF_MOCK_BIND_8(0) DEF_MOCK_BIND_8(1) DEF_MOCK_BIND_8(2) DEF_MOCK_BIND_8(3)
+DEF_MOCK_BIND_8(4) DEF_MOCK_BIND_8(5) DEF_MOCK_BIND_8(6) DEF_MOCK_BIND_8(7)
+
+#define REF_MOCK_BIND_8(B) \
+    mock_noop_bind_##B##0, mock_noop_bind_##B##1, mock_noop_bind_##B##2, mock_noop_bind_##B##3, \
+    mock_noop_bind_##B##4, mock_noop_bind_##B##5, mock_noop_bind_##B##6, mock_noop_bind_##B##7
+static const stag_tiered_bind_fn mock_bind_table[64] = {
+    REF_MOCK_BIND_8(0), REF_MOCK_BIND_8(1), REF_MOCK_BIND_8(2), REF_MOCK_BIND_8(3),
+    REF_MOCK_BIND_8(4), REF_MOCK_BIND_8(5), REF_MOCK_BIND_8(6), REF_MOCK_BIND_8(7),
+};
+
+static void mock_bridge_invoke(void *fn, stag_rt_t *rt,
+                               const uint64_t *args, uint64_t *ret_out) {
+    assert(fn != NULL);
+    uint64_t magic = 0;
+    memcpy(&magic, fn, sizeof magic);
+    if (magic == MOCK_STUB_MAGIC) {
+        mock_stub_t *st = (mock_stub_t *)fn;
+        void *target = stag_atomic_ptr_load(&st->slot->target);
+        if (target) {
+            uint64_t tmagic = 0;
+            memcpy(&tmagic, target, sizeof tmagic);
+            assert(tmagic == MOCK_COMP_MAGIC);
+            mock_compiled_fn_t *cf = (mock_compiled_fn_t *)target;
+            if (ret_out) *ret_out = (uint64_t)((int64_t)args[0] + cf->add_const);
+            return;
+        }
+        st->vm_enter(rt, st->slot, args, ret_out);
+        return;
+    }
+    if (magic == MOCK_COMP_MAGIC) {
+        mock_compiled_fn_t *cf = (mock_compiled_fn_t *)fn;
+        if (ret_out) *ret_out = (uint64_t)((int64_t)args[0] + cf->add_const);
+        return;
+    }
+    abort();
+}
+
+static void mock_mod_add_sym(mock_mod_t *m, const char *name, void *addr) {
+    if (m->sym_count == m->sym_cap) {
+        size_t nc = m->sym_cap ? m->sym_cap * 2u : 8u;
+        m->syms = (mock_sym_t *)realloc(m->syms, nc * sizeof *m->syms);
+        assert(m->syms != NULL);
+        m->sym_cap = nc;
+    }
+    m->syms[m->sym_count++] = (mock_sym_t){mock_dup(name), addr};
+}
+
+stag_orc_t *stag_orc_create_with_symbols(int opt_level,
+                                         const stag_rt_symbol_t *rt_syms,
+                                         size_t rt_count,
+                                         const stag_rt_symbol_t *host_syms,
+                                         size_t host_count,
+                                         char **err_out) {
+    (void)rt_syms; (void)rt_count; (void)host_syms; (void)host_count;
+    if (err_out) *err_out = NULL;
+    if (opt_level < 0 || opt_level > 3) {
+        if (err_out) *err_out = mock_dup("invalid opt_level");
+        return NULL;
+    }
+    stag_orc_t *orc = (stag_orc_t *)calloc(1, sizeof *orc);
+    assert(orc != NULL);
+    assert(stag_mutex_init(&orc->mu) == 0);
+    return orc;
+}
+
+stag_orc_t *stag_orc_create(int opt_level, char **err_out) {
+    return stag_orc_create_with_symbols(opt_level, NULL, 0, NULL, 0, err_out);
+}
+
+int stag_orc_define_symbol(stag_orc_t *orc, const char *name, void *addr, char **err_out) {
+    if (err_out) *err_out = NULL;
+    if (!orc || !name || !*name || !addr) return -1;
+    stag_mutex_lock(&orc->mu);
+    for (size_t i = 0; i < orc->host_count; ++i) {
+        if (strcmp(orc->host_syms[i].name, name) == 0) {
+            int rc = (orc->host_syms[i].addr == addr) ? 0 : -1;
+            stag_mutex_unlock(&orc->mu);
+            return rc;
+        }
+    }
+    if (orc->host_count == orc->host_cap) {
+        size_t nc = orc->host_cap ? orc->host_cap * 2u : 16u;
+        orc->host_syms = (mock_sym_t *)realloc(orc->host_syms, nc * sizeof *orc->host_syms);
+        assert(orc->host_syms != NULL);
+        orc->host_cap = nc;
+    }
+    orc->host_syms[orc->host_count++] = (mock_sym_t){mock_dup(name), addr};
+    if (strcmp(name, "stag_interop_vm_enter") == 0) {
+        memcpy(&orc->vm_enter, &addr, sizeof orc->vm_enter);
+    }
+    stag_mutex_unlock(&orc->mu);
+    return 0;
+}
+
+int stag_orc_claim_owner(stag_orc_t *orc, void *owner) {
+    if (!orc || !owner) return -1;
+    stag_mutex_lock(&orc->mu);
+    int rc = -1;
+    if (!orc->owner) { orc->owner = owner; rc = 0; }
+    stag_mutex_unlock(&orc->mu);
+    return rc;
+}
+
+int stag_orc_release_owner(stag_orc_t *orc, void *owner) {
+    if (!orc || !owner) return -1;
+    stag_mutex_lock(&orc->mu);
+    int rc = -1;
+    if (orc->owner == owner) { orc->owner = NULL; rc = 0; }
+    stag_mutex_unlock(&orc->mu);
+    return rc;
+}
+
+int stag_orc_claim_bind_addr(stag_orc_t *orc, void *bind_addr) {
+    if (!orc || !bind_addr) return -1;
+    stag_mutex_lock(&orc->mu);
+    for (size_t i = 0; i < orc->bind_count; ++i) {
+        if (orc->claimed_binds[i] == bind_addr) {
+            stag_mutex_unlock(&orc->mu);
+            return -1;
+        }
+    }
+    if (orc->bind_count == orc->bind_cap) {
+        size_t nc = orc->bind_cap ? orc->bind_cap * 2u : 16u;
+        orc->claimed_binds = (void **)realloc(orc->claimed_binds, nc * sizeof *orc->claimed_binds);
+        assert(orc->claimed_binds != NULL);
+        orc->bind_cap = nc;
+    }
+    orc->claimed_binds[orc->bind_count++] = bind_addr;
+    stag_mutex_unlock(&orc->mu);
+    return 0;
+}
+
+int stag_orc_reserve_module_name(stag_orc_t *orc, const char *module_name) {
+    if (!orc || !module_name || !*module_name) return -1;
+    stag_mutex_lock(&orc->mu);
+    for (size_t i = 0; i < orc->mod_count; ++i) {
+        if (strcmp(orc->mods[i]->name, module_name) == 0) {
+            stag_mutex_unlock(&orc->mu);
+            return -1;
+        }
+    }
+    for (size_t i = 0; i < orc->res_count; ++i) {
+        if (strcmp(orc->reserved[i], module_name) == 0) {
+            stag_mutex_unlock(&orc->mu);
+            return -1;
+        }
+    }
+    if (orc->res_count == orc->res_cap) {
+        size_t nc = orc->res_cap ? orc->res_cap * 2u : 16u;
+        orc->reserved = (char **)realloc(orc->reserved, nc * sizeof *orc->reserved);
+        assert(orc->reserved != NULL);
+        orc->res_cap = nc;
+    }
+    orc->reserved[orc->res_count++] = mock_dup(module_name);
+    stag_mutex_unlock(&orc->mu);
+    return 0;
+}
+
+static void *mock_find_host_sym_locked(stag_orc_t *orc, const char *name) {
+    for (size_t i = 0; i < orc->host_count; ++i) {
+        if (strcmp(orc->host_syms[i].name, name) == 0) return orc->host_syms[i].addr;
+    }
+    return NULL;
+}
+
+int stag_orc_load_ir_opt(stag_orc_t *orc, const char *module_name,
+                         const char *ir_text, size_t ir_len,
+                         int opt_level, char **err_out) {
+    if (err_out) *err_out = NULL;
+    if (!orc || !module_name || !*module_name || (!ir_text && ir_len > 0u) ||
+        opt_level < 0 || opt_level > 3) {
+        if (err_out) *err_out = mock_dup("invalid arguments");
+        return -1;
+    }
+    char *copy = (char *)malloc(ir_len + 1u);
+    assert(copy != NULL);
+    if (ir_len > 0u) memcpy(copy, ir_text, ir_len);
+    copy[ir_len] = '\0';
+
+    /* Reject malformed IR outside lock. */
+    if (strstr(copy, "@broken(") != NULL) {
+        free(copy);
+        if (err_out) *err_out = mock_dup("mock ORC: syntax error in IR");
+        return -1;
+    }
+
+    /* Simulate realistic concurrent compile time for multi-helper modules outside lock. */
+    if (strstr(copy, "@helper_10(") != NULL) {
+        stag_sleep_ms(5u);
+    }
+
+    stag_mutex_lock(&orc->mu);
+    for (size_t i = 0; i < orc->mod_count; ++i) {
+        if (strcmp(orc->mods[i]->name, module_name) == 0) {
+            stag_mutex_unlock(&orc->mu);
+            free(copy);
+            if (err_out) *err_out = mock_dup("duplicate module name");
+            return -1;
+        }
+    }
+
+    mock_mod_t *m = (mock_mod_t *)calloc(1, sizeof *m);
+    assert(m != NULL);
+    m->name = mock_dup(module_name);
+
+    if (strncmp(module_name, "stag_interop_stubs_", 19) == 0) {
+        /* Count stubs and map each @stag_interop_stub_<uid> to its defined slot. */
+        size_t count = 0;
+        for (const char *p = copy; (p = strstr(p, "@stag_interop_stub_")) != NULL; p += 19) count++;
+        m->stubs = (mock_stub_t *)calloc(count ? count : 1u, sizeof *m->stubs);
+        assert(m->stubs != NULL);
+        m->stub_count = count;
+        size_t idx = 0;
+        for (const char *p = copy; (p = strstr(p, "@stag_interop_stub_")) != NULL; p += 19) {
+            uint64_t uid = strtoull(p + 19, NULL, 10);
+            char slot_sym[64], stub_sym[64];
+            snprintf(slot_sym, sizeof slot_sym, "stag_interop_slot_%" PRIu64, uid);
+            snprintf(stub_sym, sizeof stub_sym, "stag_interop_stub_%" PRIu64, uid);
+            void *slot_addr = mock_find_host_sym_locked(orc, slot_sym);
+            assert(slot_addr != NULL);
+            m->stubs[idx].magic = MOCK_STUB_MAGIC;
+            m->stubs[idx].slot = (stag_dispatch_slot_t *)slot_addr;
+            m->stubs[idx].vm_enter = orc->vm_enter;
+            mock_mod_add_sym(m, stub_sym, &m->stubs[idx]);
+            idx++;
+        }
+    } else if (strncmp(module_name, "stag_interop_bridge_mod_", 24) == 0) {
+        const char *p = strstr(copy, "@stag_interop_bridge_");
+        assert(p != NULL);
+        uint64_t uid = strtoull(p + 21, NULL, 10);
+        char br_sym[64];
+        snprintf(br_sym, sizeof br_sym, "stag_interop_bridge_%" PRIu64, uid);
+        void *baddr = NULL;
+        stag_interop_bridge_fn bfn = mock_bridge_invoke;
+        memcpy(&baddr, &bfn, sizeof baddr);
+        mock_mod_add_sym(m, br_sym, baddr);
+    } else {
+        /* Tiered module: parse @_meta, @_bind, @_fns, sig_hash, add_const, and inttoptr collision test. */
+        const char *mp = strstr(copy, "_meta = constant { i64, i32, i32, i32, i32 } { i64 ");
+        if (mp != NULL) {
+            const char *at = mp;
+            while (at > copy && *at != '@') --at;
+            assert(*at == '@');
+            size_t plen = (size_t)(mp - (at + 1));
+            char pfx[128];
+            assert(plen < sizeof pfx);
+            memcpy(pfx, at + 1, plen);
+            pfx[plen] = '\0';
+
+            uint64_t sh = strtoull(mp + strlen("_meta = constant { i64, i32, i32, i32, i32 } { i64 "), NULL, 10);
+            m->meta = (stag_tiered_meta_t *)calloc(1, sizeof *m->meta);
+            assert(m->meta != NULL);
+            m->meta->sig_hash = sh;
+            m->meta->fn_count = 2u;
+
+            int64_t add_c = 0;
+            const char *ap = strstr(copy, "%r0 = add i64 %x, ");
+            if (ap) add_c = strtoll(ap + strlen("%r0 = add i64 %x, "), NULL, 10);
+
+            m->comp0 = (mock_compiled_fn_t *)calloc(1, sizeof *m->comp0);
+            m->comp1 = (mock_compiled_fn_t *)calloc(1, sizeof *m->comp1);
+            assert(m->comp0 && m->comp1);
+            m->comp0->magic = MOCK_COMP_MAGIC;
+            m->comp1->magic = MOCK_COMP_MAGIC;
+            m->comp1->add_const = add_c;
+            m->fns[0] = m->comp0;
+            m->fns[1] = m->comp1;
+
+            const char *ip = strstr(copy, "inttoptr (i64 ");
+            if (ip) {
+                uintptr_t raw = (uintptr_t)strtoull(ip + strlen("inttoptr (i64 "), NULL, 10);
+                m->fns[1] = (void *)raw;
+            }
+
+            char s_meta[160], s_bind[160], s_fns[160];
+            snprintf(s_meta, sizeof s_meta, "%s_meta", pfx);
+            snprintf(s_bind, sizeof s_bind, "%s_bind", pfx);
+            snprintf(s_fns, sizeof s_fns, "%s_fns", pfx);
+            void *bind_ptr = NULL;
+            stag_tiered_bind_fn bfn = mock_bind_table[orc->bind_fn_seq++ % 64u];
+            memcpy(&bind_ptr, &bfn, sizeof bind_ptr);
+            mock_mod_add_sym(m, s_meta, m->meta);
+            mock_mod_add_sym(m, s_bind, bind_ptr);
+            mock_mod_add_sym(m, s_fns, m->fns);
+        }
+    }
+
+    if (orc->mod_count == orc->mod_cap) {
+        size_t nc = orc->mod_cap ? orc->mod_cap * 2u : 16u;
+        orc->mods = (mock_mod_t **)realloc(orc->mods, nc * sizeof *orc->mods);
+        assert(orc->mods != NULL);
+        orc->mod_cap = nc;
+    }
+    orc->mods[orc->mod_count++] = m;
+    stag_mutex_unlock(&orc->mu);
+    free(copy);
+    return 0;
+}
+
+int stag_orc_load_ir(stag_orc_t *orc, const char *module_name,
+                     const char *ir_text, size_t ir_len, char **err_out) {
+    return stag_orc_load_ir_opt(orc, module_name, ir_text, ir_len, 2, err_out);
+}
+
+void *stag_orc_lookup(stag_orc_t *orc, const char *module_name,
+                      const char *symbol, char **err_out) {
+    if (err_out) *err_out = NULL;
+    if (!orc || !module_name || !symbol) return NULL;
+    stag_mutex_lock(&orc->mu);
+    for (size_t i = 0; i < orc->mod_count; ++i) {
+        if (strcmp(orc->mods[i]->name, module_name) == 0) {
+            mock_mod_t *m = orc->mods[i];
+            for (size_t j = 0; j < m->sym_count; ++j) {
+                if (strcmp(m->syms[j].name, symbol) == 0) {
+                    void *a = m->syms[j].addr;
+                    stag_mutex_unlock(&orc->mu);
+                    return a;
+                }
+            }
+            break;
+        }
+    }
+    stag_mutex_unlock(&orc->mu);
+    if (err_out) *err_out = mock_dup("symbol not found");
+    return NULL;
+}
+
+void stag_orc_destroy(stag_orc_t *orc) {
+    if (!orc) return;
+    for (size_t i = 0; i < orc->host_count; ++i) free(orc->host_syms[i].name);
+    free(orc->host_syms);
+    for (size_t i = 0; i < orc->mod_count; ++i) {
+        mock_mod_t *m = orc->mods[i];
+        free(m->name);
+        for (size_t j = 0; j < m->sym_count; ++j) free(m->syms[j].name);
+        free(m->syms);
+        free(m->meta);
+        free(m->comp0);
+        free(m->comp1);
+        free(m->stubs);
+        free(m);
+    }
+    free(orc->mods);
+    for (size_t i = 0; i < orc->res_count; ++i) free(orc->reserved[i]);
+    free(orc->reserved);
+    free(orc->claimed_binds);
+    stag_mutex_destroy(&orc->mu);
+    free(orc);
+}
+#endif /* STAG_TEST_MOCK_ORC */
 
 /* ============================================================================
  * Minimal STAGVM01 bytecode builder helpers (matching stag_vm_format.h)
@@ -75,10 +502,17 @@ static void put_header(buf_t *b, uint32_t entry_fn, uint8_t entry_ret_kind,
 static uint8_t *read_entire_file(const char *path, size_t *len_out) {
     FILE *f = fopen(path, "rb");
     assert(f != NULL);
+#ifdef _WIN32
+    assert(_fseeki64(f, 0, SEEK_END) == 0);
+    int64_t sz = _ftelli64(f);
+    assert(sz >= 0);
+    assert(_fseeki64(f, 0, SEEK_SET) == 0);
+#else
     assert(fseek(f, 0, SEEK_END) == 0);
     long sz = ftell(f);
     assert(sz >= 0);
     assert(fseek(f, 0, SEEK_SET) == 0);
+#endif
     uint8_t *buf = malloc((size_t)sz + 1u);
     assert(buf != NULL);
     if (sz > 0) assert(fread(buf, 1, (size_t)sz, f) == (size_t)sz);
@@ -312,9 +746,9 @@ static void test_lifecycle_and_preconditions(void) {
 
     /* Wrong-thread submission rejected (mutator thread invariant) */
     struct wrong_thread_arg wta = {bg, mod, ir, STAG_INTEROP_OK};
-    pthread_t th;
-    assert(pthread_create(&th, NULL, wrong_thread_submit, &wta) == 0);
-    assert(pthread_join(th, NULL) == 0);
+    stag_thread_t th;
+    assert(stag_thread_create(&th, wrong_thread_submit, &wta) == 0);
+    assert(stag_thread_join(th) == 0);
     assert(wta.rc == STAG_INTEROP_ERR_INVALID_ARG);
 
     /* Timeout test on PENDING_HOT + cancel transitions immediately */
@@ -851,10 +1285,9 @@ static void *blocked_waiter_thread(void *arg) {
 }
 
 static void wait_until_active_waiters(stag_bg_jit_t *bg, size_t target) {
-    struct timespec ts = {0, 1000000}; /* 1 ms */
     while (stag_bg_jit_active_waiters_for_test(bg) < target) {
-        sched_yield();
-        nanosleep(&ts, NULL);
+        stag_thread_yield();
+        stag_sleep_ms(1u);
     }
 }
 
@@ -884,14 +1317,14 @@ static void test_q11_audit_regressions(void) {
         free(ir);
 
         struct blocked_waiter_arg wa = {bg, h, STAG_BG_JIT_PENDING_HOT, NULL};
-        pthread_t th;
-        assert(pthread_create(&th, NULL, blocked_waiter_thread, &wa) == 0);
+        stag_thread_t th;
+        assert(stag_thread_create(&th, blocked_waiter_thread, &wa) == 0);
         wait_until_active_waiters(bg, 1u);
 
         /* Shutdown wakes waiter cleanly and is idempotent! */
         stag_bg_jit_shutdown(bg);
         stag_bg_jit_shutdown(bg);
-        assert(pthread_join(th, NULL) == 0);
+        assert(stag_thread_join(th) == 0);
         assert(wa.status == STAG_BG_JIT_CANCELLED && wa.err == NULL);
 
         stag_bg_jit_destroy(bg);
@@ -920,17 +1353,17 @@ static void test_q11_audit_regressions(void) {
 
         struct blocked_waiter_arg wa1 = {bg, h, STAG_BG_JIT_PENDING_HOT, NULL};
         struct blocked_waiter_arg wa2 = {bg, h, STAG_BG_JIT_PENDING_HOT, NULL};
-        pthread_t w1, w2, sd_th;
-        assert(pthread_create(&w1, NULL, blocked_waiter_thread, &wa1) == 0);
-        assert(pthread_create(&w2, NULL, blocked_waiter_thread, &wa2) == 0);
+        stag_thread_t w1, w2, sd_th;
+        assert(stag_thread_create(&w1, blocked_waiter_thread, &wa1) == 0);
+        assert(stag_thread_create(&w2, blocked_waiter_thread, &wa2) == 0);
         wait_until_active_waiters(bg, 2u);
 
         /* Two threads call stag_bg_jit_shutdown concurrently while both waiters are blocked! */
-        assert(pthread_create(&sd_th, NULL, concurrent_shutdown_thread, bg) == 0);
+        assert(stag_thread_create(&sd_th, concurrent_shutdown_thread, bg) == 0);
         stag_bg_jit_shutdown(bg);
-        assert(pthread_join(sd_th, NULL) == 0);
-        assert(pthread_join(w1, NULL) == 0);
-        assert(pthread_join(w2, NULL) == 0);
+        assert(stag_thread_join(sd_th) == 0);
+        assert(stag_thread_join(w1) == 0);
+        assert(stag_thread_join(w2) == 0);
         assert(wa1.status == STAG_BG_JIT_CANCELLED && wa1.err == NULL);
         assert(wa2.status == STAG_BG_JIT_CANCELLED && wa2.err == NULL);
 

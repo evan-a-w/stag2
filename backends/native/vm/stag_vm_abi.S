@@ -1,6 +1,6 @@
 /* Explicit machine ABI trampoline for Tier-0 VM Extern_c_call.
  *
- * Signature:
+ * Signature on Unix (SysV AMD64 & AAPCS64):
  *   void stag_vm_abi_call(
  *       void *fn,
  *       const uint64_t *gprs,   // 8 slots: gprs[0..7]
@@ -8,8 +8,15 @@
  *       uint64_t *ret_gpr,
  *       uint64_t *ret_fpr);
  *
- * Supports up to 8 GPR and 8 FPR non-variadic arguments in any interleaving
- * on x86_64 (SysV AMD64: Linux & macOS) and aarch64 (AAPCS64: Linux & macOS).
+ * Signature on Windows x64 (Win64 ABI):
+ *   void stag_vm_abi_call(
+ *       void *fn,
+ *       const uint64_t *slots,  // 16 positional slots: slots[0..15]
+ *       uint64_t *ret_gpr,
+ *       uint64_t *ret_fpr);
+ *
+ * Supports up to 8 GPR and 8 FPR non-variadic arguments (up to 16 total) in
+ * any interleaving on x86_64 (Win64 & SysV AMD64) and aarch64 (AAPCS64).
  */
 
 #if defined(__APPLE__)
@@ -26,7 +33,77 @@
 .p2align 4
 VM_SYM(stag_vm_abi_call):
 
-#if defined(__x86_64__)
+#if defined(_WIN32) && defined(__x86_64__)
+    .seh_proc VM_SYM(stag_vm_abi_call)
+    /* Win64 x64 entry: %rsp is 8 mod 16.
+       Args: %rcx=fn, %rdx=slots (16 positional uint64_t), %r8=ret_gpr, %r9=ret_fpr.
+       Preserve Win64 callee-saved registers (%rbx, %rbp, %rdi, %rsi, %r12-%r15, %xmm6-%xmm15). */
+    pushq %r12
+    .seh_pushreg %r12
+    pushq %r13
+    .seh_pushreg %r13
+    /* 8 (ret addr) + 16 (2 pushes) + 136 = 160 -> %rsp is 0 mod 16 before call.
+       Stack layout:
+         0(%rsp)  .. 31(%rsp):  32-byte mandatory Win64 shadow/home space
+         32(%rsp) .. 127(%rsp): 12 positional stack argument slots (slots[4..15])
+         128(%rsp).. 135(%rsp): 8-byte alignment padding */
+    subq $136, %rsp
+    .seh_stackalloc 136
+    .seh_endprologue
+
+    movq %rcx, %r11          /* fn */
+    movq %rdx, %r10          /* slots */
+    movq %r8,  %r12          /* ret_gpr (callee-saved) */
+    movq %r9,  %r13          /* ret_fpr (callee-saved) */
+
+    /* Copy positional stack arguments slots[4..15] above shadow space. */
+    movq  32(%r10), %rax
+    movq %rax,  32(%rsp)
+    movq  40(%r10), %rax
+    movq %rax,  40(%rsp)
+    movq  48(%r10), %rax
+    movq %rax,  48(%rsp)
+    movq  56(%r10), %rax
+    movq %rax,  56(%rsp)
+    movq  64(%r10), %rax
+    movq %rax,  64(%rsp)
+    movq  72(%r10), %rax
+    movq %rax,  72(%rsp)
+    movq  80(%r10), %rax
+    movq %rax,  80(%rsp)
+    movq  88(%r10), %rax
+    movq %rax,  88(%rsp)
+    movq  96(%r10), %rax
+    movq %rax,  96(%rsp)
+    movq 104(%r10), %rax
+    movq %rax, 104(%rsp)
+    movq 112(%r10), %rax
+    movq %rax, 112(%rsp)
+    movq 120(%r10), %rax
+    movq %rax, 120(%rsp)
+
+    /* Load positional slots 0..3 into both GPR (%rcx/%rdx/%r8/%r9) and XMM (%xmm0..%xmm3). */
+    movq  0(%r10), %rcx
+    movq  0(%r10), %xmm0
+    movq  8(%r10), %rdx
+    movq  8(%r10), %xmm1
+    movq 16(%r10), %r8
+    movq 16(%r10), %xmm2
+    movq 24(%r10), %r9
+    movq 24(%r10), %xmm3
+
+    call *%r11
+
+    movq %rax, (%r12)        /* *ret_gpr = %rax */
+    movq %xmm0, (%r13)       /* *ret_fpr = low 64 bits of %xmm0 */
+
+    addq $136, %rsp
+    popq %r13
+    popq %r12
+    ret
+    .seh_endproc
+
+#elif defined(__x86_64__)
     .cfi_startproc
     /* SysV AMD64 entry: %rsp is 8 mod 16.
        Args: %rdi=fn, %rsi=gprs, %rdx=fprs, %rcx=ret_gpr, %r8=ret_fpr. */

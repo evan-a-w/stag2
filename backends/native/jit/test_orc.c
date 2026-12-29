@@ -1,17 +1,21 @@
+#ifndef _WIN32
 #define _XOPEN_SOURCE 700
+#endif
 #include "stag_orc.h"
 #include "stag_rt_internal.h"
 #include "stag_rt_symbols.h"
+#include "stag_sync.h"
 #include <assert.h>
-#include <pthread.h>
-#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <signal.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 typedef void (*mod_init_fn)(stag_rt_t *);
 typedef void (*mod_entry_void_fn)(stag_rt_t *);
@@ -20,8 +24,13 @@ typedef int32_t (*mod_entry_i32_fn)(stag_rt_t *);
 static char *read_entire_file(const char *path, size_t *len_out) {
     FILE *f = fopen(path, "rb");
     assert(f != NULL);
+#ifdef _WIN32
+    assert(_fseeki64(f, 0, SEEK_END) == 0);
+    int64_t sz = _ftelli64(f);
+#else
     assert(fseek(f, 0, SEEK_END) == 0);
     long sz = ftell(f);
+#endif
     assert(sz >= 0);
     rewind(f);
     char *buf = malloc((size_t)sz + 1);
@@ -56,7 +65,7 @@ static void format_exn_string(const stag_rt_t *rt, const void *exn, struct text_
 static void *run_expecting_exn(stag_rt_t *rt, mod_entry_void_fn entry) {
     stag_exn_frame_t frame;
     stag_rt_exn_push(rt, &frame);
-    if (!_setjmp(frame.state.env)) {
+    if (!STAG_SETJMP(frame.state.env)) {
         entry(rt);
         stag_rt_exn_pop(rt, &frame);
         fprintf(stderr, "expected module entry to raise an exception\n");
@@ -68,6 +77,10 @@ static void *run_expecting_exn(stag_rt_t *rt, mod_entry_void_fn entry) {
 }
 
 static void assert_second_init_traps(stag_rt_t *rt, mod_init_fn init_fn) {
+#ifdef _WIN32
+    (void)rt;
+    (void)init_fn;
+#else
     fflush(NULL);
     pid_t pid = fork();
     assert(pid >= 0);
@@ -82,6 +95,7 @@ static void assert_second_init_traps(stag_rt_t *rt, mod_init_fn init_fn) {
     assert(WIFSIGNALED(status));
     int sig = WTERMSIG(status);
     assert(sig == SIGILL || sig == SIGTRAP);
+#endif
 }
 
 struct conc_shared {
@@ -90,8 +104,8 @@ struct conc_shared {
     size_t len_a;
     const char *ir_b;
     size_t len_b;
-    pthread_mutex_t gate_mu;
-    pthread_cond_t gate_cv;
+    stag_mutex_t gate_mu;
+    stag_cond_t gate_cv;
     int ready;
     int total;
     atomic_int shared_ok;
@@ -108,11 +122,11 @@ static void *conc_worker_main(void *arg) {
     struct conc_shared *s = w->shared;
 
     /* Release all threads simultaneously to maximise contention. */
-    pthread_mutex_lock(&s->gate_mu);
+    stag_mutex_lock(&s->gate_mu);
     ++s->ready;
-    if (s->ready == s->total) pthread_cond_broadcast(&s->gate_cv);
-    else while (s->ready < s->total) pthread_cond_wait(&s->gate_cv, &s->gate_mu);
-    pthread_mutex_unlock(&s->gate_mu);
+    if (s->ready == s->total) stag_cond_broadcast(&s->gate_cv);
+    else while (s->ready < s->total) stag_cond_wait(&s->gate_cv, &s->gate_mu);
+    stag_mutex_unlock(&s->gate_mu);
 
     /* Load a thread-unique module at -O2 and look up its exported entry. */
     char mod_name[32];
@@ -163,17 +177,17 @@ static void test_concurrency(const char *ir_a, size_t len_a,
     };
     atomic_init(&shared.shared_ok, 0);
     atomic_init(&shared.shared_fail, 0);
-    assert(pthread_mutex_init(&shared.gate_mu, NULL) == 0);
-    assert(pthread_cond_init(&shared.gate_cv, NULL) == 0);
+    assert(stag_mutex_init(&shared.gate_mu) == 0);
+    assert(stag_cond_init(&shared.gate_cv) == 0);
 
-    pthread_t threads[NTHREADS];
+    stag_thread_t threads[NTHREADS];
     struct conc_worker workers[NTHREADS];
     for (int i = 0; i < NTHREADS; ++i) {
         workers[i] = (struct conc_worker){.shared = &shared, .index = i};
-        assert(pthread_create(&threads[i], NULL, conc_worker_main, &workers[i]) == 0);
+        assert(stag_thread_create(&threads[i], conc_worker_main, &workers[i]) == 0);
     }
     for (int i = 0; i < NTHREADS; ++i)
-        assert(pthread_join(threads[i], NULL) == 0);
+        assert(stag_thread_join(threads[i]) == 0);
 
     assert(atomic_load(&shared.shared_ok) == 1);
     assert(atomic_load(&shared.shared_fail) == NTHREADS - 1);
@@ -185,8 +199,8 @@ static void test_concurrency(const char *ir_a, size_t len_a,
         assert(stag_orc_lookup(orc, mod_name, sym, &err) != NULL && err == NULL);
     }
 
-    pthread_cond_destroy(&shared.gate_cv);
-    pthread_mutex_destroy(&shared.gate_mu);
+    stag_cond_destroy(&shared.gate_cv);
+    stag_mutex_destroy(&shared.gate_mu);
     stag_orc_destroy(orc);
 }
 

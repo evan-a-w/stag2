@@ -16,16 +16,22 @@ linkflags=($(llvm-config --ldflags --libs orcjit native irreader passes --system
 case "$(uname -s)" in
   Darwin)
     shared_flags=(-dynamiclib -install_name "@rpath/$(basename -- "$out")" -Wl,-rpath,"$libdir")
+    pic_flags=(-fPIC)
+    ;;
+  MSYS*|MINGW*|CYGWIN*)
+    shared_flags=(-shared)
+    pic_flags=()
     ;;
   *)
     shared_flags=(-shared -Wl,-z,defs -Wl,-rpath,"$libdir")
+    pic_flags=(-fPIC)
     ;;
 esac
 
 tmp="$out.tmp.$$"
 trap 'rm -f "$tmp"' EXIT
-"$cxx" "${cxxflags[@]}" -std=c++17 -O2 -fno-exceptions -fPIC \
-  -DSTAG_ORC_NO_DEFAULT_CREATE \
+"$cxx" "${cxxflags[@]}" -std=c++17 -O2 -fno-exceptions "${pic_flags[@]}" \
+  -DSTAG_ORC_EXPORTS -DSTAG_ORC_NO_DEFAULT_CREATE \
   -I"$dir/../runtime" -I"$dir/../include" \
   "$dir/stag_orc.cpp" -o "$tmp" \
   "${shared_flags[@]}" "${linkflags[@]}"

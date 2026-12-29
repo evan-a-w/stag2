@@ -11,7 +11,9 @@
      AND nested evaluation on two instances preserving outer fuel & status (HIGH #6)
    - Reserved extern symbols ("stag_live_*", "stag_bg_jit_*", "__stag_live_host_slot")
      rejected by stag_vm_load (MEDIUM #9) */
+#ifndef _WIN32
 #define _GNU_SOURCE
+#endif
 #include "host.h"
 #include "stag_live.h"
 #include "stag_bg_jit.h"
@@ -19,14 +21,16 @@
 #include "stag_vm.h"
 #include "stag_rt.h"
 #include "stag_rt_symbols.h"
+#include "stag_sync.h"
 #include "stag_vm_format.h"
 
 #include <assert.h>
-#include <pthread.h>
+#ifndef _WIN32
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -306,7 +310,7 @@ static void test_output_sink_and_unwind(stag_rt_t *rt) {
 
     stag_exn_frame_t f;
     stag_rt_exn_push(rt, &f);
-    if (_setjmp(f.state.env) == 0) {
+    if (STAG_SETJMP(f.state.env) == 0) {
         stag_rt_raise(rt, stag_rt_gc_alloc(rt, stag_header_inline(1, 0)));
     } else {
         (void)stag_rt_take_exn(rt);
@@ -658,7 +662,7 @@ static void test_host_exn_caught_by_guest_and_nested_fuel(stag_rt_t *rt) {
     assert(rethrow > 0);
     stag_exn_frame_t handler;
     stag_rt_exn_push(rt, &handler);
-    if (_setjmp(handler.state.env) == 0) {
+    if (STAG_SETJMP(handler.state.env) == 0) {
         (void)stag_live_eval_box(rethrow, 10000, &box_out, &eval_err);
         assert(0 && "expected the original host exception");
     } else {
@@ -709,8 +713,8 @@ static void test_host_exn_caught_by_guest_and_nested_fuel(stag_rt_t *rt) {
  * ============================================================================ */
 
 typedef struct {
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
+    stag_mutex_t mu;
+    stag_cond_t cv;
     bool t1_ready;
     bool t2_destroyed;
 } two_thread_sync_t;
@@ -719,9 +723,9 @@ static void *thread2_fn(void *arg) {
     two_thread_sync_t *sync = (two_thread_sync_t *)arg;
 
     /* Wait until thread 1 has initialized its stag_rt_t & live session. */
-    pthread_mutex_lock(&sync->mu);
-    while (!sync->t1_ready) pthread_cond_wait(&sync->cv, &sync->mu);
-    pthread_mutex_unlock(&sync->mu);
+    stag_mutex_lock(&sync->mu);
+    while (!sync->t1_ready) stag_cond_wait(&sync->cv, &sync->mu);
+    stag_mutex_unlock(&sync->mu);
 
     stag_rt_t *rt2 = stag_rt_init_v2();
     assert(rt2 != NULL);
@@ -747,22 +751,19 @@ static void *thread2_fn(void *arg) {
     /* Destroy rt2 completely while thread 1 is still active! */
     stag_rt_destroy(rt2);
 
-    pthread_mutex_lock(&sync->mu);
+    stag_mutex_lock(&sync->mu);
     sync->t2_destroyed = true;
-    pthread_cond_signal(&sync->cv);
-    pthread_mutex_unlock(&sync->mu);
+    stag_cond_signal(&sync->cv);
+    stag_mutex_unlock(&sync->mu);
     return NULL;
 }
 
 static void test_two_threads_independent_rt_teardown(void) {
-    two_thread_sync_t sync = {
-        .mu = PTHREAD_MUTEX_INITIALIZER,
-        .cv = PTHREAD_COND_INITIALIZER,
-        .t1_ready = false,
-        .t2_destroyed = false,
-    };
-    pthread_t t2;
-    assert(pthread_create(&t2, NULL, thread2_fn, &sync) == 0);
+    two_thread_sync_t sync = {0};
+    assert(stag_mutex_init(&sync.mu) == 0);
+    assert(stag_cond_init(&sync.cv) == 0);
+    stag_thread_t t2;
+    assert(stag_thread_create(&t2, thread2_fn, &sync) == 0);
 
     stag_rt_t *rt1 = stag_rt_init_v2();
     assert(rt1 != NULL);
@@ -776,13 +777,13 @@ static void test_two_threads_independent_rt_teardown(void) {
     int64_t e1 = stag_live_load_expr(inst1, vms1, empty, empty, 0, empty, &err);
     assert(e1 > 0);
 
-    pthread_mutex_lock(&sync.mu);
+    stag_mutex_lock(&sync.mu);
     sync.t1_ready = true;
-    pthread_cond_signal(&sync.cv);
-    while (!sync.t2_destroyed) pthread_cond_wait(&sync.cv, &sync.mu);
-    pthread_mutex_unlock(&sync.mu);
+    stag_cond_signal(&sync.cv);
+    while (!sync.t2_destroyed) stag_cond_wait(&sync.cv, &sync.mu);
+    stag_mutex_unlock(&sync.mu);
 
-    assert(pthread_join(t2, NULL) == 0);
+    assert(stag_thread_join(t2) == 0);
 
     /* Thread 2 has completely destroyed rt2 + its live engine.
        Thread 1's rt1, live engine, and output sink MUST still execute cleanly! */
@@ -796,8 +797,8 @@ static void test_two_threads_independent_rt_teardown(void) {
 
     free(m1.data);
     stag_rt_destroy(rt1);
-    pthread_cond_destroy(&sync.cv);
-    pthread_mutex_destroy(&sync.mu);
+    stag_cond_destroy(&sync.cv);
+    stag_mutex_destroy(&sync.mu);
     printf("PASS test_two_threads_independent_rt_teardown\n");
 }
 
@@ -861,6 +862,7 @@ static void test_compiled_reentry_suspends_ffi_alloc(stag_rt_t *rt) {
     stag_rt_collect(rt);
     assert(stag_str_len(pin) == 9 && !memcmp(stag_str_data(pin), "outer-pin", 9));
 
+#ifndef _WIN32
     for (int direct = 0; direct < 2; ++direct) {
         fflush(stdout);
         pid_t pid = fork();
@@ -879,6 +881,9 @@ static void test_compiled_reentry_suspends_ffi_alloc(stag_rt_t *rt) {
         assert(waitpid(pid, &status, 0) == pid);
         assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
     }
+#else
+    (void)bad_fn;
+#endif
 
     stag_rt_ffi_leave(rt, outer);
     stag_interop_destroy(session);

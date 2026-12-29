@@ -18,9 +18,21 @@
 #include <vector>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 #include <optional>
 #include "host.h"
 #include "orc_common.hpp"
@@ -31,9 +43,25 @@ using Clock = std::chrono::steady_clock;
 
 static raw_ostream *events = &errs();
 
+static int64_t stdoutOffset() {
+#ifdef _WIN32
+  intptr_t osf = _get_osfhandle(1);
+  HANDLE out_h = (osf == -2) ? GetStdHandle(STD_OUTPUT_HANDLE)
+               : (osf == -1) ? INVALID_HANDLE_VALUE
+               : reinterpret_cast<HANDLE>(osf);
+  if (out_h == INVALID_HANDLE_VALUE || out_h == nullptr) return -1;
+  LARGE_INTEGER zero{};
+  LARGE_INTEGER pos{};
+  if (!SetFilePointerEx(out_h, zero, &pos, FILE_CURRENT)) return -1;
+  return static_cast<int64_t>(pos.QuadPart);
+#else
+  return static_cast<int64_t>(lseek(STDOUT_FILENO, 0, SEEK_CUR));
+#endif
+}
+
 static void checkpoint(int64_t marker) {
   // Older modules use stdio. Current guests write directly to the descriptor.
-  const auto offset = std::fflush(stdout) == 0 ? lseek(STDOUT_FILENO, 0, SEEK_CUR) : -1;
+  const auto offset = std::fflush(stdout) == 0 ? stdoutOffset() : -1;
   *events << "checkpoint " << marker << " " << offset << "\n";
 }
 
@@ -142,8 +170,9 @@ static std::pair<std::string, std::string> baselineTarget(const Triple &t) {
 }
 
 static bool isReservedUserSymbol(StringRef name) {
-  for (StringRef exact : {"main", "_setjmp", "_longjmp", "stag_input", "stag_output",
-                          "stag_write_file", "__stag_live_host_slot"}) {
+  for (StringRef exact : {"main", "setjmp", "longjmp", "_setjmp", "_longjmp",
+                          "stag_input", "stag_output", "stag_write_file",
+                          "__stag_live_host_slot"}) {
     if (name == exact) return true;
   }
   for (StringRef prefix : {"stag_rt_", "stag_str_", "stag_orc_", "stag_vm_",
@@ -503,7 +532,7 @@ static int run(LLJIT &jit, const Inputs &inputs, char *path, unsigned index, boo
   *events << "case " << index << " compile_us " << compile << " run_us " << execute
          << " status " << result;
   if (offsets) {
-    auto end = lseek(STDOUT_FILENO, 0, SEEK_CUR);
+    auto end = stdoutOffset();
     if (end < 0) {
       errs() << path << ": cannot read guest stdout offset\n";
       return 1;
@@ -578,7 +607,7 @@ int main(int argc, char **argv) {
     if (argi >= argc) return usage();
     inputs.generators.push_back({Generator::Archive, argv[argi++]});
   }
-  if (argi >= argc || (offsets && lseek(STDOUT_FILENO, 0, SEEK_CUR) < 0))
+  if (argi >= argc || (offsets && stdoutOffset() < 0))
     return usage();
   std::unique_ptr<raw_fd_ostream> eventFile;
   if (eventPath) {
@@ -592,11 +621,19 @@ int main(int argc, char **argv) {
   }
   if (InitializeNativeTarget() || InitializeNativeTargetAsmPrinter() || InitializeNativeTargetAsmParser())
     return 1;
+#ifdef _WIN32
+  std::string jitPid = std::to_string(GetCurrentProcessId());
+  if (_putenv_s("STAG_JIT_PID", jitPid.c_str()) != 0) {
+    errs() << "stag-jit: failed to set STAG_JIT_PID\n";
+    return 1;
+  }
+#else
   std::string jitPid = std::to_string(getpid());
   if (setenv("STAG_JIT_PID", jitPid.c_str(), 1) != 0) {
     errs() << "stag-jit: failed to set STAG_JIT_PID: " << strerror(errno) << "\n";
     return 1;
   }
+#endif
   ExitOnError check("stag-jit: ");
   auto jit = check(stag_orc_common::createLLJIT(
       inputs.level, inputs.level != OptimizationLevel::O0 ? &inputs.jtmb : nullptr));

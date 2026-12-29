@@ -4,6 +4,16 @@
 #include "stag_rt_symbols.h"
 #include <stddef.h>
 
+#if defined(_WIN32)
+#  if defined(STAG_ORC_EXPORTS)
+#    define STAG_ORC_API __declspec(dllexport)
+#  else
+#    define STAG_ORC_API
+#  endif
+#else
+#  define STAG_ORC_API
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -43,7 +53,7 @@ typedef struct stag_orc stag_orc_t;
    in __stag_rt__ ahead of host_jd and process symbols.
    On failure returns NULL and, if err_out is non-NULL, sets *err_out
    to a heap-allocated error string that the caller frees with free(). */
-stag_orc_t *stag_orc_create_with_symbols(int opt_level,
+STAG_ORC_API stag_orc_t *stag_orc_create_with_symbols(int opt_level,
                                          const stag_rt_symbol_t *rt_syms,
                                          size_t rt_count,
                                          const stag_rt_symbol_t *host_syms,
@@ -57,7 +67,7 @@ stag_orc_t *stag_orc_create_with_symbols(int opt_level,
    stag_orc_create_with_symbols).
    On failure returns NULL and, if err_out is non-NULL, sets *err_out
    to a heap-allocated error string that the caller frees with free(). */
-stag_orc_t *stag_orc_create(int opt_level, char **err_out);
+STAG_ORC_API stag_orc_t *stag_orc_create(int opt_level, char **err_out);
 
 /* Parse, verify, optionally optimise, and load LLVM IR text (of exact length
    ir_len bytes; need not be NUL-terminated) into its own JITDylib named
@@ -65,7 +75,7 @@ stag_orc_t *stag_orc_create(int opt_level, char **err_out);
    ir_text may be NULL only when ir_len == 0 (loads an empty module).
    Uses the default opt_level configured at stag_orc_create.
    Returns 0 on success, non-zero on failure (populating *err_out). */
-int stag_orc_load_ir(stag_orc_t *orc, const char *module_name,
+STAG_ORC_API int stag_orc_load_ir(stag_orc_t *orc, const char *module_name,
                      const char *ir_text, size_t ir_len, char **err_out);
 
 /* Same as stag_orc_load_ir, but runs the per-module LLVM IR PassBuilder
@@ -73,14 +83,14 @@ int stag_orc_load_ir(stag_orc_t *orc, const char *module_name,
    default opt_level (note: LLJIT's backend codegen still uses the
    CodeGenOptLevel configured at stag_orc_create).
    Returns 0 on success, non-zero on failure (populating *err_out). */
-int stag_orc_load_ir_opt(stag_orc_t *orc, const char *module_name,
+STAG_ORC_API int stag_orc_load_ir_opt(stag_orc_t *orc, const char *module_name,
                          const char *ir_text, size_t ir_len,
                          int opt_level, char **err_out);
 
 /* Look up an exported symbol defined in module_name.
    Returns the symbol address on success, or NULL on failure
    (populating *err_out). */
-void *stag_orc_lookup(stag_orc_t *orc, const char *module_name,
+STAG_ORC_API void *stag_orc_lookup(stag_orc_t *orc, const char *module_name,
                       const char *symbol, char **err_out);
 
 /* Define an absolute host symbol visible to all modules loaded into orc
@@ -89,7 +99,7 @@ void *stag_orc_lookup(stag_orc_t *orc, const char *module_name,
    Idempotent if name is already defined with the exact same addr; fails if
    name is already defined with a different addr or belongs to __stag_rt__.
    Returns 0 on success, non-zero on failure (populating *err_out). */
-int stag_orc_define_symbol(stag_orc_t *orc, const char *name,
+STAG_ORC_API int stag_orc_define_symbol(stag_orc_t *orc, const char *name,
                            void *addr, char **err_out);
 
 /* Claim exclusive interop-session ownership of orc (thread-safe, protected by
@@ -97,11 +107,11 @@ int stag_orc_define_symbol(stag_orc_t *orc, const char *name,
    the same stag_orc_t (which would cause double-bind races on @stag.bind_done
    and conflicting symbol ownership).
    Returns 0 on success, non-zero if orc or owner is NULL or already owned. */
-int stag_orc_claim_owner(stag_orc_t *orc, void *owner);
+STAG_ORC_API int stag_orc_claim_owner(stag_orc_t *orc, void *owner);
 
 /* Release exclusive interop-session ownership of orc iff current owner == owner.
    Returns 0 on success, non-zero if orc or owner is NULL or owner does not match. */
-int stag_orc_release_owner(stag_orc_t *orc, void *owner);
+STAG_ORC_API int stag_orc_release_owner(stag_orc_t *orc, void *owner);
 
 /* Atomically claim a tiered module's @<prefix>_bind entry-point address
    `bind_addr` on `orc` (thread-safe, protected by orc->mu). Claims persist
@@ -109,7 +119,7 @@ int stag_orc_release_owner(stag_orc_t *orc, void *owner);
    `orc` is borrowed) so no successor session can re-invoke @<prefix>_bind on
    an already-bound ORC module (which would trap on @stag.bind_done).
    Returns 0 if newly claimed, -1 if orc/bind_addr is NULL or already claimed. */
-int stag_orc_claim_bind_addr(stag_orc_t *orc, void *bind_addr);
+STAG_ORC_API int stag_orc_claim_bind_addr(stag_orc_t *orc, void *bind_addr);
 
 /* Atomically reserve `module_name` on `orc` (thread-safe, protected by
    orc->mu) so duplicate module names are deterministically rejected upfront
@@ -119,11 +129,11 @@ int stag_orc_claim_bind_addr(stag_orc_t *orc, void *bind_addr);
    name once (after which `orc`'s loaded-module table rejects any second load).
    Returns 0 if newly reserved, -1 if orc/module_name is NULL/empty or already
    loaded or reserved. */
-int stag_orc_reserve_module_name(stag_orc_t *orc, const char *module_name);
+STAG_ORC_API int stag_orc_reserve_module_name(stag_orc_t *orc, const char *module_name);
 
 /* Deinitialise all loaded modules and destroy the ORC session.
    NULL is a no-op. */
-void stag_orc_destroy(stag_orc_t *orc);
+STAG_ORC_API void stag_orc_destroy(stag_orc_t *orc);
 
 #ifdef __cplusplus
 }
