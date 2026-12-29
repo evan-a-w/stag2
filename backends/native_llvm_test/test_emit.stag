@@ -741,3 +741,79 @@ let%expect_test "canonical symbols, collision disambiguation and hash-based unit
        (Core.String.equal u1 u2)
    | _ -> check "missing mod_beta unit" false);
   [%expect {||}]
+
+let%expect_test "target-aware _setjmp and Win64 tailcc register partitioning" =
+  let module Target = Native_llvm.Target_os in
+  let exn_fn =
+    let f = S.fn 0 (Some T.I32) [
+      S.block 0 [] [
+        S.effect (X.Exn_push 0);
+        S.d 1 T.I32 (X.Exn_setjmp 0);
+        S.d 2 T.I32 (X.Const_i32 0);
+        S.d 3 T.I8 (X.Icmp (X.Eq, 1, 2))]
+        (E.Branch (3, S.edge 1 [], S.edge 2 []));
+      S.block 1 [] [S.effect (X.Exn_pop 0); S.d 4 T.I32 (X.Const_i32 0)] (S.ret 4);
+      S.block 2 [] [S.d 5 T.I32 (X.Const_i32 1)] (S.ret 5)] in
+    {f with exceptions = [{id = 0}]}
+  in
+  let exn_prog = S.program [exn_fn] in
+  let default_ir = Native_llvm.Emit.program exn_prog in
+  let unix_ir = Native_llvm.Emit.program_for Target.Unix exn_prog in
+  let win_ir = Native_llvm.Emit.program_for Target.Windows exn_prog in
+  check "default program matches Unix target byte-for-byte" (Core.String.equal default_ir unix_ir);
+  check "Unix declares 1-arg _setjmp" (has_substr "declare i32 @_setjmp(ptr) returns_twice" unix_ir);
+  check "Unix calls 1-arg _setjmp" (has_substr "call i32 @_setjmp(ptr %handler0) returns_twice" unix_ir);
+  check "Unix omits 2-arg _setjmp" (Core.Bool.not (has_substr "declare i32 @_setjmp(ptr, ptr)" unix_ir));
+  check "Windows declares 2-arg _setjmp" (has_substr "declare i32 @_setjmp(ptr, ptr) returns_twice" win_ir);
+  check "Windows calls 2-arg _setjmp with null frame" (has_substr "call i32 @_setjmp(ptr %handler0, ptr null) returns_twice" win_ir);
+  check "Windows omits 1-arg _setjmp" (Core.Bool.not (has_substr "declare i32 @_setjmp(ptr) returns_twice" win_ir));
+
+  (* Also verify module_for, tiered_module_for, and units_for on Windows. *)
+  let win_mod_ir = Native_llvm.Emit.module_for Target.Windows "stag_win_mod" exn_prog in
+  check "Windows module_for declares 2-arg _setjmp" (has_substr "declare i32 @_setjmp(ptr, ptr) returns_twice" win_mod_ir);
+  check "Windows module_for calls 2-arg _setjmp" (has_substr "call i32 @_setjmp(ptr %handler0, ptr null) returns_twice" win_mod_ir);
+  let win_tiered_ir = Native_llvm.Emit.tiered_module_for Target.Windows "stag_win_t1" exn_prog in
+  check "Windows tiered_module_for declares 2-arg _setjmp" (has_substr "declare i32 @_setjmp(ptr, ptr) returns_twice" win_tiered_ir);
+  check "Windows tiered_module_for calls 2-arg _setjmp" (has_substr "call i32 @_setjmp(ptr %handler0, ptr null) returns_twice" win_tiered_ir);
+  let win_units = Native_llvm.Emit.units_for Target.Windows 2 (fun id -> id) exn_prog in
+  check "Windows units_for emits 2-arg _setjmp"
+    (L.for_all (has_substr "declare i32 @_setjmp(ptr, ptr) returns_twice") win_units);
+
+  (* Win64 tailcc caps total register params to 3 user args (4 total with ptr %rt),
+     spilling arg 4+ via rt->call_args (inline <= 32 words, stag_rt_call_args > 32 words),
+     while Unix keeps 7 GPR + 8 FPR in registers. *)
+  let f64 x k = S.d x T.F64 (X.Const_f64 k) in
+  let ret0 id = [S.d id T.I32 (X.Const_i32 0)] in
+  let mix_params = [(0, T.I64); (1, T.F64); (2, T.I64); (3, T.F64); (4, T.I64)] in
+  let mix_fn = S.fn 1 (Some T.I64) [
+    S.block 0 mix_params [S.d 5 T.I64 (X.Binop (X.Add, 0, 4))] (S.ret 5)] in
+  let mix_entry = S.fn 0 (Some T.I32) [
+    S.block 0 [] (L.concat [
+      [S.word 0 10; f64 1 0; S.word 2 20; f64 3 0; S.word 4 30];
+      [S.d 5 T.I64 (S.call 1 [0; 1; 2; 3; 4])];
+      ret0 6]) (S.ret 6)] in
+  let mix_prog = S.program [mix_entry; mix_fn] in
+  let mix_unix = Native_llvm.Emit.program_for Target.Unix mix_prog in
+  let mix_win = Native_llvm.Emit.program_for Target.Windows mix_prog in
+  check "Unix keeps all 5 mixed args in registers"
+    (has_substr "define internal tailcc i64 @stag.fn.1(ptr %rt, i64 %v0, double %v1, i64 %v2, double %v3, i64 %v4)" mix_unix);
+  check "Unix has no inline overflow for 5 args"
+    (Core.Bool.not (has_substr "getelementptr i8, ptr %rt, i64 32" mix_unix));
+  check "Windows caps tailcc signature to 3 user args"
+    (has_substr "define internal tailcc i64 @stag.fn.1(ptr %rt, i64 %v0, double %v1, i64 %v2)" mix_win);
+  check "Windows spills 4th+ args to inline rt->call_args"
+    (has_substr "getelementptr i8, ptr %rt, i64 32" mix_win);
+  check "Windows loads spilled v3 (double)" (has_substr "%v3 = load double, ptr " mix_win);
+  check "Windows loads spilled v4 (i64)" (has_substr "%v4 = load i64, ptr " mix_win);
+
+  (* > 35 user args on Windows overflows past inline 32-word call_args to stag_rt_call_args. *)
+  let wide_params = L.init 36 (fun i -> (i, T.I64)) in
+  let wide_fn = S.fn 1 (Some T.I64) [S.block 0 wide_params [] (S.ret 35)] in
+  let wide_entry = S.fn 0 (Some T.I32) [S.block 0 [] (L.concat [
+    L.init 36 (fun i -> S.word i i);
+    [S.d 36 T.I64 (S.call 1 (L.init 36 (fun i -> i)))];
+    ret0 37]) (S.ret 37)] in
+  let wide_win = Native_llvm.Emit.program_for Target.Windows (S.program [wide_entry; wide_fn]) in
+  check "Windows 36-arg spills 33 words via stag_rt_call_args"
+    (has_substr "call ptr @stag_rt_call_args(ptr %rt, i64 33)" wide_win);
+  [%expect {||}]

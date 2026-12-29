@@ -1,3 +1,41 @@
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#define PSAPI_VERSION 2
+#include <windows.h>
+#include <psapi.h>
+#include <fcntl.h>
+#include <io.h>
+#include "stag_rt_internal.h"
+#include "stag_rt_symbols.h"
+#include <assert.h>
+
+extern void stag2_checkpoint(int64_t marker);
+
+static size_t test_page_size(void) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (size_t)si.dwPageSize;
+}
+
+static FILE *test_tmpfile(void) {
+    wchar_t dir[MAX_PATH], path[MAX_PATH];
+    DWORD dlen = GetTempPathW(MAX_PATH, dir);
+    assert(dlen > 0 && dlen < MAX_PATH);
+    assert(GetTempFileNameW(dir, L"stg", 0, path) != 0);
+    HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    assert(h != INVALID_HANDLE_VALUE);
+    int fd = _open_osfhandle((intptr_t)h, _O_RDWR | _O_BINARY);
+    assert(fd >= 0);
+    FILE *f = _fdopen(fd, "w+b");
+    assert(f != NULL);
+    return f;
+}
+#else
 #define _XOPEN_SOURCE 700
 #include "stag_rt_internal.h"
 #include "stag_rt_symbols.h"
@@ -6,6 +44,15 @@
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+static size_t test_page_size(void) {
+    return (size_t)sysconf(_SC_PAGESIZE);
+}
+
+static FILE *test_tmpfile(void) {
+    return tmpfile();
+}
+#endif
 
 static void boundaries(stag_rt_t *rt) {
     assert(stag_rt_gc_alloc(rt, stag_header_bytes(0)) == stag_rt_empty_bytes());
@@ -165,7 +212,7 @@ static void targeting(stag_rt_t *rt) {
     assert(stag_rt_region_set(rt, outer) == inner);
     stag_exn_frame_t f;
     stag_rt_exn_push(rt, &f);
-    if (!_setjmp(f.state.env)) {
+    if (!STAG_SETJMP(f.state.env)) {
         assert(stag_rt_region_set(rt, inner) == outer);
         stag_rt_region_enter(rt);
         stag_rt_region_alloc(rt, stag_header_bytes(8), 0);
@@ -183,9 +230,14 @@ static void targeting(stag_rt_t *rt) {
 }
 
 static void bad_diagnostics(stag_rt_t *rt) {
-    FILE *capture = tmpfile();
+    FILE *capture = test_tmpfile();
+#ifdef _WIN32
+    int saved = _dup(1);
+    assert(capture && saved >= 0 && _dup2(_fileno(capture), 1) == 0);
+#else
     int saved = dup(1);
     assert(capture && saved >= 0 && dup2(fileno(capture), 1) == 1);
+#endif
     stag_rt_suite_diagnostic(rt, (void *)1);
     stag_rt_suite_diagnostic(rt, stag_rt_empty_bytes());
     uint64_t *short_block = stag_rt_gc_alloc(rt, stag_header_inline(1, 0));
@@ -195,7 +247,11 @@ static void bad_diagnostics(stag_rt_t *rt) {
     bad[0] = STAG_FAILURE;
     bad[1] = 4096;
     stag_rt_suite_diagnostic(rt, bad);
+#ifdef _WIN32
+    int64_t start = _lseeki64(1, 0, SEEK_CUR);
+#else
     off_t start = lseek(1, 0, SEEK_CUR);
+#endif
     assert(start > 0);
     uint8_t message[5003], received[sizeof message];
     for (size_t i = 0; i < sizeof message; ++i) message[i] = (uint8_t)i;
@@ -206,14 +262,28 @@ static void bad_diagnostics(stag_rt_t *rt) {
     failure[0] = STAG_FAILURE;
     failure[1] = root[0];
     stag_rt_suite_diagnostic(rt, failure);
+#ifdef _WIN32
+    int64_t end = _lseeki64(1, 0, SEEK_CUR);
+    assert(end == start + (int64_t)sizeof message);
+    assert(_lseeki64(1, start, SEEK_SET) == start);
+    assert(_read(1, received, (unsigned)sizeof received) == (int)sizeof received);
+    assert(_lseeki64(1, end, SEEK_SET) == end);
+#else
     assert(lseek(1, 0, SEEK_CUR) == start + (off_t)sizeof message);
     assert(pread(1, received, sizeof received, start) == (ssize_t)sizeof received);
+#endif
     assert(memcmp(received, message, sizeof message) == 0);
     stag_rt_shadow_pop(rt);
     free(desc);
+#ifdef _WIN32
+    assert(_dup2(saved, 1) == 0);
+    _close(saved);
+    assert(_lseeki64(_fileno(capture), 0, SEEK_CUR) > 0);
+#else
     assert(dup2(saved, 1) == 1);
     close(saved);
     assert(lseek(fileno(capture), 0, SEEK_CUR) > 0);
+#endif
     fclose(capture);
     stag_rt_collect(rt);
 }
@@ -225,7 +295,7 @@ static void exceptions(stag_rt_t *rt) {
     void *saved = stag_rt_region_alloc(rt, stag_header_bytes(17), 0);
     stag_exn_frame_t f;
     stag_rt_exn_push(rt, &f);
-    if (_setjmp(f.state.env) == 0) {
+    if (STAG_SETJMP(f.state.env) == 0) {
         stag_rt_region_enter(rt);
         *slot = (uintptr_t)stag_rt_region_alloc(rt, stag_header_bytes(PAGE), 0);
         stag_rt_shadow_enter_chunk(rt, PAGE);
@@ -240,7 +310,7 @@ static void exceptions(stag_rt_t *rt) {
     stag_rt_collect(rt);
     assert(stag_rt_live_words(rt) == 3);
     uint64_t *caught = stag_rt_take_exn(rt);
-    FILE *out = tmpfile();
+    FILE *out = test_tmpfile();
     assert(out);
     stag_rt_print_exn(rt, out, caught);
     stag_rt_write_exn(rt, out, caught, false);
@@ -326,7 +396,7 @@ static void enclosing_region(stag_rt_t *rt, bool nested) {
     uint64_t *slots = stag_rt_shadow_push(rt, desc);
     stag_exn_frame_t f;
     stag_rt_exn_push(rt, &f);
-    if (_setjmp(f.state.env) == 0) {
+    if (STAG_SETJMP(f.state.env) == 0) {
         byte *small = stag_rt_region_alloc(rt, stag_header_bytes(31), 0);
         byte *big = stag_rt_region_alloc(rt, stag_header_bytes(PAGE + 10), 0);
         small[30] = 42;
@@ -398,7 +468,7 @@ static void ffi_scope(stag_rt_t *rt) {
     assert(rt->ffi_alloc_allowed);
     stag_exn_frame_t ef;
     stag_rt_exn_push(rt, &ef);
-    if (_setjmp(ef.state.env) == 0) {
+    if (STAG_SETJMP(ef.state.env) == 0) {
         (void)stag_rt_ffi_suspend(rt);
         assert(!rt->ffi_alloc_allowed);
         uint64_t *exn = stag_rt_gc_alloc(rt, stag_header_inline(1, 0));
@@ -497,7 +567,7 @@ static void multipage(stag_rt_t *rt) {
            rt->free_arenas->free_pages == ARENA_PAGES);
     for (size_t w = 0; w < ARENA_WORDS; ++w) {
         assert(rt->free_arenas->used[w] == 0);
-        if ((size_t)sysconf(_SC_PAGESIZE) <= ARENA_BYTES)
+        if (test_page_size() <= ARENA_BYTES)
             assert(rt->free_arenas->committed[w] == 0);
     }
 }
@@ -661,6 +731,29 @@ static void invalid_operation(stag_rt_t *rt, unsigned op) {
 }
 
 static void guards(stag_rt_t *rt) {
+#ifdef _WIN32
+    (void)rt;
+    wchar_t exe[MAX_PATH];
+    DWORD elen = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    assert(elen > 0 && elen < MAX_PATH);
+    for (unsigned op = 0; op < INVALID_OP_COUNT; ++op) {
+        wchar_t cmd[MAX_PATH + 64];
+        int n = swprintf(cmd, sizeof cmd / sizeof cmd[0], L"\"%ls\" --guard-op %u", exe, op);
+        assert(n > 0 && (size_t)n < sizeof cmd / sizeof cmd[0]);
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof si);
+        memset(&pi, 0, sizeof pi);
+        si.cb = sizeof si;
+        assert(CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+        assert(WaitForSingleObject(pi.hProcess, INFINITE) == WAIT_OBJECT_0);
+        DWORD code = 0;
+        assert(GetExitCodeProcess(pi.hProcess, &code));
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        assert(code != 0);
+    }
+#else
     for (unsigned op = 0; op < INVALID_OP_COUNT; ++op) {
         pid_t pid = fork();
         assert(pid >= 0);
@@ -674,6 +767,7 @@ static void guards(stag_rt_t *rt) {
         assert(waitpid(pid, &status, 0) == pid);
         assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
     }
+#endif
 }
 
 static void corrupt_metadata(stag_rt_t *rt) {
@@ -710,7 +804,7 @@ static void bounded_print(stag_rt_t *rt) {
     exn[0] = STAG_INVALID_ARGUMENT;
     void *text = stag_rt_static_alloc(rt, stag_header_bytes(8192), 0);
     exn[1] = (uintptr_t)text;
-    FILE *out = tmpfile();
+    FILE *out = test_tmpfile();
     assert(out);
     stag_rt_print_exn(rt, out, text);
     stag_rt_print_exn(rt, out, exn);
@@ -726,7 +820,10 @@ static void bounded_print(stag_rt_t *rt) {
 
 static void primitives(stag_rt_t *rt) {
     char *args[] = {"app", "abc", "de"};
-    stag_rt_set_args(rt, 3, args);
+    stag_rt_set_args_utf8(rt, 3, args);
+    uint64_t t0 = stag_rt_monotonic_ns(rt);
+    uint64_t t1 = stag_rt_monotonic_ns(rt);
+    assert(t1 >= t0);
     uint64_t r[3] = {0};
     stag_rt_register_roots(rt, r, 3);
     r[0] = stag_rt_argv(rt);
@@ -747,19 +844,19 @@ static void primitives(stag_rt_t *rt) {
     assert(stag_rt_int_div(rt, INT64_MIN, -1) == INT64_MIN && !stag_rt_int_rem(rt, INT64_MIN, -1));
     stag_exn_frame_t frame;
     stag_rt_exn_push(rt, &frame);
-    if (!_setjmp(frame.state.env)) { stag_rt_int_div(rt, 42, 0); abort(); }
+    if (!STAG_SETJMP(frame.state.env)) { stag_rt_int_div(rt, 42, 0); abort(); }
     assert(stag_load_word(stag_rt_take_exn(rt)) == STAG_DIVISION_BY_ZERO);
     stag_rt_exn_push(rt, &frame);
-    if (!_setjmp(frame.state.env)) { stag_rt_char_of_code(rt, 256); abort(); }
+    if (!STAG_SETJMP(frame.state.env)) { stag_rt_char_of_code(rt, 256); abort(); }
     assert(stag_load_word(stag_rt_take_exn(rt)) == STAG_INVALID_ARGUMENT);
     stag_rt_exn_push(rt, &frame);
-    if (!_setjmp(frame.state.env)) { stag_rt_string_sub(rt, r[0], -1, 0); abort(); }
+    if (!STAG_SETJMP(frame.state.env)) { stag_rt_string_sub(rt, r[0], -1, 0); abort(); }
     assert(stag_load_word(stag_rt_take_exn(rt)) == STAG_INVALID_ARGUMENT);
     stag_rt_exn_push(rt, &frame);
-    if (!_setjmp(frame.state.env)) { stag_rt_char_of_code(rt, -1); abort(); }
+    if (!STAG_SETJMP(frame.state.env)) { stag_rt_char_of_code(rt, -1); abort(); }
     assert(stag_load_word(stag_rt_take_exn(rt)) == STAG_INVALID_ARGUMENT);
     stag_rt_exn_push(rt, &frame);
-    if (!_setjmp(frame.state.env)) { stag_rt_string_sub(rt, r[0], 1, INT64_MAX); abort(); }
+    if (!STAG_SETJMP(frame.state.env)) { stag_rt_string_sub(rt, r[0], 1, INT64_MAX); abort(); }
     assert(stag_load_word(stag_rt_take_exn(rt)) == STAG_INVALID_ARGUMENT);
     /* String.to_char_array and String.of_char_array */
     {
@@ -791,7 +888,7 @@ static void primitives(stag_rt_t *rt) {
         };
         for (int ci = 0; ci < 6; ++ci) {
             stag_rt_exn_push(rt, &frame);
-            if (!_setjmp(frame.state.env)) {
+            if (!STAG_SETJMP(frame.state.env)) {
                 stag_rt_string_of_char_array(rt, r[1], bad_cases[ci][0], bad_cases[ci][1]);
                 abort();
             }
@@ -803,17 +900,21 @@ static void primitives(stag_rt_t *rt) {
     }
     r[1] = stag_rt_str_new(rt, (const uint8_t *)"x\0y", 3);
     stag_rt_exn_push(rt, &frame);
-    if (!_setjmp(frame.state.env)) { stag_rt_read_file(rt, r[1]); abort(); }
+    if (!STAG_SETJMP(frame.state.env)) { stag_rt_read_file(rt, r[1]); abort(); }
     assert(stag_load_word(stag_rt_take_exn(rt)) == STAG_SYS_ERROR);
     stag_rt_exn_push(rt, &frame);
-    if (!_setjmp(frame.state.env)) { stag_rt_write_file(rt, r[1], r[0]); abort(); }
+    if (!STAG_SETJMP(frame.state.env)) { stag_rt_write_file(rt, r[1], r[0]); abort(); }
     assert(stag_load_word(stag_rt_take_exn(rt)) == STAG_SYS_ERROR);
+#ifdef _WIN32
+    static const char bad_path[] = "?:\\nonexistent_stag_dir\\child";
+#else
     static const char bad_path[] = "/dev/null/child";
+#endif
     const size_t path_len = sizeof bad_path - 1;
     r[1] = stag_rt_str_new(rt, (const uint8_t *)bad_path, path_len);
     for (int writing = 0; writing <= 1; ++writing) {
         stag_rt_exn_push(rt, &frame);
-        if (!_setjmp(frame.state.env)) {
+        if (!STAG_SETJMP(frame.state.env)) {
             if (writing) stag_rt_write_file(rt, r[1], r[0]);
             else stag_rt_read_file(rt, r[1]);
             abort();
@@ -824,7 +925,7 @@ static void primitives(stag_rt_t *rt) {
         assert(!memcmp(stag_str_data(error[1]) + path_len, ": ", 2));
     }
     stag_rt_unregister_roots(rt, r);
-    stag_rt_set_args(rt, 0, NULL);
+    stag_rt_set_args_utf8(rt, 0, NULL);
 }
 
 static void call_args(stag_rt_t *rt) {
@@ -947,7 +1048,7 @@ static size_t arena_committed_bytes(const stag_rt_t *rt) {
 }
 
 static size_t test_decommit_granule(void) {
-    size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+    size_t ps = test_page_size();
     return ps <= SLAB_PAGE ? 1 : ps / SLAB_PAGE;
 }
 
@@ -999,6 +1100,12 @@ static size_t read_rss_bytes(void) {
     fclose(f);
     if (ok != 2) return 0;
     return (size_t)resident * (size_t)sysconf(_SC_PAGESIZE);
+}
+#elif defined(_WIN32)
+static size_t read_rss_bytes(void) {
+    PROCESS_MEMORY_COUNTERS pmc;
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) return 0;
+    return (size_t)pmc.WorkingSetSize;
 }
 #endif
 
@@ -1294,7 +1401,7 @@ static void fragmentation_and_rss_stress(stag_rt_t *rt) {
     assert(kept == keep_count);
     size_t peak_slab_bytes = rt->slab_pages * SLAB_PAGE;
     size_t peak_arenas = stag_rt_arena_count(rt);
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
     size_t peak_rss = read_rss_bytes();
 #endif
 
@@ -1317,7 +1424,7 @@ static void fragmentation_and_rss_stress(stag_rt_t *rt) {
         byte *p = survivors[k];
         assert(stag_rt_heap_block_start(rt, p + 9) == p);
     }
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
     size_t pinned_rss = read_rss_bytes();
 #endif
 
@@ -1371,7 +1478,7 @@ static void fragmentation_and_rss_stress(stag_rt_t *rt) {
         assert(!stag_rt_live_words(rt) && stag_rt_arena_count(rt) == 1);
     }
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
     size_t after_rss = read_rss_bytes();
     if (!debug && peak_rss > 0 && pinned_rss > 0 && after_rss > 0) {
         printf("  [frag/rss] peak_slabs=%.1f MiB (%zu arenas) pinned_slabs=%.1f MiB "
@@ -1391,7 +1498,130 @@ static void fragmentation_and_rss_stress(stag_rt_t *rt) {
 #endif
 }
 
-int main(void) {
+#ifdef _WIN32
+static void windows_argv_io_and_checkpoint(void) {
+    wchar_t exe[MAX_PATH], dir[MAX_PATH], ev_path[MAX_PATH], out_path[MAX_PATH];
+    DWORD elen = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    assert(elen > 0 && elen < MAX_PATH);
+    DWORD dlen = GetTempPathW(MAX_PATH, dir);
+    assert(dlen > 0 && dlen < MAX_PATH);
+    assert(GetTempFileNameW(dir, L"sev", 0, ev_path) != 0);
+    assert(GetTempFileNameW(dir, L"sot", 0, out_path) != 0);
+
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof sa);
+    sa.nLength = sizeof sa;
+    sa.bInheritHandle = TRUE;
+    HANDLE out_h = CreateFileW(out_path, GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(out_h != INVALID_HANDLE_VALUE);
+
+    assert(SetEnvironmentVariableW(L"STAG_EVENTS_FILE", ev_path));
+    wchar_t cmd[MAX_PATH + 128];
+    int n = swprintf(cmd, sizeof cmd / sizeof cmd[0],
+                     L"\"%ls\" --win-argv-checkpoint \"caf\u00e9\" \"\u65e5\u672c\u8a9e\"", exe);
+    assert(n > 0 && (size_t)n < sizeof cmd / sizeof cmd[0]);
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    memset(&pi, 0, sizeof pi);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = out_h;
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    assert(CreateProcessW(exe, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi));
+    SetEnvironmentVariableW(L"STAG_EVENTS_FILE", NULL);
+    CloseHandle(out_h);
+    assert(WaitForSingleObject(pi.hProcess, INFINITE) == WAIT_OBJECT_0);
+    DWORD code = 1;
+    assert(GetExitCodeProcess(pi.hProcess, &code));
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    assert(code == 0);
+
+    /* Verify stdout bytes are exact LF (no CRLF translation) and checkpoint offset matches. */
+    FILE *fout = _wfopen(out_path, L"rb");
+    assert(fout);
+    char out_buf[64] = {0};
+    size_t out_n = fread(out_buf, 1, sizeof out_buf - 1, fout);
+    fclose(fout);
+    assert(out_n == 12 && !memcmp(out_buf, "hello\nworld\n", 12));
+
+    FILE *fev = _wfopen(ev_path, L"rb");
+    assert(fev);
+    char ev_buf[128] = {0};
+    size_t ev_n = fread(ev_buf, 1, sizeof ev_buf - 1, fev);
+    fclose(fev);
+    assert(ev_n == strlen("checkpoint 42 6\ncheckpoint 99 12\n"));
+    assert(!strcmp(ev_buf, "checkpoint 42 6\ncheckpoint 99 12\n"));
+
+    DeleteFileW(ev_path);
+    DeleteFileW(out_path);
+}
+
+static int run_win_argv_checkpoint_child(int argc, char **argv) {
+    stag_rt_t *rt = stag_rt_init();
+    stag_rt_set_args(rt, (int32_t)argc, argv);
+    uint64_t r[3] = {0};
+    stag_rt_register_roots(rt, r, 3);
+    r[0] = stag_rt_argv(rt);
+    r[1] = stag_rt_char_to_string(rt, '|');
+    r[2] = stag_rt_string_concat(rt, r[1], r[0]);
+    static const char expected[] = "--win-argv-checkpoint|caf\xc3\xa9|\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e";
+    assert(stag_str_len(r[2]) == sizeof expected - 1);
+    assert(!memcmp(stag_str_data(r[2]), expected, sizeof expected - 1));
+    /* Also verify UTF-8 filename write/read round-trip via host.c. */
+    wchar_t dir[MAX_PATH];
+    DWORD dlen = GetTempPathW(MAX_PATH, dir);
+    assert(dlen > 0 && dlen < MAX_PATH);
+    char utf8_dir[MAX_PATH * 4];
+    int ulen = WideCharToMultiByte(CP_UTF8, 0, dir, -1, utf8_dir, (int)sizeof utf8_dir, NULL, NULL);
+    assert(ulen > 0);
+    char fpath[MAX_PATH * 4 + 64];
+    snprintf(fpath, sizeof fpath, "%sstag_utf8_caf\xc3\xa9_%lu.tmp",
+             utf8_dir, (unsigned long)GetCurrentProcessId());
+    r[0] = stag_rt_str_new(rt, (const uint8_t *)fpath, strlen(fpath));
+    r[1] = stag_rt_str_new(rt, (const uint8_t *)"line1\nline2\n", 12);
+    stag_rt_write_file(rt, r[0], r[1]);
+    r[2] = stag_rt_read_file(rt, r[0]);
+    assert(stag_str_len(r[2]) == 12 && !memcmp(stag_str_data(r[2]), "line1\nline2\n", 12));
+    wchar_t wfpath[MAX_PATH * 2];
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, fpath, -1, wfpath, (int)(sizeof wfpath / sizeof wfpath[0]));
+    assert(wlen > 0);
+    DeleteFileW(wfpath);
+
+    /* Verify exact binary stdout + stag2_checkpoint offsets. */
+    r[0] = stag_rt_str_new(rt, (const uint8_t *)"hello", 5);
+    stag_rt_print_endline(rt, r[0]);
+    stag2_checkpoint(42);
+    r[0] = stag_rt_str_new(rt, (const uint8_t *)"world", 5);
+    stag_rt_print_endline(rt, r[0]);
+    stag2_checkpoint(99);
+    stag_rt_unregister_roots(rt, r);
+    stag_rt_destroy(rt);
+    return 0;
+}
+#endif
+
+int main(int argc, char **argv) {
+#ifdef _WIN32
+    if (argc == 3 && !strcmp(argv[1], "--guard-op")) {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+        _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+        stag_rt_t *rt = stag_rt_init();
+        invalid_operation(rt, (unsigned)atoi(argv[2]));
+        _exit(0);
+    }
+    if (argc >= 2 && !strcmp(argv[1], "--win-argv-checkpoint")) {
+        return run_win_argv_checkpoint_child(argc, argv);
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     assert(stag_rt_current() == NULL);
     stag_rt_t *rt = stag_rt_init();
     assert(stag_rt_current() == rt);
@@ -1430,6 +1660,9 @@ int main(void) {
     assert(stag_rt_current() == NULL);
     free(desc);
     multimodule();
+#ifdef _WIN32
+    windows_argv_io_and_checkpoint();
+#endif
     puts("Native runtime tests passed");
     return 0;
 }

@@ -70,6 +70,10 @@ struct stag_rt {
     size_t overflow_args_cap;
     int32_t argc;
     char **argv;
+#ifdef _WIN32
+    int32_t owned_argc;
+    char **owned_argv;
+#endif
     struct chunk *spare;
     arena *free_arenas, *full_arenas;
     void **ffi_pins;

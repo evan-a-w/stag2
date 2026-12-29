@@ -101,7 +101,7 @@ int main(int argc, char **argv) {
     stag_rt_t *rt = stag_rt_init();
     int prog_argc = argc - i;
     char **prog_argv = argv + i;
-    stag_rt_set_args(rt, (int32_t)prog_argc, prog_argv);
+    stag_rt_set_args_utf8(rt, (int32_t)prog_argc, prog_argv);
 
     st = stag_vm_init(mod, rt);
     if (st != STAG_VM_OK) {

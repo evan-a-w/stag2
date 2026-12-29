@@ -932,7 +932,7 @@ static void live_output_sink_fn(void *ctx_raw, const unsigned char *data, size_t
     stag_exn_frame_t cb_frame;
     void *volatile caught = NULL;
     stag_rt_exn_push(rt, &cb_frame);
-    if (_setjmp(cb_frame.state.env) == 0) {
+    if (STAG_SETJMP(cb_frame.state.env) == 0) {
         char *call_err = NULL;
         (void)stag_interop_call_native(ctx->live->session, code_ptr, 2u,
                                        args, arg_tys, TY_VOID, NULL, &call_err);
@@ -982,7 +982,7 @@ static void call_live_entry(live_engine_t *live, live_expr_t *expr, stag_live_ev
     stag_rt_t *rt = live->rt;
     stag_exn_frame_t frame;
     stag_rt_exn_push(rt, &frame);
-    if (_setjmp(frame.state.env) == 0) {
+    if (STAG_SETJMP(frame.state.env) == 0) {
         char *err_local = NULL;
         stag_interop_status_t st = stag_interop_call_native(
             live->session, expr->entry_stub_ptr,
@@ -1304,7 +1304,7 @@ int64_t stag_live_run_program(stag_str_t vm_bytes,
     int32_t saved_argc = 0;
     char **saved_argv = NULL;
     stag_rt_get_args(live->rt, &saved_argc, &saved_argv);
-    stag_rt_set_args(live->rt, (int32_t)(arg_count + 1u), guest_argv);
+    stag_rt_set_args_utf8(live->rt, (int32_t)(arg_count + 1u), guest_argv);
 
     void *entry_stub = stag_vm_fn_code_ptr(mod, stag_vm_entry_fn(mod));
     stag_exn_frame_t frame;
@@ -1313,7 +1313,7 @@ int64_t stag_live_run_program(stag_str_t vm_bytes,
     char *volatile call_err = NULL;
 
     stag_rt_exn_push(live->rt, &frame);
-    if (_setjmp(frame.state.env) == 0) {
+    if (STAG_SETJMP(frame.state.env) == 0) {
         char *err_local = NULL;
         call_st = stag_interop_call_native(live->session, entry_stub,
                                            0u, NULL, NULL, TY_VOID, NULL, &err_local);
@@ -1323,7 +1323,7 @@ int64_t stag_live_run_program(stag_str_t vm_bytes,
         caught_exn = stag_rt_take_exn(live->rt);
     }
 
-    stag_rt_set_args(live->rt, saved_argc, saved_argv);
+    stag_rt_set_args_utf8(live->rt, saved_argc, saved_argv);
     if (bg_handle != 0u) stag_bg_jit_cancel(live->bg, bg_handle);
 
     for (uint32_t j = 0; j <= arg_count; ++j) free(guest_argv[j]);

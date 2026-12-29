@@ -3681,7 +3681,7 @@ enter_frame:
                 f->exn_meta[slot].saved_call_depth = ctx->call_depth;
                 f->exn_meta[slot].saved_arena = vm_arena_mark(&ctx->arena);
                 f->exn_meta[slot].armed = true;
-                int sj = _setjmp(f->exn_frames[slot].state.env);
+                int sj = STAG_SETJMP(f->exn_frames[slot].state.env);
                 if (sj == 0) {
                     SET_REG(ins.dst, 0u);
                     pc++;
@@ -4060,7 +4060,7 @@ static stag_vm_status_t vm_call_internal(stag_vm_module_t *mod,
     rt->vm_exec_depth = prev_exec_depth + 1u;
     stag_exn_frame_t run_guard;
     stag_rt_exn_push(rt, &run_guard);
-    if (_setjmp(run_guard.state.env) != 0) {
+    if (STAG_SETJMP(run_guard.state.env) != 0) {
         /* Uncaught Stag exception escaped this VM run: free all VM-owned
            execution buffers cleanly before re-raising to any outer handler. */
         rt->vm_exec_depth = prev_exec_depth;

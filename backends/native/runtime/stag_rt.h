@@ -63,9 +63,9 @@ enum stag_exn_id { STAG_DIVISION_BY_ZERO, STAG_INVALID_ARGUMENT, STAG_FAILURE, S
 void stag_rt_register_exn(stag_rt_t *rt, uint32_t id, const char *name);
 uint32_t stag_rt_alloc_exn_tag(stag_rt_t *rt, const char *name);
 int64_t stag_rt_fresh_tag(stag_rt_t *rt);
-/* Push before calling _setjmp(frame.state.env) in the handler's own
-   activation. Pair normal return with pop. A raise pops before _longjmp.
-   Keep locals modified after _setjmp volatile if used by the handler. */
+/* Push before calling STAG_SETJMP(frame.state.env) in the handler's own
+   activation. Pair normal return with pop. A raise pops before STAG_LONGJMP.
+   Keep locals modified after STAG_SETJMP volatile if used by the handler. */
 void stag_rt_exn_push(stag_rt_t *rt, stag_exn_frame_t *frame);
 void stag_rt_exn_pop(stag_rt_t *rt, stag_exn_frame_t *frame);
 _Noreturn void stag_rt_raise(stag_rt_t *rt, void *exn);
@@ -99,7 +99,13 @@ uint8_t stag_rt_char_of_code(stag_rt_t *rt, int64_t x);
 int64_t stag_rt_int_div(stag_rt_t *rt, int64_t x, int64_t y);
 int64_t stag_rt_int_rem(stag_rt_t *rt, int64_t x, int64_t y);
 _Noreturn void stag_rt_invalid(stag_rt_t *rt, stag_str_t x);
+/* stag_rt_set_args registers OS main(argc, argv) startup arguments (on Windows
+   it upgrades to lossless UTF-8 via GetCommandLineW/CommandLineToArgvW, owned
+   by the runtime until stag_rt_destroy). stag_rt_set_args_utf8 installs a
+   caller-supplied UTF-8 slice directly without taking ownership (for runners,
+   live-engine overrides, and tests). */
 void stag_rt_set_args(stag_rt_t *rt, int32_t x, char ** y);
+void stag_rt_set_args_utf8(stag_rt_t *rt, int32_t x, char ** y);
 void stag_rt_get_args(const stag_rt_t *rt, int32_t *argc_out, char ***argv_out);
 /* Per-stag_rt_t live-engine state, two-phase teardown hooks, and scoped output
    sink. Kept strictly per-rt (never process-global) so independent stag_rt_t
