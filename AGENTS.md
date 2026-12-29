@@ -18,6 +18,7 @@
   - Only build `_build/stag2` when `cli/app` or end-to-end `stag2` CLI behaviour changed.
   - Run only the targeted test suites for the area you touched, using `-j 8` to `-j $(nproc)` (subject to available RAM).
 - **Watch system memory (`free -h`):** never overlap two full native `-O2` self-builds simultaneously.
+- **Memory/Parallelism Hygiene:** **NEVER export `NODE_OPTIONS="--max-old-space-size=..."`** over parallel `bootstrap/node` runs (`bootstrap/node` already enforces 4 GiB/process; overriding it across parallel workers can OOM a 27 GiB host). Keep `Workers.reply_slots = 4` (`cli/driver/workers.stag`), and prefer building native `_build/stag2_build` once and running test suites with the native binary (`-j 4` to `-j 8` for lightweight suites).
 
 ## What Tests to Run & When
 

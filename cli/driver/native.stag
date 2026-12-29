@@ -40,10 +40,68 @@ let tool dir =
     cached_tool.* <- Some k;
     k
 
+(* Excludes linker selection and runtime archive so linker/runtime edits
+   do not invalidate cached compiled .o files. *)
+let cached_obj_tool = Ptr.make None
+let obj_tool dir =
+  match cached_obj_tool.* with
+  | Some k -> k
+  | None ->
+    let compile_only pair =
+      match pair with
+      | "LIBRARY_PATH", _ -> false
+      | key, _ ->
+        match S.starts_with "NIX_BINTOOLS" key, S.starts_with "NIX_LDFLAGS" key with
+        | false, false -> true
+        | _ -> false
+    in
+    let pair item = match item with name, value -> [name; value] in
+    let env = L.filter compile_only (Io.compiler_env ()) in
+    let k = key (concat [[version; A.clang (); clang_version dir];
+                         L.concat_map pair env]) in
+    cached_obj_tool.* <- Some k;
+    k
+
 let tool_key (_ : unit) =
   match cached_tool.* with
   | Some k -> k
   | None -> Io.with_dir "stag-tool-" tool
+
+let default_lto opt =
+  match Opt_level.optimise opt with
+  | false -> Native_inputs.No_lto
+  | true ->
+    match Linker.supports_thin_lto () with
+    | true -> Native_inputs.Thin
+    | false -> Native_inputs.No_lto
+
+let sharded_cache_path base bucket h suffix =
+  let prefix = match Int.ge (S.length h) 2 with true -> S.prefix h 2 | false -> "00" in
+  Path.join (Path.join (Path.join (Path.absolute base) bucket) prefix) (S.append h suffix)
+
+let obj_cache_path base h = sharded_cache_path base "obj" h ".o"
+
+let thinlto_cache_flags (inputs : Native_inputs.t) eff_lto =
+  match eff_lto, inputs.cache_dir with
+  | Native_inputs.Thin, Some base ->
+    (match S.is_empty base with
+     | true -> []
+     | false ->
+       match Linker.supports_thin_lto () with
+       | false -> []
+       | true ->
+         let dir = Path.join (Path.absolute base) "thinlto" in
+         match Io.attempt (fun _ ->
+           Io.ensure_directory dir;
+           let probe = Io.require (P.temp_dir_in dir ".probe-") in
+           let _ = P.remove_tree probe in
+           ()) with
+         | Error _ -> []
+         | Ok () ->
+           match P.is_darwin () with
+           | true -> ["-Xlinker"; "-cache_path_lto"; "-Xlinker"; dir]
+           | false -> ["-Xlinker"; S.append "--thinlto-cache-dir=" dir])
+  | _ -> []
 
 let cached_runtime_a_digest = Ptr.make None
 let runtime_a_digest (_ : unit) =
@@ -140,6 +198,11 @@ let compiler_key dir (inputs : Native_inputs.t) =
   | None | Some "" -> ""
   | Some _ -> tool dir
 
+let obj_compiler_key dir (inputs : Native_inputs.t) =
+  match inputs.cache_dir with
+  | None | Some "" -> ""
+  | Some _ -> obj_tool dir
+
 let preprocess_c dir (inputs : Native_inputs.t) =
   let common = [Opt_level.flag inputs.opt; Linker.quiet; "-pthread"; "-fPIC"] in
   let files = Array.to_list inputs.c_sources in
@@ -188,10 +251,18 @@ let c_inputs dir (inputs : Native_inputs.t) =
   | _ ->
     (* The shared-library shim is independent of guest optimisation.
        C bitcode includes the exact level through options below. *)
-    let compiler = compiler_key dir inputs in
-    let bitcodes = L.concat_map (fun bc -> ["--bitcode"; bc]) (compile_bitcode dir compiler inputs) in
-    L.append bitcodes
-      (library_inputs dir inputs.cache_dir compiler (Array.to_list inputs.c_libraries))
+    let bitcodes =
+      match Array.length inputs.c_sources with
+      | 0 -> []
+      | _ -> L.concat_map (fun bc -> ["--bitcode"; bc])
+               (compile_bitcode dir (obj_compiler_key dir inputs) inputs)
+    in
+    let libs =
+      match Array.length inputs.c_libraries with
+      | 0 -> []
+      | _ -> library_inputs dir inputs.cache_dir (compiler_key dir inputs) (Array.to_list inputs.c_libraries)
+    in
+    L.append bitcodes libs
 
 let jit_inputs dir (inputs : Native_inputs.t) =
   L.append [Opt_level.flag inputs.opt; "--runtime-bitcode"; A.runtime_bc ()] (c_inputs dir inputs)
@@ -209,28 +280,48 @@ let run_jit bytes args timeout inputs =
     invoke (concat [[A.jit (); "--exec"]; jit_inputs dir inputs; [file]; args]) timeout))
 
 let compile_objects dir (inputs : Native_inputs.t) =
-  let compile i file =
-    let output = Path.join dir (S.concat "" ["source-"; Int.to_string i; ".o"]) in
-    let args = concat [[Opt_level.flag inputs.opt; Linker.quiet; "-pthread"; "-fPIC"];
-                       preprocessing inputs.opt;
-                       ["-I"; A.include_dir (); "-c"; source file; "-o"; output]] in
-    ({Clang_jobs.args = args; input = D.Null; output = D.Null}, output)
-  in
-  let plans = L.mapi compile (Array.to_list inputs.c_sources) in
-  Clang_jobs.run dir inputs.jobs (L.map (fun plan -> match plan with cmd, _ -> cmd) plans);
-  L.map (fun plan -> match plan with _, path -> path) plans
+  match Array.length inputs.c_sources with
+  | 0 -> []
+  | _ ->
+    match inputs.cache_dir with
+    | None | Some "" ->
+      let compile i file =
+        let output = Path.join dir (S.concat "" ["source-"; Int.to_string i; ".o"]) in
+        let args = concat [[Opt_level.flag inputs.opt; Linker.quiet; "-pthread"; "-fPIC"];
+                           preprocessing inputs.opt;
+                           ["-I"; A.include_dir (); "-c"; source file; "-o"; output]] in
+        ({Clang_jobs.args = args; input = D.Null; output = D.Null}, output)
+      in
+      let plans = L.mapi compile (Array.to_list inputs.c_sources) in
+      Clang_jobs.run dir inputs.jobs (L.map (fun plan -> match plan with cmd, _ -> cmd) plans);
+      L.map (fun plan -> match plan with _, path -> path) plans
+    | Some base ->
+      match preprocess_c dir inputs with common, i_files ->
+      let tool_k = obj_tool dir in
+      let options = L.append common ["-x"; "cpp-output"; "-c"; "-"] in
+      let plan i input =
+        let output = Path.join dir (S.concat "" ["source-"; Int.to_string i; ".o"]) in
+        let h = key (concat [["native-c-obj-v1"; version; tool_k]; options; [P.digest (read_file input)]]) in
+        let target = obj_cache_path base h in
+        match Io.is_file target with
+        | true -> (None, fun (_ : unit) -> target)
+        | false ->
+          let cmd = {Clang_jobs.args = L.append options ["-o"; output];
+                     input = D.File input; output = D.Null} in
+          (Some cmd, fun (_ : unit) ->
+            match Io.write_cache target (read_file output) with true -> target | false -> output)
+      in
+      let plans = L.mapi plan i_files in
+      let cmds = L.filter_map (fun plan -> match plan with cmd, _ -> cmd) plans in
+      (match cmds with [] -> () | _ -> Clang_jobs.run dir inputs.jobs cmds);
+      L.map (fun plan -> match plan with _, finish -> finish ()) plans
 
 let link_units_with runtime_opt output units lto (inputs : Native_inputs.t) =
   Io.attempt (fun _ -> Io.with_dir "stag-link-" (fun dir ->
     let level = Opt_level.flag inputs.opt in
     let path i suffix = Path.join dir (S.concat "" ["unit-"; Int.to_string i; suffix]) in
-    let write i bytes =
-      let file = match i with 0 -> Path.join dir "program.ll" | _ -> path i ".ll" in
-      write_file file bytes;
-      file
-    in
-    let files = L.mapi write units in
-    let eff_lto = effective_lto files lto in
+    let eff_lto = effective_lto units lto in
+    let lto_tag = match eff_lto with Native_inputs.No_lto -> "none" | Native_inputs.Thin -> "thin" in
     let names = Array.to_list inputs.c_libraries in
     let runtime =
       match runtime_opt with
@@ -241,35 +332,106 @@ let link_units_with runtime_opt output units lto (inputs : Native_inputs.t) =
     let flags = match eff_lto with Native_inputs.No_lto -> [] | Native_inputs.Thin -> ["-flto=thin"] in
     let link_flags = match eff_lto with
       | Native_inputs.No_lto -> []
-      | Native_inputs.Thin -> ["-flto=thin"; S.append "-flto-jobs=" (Int.to_string inputs.jobs)]
+      | Native_inputs.Thin ->
+        concat [["-flto=thin"; S.append "-flto-jobs=" (Int.to_string inputs.jobs)];
+                thinlto_cache_flags inputs eff_lto]
     in
-    let link first objects =
-      let code = match L.tl_exn files, eff_lto with
-        | [], Native_inputs.No_lto -> [first]
-        | rest, _ ->
-          let compile i file =
-            let obj = path i ".o" in
-            let args = concat [[level; Linker.quiet; "-Wno-override-module"; "-pthread"];
-                               flags; ["-c"; file; "-o"; obj]] in
-            {Clang_jobs.args = args; input = D.Null; output = D.Null}
-          in
-          Clang_jobs.run dir inputs.jobs (L.mapi compile (Cons (Box.make (first, rest))));
-          L.mapi (fun i _ -> path i ".o") files
-      in
+    let cache_base =
+      match inputs.cache_dir with
+      | None | Some "" -> None
+      | Some base -> Some (base, obj_tool dir)
+    in
+    let has_c_opt =
+      match Opt_level.optimise inputs.opt, Int.gt (Array.length inputs.c_sources) 0 with
+      | true, true -> true
+      | _ -> false
+    in
+    let link_final code objects =
       Io.ensure_directory (Path.dirname output);
       invoke (concat [[A.clang (); level; Linker.quiet; "-Wno-override-module"];
                       Linker.ld_flags (); link_flags;
                       code; ["-pthread"]; objects; tail]) 0
     in
-    let file = L.hd_exn files in
-    match Opt_level.optimise inputs.opt, Int.gt (Array.length inputs.c_sources) 0 with
-    | true, true ->
-      let compiler = compiler_key dir inputs in
-      let bitcodes = compile_bitcode dir compiler inputs in
-      let linked = Path.join dir "linked.bc" in
-      let status = invoke (concat [[A.jit (); "--link-bitcode"; linked; file]; bitcodes]) 0 in
-      (match status with 0 -> link linked [] | _ -> status)
-    | _ -> link file (compile_objects dir inputs)))
+    match units, eff_lto with
+    | [u0], Native_inputs.No_lto ->
+      let file = Path.join dir "program.ll" in
+      write_file file u0;
+      (match has_c_opt with
+       | true ->
+         let bitcodes = compile_bitcode dir (obj_compiler_key dir inputs) inputs in
+         let linked = Path.join dir "linked.bc" in
+         let status = invoke (concat [[A.jit (); "--link-bitcode"; linked; file]; bitcodes]) 0 in
+         (match status with 0 -> link_final [linked] [] | _ -> status)
+       | false -> link_final [file] (compile_objects dir inputs))
+    | _, _ ->
+      let compile_cmd input obj =
+        let args = concat [[level; Linker.quiet; "-Wno-override-module"; "-pthread"];
+                           flags; ["-c"; input; "-o"; obj]] in
+        {Clang_jobs.args = args; input = D.Null; output = D.Null}
+      in
+      let obj_target digest =
+        match cache_base with
+        | None -> None
+        | Some (base, tool_k) ->
+          let h = key ["native-obj-v1"; version; tool_k; level; lto_tag; digest] in
+          Some (obj_cache_path base h)
+      in
+      let plan_ll i bytes =
+        let cached = obj_target (P.digest bytes) in
+        let hit = match cached with Some target -> Io.is_file target | None -> false in
+        match hit, cached with
+        | true, Some target -> (None, fun (_ : unit) -> target)
+        | _ ->
+          let ll = match i with 0 -> Path.join dir "program.ll" | _ -> path i ".ll" in
+          let obj = path i ".o" in
+          write_file ll bytes;
+          (Some (compile_cmd ll obj), fun (_ : unit) ->
+            match cached with
+            | None -> obj
+            | Some target ->
+              match Io.write_cache target (read_file obj) with true -> target | false -> obj)
+      in
+      let u0 = L.hd_exn units in
+      let rest = L.tl_exn units in
+      let plan_u0_and_c (_ : unit) =
+        match has_c_opt with
+        | false -> Ok (plan_ll 0 u0, compile_objects dir inputs)
+        | true ->
+          let bitcodes = compile_bitcode dir (obj_compiler_key dir inputs) inputs in
+          let w = W.create () in
+          W.string w "linked-bc-v1";
+          W.string w (P.digest u0);
+          W.string w (jit_digest ());
+          L.iter (fun bc -> W.string w (P.digest (read_file bc))) bitcodes;
+          let cached = obj_target (P.digest (W.finish w)) in
+          let hit = match cached with Some target -> Io.is_file target | None -> false in
+          match hit, cached with
+          | true, Some target -> Ok ((None, fun (_ : unit) -> target), [])
+          | _ ->
+            let ll = Path.join dir "program.ll" in
+            write_file ll u0;
+            let linked = Path.join dir "linked.bc" in
+            let status = invoke (concat [[A.jit (); "--link-bitcode"; linked; ll]; bitcodes]) 0 in
+            match status with
+            | 0 ->
+              let obj = path 0 ".o" in
+              let finish (_ : unit) =
+                match cached with
+                | None -> obj
+                | Some target ->
+                  match Io.write_cache target (read_file obj) with true -> target | false -> obj
+              in
+              Ok ((Some (compile_cmd linked obj), finish), [])
+            | code -> Error code
+      in
+      match plan_u0_and_c () with
+      | Error code -> code
+      | Ok (plan0, objects) ->
+        let plans = Cons (Box.make (plan0, L.mapi (fun i bytes -> plan_ll (Int.add i 1) bytes) rest)) in
+        let cmds = L.filter_map (fun plan -> match plan with cmd, _ -> cmd) plans in
+        (match cmds with [] -> () | _ -> Clang_jobs.run dir inputs.jobs cmds);
+        let code = L.map (fun plan -> match plan with _, finish -> finish ()) plans in
+        link_final code objects))
 
 let link_units output units lto inputs = link_units_with None output units lto inputs
 
@@ -382,8 +544,7 @@ let ensure_binaries jobs requests =
         | None | Some "" -> schedule_miss idx req eff_lto None None
         | Some base ->
           match binary_hash req eff_lto with h, runtime ->
-          let prefix = match Int.ge (S.length h) 2 with true -> S.prefix h 2 | false -> "00" in
-          let target = Path.join (Path.join (Path.join (Path.absolute base) "bin") prefix) h in
+          let target = sharded_cache_path base "bin" h "" in
           match Io.is_file target with
           | true -> Ready (Ok target)
           | false -> schedule_miss idx req eff_lto (Some target) (Some runtime)) with
