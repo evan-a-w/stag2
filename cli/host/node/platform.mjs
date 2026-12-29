@@ -271,7 +271,12 @@ export function environment() {
   return list(Object.entries(process.env).map(([k,v]) => [encode(k), encode(v)]))
 }
 
+// Kept for compatibility with bootstrap/seed/stag2_build.mjs.
 export const is_darwin = () => process.platform === 'darwin'
+export const os = () =>
+  process.platform === 'darwin' ? { $tag: 'Darwin' }
+  : process.platform === 'win32' ? { $tag: 'Windows' }
+  : { $tag: 'Linux' }
 // The bootstrap driver loads both host bindings. Use this same list for
 // preflight checks, relocatable seed verification and compiler cache keys.
 export const bootstrapModules = Object.freeze([

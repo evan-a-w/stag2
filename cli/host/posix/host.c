@@ -87,7 +87,7 @@ int64_t host_pid(void) {
   return (int64_t)getpid();
 }
 
-uint8_t host_darwin(void) {
+int64_t host_os(void) {
 #ifdef __APPLE__
   return 1;
 #else
