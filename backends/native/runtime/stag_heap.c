@@ -1,3 +1,120 @@
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#include <fcntl.h>
+#include <io.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "shell32.lib")
+#endif
+#include "stag_rt_internal.h"
+
+/* OS virtual-memory abstraction (Win32 VirtualAlloc2/VirtualAlloc/VirtualFree). */
+static size_t stag_os_page_size(void) {
+    static size_t cached = 0;
+    size_t ps = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (!ps) {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        size_t r = (size_t)si.dwPageSize;
+        if (!r || (r & (r - 1)) != 0) abort();
+        ps = r;
+        __atomic_store_n(&cached, ps, __ATOMIC_RELAXED);
+    }
+    return ps;
+}
+
+static size_t stag_os_alloc_granularity(void) {
+    static size_t cached = 0;
+    size_t gran = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (!gran) {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        size_t r = (size_t)si.dwAllocationGranularity;
+        if (!r || (r & (r - 1)) != 0) abort();
+        gran = r;
+        __atomic_store_n(&cached, gran, __ATOMIC_RELAXED);
+    }
+    return gran;
+}
+
+static size_t stag_os_round_up(size_t size, size_t ps) {
+    if (!size || size > (size_t)PTRDIFF_MAX - (ps - 1)) abort();
+    return (size + ps - 1) & ~(ps - 1);
+}
+
+#if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0A00
+typedef PVOID (WINAPI *stag_virtual_alloc2_fn)(
+    HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER *, ULONG);
+
+static stag_virtual_alloc2_fn stag_resolve_virtual_alloc2(void) {
+    static uintptr_t cached = 0;
+    uintptr_t v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (!v) {
+        HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+        FARPROC p = kb ? GetProcAddress(kb, "VirtualAlloc2") : NULL;
+        v = p ? (uintptr_t)p : (uintptr_t)1;
+        __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+    }
+    return v == (uintptr_t)1 ? NULL : (stag_virtual_alloc2_fn)v;
+}
+#endif
+
+static void *stag_os_alloc_aligned(size_t size, size_t align, bool commit) {
+    if (!align || (align & (align - 1)) != 0) abort();
+    size_t ps = stag_os_page_size();
+    size_t map_size = stag_os_round_up(size, ps);
+    DWORD alloc_type = commit ? (MEM_RESERVE | MEM_COMMIT) : MEM_RESERVE;
+    DWORD protect = commit ? PAGE_READWRITE : PAGE_NOACCESS;
+    if (align <= stag_os_alloc_granularity()) {
+        void *p = VirtualAlloc(NULL, map_size, alloc_type, protect);
+        if (!p) abort();
+        return p;
+    }
+#if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0A00
+    stag_virtual_alloc2_fn va2 = stag_resolve_virtual_alloc2();
+    if (va2) {
+        MEM_ADDRESS_REQUIREMENTS req;
+        memset(&req, 0, sizeof req);
+        req.Alignment = align;
+        MEM_EXTENDED_PARAMETER param;
+        memset(&param, 0, sizeof param);
+        param.Type = MemExtendedParameterAddressRequirements;
+        param.Pointer = &req;
+        void *p = va2(NULL, NULL, map_size, alloc_type, protect, &param, 1);
+        if (p) return p;
+    }
+#endif
+    if (map_size > (size_t)PTRDIFF_MAX - align) abort();
+    for (unsigned attempt = 0; attempt < 64; ++attempt) {
+        void *raw = VirtualAlloc(NULL, map_size + align, MEM_RESERVE, PAGE_NOACCESS);
+        if (!raw) abort();
+        uintptr_t aligned = ((uintptr_t)raw + align - 1) & ~(uintptr_t)(align - 1);
+        if (!VirtualFree(raw, 0, MEM_RELEASE)) abort();
+        void *p = VirtualAlloc((void *)aligned, map_size, alloc_type, protect);
+        if (p) return p;
+    }
+    abort();
+}
+
+static bool stag_os_commit(void *ptr, size_t size) {
+    if (!size) return true;
+    return VirtualAlloc(ptr, size, MEM_COMMIT, PAGE_READWRITE) != NULL;
+}
+
+static bool stag_os_decommit(void *ptr, size_t size) {
+    if (!size) return true;
+    return VirtualFree(ptr, size, MEM_DECOMMIT) != 0;
+}
+
+static void stag_os_free(void *ptr, size_t size) {
+    (void)size;
+    if (!ptr) return;
+    if (!VirtualFree(ptr, 0, MEM_RELEASE)) abort();
+}
+#else
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
 #else
@@ -12,8 +129,7 @@
 #define MAP_ANONYMOUS MAP_ANON
 #endif
 
-/* OS virtual-memory abstraction (POSIX mmap/munmap/madvise; isolated so
-   future Windows VirtualAlloc/VirtualFree drops in cleanly). */
+/* OS virtual-memory abstraction (POSIX mmap/munmap/madvise). */
 static size_t stag_os_page_size(void) {
     static size_t cached = 0;
     size_t ps = __atomic_load_n(&cached, __ATOMIC_RELAXED);
@@ -31,7 +147,8 @@ static size_t stag_os_round_up(size_t size, size_t ps) {
     return (size + ps - 1) & ~(ps - 1);
 }
 
-static void *stag_os_alloc_aligned(size_t size, size_t align) {
+static void *stag_os_alloc_aligned(size_t size, size_t align, bool commit) {
+    (void)commit;
     if (!align || (align & (align - 1)) != 0) abort();
     size_t ps = stag_os_page_size();
     size_t map_size = stag_os_round_up(size, ps);
@@ -55,6 +172,12 @@ static void *stag_os_alloc_aligned(size_t size, size_t align) {
     return (void *)aligned_addr;
 }
 
+static bool stag_os_commit(void *ptr, size_t size) {
+    (void)ptr;
+    (void)size;
+    return true;
+}
+
 static bool stag_os_decommit(void *ptr, size_t size) {
     if (!size) return true;
 #if defined(__APPLE__)
@@ -73,6 +196,7 @@ static void stag_os_free(void *ptr, size_t size) {
     size_t map_size = stag_os_round_up(size, ps);
     if (munmap(ptr, map_size) != 0) abort();
 }
+#endif
 
 static _Thread_local stag_rt_t *current;
 static uint64_t empty_block[2] = { STAG_COLOR_IMMORTAL | (STAG_KIND_PTR_ONLY << STAG_KIND_SHIFT), 0 };
@@ -80,7 +204,67 @@ static uint64_t empty_bytes[2] = { STAG_COLOR_IMMORTAL | (STAG_KIND_BYTES << STA
 void *stag_rt_empty_block(void) { return &empty_block[1]; }
 void *stag_rt_empty_bytes(void) { return &empty_bytes[1]; }
 
+#ifdef _WIN32
+static void free_owned_argv(stag_rt_t *rt) {
+    if (!rt->owned_argv) return;
+    for (int32_t i = 0; i < rt->owned_argc; ++i) free(rt->owned_argv[i]);
+    free(rt->owned_argv);
+    rt->owned_argv = NULL;
+    rt->owned_argc = 0;
+}
+
+static void set_binary_mode(FILE *f) {
+    int fd = _fileno(f);
+    if (fd >= 0) (void)_setmode(fd, _O_BINARY);
+}
+#endif
+
+void stag_rt_set_args_utf8(stag_rt_t *rt, int32_t argc, char **argv) {
+    rt->argc = argc;
+    rt->argv = argv;
+}
+
 void stag_rt_set_args(stag_rt_t *rt, int32_t argc, char **argv) {
+#ifdef _WIN32
+    if (argc <= 0 || !argv) {
+        rt->argc = argc;
+        rt->argv = argv;
+        return;
+    }
+    int wargc = 0;
+    LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (wargv && wargc > 0) {
+        char **utf8 = calloc((size_t)wargc + 1, sizeof(char *));
+        bool ok = utf8 != NULL;
+        for (int i = 0; ok && i < wargc; ++i) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, NULL, 0, NULL, NULL);
+            if (n <= 0) {
+                ok = false;
+                break;
+            }
+            utf8[i] = malloc((size_t)n);
+            if (!utf8[i] || WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, utf8[i], n, NULL, NULL) <= 0) {
+                ok = false;
+                break;
+            }
+        }
+        LocalFree(wargv);
+        if (ok) {
+            free_owned_argv(rt);
+            rt->owned_argc = (int32_t)wargc;
+            rt->owned_argv = utf8;
+            rt->argc = (int32_t)wargc;
+            rt->argv = utf8;
+            return;
+        }
+        if (utf8) {
+            for (int i = 0; i < wargc; ++i) free(utf8[i]);
+            free(utf8);
+        }
+    } else if (wargv) {
+        LocalFree(wargv);
+    }
+#endif
     rt->argc = argc;
     rt->argv = argv;
 }
@@ -106,6 +290,11 @@ stag_rt_t *stag_rt_init(void) {
 #else
     const char *debug = getenv("STAG_GC_DEBUG");
     rt->debug = debug && !strcmp(debug, "1");
+#endif
+#ifdef _WIN32
+    set_binary_mode(stdin);
+    set_binary_mode(stdout);
+    set_binary_mode(stderr);
 #endif
     return rt;
 }
@@ -159,6 +348,9 @@ void stag_rt_destroy(stag_rt_t *rt) {
     stag_rt_free_stacks(rt);
     while (rt->globals) stag_rt_unregister_roots(rt, rt->globals->base);
     for (size_t i = 0; i < rt->nnames; ++i) free(rt->names[i].name);
+#ifdef _WIN32
+    free_owned_argv(rt);
+#endif
     free(rt->overflow_args);
     free(rt->ffi_marks);
     free(rt->ffi_pins);
@@ -438,10 +630,10 @@ static inline unsigned occ_bucket(size_t live, size_t count) {
     if (live * 10 >= count) return 3;    /* 10%..24% */
     return 4;                            /* < 10% */
 }
-static byte *alloc_pages(stag_rt_t *rt, size_t count, size_t min_align) {
+static byte *alloc_pages(stag_rt_t *rt, size_t count, size_t min_align, bool commit) {
     if (!count || count > (size_t)PTRDIFF_MAX / SLAB_PAGE) abort();
     size_t bytes = count * SLAB_PAGE;
-    void *p = stag_os_alloc_aligned(bytes, min_align);
+    void *p = stag_os_alloc_aligned(bytes, min_align, commit);
     uintptr_t start = (uintptr_t)p, end = start + bytes;
     if (start < STAG_NON_POINTER_LIMIT || end < start) abort();
     if (start < rt->heap_lo) rt->heap_lo = start;
@@ -449,9 +641,6 @@ static byte *alloc_pages(stag_rt_t *rt, size_t count, size_t min_align) {
     return p;
 }
 static void arena_claim(stag_rt_t *rt, arena *a, size_t start, size_t count, slab *s) {
-    bits_set_range(a->used, start, count);
-    a->free_pages -= (uint16_t)count;
-    for (size_t i = 0; i < count; ++i) a->slabs[start + i] = s;
     size_t g = decommit_granule();
     size_t g_start = g <= ARENA_PAGES ? (start & ~(g - 1)) : 0;
     size_t g_end = g <= ARENA_PAGES ? ((start + count + g - 1) & ~(g - 1)) : ARENA_PAGES;
@@ -464,11 +653,18 @@ static void arena_claim(stag_rt_t *rt, arena *a, size_t start, size_t count, sla
         uint64_t m = bit_range_mask(off, chunk);
         uint64_t add = m & ~a->committed[w];
         newly_committed += (size_t)__builtin_popcountll(add);
-        a->committed[w] |= m;
         pos += chunk;
         rem -= chunk;
     }
-    a->committed_pages += (uint16_t)newly_committed;
+    if (newly_committed > 0) {
+        if (!stag_os_commit(a->base + g_start * SLAB_PAGE, (g_end - g_start) * SLAB_PAGE))
+            abort();
+        bits_set_range(a->committed, g_start, g_end - g_start);
+        a->committed_pages += (uint16_t)newly_committed;
+    }
+    bits_set_range(a->used, start, count);
+    a->free_pages -= (uint16_t)count;
+    for (size_t i = 0; i < count; ++i) a->slabs[start + i] = s;
     if (!a->free_pages && !a->in_full_list) {
         arena_unlink(&rt->free_arenas, a);
         arena_push(&rt->full_arenas, a);
@@ -597,7 +793,7 @@ static bool arena_find_run(const arena *a, size_t pages, bool committed_only, si
     return false;
 }
 static byte *get_pages(stag_rt_t *rt, slab *s) {
-    if (s->pages > ARENA_PAGES) return alloc_pages(rt, s->pages, ARENA_BYTES);
+    if (s->pages > ARENA_PAGES) return alloc_pages(rt, s->pages, ARENA_BYTES, true);
     /* Pass 1: reuse already-committed free pages (zero page faults). */
     for (arena *a = rt->free_arenas; a; a = a->next) {
         size_t idx;
@@ -620,7 +816,7 @@ static byte *get_pages(stag_rt_t *rt, slab *s) {
     }
     arena *fresh = calloc(1, sizeof *fresh);
     if (!fresh) abort();
-    fresh->base = alloc_pages(rt, ARENA_PAGES, ARENA_BYTES);
+    fresh->base = alloc_pages(rt, ARENA_PAGES, ARENA_BYTES, false);
     fresh->free_pages = ARENA_PAGES;
     index_insert_chunks(rt, fresh->base, 1, fresh);
     arena_push(&rt->free_arenas, fresh);

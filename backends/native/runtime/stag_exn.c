@@ -1,4 +1,6 @@
+#ifndef _WIN32
 #define _XOPEN_SOURCE 700
+#endif
 #include "stag_rt_internal.h"
 
 static const char *const builtins[] = {"Division_by_zero", "Invalid_argument", "Failure", "Sys_error"};
@@ -106,7 +108,7 @@ _Noreturn void stag_rt_raise(stag_rt_t *rt, void *exn) {
     while (rt->ffi_depth > f->state.ffi_depth) stag_rt_ffi_leave(rt, rt->ffi_depth);
     rt->ffi_alloc_allowed = f->state.ffi_alloc_allowed != 0u;
     stag_rt_restore_stacks(rt, f);
-    _longjmp(f->state.env, 1);
+    STAG_LONGJMP(f->state.env, 1);
 }
 void *stag_rt_take_exn(stag_rt_t *rt) {
     void *exn = rt->pending;

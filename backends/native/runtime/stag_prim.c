@@ -1,5 +1,12 @@
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #define _POSIX_C_SOURCE 200809L
 #include <time.h>
+#endif
 #include "stag_rt_internal.h"
 #include "../jit/host.h"
 #include <errno.h>
@@ -223,9 +230,32 @@ int64_t stag_rt_int_rem(stag_rt_t *rt, int64_t x, int64_t y) {
 
 uint64_t stag_rt_monotonic_ns(stag_rt_t *rt) {
     (void)rt;
+#ifdef _WIN32
+    static int64_t cached_freq = 0;
+    int64_t f = __atomic_load_n(&cached_freq, __ATOMIC_RELAXED);
+    if (!f) {
+        LARGE_INTEGER freq;
+        if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) abort();
+        f = freq.QuadPart;
+        __atomic_store_n(&cached_freq, f, __ATOMIC_RELAXED);
+    }
+    LARGE_INTEGER now;
+    if (!QueryPerformanceCounter(&now) || now.QuadPart < 0) abort();
+    uint64_t ticks = (uint64_t)now.QuadPart;
+    uint64_t hz = (uint64_t)f;
+    uint64_t sec = ticks / hz;
+    uint64_t rem = ticks % hz;
+#ifdef __SIZEOF_INT128__
+    return sec * UINT64_C(1000000000) +
+           (uint64_t)(((unsigned __int128)rem * UINT64_C(1000000000)) / hz);
+#else
+    return sec * UINT64_C(1000000000) + (rem * UINT64_C(1000000000)) / hz;
+#endif
+#else
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now)) abort();
     return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+#endif
 }
 
 static void write_diagnostic(void *context, const void *bytes, size_t n) {

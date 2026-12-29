@@ -93,6 +93,25 @@ _Static_assert(_Alignof(stag_exn_frame_t) == STAG_EXN_FRAME_ALIGN, "exception al
 _Static_assert(sizeof(stag_exn_frame_t) == STAG_EXN_FRAME_BYTES && offsetof(stag_exn_frame_t, state.env) == 0, "exception ABI");
 _Static_assert(STAG_BITMAP_SHIFT + STAG_INLINE_LIMIT == 64, "inline bitmap capacity");
 
+#if defined(_WIN32)
+#if defined(_MSC_VER)
+#if defined(__aarch64__) || defined(_M_ARM64)
+extern int stag_win_setjmp(jmp_buf, void *) __asm__("_setjmpex") __attribute__((returns_twice));
+#else
+extern int stag_win_setjmp(jmp_buf, void *) __asm__("_setjmp") __attribute__((returns_twice));
+#endif
+#define STAG_SETJMP(env) stag_win_setjmp((env), NULL)
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define STAG_SETJMP(env) _setjmpex((env), NULL)
+#else
+#define STAG_SETJMP(env) _setjmp((env), NULL)
+#endif
+#define STAG_LONGJMP(env, val) longjmp((env), (val))
+#else
+#define STAG_SETJMP(env) _setjmp(env)
+#define STAG_LONGJMP(env, val) _longjmp((env), (val))
+#endif
+
 static inline uint64_t stag_load_word(const void *p) {
     uint64_t w;
     memcpy(&w, p, sizeof w);
