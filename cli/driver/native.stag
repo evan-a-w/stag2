@@ -27,24 +27,28 @@ let clang_version dir =
     cached_clang_version.* <- Some v;
     v
 
-let cached_tool = Ptr.make None
-let tool dir =
-  match cached_tool.* with
+let cached_tool_unix = Ptr.make None
+let cached_tool_windows = Ptr.make None
+let tool_for target dir =
+  let slot = match target with Native_llvm.Target_os.Windows -> cached_tool_windows | Native_llvm.Target_os.Unix -> cached_tool_unix in
+  match slot.* with
   | Some k -> k
   | None ->
     let pair item = match item with name, value -> [name; value] in
     let ld = match A.ld () with Some v -> v | None -> "" in
-    let k = key (concat [[version; A.clang (); clang_version dir; ld];
-                         Linker.ld_flags ();
+    let k = key (concat [[version; Native_inputs.target_os_tag target; A.clang (); clang_version dir; ld];
+                         Linker.ld_flags_for target;
                          L.concat_map pair (Io.compiler_env ())]) in
-    cached_tool.* <- Some k;
+    slot.* <- Some k;
     k
 
 (* Excludes linker selection and runtime archive so linker/runtime edits
    do not invalidate cached compiled .o files. *)
-let cached_obj_tool = Ptr.make None
-let obj_tool dir =
-  match cached_obj_tool.* with
+let cached_obj_tool_unix = Ptr.make None
+let cached_obj_tool_windows = Ptr.make None
+let obj_tool_for target dir =
+  let slot = match target with Native_llvm.Target_os.Windows -> cached_obj_tool_windows | Native_llvm.Target_os.Unix -> cached_obj_tool_unix in
+  match slot.* with
   | Some k -> k
   | None ->
     let compile_only pair =
@@ -57,23 +61,39 @@ let obj_tool dir =
     in
     let pair item = match item with name, value -> [name; value] in
     let env = L.filter compile_only (Io.compiler_env ()) in
-    let k = key (concat [[version; A.clang (); clang_version dir];
+    let k = key (concat [[version; Native_inputs.target_os_tag target; A.clang (); clang_version dir];
                          L.concat_map pair env]) in
-    cached_obj_tool.* <- Some k;
+    slot.* <- Some k;
     k
 
-let tool_key (_ : unit) =
-  match cached_tool.* with
+let tool_key_for target =
+  let slot = match target with Native_llvm.Target_os.Windows -> cached_tool_windows | Native_llvm.Target_os.Unix -> cached_tool_unix in
+  match slot.* with
   | Some k -> k
-  | None -> Io.with_dir "stag-tool-" tool
+  | None -> Io.with_dir "stag-tool-" (tool_for target)
 
-let default_lto opt =
+let tool_key (_ : unit) = tool_key_for (Native_inputs.host_target_os ())
+
+let default_lto_for target opt =
   match Opt_level.optimise opt with
   | false -> Native_inputs.No_lto
   | true ->
-    match Linker.supports_thin_lto () with
+    match Linker.supports_thin_lto_for target with
     | true -> Native_inputs.Thin
     | false -> Native_inputs.No_lto
+
+let default_lto opt = default_lto_for (Native_inputs.host_target_os ()) opt
+
+let pthread_flags target =
+  match target with Native_llvm.Target_os.Windows -> [] | Native_llvm.Target_os.Unix -> ["-pthread"]
+
+let exe_suffix target =
+  match target with Native_llvm.Target_os.Windows -> ".exe" | Native_llvm.Target_os.Unix -> ""
+
+let c_common_flags (inputs : Native_inputs.t) =
+  match inputs.target with
+  | Native_llvm.Target_os.Windows -> [Opt_level.flag inputs.opt; Linker.quiet]
+  | Native_llvm.Target_os.Unix -> [Opt_level.flag inputs.opt; Linker.quiet; "-pthread"; "-fPIC"]
 
 let sharded_cache_path base bucket h suffix =
   let prefix = match Int.ge (S.length h) 2 with true -> S.prefix h 2 | false -> "00" in
@@ -87,7 +107,7 @@ let thinlto_cache_flags (inputs : Native_inputs.t) eff_lto =
     (match S.is_empty base with
      | true -> []
      | false ->
-       match Linker.supports_thin_lto () with
+       match Linker.supports_thin_lto_for inputs.target with
        | false -> []
        | true ->
          let dir = Path.join (Path.absolute base) "thinlto" in
@@ -98,7 +118,7 @@ let thinlto_cache_flags (inputs : Native_inputs.t) eff_lto =
            ()) with
          | Error _ -> []
          | Ok () ->
-           match P.is_darwin () with
+           match Linker.is_darwin_target inputs.target with
            | true -> ["-Xlinker"; "-cache_path_lto"; "-Xlinker"; dir]
            | false -> ["-Xlinker"; S.append "--thinlto-cache-dir=" dir])
   | _ -> []
@@ -140,11 +160,97 @@ let artefact publish dir cache name build =
       build local;
       match Io.publish_cache publish target (read_file local) with true -> target | false -> local
 
-let library_inputs dir cache compiler names =
-  let shared_args = Linker.shared_args () in
-  let darwin = P.is_darwin () in
-  let suffix = match darwin with true -> ".dylib" | false -> ".so" in
-  let result = Linker.resolve dir names in
+(* Detect Windows COFF import libraries (MSVC/LLD short import headers
+   0x0000 0xFFFF or MinGW dlltool COFF objects with .idata$ sections) so
+   import libraries are never misclassified as static code archives. *)
+let is_coff_import_archive path =
+  match Io.read_optional path with
+  | None -> false
+  | Some data ->
+    let len = S.length data in
+    let u16le off =
+      Int.add (Char.code (S.get data off))
+        (Int.mul 256 (Char.code (S.get data (Int.add off 1))))
+    in
+    let member_has_idata body msize =
+      match Int.lt msize 20 with
+      | true -> false
+      | false ->
+        let nsec = u16le (Int.add body 2) in
+        let opt_hdr = u16le (Int.add body 16) in
+        let table = Int.add (Int.add body 20) opt_hdr in
+        let limit = Int.add body msize in
+        let check_sec idx =
+          match Int.ge idx nsec with
+          | true -> false
+          | false ->
+            let off = Int.add table (Int.mul idx 40) in
+            match Int.gt (Int.add off 40) limit with
+            | true -> false
+            | false ->
+              match S.equal (S.sub data off 7) ".idata$" with
+              | true -> true
+              | false -> check_sec (Int.add idx 1)
+        in
+        check_sec 0
+    in
+    let scan pos checked =
+      match Int.ge checked 8, Int.gt (Int.add pos 60) len with
+      | true, _ | _, true -> false
+      | false, false ->
+        let name = S.strip (S.sub data pos 16) in
+        let size_opt = Core.Int.of_string (S.strip (S.sub data (Int.add pos 48) 10)) in
+        match size_opt with
+        | None -> false
+        | Some msize ->
+          let body = Int.add pos 60 in
+          match Int.lt msize 0, Int.gt (Int.add body msize) len with
+          | true, _ | _, true -> false
+          | false, false ->
+            let pad = Int.rem msize 2 in
+            let next = Int.add (Int.add body msize) pad in
+            match S.equal name "/", S.equal name "//", S.equal name "/SYM64/" with
+            | true, _, _ | _, true, _ | _, _, true -> scan next checked
+            | false, false, false ->
+              let is_short_import =
+                match Int.ge msize 4 with
+                | false -> false
+                | true ->
+                  match Int.equal (u16le body) 0, Int.equal (u16le (Int.add body 2)) 65535 with
+                  | true, true -> true
+                  | _ -> false
+              in
+              match is_short_import with
+              | true -> true
+              | false ->
+                match member_has_idata body msize with
+                | true -> true
+                | false -> scan next (Int.add checked 1)
+    in
+    match Int.ge len 8, S.starts_with "!<arch>\n" data with
+    | true, true -> scan 8 0
+    | _ -> false
+
+let library_inputs target dir cache compiler names =
+  let shared_args = Linker.shared_args_for target in
+  let windows = Linker.is_windows_target target in
+  let darwin = Linker.is_darwin_target target in
+  let suffix =
+    match windows, darwin with
+    | true, _ -> ".dll"
+    | false, true -> ".dylib"
+    | false, false -> ".so"
+  in
+  let is_static_archive path =
+    let lower = match windows with true -> S.lowercase path | false -> path in
+    match windows with
+    | false -> S.ends_with ".a" lower
+    | true ->
+      match S.ends_with ".a" lower, S.ends_with ".lib" lower with
+      | false, false -> false
+      | _ -> Core.Bool.not (is_coff_import_archive path)
+  in
+  let result = Linker.resolve_for target dir names in
   match result with
   | resolved, runtime ->
     let flush pending =
@@ -176,7 +282,7 @@ let library_inputs dir cache compiler names =
         let shared (_ : unit) = loop (Cons (Box.make (item, pending))) tail in
         match item with
         | _, Some path ->
-          (match S.ends_with ".a" path with
+          (match is_static_archive path with
            | true -> concat [flush pending; ["--archive"; path]; loop [] tail]
            | false -> shared ())
         | _, None -> shared ()
@@ -184,7 +290,7 @@ let library_inputs dir cache compiler names =
     loop [] resolved
 
 let source path =
-  match S.starts_with "/" path with
+  match Path.is_absolute path with
   | true -> path
   | false -> Path.join "." path
 
@@ -196,15 +302,15 @@ let preprocessing opt =
 let compiler_key dir (inputs : Native_inputs.t) =
   match inputs.cache_dir with
   | None | Some "" -> ""
-  | Some _ -> tool dir
+  | Some _ -> tool_for inputs.target dir
 
 let obj_compiler_key dir (inputs : Native_inputs.t) =
   match inputs.cache_dir with
   | None | Some "" -> ""
-  | Some _ -> obj_tool dir
+  | Some _ -> obj_tool_for inputs.target dir
 
 let preprocess_c dir (inputs : Native_inputs.t) =
-  let common = [Opt_level.flag inputs.opt; Linker.quiet; "-pthread"; "-fPIC"] in
+  let common = c_common_flags inputs in
   let files = Array.to_list inputs.c_sources in
   let path i suffix = Path.join dir (S.append (Int.to_string i) suffix) in
   let preprocess i file =
@@ -260,7 +366,7 @@ let c_inputs dir (inputs : Native_inputs.t) =
     let libs =
       match Array.length inputs.c_libraries with
       | 0 -> []
-      | _ -> library_inputs dir inputs.cache_dir (compiler_key dir inputs) (Array.to_list inputs.c_libraries)
+      | _ -> library_inputs inputs.target dir inputs.cache_dir (compiler_key dir inputs) (Array.to_list inputs.c_libraries)
     in
     L.append bitcodes libs
 
@@ -287,7 +393,7 @@ let compile_objects dir (inputs : Native_inputs.t) =
     | None | Some "" ->
       let compile i file =
         let output = Path.join dir (S.concat "" ["source-"; Int.to_string i; ".o"]) in
-        let args = concat [[Opt_level.flag inputs.opt; Linker.quiet; "-pthread"; "-fPIC"];
+        let args = concat [c_common_flags inputs;
                            preprocessing inputs.opt;
                            ["-I"; A.include_dir (); "-c"; source file; "-o"; output]] in
         ({Clang_jobs.args = args; input = D.Null; output = D.Null}, output)
@@ -297,7 +403,7 @@ let compile_objects dir (inputs : Native_inputs.t) =
       L.map (fun plan -> match plan with _, path -> path) plans
     | Some base ->
       match preprocess_c dir inputs with common, i_files ->
-      let tool_k = obj_tool dir in
+      let tool_k = obj_tool_for inputs.target dir in
       let options = L.append common ["-x"; "cpp-output"; "-c"; "-"] in
       let plan i input =
         let output = Path.join dir (S.concat "" ["source-"; Int.to_string i; ".o"]) in
@@ -326,9 +432,9 @@ let link_units_with runtime_opt output units lto (inputs : Native_inputs.t) =
     let runtime =
       match runtime_opt with
       | Some paths -> paths
-      | None -> match Linker.resolve dir names with _, paths -> paths
+      | None -> match Linker.resolve_for inputs.target dir names with _, paths -> paths
     in
-    let tail = concat [Linker.flags (); runtime; L.map Linker.library names; Linker.runtime_args (); ["-o"; source output]] in
+    let tail = concat [Linker.flags_for inputs.target; runtime; L.map Linker.library names; Linker.runtime_args_for inputs.target; ["-o"; source output]] in
     let flags = match eff_lto with Native_inputs.No_lto -> [] | Native_inputs.Thin -> ["-flto=thin"] in
     let link_flags = match eff_lto with
       | Native_inputs.No_lto -> []
@@ -339,18 +445,19 @@ let link_units_with runtime_opt output units lto (inputs : Native_inputs.t) =
     let cache_base =
       match inputs.cache_dir with
       | None | Some "" -> None
-      | Some base -> Some (base, obj_tool dir)
+      | Some base -> Some (base, obj_tool_for inputs.target dir)
     in
     let has_c_opt =
       match Opt_level.optimise inputs.opt, Int.gt (Array.length inputs.c_sources) 0 with
       | true, true -> true
       | _ -> false
     in
+    let pthreads = pthread_flags inputs.target in
     let link_final code objects =
       Io.ensure_directory (Path.dirname output);
       invoke (concat [[A.clang (); level; Linker.quiet; "-Wno-override-module"];
-                      Linker.ld_flags (); link_flags;
-                      code; ["-pthread"]; objects; tail]) 0
+                      Linker.ld_flags_for inputs.target; link_flags;
+                      code; pthreads; objects; tail]) 0
     in
     match units, eff_lto with
     | [u0], Native_inputs.No_lto ->
@@ -365,7 +472,7 @@ let link_units_with runtime_opt output units lto (inputs : Native_inputs.t) =
        | false -> link_final [file] (compile_objects dir inputs))
     | _, _ ->
       let compile_cmd input obj =
-        let args = concat [[level; Linker.quiet; "-Wno-override-module"; "-pthread"];
+        let args = concat [[level; Linker.quiet; "-Wno-override-module"]; pthreads;
                            flags; ["-c"; input; "-o"; obj]] in
         {Clang_jobs.args = args; input = D.Null; output = D.Null}
       in
@@ -448,7 +555,7 @@ let binary_hash (req : binary_request) eff_lto =
   let w = W.create () in
   W.string w "native-aot-bin-v1";
   W.string w version;
-  W.string w (tool_key ());
+  W.string w (tool_key_for req.inputs.target);
   W.string w (runtime_a_digest ());
   W.string w (Opt_level.flag req.inputs.opt);
   W.string w (match eff_lto with Native_inputs.No_lto -> "none" | Native_inputs.Thin -> "thin");
@@ -471,8 +578,8 @@ let binary_hash (req : binary_request) eff_lto =
       W.u32le w 1;
       let names = Array.to_list req.inputs.c_libraries in
       Io.with_dir "stag-lres-" (fun dir ->
-        match Linker.resolve dir names with resolved, runtime ->
-        W.list w W.string (Linker.flags ());
+        match Linker.resolve_for req.inputs.target dir names with resolved, runtime ->
+        W.list w W.string (Linker.flags_for req.inputs.target);
         W.list w W.string runtime;
         W.list w (fun w item ->
           match item with
@@ -507,7 +614,8 @@ let ensure_binaries jobs requests =
     let batch = Host.Process_batch.create (Core.Int.max 1 jobs) in
     let has_fast = Ptr.make false in
     let schedule_miss idx (req : binary_request) eff_lto target_opt runtime_opt =
-      let local = Path.join req.fallback_dir (S.append "bin-" (Int.to_string idx)) in
+      let suffix = exe_suffix req.inputs.target in
+      let local = Path.join req.fallback_dir (S.concat "" ["bin-"; Int.to_string idx; suffix]) in
       match req.units, Array.length req.inputs.c_sources, eff_lto with
       | [ir], 0, Native_inputs.No_lto ->
         has_fast.* <- true;
@@ -518,13 +626,13 @@ let ensure_binaries jobs requests =
         let runtime =
           match runtime_opt with
           | Some paths -> paths
-          | None -> match Linker.resolve work_dir names with _, paths -> paths
+          | None -> match Linker.resolve_for req.inputs.target work_dir names with _, paths -> paths
         in
         let args = concat [
           [A.clang (); Opt_level.flag req.inputs.opt; Linker.quiet; "-Wno-override-module"];
-          Linker.ld_flags ();
-          [ir_path; "-pthread"];
-          Linker.flags (); runtime; L.map Linker.library names; Linker.runtime_args ();
+          Linker.ld_flags_for req.inputs.target;
+          [ir_path]; pthread_flags req.inputs.target;
+          Linker.flags_for req.inputs.target; runtime; L.map Linker.library names; Linker.runtime_args_for req.inputs.target;
           ["-o"; source local]
         ] in
         let status = Host.Process_batch.submit batch 1 0 (Array.of_list args) D.Null D.Null (D.File err_path) in
@@ -544,7 +652,7 @@ let ensure_binaries jobs requests =
         | None | Some "" -> schedule_miss idx req eff_lto None None
         | Some base ->
           match binary_hash req eff_lto with h, runtime ->
-          let target = sharded_cache_path base "bin" h "" in
+          let target = sharded_cache_path base "bin" h (exe_suffix req.inputs.target) in
           match Io.is_file target with
           | true -> Ready (Ok target)
           | false -> schedule_miss idx req eff_lto (Some target) (Some runtime)) with

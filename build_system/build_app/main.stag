@@ -12,8 +12,17 @@ module L = Core.List
 
 module O = Driver.Opt_level
 module Units = Driver.Function_jobs
+module Target_os = Driver.Native_inputs.Target_os
 
-type target = Js of Js.Host.t | Llvm | Native of O.t
+let platform_for_target_os (target : Target_os.t) =
+  match target with
+  | Target_os.Windows -> Project.Platform.Native_windows
+  | Target_os.Unix -> Project.Platform.Native_posix
+
+type target =
+  | Js of Js.Host.t
+  | Llvm of Target_os.t
+  | Native of Target_os.t * O.t
 
 type bench_mode =
   | Bench_native of Flags.native_options
@@ -38,7 +47,7 @@ type command =
 
 let usage (_ : unit) =
   prerr_endline
-    "usage: stag2_build [--offline] [--splice-fuel N] (build [-j|--jobs N] | fetch | update [NAME ...] | bench [--native|--jit|--interpreter] [-j|--jobs N] [NATIVE_FLAGS] [--] [FILTER ...] | test [--native|--jit|--js|-js|--interpreter|-fuel N] [-j|--jobs N] [NATIVE_FLAGS] [NAME ...] | promote | exec [--native|--jit|--js|--interpreter] [-j|--jobs N] [NATIVE_FLAGS] NAME [-- ARG...] | compile [-j|--jobs N] [NATIVE_FLAGS] --target=js|--target=browser|--target=llvm|--target=native [-o OUT] NAME)";
+    "usage: stag2_build [--offline] [--splice-fuel N] (build [-j|--jobs N] | fetch | update [NAME ...] | bench [--native|--jit|--interpreter] [-j|--jobs N] [NATIVE_FLAGS] [--] [FILTER ...] | test [--native|--jit|--js|-js|--interpreter|-fuel N] [-j|--jobs N] [NATIVE_FLAGS] [NAME ...] | promote | exec [--native|--jit|--js|--interpreter] [-j|--jobs N] [NATIVE_FLAGS] NAME [-- ARG...] | compile [-j|--jobs N] [NATIVE_FLAGS] --target=js|--target=browser|--target=llvm|--target=llvm-windows|--target=native|--target=native-windows [-o OUT] NAME)";
   prerr_endline
     "  NATIVE_FLAGS (AOT native): -O0..-O3, --codegen-units auto|N, --fast-build, --lto none|thin (--jit accepts -O0..-O3)";
   exit 2
@@ -62,10 +71,10 @@ let compile_args args =
     match (rest, name, backend, output) with
     | [], Some target, Some kind, path ->
       (match kind with
-       | Native _ ->
-         let opts = Flags.require_native O.O2 raw in
-         Executable (target, Compile (Native opts.opt, path, opts))
-       | Js _ | Llvm ->
+       | Native (os, _) ->
+         let opts = Flags.require_native_for os O.O2 raw in
+         Executable (target, Compile (Native (os, opts.opt), path, opts))
+       | Js _ | Llvm _ ->
          match Flags.require_no_codegen raw with
          | Some jobs ->
            let opts : Flags.native_options = {opt = O.O0; jobs = jobs; units = None; lto = Driver.Native_inputs.No_lto} in
@@ -79,10 +88,16 @@ let compile_args args =
       loop raw tail name (Some (Js Js.Host.Browser)) output
     | Cons *("--target=llvm", tail), _, None, _
     | Cons *("--target", Cons *("llvm", tail)), _, None, _ ->
-      loop raw tail name (Some Llvm) output
+      loop raw tail name (Some (Llvm (Driver.Native_inputs.host_target_os ()))) output
+    | Cons *("--target=llvm-windows", tail), _, None, _
+    | Cons *("--target", Cons *("llvm-windows", tail)), _, None, _ ->
+      loop raw tail name (Some (Llvm Target_os.Windows)) output
     | Cons *("--target=native", tail), _, None, _
     | Cons *("--target", Cons *("native", tail)), _, None, _ ->
-      loop raw tail name (Some (Native O.O2)) output
+      loop raw tail name (Some (Native (Driver.Native_inputs.host_target_os (), O.O2))) output
+    | Cons *("--target=native-windows", tail), _, None, _
+    | Cons *("--target", Cons *("native-windows", tail)), _, None, _ ->
+      loop raw tail name (Some (Native (Target_os.Windows, O.O2))) output
     | Cons *("-o", Cons *(path, tail)), _, _, None ->
       loop raw tail name backend (Some path)
     | _ ->
@@ -307,9 +322,11 @@ let run offline cli_splice_fuel cmd =
       | Executable (_, Compile (Js Js.Host.Node, _, _))
       | Executable (_, Exec_js (_, _)) -> Project.Platform.Node
       | Executable (_, Compile (Js Js.Host.Browser, _, _)) -> Project.Platform.Browser
+      | Executable (_, Compile (Native (os, _), _, _))
+      | Executable (_, Compile (Llvm os, _, _)) -> platform_for_target_os os
       | Bench ((Bench_native _ | Bench_jit (_, _)), _)
-      | Executable (_, (Exec_native (_, _) | Exec_jit (_, _, _) | Compile (Native _, _, _) | Compile (Llvm, _, _))) ->
-        Project.Platform.Native_posix
+      | Executable (_, (Exec_native (_, _) | Exec_jit (_, _, _))) ->
+        Discovery.host_native_platform ()
       | Test options -> Tests.platform options
       | Executable (_, Exec_interpreter (_, _)) | Build _ | Fetch | Update _ | Promote | Bench (Bench_interpreter _, _) ->
         Project.Platform.Interpreter
@@ -552,11 +569,12 @@ let run offline cli_splice_fuel cmd =
         match path, target with
         | Some file, _ -> file
         | None, Js _ -> S.append name ".mjs"
-        | None, Llvm -> S.append name ".ll"
-        | None, Native _ ->
+        | None, Llvm _ -> S.append name ".ll"
+        | None, Native (os, _) ->
           let dir = Discovery.join project.root "_build" in
           Discovery.unwrap dir (Host.Platform.mkdir dir);
-          Discovery.join dir name
+          let file = match os with Target_os.Windows -> S.append name ".exe" | Target_os.Unix -> name in
+          Discovery.join dir file
       in
       let imports output =
         match
@@ -613,16 +631,24 @@ let run offline cli_splice_fuel cmd =
            | None -> ());
           bytes
       in
-      let inputs opt = Discovery.native_inputs opt project.root (Cache.native_dir cache) selected in
-      let get_ir jobs opt policy =
+      let inputs target opt =
+        let base = Discovery.native_inputs opt project.root (Cache.native_dir cache) selected in
+        {base with target = target}
+      in
+      let get_ir target jobs opt policy =
         let opt_key = Driver.Native.backend_key opt in
         let base_opt = Cache.plan_key cache selected in
+        let domain =
+          match target with
+          | Target_os.Unix -> "native-program"
+          | Target_os.Windows -> "native-program-windows"
+        in
         let single_key pkey =
-          Cache.derived_key cache "native-program" [pkey; opt_key; "fixed"; "1"]
+          Cache.derived_key cache domain [pkey; opt_key; "fixed"; "1"]
         in
         let multi_key pkey =
           let kind = match policy with Units.Fixed _ -> "fixed" | Units.Automatic _ -> "automatic" in
-          Cache.derived_key cache "native-program" [pkey; opt_key; kind; Int.to_string (Units.limit policy)]
+          Cache.derived_key cache domain [pkey; opt_key; kind; Int.to_string (Units.limit policy)]
         in
         let read_single pkey = Cache.read_llvm_single cache (single_key pkey) in
         let hit =
@@ -654,7 +680,7 @@ let run offline cli_splice_fuel cmd =
         | None ->
           match check_selected () with
           | warnings, program ->
-            let compiled = Cli.codegen_units project.root jobs policy opt program in
+            let compiled = Cli.codegen_units_for target project.root jobs policy opt program in
             (match base_opt with
              | None -> ()
              | Some pkey ->
@@ -667,6 +693,7 @@ let run offline cli_splice_fuel cmd =
                    {Executable.Codec.value = compiled.units; warnings = warnings});
             compiled.units
       in
+      let host_os = Driver.Native_inputs.host_target_os () in
       match action with
       | Exec_interpreter (_, args) ->
         let pkey_opt = Cache.plan_key cache selected in
@@ -676,11 +703,11 @@ let run offline cli_splice_fuel cmd =
          | Ok code -> exit code
          | Error msg -> fail msg)
       | Exec_jit (jobs, opt, args) ->
-        Cli.jit_ir {inputs opt with jobs = jobs} 120000 args (L.hd_exn (get_ir jobs opt (Units.Fixed 1)))
+        Cli.jit_ir {inputs host_os opt with jobs = jobs} 120000 args (L.hd_exn (get_ir host_os jobs opt (Units.Fixed 1)))
       | Exec_native (opts, args) ->
-        let native = {inputs opts.opt with jobs = opts.jobs} in
-        let policy = Units.policy opts.opt opts.units in
-        let pieces = get_ir opts.jobs opts.opt policy in
+        let native = {inputs host_os opts.opt with jobs = opts.jobs} in
+        let policy = Units.policy_for host_os opts.opt opts.units in
+        let pieces = get_ir host_os opts.jobs opts.opt policy in
         let outcome =
           Host.Io.with_dir "stag-exec-" (fun dir ->
             match Driver.Native.ensure_binary dir native opts.lto pieces with
@@ -708,13 +735,14 @@ let run offline cli_splice_fuel cmd =
               0 D.Inherit D.Inherit D.Inherit)
         in
         finish_spawned outcome
-      | Compile (Llvm, path, opts) -> write_output (output_path Llvm path) (L.hd_exn (get_ir opts.jobs O.O0 (Units.Fixed 1)))
-      | Compile (Native opt, path, opts) ->
-        let native = inputs opt in
-        let policy = Units.policy opt opts.units in
-        let pieces = get_ir opts.jobs opt policy in
+      | Compile (Llvm os, path, opts) ->
+        write_output (output_path (Llvm os) path) (L.hd_exn (get_ir os opts.jobs O.O0 (Units.Fixed 1)))
+      | Compile (Native (os, opt), path, opts) ->
+        let native = inputs os opt in
+        let policy = Units.policy_for os opt opts.units in
+        let pieces = get_ir os opts.jobs opt policy in
         Cli.link_units {native with jobs = opts.jobs} opts.lto
-          (output_path (Native opt) path) pieces
+          (output_path (Native (os, opt)) path) pieces
       | Compile (Js host, output, _) ->
         let path = output_path (Js host) output in
         (* Always resolve js_externals against the live output path first! *)
