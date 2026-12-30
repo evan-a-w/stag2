@@ -378,6 +378,31 @@ if grep -Eq '(callq?|bl)[[:space:]].*stag_rt_ffi_enter' inline-O2.dis; then
   echo "Unexpected stag_rt_ffi_enter call for [@@noalloc] program" >&2
   exit 1
 fi
+if [[ -n ${STAG2_JIT:-} ]]; then
+  # Win64 byte integers have no extension attributes. Exercise the worker
+  # without a Windows SDK or linker, including mismatches in both directions.
+  win_bc() {
+    NIX_CFLAGS_COMPILE= clang --target=x86_64-w64-windows-gnu -fno-pic -O2 -emit-llvm -c -x "$1" -o win.bc -
+  }
+  win_link() {
+    echo "$1" > win.ll
+    "$STAG2_JIT" --link-bitcode win-linked.bc win.ll win.bc
+  }
+  reject_win() {
+    if win_link "$1" 2>win.err; then
+      echo "Accepted mismatched Win64 declaration: $1" >&2
+      exit 1
+    fi
+    grep -qF "$2 extension mismatch" win.err
+  }
+  win_bc c <<< 'unsigned char probe(unsigned char x) { return x; }'
+  win_link 'declare i8 @probe(i8)'
+  reject_win 'declare zeroext i8 @probe(i8)' return
+  reject_win 'declare i8 @probe(i8 signext)' 'parameter 0'
+  win_bc ir <<< 'define zeroext i8 @probe(i8 signext %x) { ret i8 %x }'
+  reject_win 'declare i8 @probe(i8 signext)' return
+  reject_win 'declare zeroext i8 @probe(i8)' 'parameter 0'
+fi
 if [[ -n ${STAG2_JIT:-} ]] && command -v opt >/dev/null 2>&1; then
   driver "$@" compile --target=llvm -o inline.ll inline_app
   clang -O2 -fPIC -I"$STAG2_LIBDIR/backends/native/include" -c -emit-llvm inline_lib/helper.c -o inline-helper.bc

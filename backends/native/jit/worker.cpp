@@ -228,17 +228,20 @@ static bool hasForbiddenAbiAttr(const AttributeSet &attrs) {
   return false;
 }
 
-static bool extAttrsMatch(bool targetUsesNarrowExt,
+static bool extAttrsMatch(bool allowMissingDefExt,
                           bool declSext, bool declZext,
                           bool defSext, bool defZext) {
-  if (!targetUsesNarrowExt && !defSext && !defZext) return true;
+  if (allowMissingDefExt && !defSext && !defZext) return true;
   return declSext == defSext && declZext == defZext;
 }
 
 static bool validateGuestAbi(const Module &dest, const Module &src,
                              const char *path, const Triple &triple) {
-  const bool targetUsesNarrowExt =
-      triple.getArch() == Triple::x86_64 || triple.isOSDarwin();
+  // Unix IR always annotates narrow integers, even on targets such as
+  // AArch64 Linux where Clang omits extensions. Win64 IR already matches
+  // Clang, so require exact agreement there in both directions.
+  const bool allowMissingDefExt = !triple.isOSWindows() &&
+      triple.getArch() != Triple::x86_64 && !triple.isOSDarwin();
   for (const Function &decl : dest) {
     if (!decl.isDeclaration()) continue;
     const GlobalValue *gv = src.getNamedValue(decl.getName());
@@ -282,7 +285,7 @@ static bool validateGuestAbi(const Module &dest, const Module &src,
                << decl.getName() << "'\n";
         return false;
       }
-      if (!extAttrsMatch(targetUsesNarrowExt,
+      if (!extAttrsMatch(allowMissingDefExt,
                          decl.hasParamAttribute(i, Attribute::SExt),
                          decl.hasParamAttribute(i, Attribute::ZExt),
                          def->hasParamAttribute(i, Attribute::SExt),
@@ -292,7 +295,7 @@ static bool validateGuestAbi(const Module &dest, const Module &src,
         return false;
       }
     }
-    if (!extAttrsMatch(targetUsesNarrowExt,
+    if (!extAttrsMatch(allowMissingDefExt,
                        decl.hasRetAttribute(Attribute::SExt),
                        decl.hasRetAttribute(Attribute::ZExt),
                        def->hasRetAttribute(Attribute::SExt),
