@@ -1,109 +1,258 @@
 module C = Session.Compiler
 module F = Workspace.Files
+module Dag = Workspace.File_dag
 module H = Core.Hashtbl
 module L = Core.List
+module M = Core.Map
+module S = Core.String
+module B = Core.Bitset
 module Pool = Parallel.Pool
 module W = Parallel.Wire
 module Id = Source.File_id
 module Snap = Source.Snapshot
 module Key = Workspace.Cache_key
 
-(* A pool serves one immutable project snapshot. Group ids are scoped to
-   that snapshot. Send the transitive closure in canonical dependency order
-   because the pool may dispatch to any worker, including a replacement. *)
 type file = {root : string; path : string; contents : string}
 include .~(W.derive (type file))
-type source = {name : string; implementation : file; api : option[file]}
-include .~(W.derive (type source))
-type group = {
-  id : int;
-  deps : list[int];
-  namespace : list[string];
-  sources : list[source];
+
+type file_ref = {root : string; path : string; digest : string}
+include .~(W.derive (type file_ref))
+
+type wire_kind = Wire_iface | Wire_impl
+include .~(W.derive (type wire_kind))
+
+type import_desc = {
+  artifact_id : int;
+  kind : wire_kind;
+  codec_deps : list[int];
+  paths : list[list[string]];
+  artifact_path : string;
+  files : list[file_ref];
 }
-include .~(W.derive (type group))
-type request = {workspace : string; splice_fuel : int; imports : list[group * string]; target : group}
+include .~(W.derive (type import_desc))
+
+type target_unit = {
+  name : string;
+  implementation : option[file];
+  api : option[file];
+  prechecked_artifact_id : option[int];
+}
+include .~(W.derive (type target_unit))
+
+type target_node = {
+  artifact_id : int;
+  kind : wire_kind;
+  namespace : list[string];
+  codec_deps : list[int];
+  units : list[target_unit];
+}
+include .~(W.derive (type target_node))
+
+type request = {
+  workspace : string;
+  splice_fuel : int;
+  tier0_dir : string;
+  tier0_tool_id : string;
+  task_reply_limit : int;
+  imports : list[import_desc];
+  target : target_node;
+}
 include .~(W.derive (type request))
+
+type reply =
+  | Reply_ok of string
+  | Reply_missing_impl of list[string]
+  | Reply_need_inline
+  | Reply_oversized
+  | Reply_failed
+include .~(W.derive (type reply))
 
 let digest = Host.Platform.digest
 
-(* Upper bound without first allocating a second copy of the wire payload.
-   Each integer or collection length takes at most ten bytes. *)
-let group_bytes (g : group) =
+let disk_path workspace root path =
+  let dir = match S.equal root "" with true -> workspace | false -> root in
+  match S.equal dir "" with
+  | true -> path
+  | false -> Host.Path.join dir path
+
+(* Upper bound on wire request size without copying the payload. *)
+let request_bytes (r : request) =
   let add n s = Int.add n (Workers.string_bytes s) in
-  let file n (f : file) = add (add (add n f.root) f.path) f.contents in
-  let unit_ n (u : source) =
-    let base = file (add (Int.add n 10) u.name) u.implementation in
-    match u.api with None -> base | Some f -> file base f
+  let file_b n (f : file) = add (add (add n f.root) f.path) f.contents in
+  let opt_file_b n opt = match opt with None -> Int.add n 1 | Some f -> file_b (Int.add n 1) f in
+  let ref_b n (fr : file_ref) = add (add (add n fr.root) fr.path) fr.digest in
+  let imp_b n (imp : import_desc) =
+    let base = Int.add n (Int.add 40 (Int.mul 10 (L.length imp.codec_deps))) in
+    let with_paths = L.fold_left (fun acc p -> L.fold_left add (Int.add acc 10) p) base imp.paths in
+    let with_path = add with_paths imp.artifact_path in
+    L.fold_left ref_b with_path imp.files
   in
-  let base = Int.add 40 (Int.mul 10 (L.length g.deps)) in
-  L.fold_left unit_ (L.fold_left add base g.namespace) g.sources
-let paths (g : group) =
-  L.map (fun (u : source) -> L.append g.namespace [u.name]) g.sources
+  let unit_b n (u : target_unit) =
+    let base = opt_file_b (opt_file_b (add (Int.add n 20) u.name) u.implementation) u.api in
+    Int.add base 10
+  in
+  let t = r.target in
+  let base =
+    add (add (add (Int.add 64 (Int.mul 10 (L.length t.codec_deps))) r.workspace) r.tier0_dir) r.tier0_tool_id
+  in
+  let with_ns = L.fold_left add base t.namespace in
+  let with_units = L.fold_left unit_b with_ns t.units in
+  L.fold_left imp_b with_units r.imports
 
-(* Process-local bodies share the worker's type identities, core and mode
-   owners. Reconstruct each body against those exact dependencies once. *)
-let decoded : H.t[int,C.group] = H.create 16
-let snapshots : H.t[Id.t,Snap.t] = H.create 64
+(* Process-local worker caches. Each artifact_id is unique across the batch
+   (freshly minted on Fallback B re-checks), preventing stale reuse. *)
+let decoded : H.t[int, list[Typed.Body.t]] = H.create 64
+let snapshots : H.t[Id.t, string * Snap.t] = H.create 128
+let worker_tier0_key : ptr[string] = Ptr.make ""
 
-let snapshot (file : file) =
-  let id = Id.create file.root file.path in
-  H.find_or_add snapshots id (fun _ -> Snap.create id file.contents)
+let configure_tier0 dir tid =
+  let combined = S.concat "\000" [dir; tid] in
+  match (S.equal dir "", S.equal combined worker_tier0_key.*) with
+  | true, _ | _, true -> ()
+  | false, false ->
+    worker_tier0_key.* <- combined;
+    C.set_prelude_store
+      (Some
+         {
+           C.tool_id = tid;
+           digest = digest;
+           read = (fun key -> Host.Io.read_optional (Key.tier_path dir "t0" key));
+           write = (fun key bytes -> let _ = Host.Io.write_cache (Key.tier_path dir "t0" key) bytes in ());
+         })
 
-let check_sources snapshot deps (target : group) =
-  let parse (u : source) = {
-    Session.Input.name = u.name;
-    implementation = Syntax.Parser.parse (snapshot u.implementation);
-    interface_file = Core.Option.map (fun f -> Syntax.Parser.parse_interface (snapshot f)) u.api;
-  } in
-  C.check_group target.namespace deps (L.map parse target.sources)
+let worker_load_file workspace (fr : file_ref) =
+  let id = Key.resolve_id workspace (Id.create fr.root fr.path) in
+  match H.find snapshots id with
+  | Some (d, _) -> S.equal d fr.digest
+  | None ->
+    match Host.Io.read_optional (disk_path workspace fr.root fr.path) with
+    | None -> false
+    | Some contents ->
+      match S.equal (digest contents) fr.digest with
+      | false -> false
+      | true ->
+        H.set snapshots id (fr.digest, Snap.create id contents);
+        true
 
-let check (r : request) =
+let worker_register_inline workspace (f : file) =
+  let id = Key.resolve_id workspace (Id.create f.root f.path) in
+  match H.find snapshots id with
+  | Some (_, snap) -> snap
+  | None ->
+    let snap = Snap.create id f.contents in
+    H.set snapshots id (digest f.contents, snap);
+    snap
+
+let check_worker (r : request) =
   C.set_splice_fuel r.splice_fuel;
-  let resolve id = H.find snapshots (Key.resolve_id r.workspace id) in
-  let dependencies (g : group) = L.map (H.find_exn decoded) g.deps in
-  let load pair = match pair with item, bytes ->
-    let g = (item : group) in
-    match H.mem decoded g.id with
-    | true -> ()
-    | false ->
-      let register (u : source) =
-        let _ = snapshot u.implementation in
-        let _ = Core.Option.map snapshot u.api in ()
-      in
-      L.iter register g.sources;
-      match C.decode_group digest resolve (dependencies g) (paths g) bytes with
-      | Error message -> raise (Failure message)
-      | Ok body -> H.set decoded g.id body
+  configure_tier0 r.tier0_dir r.tier0_tool_id;
+  let resolve id =
+    match H.find snapshots (Key.resolve_id r.workspace id) with
+    | None -> None
+    | Some (_, snap) -> Some snap
   in
-  L.iter load r.imports;
-  let deps = dependencies r.target in
-  match check_sources snapshot deps r.target with
-  | Error _ -> None
-  | Ok body ->
-    H.set decoded r.target.id body;
-    let bytes = C.encode_group_for r.workspace digest deps body in
-    (* Let the parent use its ordinary checker for an oversized reply. *)
-    match Int.gt (String.length bytes) Workers.reply_limit with
-    | true -> None
-    | false -> Some bytes
+  let load_imports rest =
+    match rest with
+    | [] -> true
+    | Cons *(imp, tail) ->
+      let item : import_desc = imp in
+      match H.mem decoded item.artifact_id with
+      | true -> load_imports tail
+      | false ->
+        match L.for_all (worker_load_file r.workspace) item.files with
+        | false -> false
+        | true ->
+          match Host.Io.read_optional item.artifact_path with
+          | None -> false
+          | Some bytes ->
+            let dep_bodies = L.concat_map (H.find_exn decoded) item.codec_deps in
+            match C.decode_unit_group digest resolve dep_bodies item.paths bytes with
+            | Error _ -> false
+            | Ok bodies ->
+              H.set decoded item.artifact_id bodies;
+              load_imports tail
+  in
+  match load_imports r.imports with
+  | false -> Reply_need_inline
+  | true ->
+    let t = r.target in
+    let codec_deps = L.concat_map (H.find_exn decoded) t.codec_deps in
+    let own_paths = L.map (fun (u : target_unit) -> L.append t.namespace [u.name]) t.units in
+    let checker_imports = Dag.checker_imports_of codec_deps own_paths in
+    let check_res =
+      match t.kind with
+      | Wire_iface ->
+        let items =
+          L.map
+            (fun (u : target_unit) ->
+               let f = Core.Option.value_exn u.api in
+               (u.name, Syntax.Parser.parse_interface (worker_register_inline r.workspace f)))
+            t.units
+        in
+        C.check_interface_scc t.namespace checker_imports items
+      | Wire_impl ->
+        let items =
+          L.map
+            (fun (u : target_unit) ->
+               let impl_f = Core.Option.value_exn u.implementation in
+               let impl_tree = Syntax.Parser.parse (worker_register_inline r.workspace impl_f) in
+               let prechecked =
+                 Core.Option.map
+                   (fun art_id ->
+                      let bodies = H.find_exn decoded art_id in
+                      Dag.find_body_by_path (L.append t.namespace [u.name]) bodies)
+                   u.prechecked_artifact_id
+               in
+               let iface_tree =
+                 match (prechecked, u.api) with
+                 | Some _, _ -> None
+                 | None, None -> None
+                 | None, Some api_f ->
+                   Some (Syntax.Parser.parse_interface (worker_register_inline r.workspace api_f))
+               in
+               let inp : Session.Input.t = {
+                 name = u.name;
+                 implementation = impl_tree;
+                 interface_file = iface_tree;
+               } in
+               (inp, prechecked))
+            t.units
+        in
+        C.check_impl_scc t.namespace checker_imports items
+    in
+    match check_res with
+    | Error (C.Missing_impl (owner, _)) -> Reply_missing_impl owner
+    | Error (C.Diagnostics _) -> Reply_failed
+    | Ok bodies ->
+      let bytes = C.encode_unit_group_for r.workspace digest codec_deps bodies in
+      match Int.gt (String.length bytes) r.task_reply_limit with
+      | true -> Reply_oversized
+      | false ->
+        H.set decoded t.artifact_id bodies;
+        Reply_ok bytes
 
-let task = Pool.task "Session.Compiler.check_group" check
+let task = Pool.task "Session.Compiler.check_file_node" check_worker
 
-type completed = {group : group; bytes : ptr[option[string]]; body : C.group}
-type running = {entry : F.batch_group; target : group; size : int; handle : Pool.handle[option[string]]}
+(* ===================== BITSET-BACKED SCHEDULER HELPERS ===================== *)
 
-(* A chain can occupy at most one worker. Greedily extend chains in
-   topological order to bound the number of useful processes, stopping once
-   the active tip count reaches [limit] (tips never decrease). Dependencies
-   are transitively closed. *)
-let width_capped limit (entries : list[F.batch_group]) =
-  let loop tips count (rest : list[F.batch_group]) =
-    match Int.ge count limit, rest with
+type sched_entry = {
+  id : int;
+  is_iface : bool;
+  direct_deps : list[int];
+  trans_deps : B.t;
+}
+
+let bool_code b = match b with false -> 0 | true -> 1
+
+(* Greedily extend chains in topological order using O(1) bitset lookups
+   to bound the number of useful workers. *)
+let width_capped limit (entries : list[sched_entry]) =
+  let loop tips count (rest : list[sched_entry]) =
+    match (Int.ge count limit, rest) with
     | true, _ -> limit
     | false, [] -> count
     | false, Cons *(e, tail) ->
-      match L.find (fun tip -> L.mem Int.equal tip e.deps) tips with
+      match L.find (fun tip -> B.mem e.trans_deps tip) tips with
       | None -> loop (Cons (Box.make (e.id, tips))) (Int.add count 1) tail
       | Some tip ->
         let kept = L.filter (fun i -> Core.Bool.not (Int.equal i tip)) tips in
@@ -113,31 +262,53 @@ let width_capped limit (entries : list[F.batch_group]) =
   | true -> 0
   | false -> loop [] 0 entries
 
-(* Rank ready groups by the longest remaining dependency path, using
-   source bytes as an estimate of checking cost. Positive weights keep
-   this a topological order. Publication still uses the original plan. *)
-let prioritise weight entries =
-  let costs : H.t[int,int] = H.create 32 in
-  let cost id = match H.find costs id with None -> 0 | Some n -> n in
-  let visit (e : F.batch_group) =
-    let n = Int.add (cost e.id) (Core.Int.max 1 (weight e)) in
-    H.set costs e.id n;
-    L.iter (fun id -> H.set costs id (Core.Int.max (cost id) n)) e.deps
+(* Rank ready nodes by longest remaining dependency path, breaking ties in
+   favour of Iface_scc so interfaces finish first and maximise fanout.
+   Uses memoised reverse-edge DFS so output is always a valid topological
+   order even after dynamic upgrade edges. *)
+let prioritise weight (entries : list[sched_entry]) =
+  let by_id : H.t[int, sched_entry] = H.create 64 in
+  let users : H.t[int, list[int]] = H.create 64 in
+  L.iter (fun (e : sched_entry) -> H.set by_id e.id e) entries;
+  L.iter
+    (fun (e : sched_entry) ->
+       L.iter
+         (fun dep ->
+            match H.mem by_id dep with
+            | false -> ()
+            | true ->
+              let prev = match H.find users dep with None -> [] | Some xs -> xs in
+              H.set users dep (Cons (Box.make (e.id, prev))))
+         e.direct_deps)
+    entries;
+  let costs : H.t[int, int] = H.create 64 in
+  let compute id =
+    match H.find costs id with
+    | Some c -> c
+    | None ->
+      let e = H.find_exn by_id id in
+      let w = Core.Int.max 1 (weight e) in
+      let max_child =
+        match H.find users id with
+        | None -> 0
+        | Some cs ->
+          L.fold_left (fun acc c -> Core.Int.max acc (compute c)) 0 cs
+      in
+      let total = Int.add w max_child in
+      H.set costs id total;
+      total
   in
-  L.iter visit (L.rev entries);
-  L.sort (fun (a : F.batch_group) (b : F.batch_group) ->
-    Int.compare (cost b.id) (cost a.id)) entries
+  L.iter (fun (e : sched_entry) -> let _ = compute e.id in ()) entries;
+  L.sort
+    (fun (a : sched_entry) (b : sched_entry) ->
+       match Int.compare (compute b.id) (compute a.id) with
+       | 0 -> Int.compare (bool_code b.is_iface) (bool_code a.is_iface)
+       | n -> n)
+    entries
 
-(* Before blocking on [active_ids], bound live workers to what can still be
-   used. If only one job is active (a dependency bottleneck) or every pending
-   group depends on all of [active_ids] (including empty [pending]), no work
-   can start before [active_ids] drains completely, so target 0 to retire each
-   worker immediately upon completion before decoding its reply. Otherwise keep
-   only the busy workers alive so idle excess workers retire right away while
-   warm workers stay ready for unlocked groups. *)
-let wait_target max_workers active_ids pending =
-  let can_unlock (e : F.batch_group) =
-    L.exists (fun id -> Core.Bool.not (L.mem Int.equal id e.deps)) active_ids
+let wait_target max_workers active_ids (pending : list[sched_entry]) =
+  let can_unlock (e : sched_entry) =
+    L.exists (fun id -> Core.Bool.not (B.mem e.trans_deps id)) active_ids
   in
   match active_ids with
   | [] | [_] -> 0
@@ -149,213 +320,813 @@ let wait_target max_workers active_ids pending =
 let dispatch_target max_workers active_entries pending =
   width_capped max_workers (L.append active_entries pending)
 
-let run jobs workspace (store : F.Store.t) read entries =
-  let completed : H.t[int,completed] = H.create 32 in
-  let snapshots : H.t[Id.t,Snap.t] = H.create 64 in
-  let resolve id = H.find snapshots (Key.resolve_id workspace id) in
-  let file id =
-    let snap = H.find_or_add snapshots id (fun _ -> Snap.create id (read id)) in
-    {root = Id.root id; path = Id.path id; contents = Snap.contents snap}
-  in
-  let describe (entry : F.batch_group) =
-    let unit_source (u : Project.Target.Unit.t) =
-      {name = u.name; implementation = file u.implementation;
-       api = Core.Option.map file u.interface_file}
+(* ===================== BATCH COORDINATOR ===================== *)
+
+type completed = {
+  artifact_id : int;
+  tier1_key : string;
+  artifact_path : string;
+  codec_dep_artifacts : list[int];
+  bodies : list[Typed.Body.t];
+}
+
+type running = {
+  nid : int;
+  artifact_id : int;
+  size : int;
+  reply_limit : int;
+  stale : ptr[bool];
+  handle : Pool.handle[reply];
+}
+
+type cache_probe =
+  | Cache_hit of list[int]
+  | Cache_upgraded
+  | Cache_cycle
+  | Cache_miss
+
+type local_outcome =
+  | Local_done of list[int]
+  | Local_retry
+  | Local_fail
+
+let run
+    (jobs : int)
+    (workspace : string)
+    (cache_root_opt : option[string])
+    (tool_id : string)
+    (store : F.Store.t)
+    (read : Id.t -> string)
+    (plan : F.batch_plan) =
+  let dag = plan.dag in
+  let num_nodes = Array.length dag.nodes in
+  let num_targets = Array.length dag.targets in
+  let max_workers_cap = Workers.max_check_workers jobs in
+  match Int.le max_workers_cap 1 with
+  | true -> None
+  | false ->
+    let store_enabled = Core.Bool.not (S.equal store.tool_id "") in
+    let completed : array[option[completed]] = Array.init num_nodes (fun _ -> None) in
+    let next_artifact_id = Ptr.make 1 in
+    let mint_artifact_id (_ : unit) =
+      let id = next_artifact_id.* in
+      next_artifact_id.* <- Int.add id 1;
+      id
     in
-    {id = entry.id; namespace = entry.namespace; sources = L.map unit_source entry.units; deps = entry.deps}
-  in
-  let dependencies (g : group) = L.map (fun id -> (H.find_exn completed id).body) g.deps in
-  let encoded (item : completed) =
-    match item.bytes.* with
-    | Some bytes -> bytes
-    | None ->
-      let bytes = C.encode_group_for workspace digest (dependencies item.group) item.body in
-      item.bytes.* <- Some bytes;
-      bytes
-  in
-  let local_check (entry : F.batch_group) (target : group) =
-    let get (f : file) = H.find_exn snapshots (Id.create f.root f.path) in
-    match check_sources get (dependencies target) target with
-    | Error _ -> false
-    | Ok body ->
-      let item = {group = target; bytes = Ptr.make None; body = body} in
-      H.set completed target.id item;
-      (match entry.key with None -> () | Some key -> store.write key (encoded item));
-      true
-  in
-  let accept (g : group) bytes =
-    let deps = dependencies g in
-    match C.decode_group digest resolve deps (paths g) bytes with
-    | Error _ -> false
-    | Ok body -> H.set completed g.id {group = g; bytes = Ptr.make (Some bytes); body = body}; true
-  in
-  let cached (entry : F.batch_group) g =
-    match entry.key with
-    | None -> false
-    | Some key ->
-      match store.read key with None -> false | Some bytes -> accept g bytes
-  in
-  let ready (entry : F.batch_group) = L.for_all (H.mem completed) entry.deps in
-  let assemble (e : F.batch_group) = (e.name, (H.find_exn completed e.id).body) in
-  let finish (_ : unit) = Some (C.assemble_project (L.map assemble entries)) in
-  let dispatch pool active (entry : F.batch_group) target =
-    let import id =
-      let result = H.find_exn completed id in
-      (result.group, encoded result)
-    in
-    let req = {workspace = workspace; splice_fuel = C.splice_fuel (); imports = L.map import entry.deps; target = target} in
-    let charge n pair = match pair with g,s ->
-      Int.add n (Int.add (group_bytes g) (Workers.string_bytes s))
-    in
-    let base = Int.add 32 (Int.add (Workers.string_bytes workspace) (group_bytes target)) in
-    let size = L.fold_left charge base req.imports in
-    let total = L.fold_left (fun n (r : running) -> Int.add n r.size) size active in
-    match Int.le total Workers.input_budget with
-    | false -> None
-    | true -> Some {entry = entry; target = target; size = size; handle = Pool.submit pool task req}
-  in
-  let publish (entry : F.batch_group) target bytes =
-    match accept target bytes with
-    | false -> raise (Sys_error "Compiler worker returned an invalid typed group")
-    | true -> match entry.key with None -> () | Some key -> store.write key bytes
-  in
-  let collect pool active =
-    match Pool.wait_any pool (L.map (fun (r : running) -> r.handle) active) with
-    | Some (index, Ok (Some bytes)) ->
-      let r = L.nth_exn active index in
-      let rest = L.append (L.take index active) (L.drop (Core.Int.succ index) active) in
-      Some (r.entry, r.target, bytes, rest)
-    (* Replay source errors through the normal observer to preserve
-       diagnostic order, origins, prior warnings and correction ownership. *)
-    | Some (_, Ok None) -> None
-    | Some (_, Error failure) -> Workers.fail failure
-    | None -> raise (Sys_error "Compiler worker lost an active check")
-  in
-  let active_entries active = L.map (fun (r : running) -> r.entry) active in
-  let active_ids active = L.map (fun (r : running) -> r.entry.id) active in
-  let wait_for pool max_workers pending active =
-    Pool.set_target_workers pool (wait_target max_workers (active_ids active) pending);
-    collect pool active
-  in
-  (* During fanout only workers check groups. Keep the parent draining
-     completions so an occupied slot can be reused as soon as possible.
-     A lone ready group runs locally with no round trip and no live workers. *)
-  let schedule pool max_workers pending active =
-    let next = match Int.lt (L.length active) max_workers with
-      | true -> L.find ready pending
-      | false -> None
-    in
-    match next, active with
-    | Some entry, _ ->
-      let rest = L.filter (fun (e : F.batch_group) -> Core.Bool.not (Int.equal e.id entry.id)) pending in
-      let tail = match active with [] -> Int.le (width_capped 2 pending) 1 | _ -> false in
-      (match tail with
-       | true -> Some pending
-       | false ->
-         let target = describe entry in
-         match cached entry target with
-         | true -> schedule pool max_workers rest active
-         | false ->
-           let remote = match active with
-             | [] ->
-               (match L.find ready rest with
-                | None -> None
-                | Some _ ->
-                  Pool.set_target_workers pool (dispatch_target max_workers [] pending);
-                  dispatch pool active entry target)
-             | Cons _ ->
-               Pool.set_target_workers pool (dispatch_target max_workers (active_entries active) pending);
-               dispatch pool active entry target
-           in
-           match remote, active with
-           | Some job, _ -> schedule pool max_workers rest (Cons (Box.make (job, active)))
-           | None, Cons _ ->
-             (match wait_for pool max_workers pending active with
-              | None -> None
-              | Some (item, group, bytes, jobs) -> publish item group bytes; schedule pool max_workers pending jobs)
-           | None, [] ->
-             Pool.set_target_workers pool 0;
-             match local_check entry target with
-             | false -> None
-             | true -> schedule pool max_workers rest active)
-    | None, [] -> (match pending with [] -> Some [] | _ -> None)
-    | None, _ ->
-      match wait_for pool max_workers pending active with
+    let redirect_initial_key : array[option[string]] = Array.init num_nodes (fun _ -> None) in
+    let redirect_owners : array[list[list[string]]] = Array.init num_nodes (fun _ -> []) in
+    let redirect_hops : array[int] = Array.init num_nodes (fun _ -> 0) in
+    let snapshots_p : H.t[Id.t, string * Snap.t] = H.create 128 in
+    let resolve_p id =
+      match H.find snapshots_p (Key.resolve_id workspace id) with
       | None -> None
-      | Some (item, group, bytes, jobs) -> publish item group bytes; schedule pool max_workers pending jobs
-  in
-  (* Release worker heaps before processing the serial tail. In particular
-     the root executable can use all dependency bodies directly. *)
-  let serial pending =
-    match pending with
-    | [] -> finish ()
-    | Cons *(entry, rest) ->
-      let target = describe entry in
-      match cached entry target with
-      | true -> serial rest
-      | false ->
-        match local_check entry target with
-        | false -> None
-        | true -> serial rest
-  in
-  (* Consume any leading cached or lone-ready groups before opening the pool,
-     so a serial prefix (such as a shared base library) does not spawn workers
-     only to retire them immediately. *)
-  let peel_cached pending =
-    let loop kept changed rest =
-      match rest with
-      | [] -> (L.rev kept, changed)
-      | Cons *(e, tail) ->
-        match ready e with
+      | Some (_, snap) -> Some snap
+    in
+    let load_parent_file id =
+      H.find_or_add snapshots_p id (fun _ ->
+        let contents = read id in
+        let d = digest contents in
+        (d, Snap.create id contents))
+    in
+    let snap_of id =
+      match load_parent_file id with _, snap -> snap
+    in
+    let file_of id =
+      match load_parent_file id with
+      | _, snap -> {root = Id.root id; path = Id.path id; contents = Snap.contents snap}
+    in
+    let file_ref_of id =
+      match load_parent_file id with
+      | d, _ -> {root = Id.root id; path = Id.path id; digest = d}
+    in
+    let node_file_refs (n : Dag.node) =
+      match n.kind with
+      | Dag.Iface_scc ->
+        L.map (fun (nu : Dag.node_unit) -> file_ref_of (Core.Option.value_exn nu.unit_.interface_file)) n.units
+      | Dag.Impl_scc ->
+        L.concat_map
+          (fun (nu : Dag.node_unit) ->
+             let impl_ref = file_ref_of nu.unit_.implementation in
+             match nu.unit_.interface_file with
+             | None -> [impl_ref]
+             | Some api_id -> [impl_ref; file_ref_of api_id])
+          n.units
+    in
+    let node_weight (e : sched_entry) =
+      let n = dag.nodes.[e.id] in
+      let sz id = match load_parent_file id with _, snap -> Snap.length snap in
+      L.fold_left
+        (fun acc (nu : Dag.node_unit) ->
+           match n.kind with
+           | Dag.Iface_scc -> Int.add acc (sz (Core.Option.value_exn nu.unit_.interface_file))
+           | Dag.Impl_scc ->
+             let base = Int.add acc (sz nu.unit_.implementation) in
+             match nu.unit_.interface_file with
+             | None -> base
+             | Some api_id -> Int.add base (sz api_id))
+        1
+        n.units
+    in
+    let make_sched_entry nid : sched_entry =
+      let n = dag.nodes.[nid] in
+      {
+        id = nid;
+        is_iface = (match n.kind with Dag.Iface_scc -> true | Dag.Impl_scc -> false);
+        direct_deps = n.direct_deps.*;
+        trans_deps = n.trans_deps.*;
+      }
+    in
+    let wire_kind_of (k : Dag.node_kind) =
+      match k with Dag.Iface_scc -> Wire_iface | Dag.Impl_scc -> Wire_impl
+    in
+    let compute_key nid =
+      match (store_enabled, dag.nodes.[nid].cacheable) with
+      | true, true ->
+        Dag.compute_node_key
+          workspace store.digest store.tool_id plan.prelude_key dag
+          (fun d -> (Core.Option.value_exn completed.[d]).tier1_key)
+          nid
+      | _ -> ""
+    in
+    let ready nid =
+      L.for_all (fun d -> Core.Option.is_some completed.[d]) dag.nodes.[nid].direct_deps.*
+    in
+    let dynamic_cycle = Ptr.make false in
+    let clear_redirect nid =
+      redirect_initial_key.[nid] <- None;
+      redirect_owners.[nid] <- [];
+      redirect_hops.[nid] <- 0
+    in
+    let apply_owner_upgrades nid owners =
+      match Dag.apply_owner_upgrades dag nid owners with
+      | Dag.Upgrade_added -> true
+      | Dag.Upgrade_cycle ->
+        dynamic_cycle.* <- true;
+        false
+      | Dag.Upgrade_none -> false
+    in
+    (* Returns list of node IDs invalidated (discarded from completed) so the
+       caller can re-enqueue them and mark any matching active jobs stale. *)
+    let on_publish_hooks nid (bodies : list[Typed.Body.t]) =
+      let eff = Dag.apply_publish_hooks dag nid bodies (fun _ -> true) in
+      (match eff.cyclic_targets with
+       | [] -> ()
+       | Cons _ -> dynamic_cycle.* <- true);
+      L.iter
+        (fun q ->
+           clear_redirect q;
+           completed.[q] <- None)
+        eff.invalidated;
+      eff.invalidated
+    in
+    let finish (_ : unit) =
+      (* Run validate_linked_layouts on every split multi-unit SCC across all targets *)
+      let check_target tid =
+        match Int.lt tid num_targets with
+        | false -> true
         | true ->
-          (match cached e (describe e) with
-           | true -> loop kept true tail
-           | false -> loop (Cons (Box.make (e, kept))) changed tail)
-        | false -> loop (Cons (Box.make (e, kept))) changed tail
+          let tinfo = dag.targets.[tid] in
+          let ok =
+            L.for_all
+              (fun scc ->
+                 let bodies =
+                   L.map
+                     (fun uid ->
+                        let item = Core.Option.value_exn completed.[dag.impl_node_of_unit.[uid]] in
+                        let ui = dag.units.[uid] in
+                        Dag.find_body_by_path (L.append ui.namespace [ui.unit_.name]) item.bodies)
+                     scc
+                 in
+                 match C.validate_linked_layouts bodies with
+                 | Ok () -> true
+                 | Error _ -> false)
+              tinfo.multi_unit_sccs
+          in
+          match ok with
+          | false -> false
+          | true -> check_target (Int.add tid 1)
+      in
+      match check_target 0 with
+      | false -> None
+      | true ->
+        let assemble_target tid =
+          let tinfo = dag.targets.[tid] in
+          let bodies =
+            L.map
+              (fun uid ->
+                 let item = Core.Option.value_exn completed.[dag.impl_node_of_unit.[uid]] in
+                 let ui = dag.units.[uid] in
+                 Dag.find_body_by_path (L.append ui.namespace [ui.unit_.name]) item.bodies)
+              tinfo.canonical_unit_order
+          in
+          (tinfo.name, C.group_of_bodies bodies)
+        in
+        let groups = Array.to_list (Array.init num_targets assemble_target) in
+        Some (C.assemble_project groups)
     in
-    let fix xs =
-      match loop [] false xs with
-      | next, true -> fix next
-      | next, false -> next
+    (* Ensure parent has snapshots for all own files of node [nid] *)
+    let ensure_own_snapshots nid =
+      let n = dag.nodes.[nid] in
+      L.iter
+        (fun (nu : Dag.node_unit) ->
+           let _ = load_parent_file nu.unit_.implementation in
+           match nu.unit_.interface_file with
+           | None -> ()
+           | Some api_id -> let _ = load_parent_file api_id in ())
+        n.units
     in
-    fix pending
-  in
-  let drain_prefix pending =
-    let uncached = peel_cached pending in
-    match L.filter ready uncached with
-    | [entry] ->
-      (match Int.le (width_capped 2 uncached) 1 with
-       | true -> Some (uncached, true)
-       | false ->
-         let rest = L.filter (fun (e : F.batch_group) -> Core.Bool.not (Int.equal e.id entry.id)) uncached in
-         match local_check entry (describe entry) with
-         | false -> None
-         | true -> drain_prefix rest)
-    | _ -> Some (uncached, false)
-  in
-  (* Avoid starting workers on a fully cached or serial project. *)
-  let start pending =
-    match pending with
-    | [] -> finish ()
-    | Cons *(entry, rest) ->
-      match cached entry (describe entry) with
-      | true -> start rest
-      | false ->
-        match width_capped jobs pending with
-        | 0 | 1 -> None
+    (* Probe disk Tier 1 cache for a single ready node *)
+    let try_cached nid =
+      match (store_enabled, cache_root_opt, dag.nodes.[nid].cacheable) with
+      | true, Some root, true ->
+        let key = compute_key nid in
+        (match store.read key with
+         | None -> Cache_miss
+         | Some bytes ->
+           match Key.decode_redirect store.digest bytes with
+           | Some owners ->
+             (match Int.lt redirect_hops.[nid] Dag.max_redirect_hops with
+              | false -> Cache_miss
+              | true ->
+                redirect_hops.[nid] <- Int.add redirect_hops.[nid] 1;
+                match apply_owner_upgrades nid owners with
+                | true -> Cache_upgraded
+                | false ->
+                  match dynamic_cycle.* with
+                  | true -> Cache_cycle
+                  | false -> Cache_miss)
+           | None ->
+             ensure_own_snapshots nid;
+             let ordered_deps = Dag.ordered_trans_deps dag nid in
+             let dep_art_ids = L.map (fun d -> (Core.Option.value_exn completed.[d]).artifact_id) ordered_deps in
+             let codec_deps = L.concat_map (fun d -> (Core.Option.value_exn completed.[d]).bodies) ordered_deps in
+             let n = dag.nodes.[nid] in
+             match C.decode_unit_group digest resolve_p codec_deps (Dag.node_paths n) bytes with
+             | Error _ -> Cache_miss
+             | Ok bodies ->
+               let art_id = mint_artifact_id () in
+               let path = Key.tier_path root "t1" key in
+               completed.[nid] <- Some {
+                 artifact_id = art_id;
+                 tier1_key = key;
+                 artifact_path = path;
+                 codec_dep_artifacts = dep_art_ids;
+                 bodies = bodies;
+               };
+               let inv = on_publish_hooks nid bodies in
+               Cache_hit inv)
+      | _ -> Cache_miss
+    in
+    let write_redirect_if_needed nid final_key =
+      match (store_enabled, dag.nodes.[nid].cacheable, redirect_initial_key.[nid]) with
+      | true, true, Some init_k ->
+        (match S.equal init_k final_key with
+         | true -> ()
+         | false -> store.write init_k (Key.encode_redirect store.digest redirect_owners.[nid]))
+      | _ -> ()
+    in
+    let local_check_with write_art nid =
+      let n = dag.nodes.[nid] in
+      ensure_own_snapshots nid;
+      let ordered_deps = Dag.ordered_trans_deps dag nid in
+      let dep_art_ids = L.map (fun d -> (Core.Option.value_exn completed.[d]).artifact_id) ordered_deps in
+      let codec_deps = L.concat_map (fun d -> (Core.Option.value_exn completed.[d]).bodies) ordered_deps in
+      let checker_imports = Dag.checker_imports_of codec_deps (Dag.node_paths n) in
+      let check_res =
+        match n.kind with
+        | Dag.Iface_scc ->
+          let items =
+            L.map
+              (fun (nu : Dag.node_unit) ->
+                 let api_id = Core.Option.value_exn nu.unit_.interface_file in
+                 (nu.unit_.name, Syntax.Parser.parse_interface (snap_of api_id)))
+              n.units
+          in
+          C.check_interface_scc n.namespace checker_imports items
+        | Dag.Impl_scc ->
+          let items =
+            L.map
+              (fun (nu : Dag.node_unit) ->
+                 let impl_snap = snap_of nu.unit_.implementation in
+                 let prechecked =
+                   Core.Option.map
+                     (fun iface_nid ->
+                        let item = Core.Option.value_exn completed.[iface_nid] in
+                        Dag.find_body_by_path (L.append n.namespace [nu.unit_.name]) item.bodies)
+                     nu.prechecked_iface_node
+                 in
+                 let iface_tree =
+                   match (prechecked, nu.unit_.interface_file) with
+                   | Some _, _ -> None
+                   | None, None -> None
+                   | None, Some api_id ->
+                     Some (Syntax.Parser.parse_interface (snap_of api_id))
+                 in
+                 ({Session.Input.name = nu.unit_.name; implementation = Syntax.Parser.parse impl_snap; interface_file = iface_tree}, prechecked))
+              n.units
+          in
+          C.check_impl_scc n.namespace checker_imports items
+      in
+      match check_res with
+      | Error (C.Missing_impl (owner, _)) ->
+        let key = compute_key nid in
+        (match apply_owner_upgrades nid [owner] with
+         | true ->
+           (match redirect_initial_key.[nid] with None -> redirect_initial_key.[nid] <- Some key | Some _ -> ());
+           redirect_owners.[nid] <- Cons (Box.make (owner, redirect_owners.[nid]));
+           Local_retry
+         | false -> Local_fail)
+      | Error (C.Diagnostics _) -> Local_fail
+      | Ok bodies ->
+        let key = compute_key nid in
+        let art_id = mint_artifact_id () in
+        let path = write_art n art_id key codec_deps bodies in
+        write_redirect_if_needed nid key;
+        completed.[nid] <- Some {
+          artifact_id = art_id;
+          tier1_key = key;
+          artifact_path = path;
+          codec_dep_artifacts = dep_art_ids;
+          bodies = bodies;
+        };
+        let inv = on_publish_hooks nid bodies in
+        (match dynamic_cycle.* with true -> Local_fail | false -> Local_done inv)
+    in
+    (* O(N) topological peel of cached nodes, firing exports_functor and
+       compatible = false hooks identically to fresh checks. *)
+    let peel_cached (_ : unit) =
+      let pass (_ : unit) =
+        let changed = Ptr.make false in
+        let loop nid =
+          match Int.lt nid num_nodes with
+          | false -> ()
+          | true ->
+            (match (dynamic_cycle.*, completed.[nid]) with
+             | true, _ | _, Some _ -> ()
+             | false, None ->
+               match ready nid with
+               | false -> ()
+               | true ->
+                 match try_cached nid with
+                 | Cache_hit _ -> changed.* <- true
+                 | Cache_upgraded -> changed.* <- true
+                 | Cache_cycle | Cache_miss -> ());
+            loop (Int.add nid 1)
+        in
+        loop 0;
+        match (dynamic_cycle.*, changed.*) with
+        | false, true -> pass ()
+        | _ -> ()
+      in
+      pass ()
+    in
+    peel_cached ();
+    match dynamic_cycle.* with
+    | true -> None
+    | false ->
+      let uncompleted_ids (_ : unit) =
+        let loop i acc =
+          match Int.lt i num_nodes with
+          | false -> L.rev acc
+          | true ->
+            match completed.[i] with
+            | Some _ -> loop (Int.add i 1) acc
+            | None -> loop (Int.add i 1) (Cons (Box.make (i, acc)))
+        in
+        loop 0 []
+      in
+      let initial_remaining = uncompleted_ids () in
+      match initial_remaining with
+      | [] -> finish ()
+      | _ ->
+        let initial_entries = prioritise node_weight (L.map make_sched_entry initial_remaining) in
+        match width_capped max_workers_cap initial_entries with
+        | 0 | 1 ->
+          (* If nothing was peeled yet, let Sink handle serial builds directly;
+             if we already peeled cached nodes, finish the serial tail here. *)
+          let any_done =
+            let loop i =
+              match Int.lt i num_nodes with
+              | false -> false
+              | true ->
+                match completed.[i] with
+                | Some _ -> true
+                | None -> loop (Int.add i 1)
+            in
+            loop 0
+          in
+          (match any_done with
+           | false -> None
+           | true ->
+             let write_serial (n : Dag.node) _ key codec_deps bodies =
+               match (store_enabled, cache_root_opt, n.cacheable) with
+               | true, Some root, true ->
+                 let bytes = C.encode_unit_group_for workspace digest codec_deps bodies in
+                 store.write key bytes;
+                 Key.tier_path root "t1" key
+               | _ -> ""
+             in
+             let rec_serial (_ : unit) =
+               let rem = uncompleted_ids () in
+               match rem with
+               | [] -> finish ()
+               | _ ->
+                 match L.find ready rem with
+                 | None -> None
+                 | Some nid ->
+                   match try_cached nid with
+                   | Cache_cycle -> None
+                   | Cache_hit _ | Cache_upgraded ->
+                     (match dynamic_cycle.* with true -> None | false -> rec_serial ())
+                   | Cache_miss ->
+                     match local_check_with write_serial nid with
+                     | Local_done _ | Local_retry -> rec_serial ()
+                     | Local_fail -> None
+             in
+             rec_serial ())
         | _ ->
-          let ranked = prioritise (fun e -> group_bytes (describe e)) pending in
-          match drain_prefix ranked with
-          | None -> None
-          | Some (tail, true) -> serial tail
-          | Some ([], false) -> finish ()
-          | Some (remaining, false) ->
-            match width_capped jobs remaining with
-            | 0 | 1 -> serial remaining
-            | n ->
-              let workers = Core.Int.min n Workers.reply_slots in
-              match Pool.with_pool workers (fun pool -> schedule pool workers remaining []) with
+          (* Parallel execution with Tier 0 bootstrap and disk artifact exchange *)
+          let with_batch_env f =
+            match cache_root_opt with
+            | Some root ->
+              C.warm_prelude ();
+              f root tool_id None
+            | None ->
+              Host.Io.with_dir "stag-batch-" (fun tmp_dir ->
+                let tid = "stag-batch-ephemeral" in
+                C.set_prelude_store
+                  (Some
+                     {
+                       C.tool_id = tid;
+                       digest = digest;
+                       read = (fun key -> Host.Io.read_optional (Key.tier_path tmp_dir "t0" key));
+                       write = (fun key bytes -> let _ = Host.Io.write_cache (Key.tier_path tmp_dir "t0" key) bytes in ());
+                     });
+                let restore (_ : unit) = C.set_prelude_store None in
+                match
+                  (C.warm_prelude ();
+                   f tmp_dir tid (Some tmp_dir))
+                with
+                | exception e -> restore (); raise e
+                | res -> restore (); res)
+          in
+          with_batch_env (fun tier0_dir tier0_tool_id tmp_dir_opt ->
+            let write_artifact (n : Dag.node) art_id key bytes =
+              match (store_enabled, n.cacheable, cache_root_opt, tmp_dir_opt) with
+              | true, true, Some root, _ ->
+                store.write key bytes;
+                let path = Key.tier_path root "t1" key in
+                (match Host.Io.is_file path with
+                 | true -> path
+                 | false -> "")
+              | _, _, _, Some tmp_dir ->
+                let path = Host.Path.join tmp_dir (S.concat "" ["n_"; Int.to_string art_id; ".s2bc"]) in
+                let _ = Host.Io.write_cache path bytes in
+                path
+              | _ -> ""
+            in
+            let publish_bytes nid art_id key codec_deps dep_art_ids bytes =
+              let n = dag.nodes.[nid] in
+              ensure_own_snapshots nid;
+              match C.decode_unit_group digest resolve_p codec_deps (Dag.node_paths n) bytes with
+              | Error _ -> raise (Sys_error "Compiler worker returned an invalid typed unit group")
+              | Ok bodies ->
+                let path = write_artifact n art_id key bytes in
+                write_redirect_if_needed nid key;
+                completed.[nid] <- Some {
+                  artifact_id = art_id;
+                  tier1_key = key;
+                  artifact_path = path;
+                  codec_dep_artifacts = dep_art_ids;
+                  bodies = bodies;
+                };
+                on_publish_hooks nid bodies
+            in
+            let local_check nid =
+              local_check_with
+                (fun n art_id key codec_deps bodies ->
+                   match (store_enabled, n.cacheable, cache_root_opt, tmp_dir_opt) with
+                   | true, true, Some _, _ | _, _, _, Some _ ->
+                     let bytes = C.encode_unit_group_for workspace digest codec_deps bodies in
+                     write_artifact n art_id key bytes
+                   | _ -> "")
+                nid
+            in
+            let make_request nid art_id task_reply_limit =
+              let n = dag.nodes.[nid] in
+              let ordered_deps = Dag.ordered_trans_deps dag nid in
+              let make_import d =
+                let item = Core.Option.value_exn completed.[d] in
+                let dn = dag.nodes.[d] in
+                {
+                  artifact_id = item.artifact_id;
+                  kind = wire_kind_of dn.kind;
+                  codec_deps = item.codec_dep_artifacts;
+                  paths = Dag.node_paths dn;
+                  artifact_path = item.artifact_path;
+                  files = node_file_refs dn;
+                }
+              in
+              let imports = L.map make_import ordered_deps in
+              let codec_dep_arts = L.map (fun d -> (Core.Option.value_exn completed.[d]).artifact_id) ordered_deps in
+              let units =
+                L.map
+                  (fun (nu : Dag.node_unit) ->
+                     match n.kind with
+                     | Dag.Iface_scc ->
+                       let api_id = Core.Option.value_exn nu.unit_.interface_file in
+                       {
+                         name = nu.unit_.name;
+                         implementation = None;
+                         api = Some (file_of api_id);
+                         prechecked_artifact_id = None;
+                       }
+                     | Dag.Impl_scc ->
+                       let prechecked_art =
+                         Core.Option.map
+                           (fun iface_nid -> (Core.Option.value_exn completed.[iface_nid]).artifact_id)
+                           nu.prechecked_iface_node
+                       in
+                       let api_opt =
+                         match (prechecked_art, nu.unit_.interface_file) with
+                         | Some _, _ -> None
+                         | None, None -> None
+                         | None, Some api_id -> Some (file_of api_id)
+                       in
+                       {
+                         name = nu.unit_.name;
+                         implementation = Some (file_of nu.unit_.implementation);
+                         api = api_opt;
+                         prechecked_artifact_id = prechecked_art;
+                       })
+                  n.units
+              in
+              {
+                workspace = workspace;
+                splice_fuel = C.splice_fuel ();
+                tier0_dir = tier0_dir;
+                tier0_tool_id = tier0_tool_id;
+                task_reply_limit = task_reply_limit;
+                imports = imports;
+                target = {
+                  artifact_id = art_id;
+                  kind = wire_kind_of n.kind;
+                  namespace = n.namespace;
+                  codec_deps = codec_dep_arts;
+                  units = units;
+                };
+              }
+            in
+            let dispatch pool max_workers active nid =
+              let reserved_reply = L.fold_left (fun acc (r : running) -> Int.add acc r.reply_limit) 0 active in
+              let remaining_slots = Core.Int.max 1 (Int.sub max_workers (L.length active)) in
+              let available_reply = Int.sub Workers.reply_budget reserved_reply in
+              let task_reply_limit =
+                Core.Int.min Workers.reply_limit (Int.div available_reply remaining_slots)
+              in
+              match Int.lt task_reply_limit Workers.min_task_reply with
+              | true -> None
+              | false ->
+                let ordered_deps = Dag.ordered_trans_deps dag nid in
+                let all_on_disk =
+                  L.for_all
+                    (fun d -> Core.Bool.not (S.equal (Core.Option.value_exn completed.[d]).artifact_path ""))
+                    ordered_deps
+                in
+                match all_on_disk with
+                | false -> None
+                | true ->
+                  let art_id = mint_artifact_id () in
+                  let req = make_request nid art_id task_reply_limit in
+                  let size = request_bytes req in
+                  let total_in = L.fold_left (fun acc (r : running) -> Int.add acc r.size) size active in
+                  match Int.le total_in Workers.input_budget with
+                  | false -> None
+                  | true ->
+                    Some {
+                      nid = nid;
+                      artifact_id = art_id;
+                      size = size;
+                      reply_limit = task_reply_limit;
+                      stale = Ptr.make false;
+                      handle = Pool.submit pool task req;
+                    }
+            in
+            let rank_ids ids =
+              let entries = prioritise node_weight (L.map make_sched_entry ids) in
+              L.map (fun (e : sched_entry) -> e.id) entries
+            in
+            let mark_stale_and_enqueue active pending_ids inv_ids =
+              match inv_ids with
+              | [] -> pending_ids
+              | _ ->
+                let is_active_live id =
+                  L.exists (fun (r : running) ->
+                    match (Int.equal r.nid id, Core.Bool.not r.stale.*) with
+                    | true, true -> true
+                    | _ -> false) active
+                in
+                L.iter
+                  (fun id ->
+                     L.iter
+                       (fun (r : running) ->
+                          match Int.equal r.nid id with
+                          | true -> r.stale.* <- true
+                          | false -> ())
+                       active)
+                  inv_ids;
+                let add_missing acc id =
+                  match (L.mem Int.equal id acc, is_active_live id, Core.Option.is_some completed.[id]) with
+                  | false, false, false -> Cons (Box.make (id, acc))
+                  | _ -> acc
+                in
+                rank_ids (L.fold_left add_missing pending_ids inv_ids)
+            in
+            let pick_ready pending_ids =
+              let is_iface id =
+                match dag.nodes.[id].kind with Dag.Iface_scc -> true | Dag.Impl_scc -> false
+              in
+              match L.find (fun id -> match is_iface id with true -> ready id | false -> false) pending_ids with
+              | Some id -> Some id
+              | None -> L.find ready pending_ids
+            in
+            let wait_one pool max_workers pending_ids active =
+              let live_active = L.filter (fun (r : running) -> Core.Bool.not r.stale.*) active in
+              let live_ids = L.map (fun (r : running) -> r.nid) live_active in
+              let pending_entries = L.map make_sched_entry pending_ids in
+              Pool.set_target_workers pool (wait_target max_workers live_ids pending_entries);
+              match Pool.wait_any pool (L.map (fun (r : running) -> r.handle) active) with
+              | Some (index, Ok reply_val) ->
+                let r = L.nth_exn active index in
+                let rest = L.append (L.take index active) (L.drop (Int.add index 1) active) in
+                Some (r, reply_val, rest)
+              | Some (_, Error failure) -> Workers.fail failure
               | None -> None
-              | Some tail -> serial tail
-  in
-  start entries
+            in
+            let schedule pool max_workers pending_ids active =
+              let apply_reply cur_pending rest_active (done_r : running) (rep : reply) =
+                match done_r.stale.* with
+                | true -> Some (cur_pending, rest_active)
+                | false ->
+                  let nid = done_r.nid in
+                  match rep with
+                  | Reply_failed -> None
+                  | Reply_ok bytes ->
+                    let key = compute_key nid in
+                    let ordered_deps = Dag.ordered_trans_deps dag nid in
+                    let dep_art_ids = L.map (fun d -> (Core.Option.value_exn completed.[d]).artifact_id) ordered_deps in
+                    let codec_deps = L.concat_map (fun d -> (Core.Option.value_exn completed.[d]).bodies) ordered_deps in
+                    let inv = publish_bytes nid done_r.artifact_id key codec_deps dep_art_ids bytes in
+                    (match dynamic_cycle.* with
+                     | true -> None
+                     | false ->
+                       let next_pending = mark_stale_and_enqueue rest_active cur_pending inv in
+                       Some (next_pending, rest_active))
+                  | Reply_missing_impl owner ->
+                    let key = compute_key nid in
+                    (match apply_owner_upgrades nid [owner] with
+                     | true ->
+                       (match redirect_initial_key.[nid] with None -> redirect_initial_key.[nid] <- Some key | Some _ -> ());
+                       redirect_owners.[nid] <- Cons (Box.make (owner, redirect_owners.[nid]));
+                       Some (rank_ids (Cons (Box.make (nid, cur_pending))), rest_active)
+                     | false -> None)
+                  | Reply_need_inline | Reply_oversized ->
+                    match local_check nid with
+                    | Local_fail -> None
+                    | Local_retry -> Some (rank_ids (Cons (Box.make (nid, cur_pending))), rest_active)
+                    | Local_done inv ->
+                      let next_pending = mark_stale_and_enqueue rest_active cur_pending inv in
+                      Some (next_pending, rest_active)
+              in
+              let next =
+                match Int.lt (L.length active) max_workers with
+                | true -> pick_ready pending_ids
+                | false -> None
+              in
+              match (next, active) with
+              | Some nid, _ ->
+                let rest = L.filter (fun x -> Core.Bool.not (Int.equal x nid)) pending_ids in
+                let tail =
+                  match active with
+                  | [] -> Int.le (width_capped 2 (L.map make_sched_entry pending_ids)) 1
+                  | Cons _ -> false
+                in
+                (match tail with
+                 | true -> Some pending_ids
+                 | false ->
+                   match try_cached nid with
+                   | Cache_cycle -> None
+                   | Cache_hit inv ->
+                     (match dynamic_cycle.* with
+                      | true -> None
+                      | false ->
+                        let next_pending = mark_stale_and_enqueue active rest inv in
+                        schedule pool max_workers next_pending active)
+                   | Cache_upgraded ->
+                     (match dynamic_cycle.* with
+                      | true -> None
+                      | false -> schedule pool max_workers (rank_ids (Cons (Box.make (nid, rest)))) active)
+                   | Cache_miss ->
+                     let remote =
+                       match active with
+                       | [] ->
+                         (match pick_ready rest with
+                          | None -> None
+                          | Some _ ->
+                            Pool.set_target_workers pool
+                              (dispatch_target max_workers [] (L.map make_sched_entry pending_ids));
+                            dispatch pool max_workers active nid)
+                       | Cons _ ->
+                         let active_entries =
+                           L.map (fun (r : running) -> make_sched_entry r.nid)
+                             (L.filter (fun (r : running) -> Core.Bool.not r.stale.*) active)
+                         in
+                         Pool.set_target_workers pool
+                           (dispatch_target max_workers active_entries (L.map make_sched_entry pending_ids));
+                         dispatch pool max_workers active nid
+                     in
+                     match (remote, active) with
+                     | Some job, _ ->
+                       schedule pool max_workers rest (Cons (Box.make (job, active)))
+                     | None, Cons _ ->
+                       (match wait_one pool max_workers pending_ids active with
+                        | None -> None
+                        | Some (done_r, rep, rest_active) ->
+                          match apply_reply pending_ids rest_active done_r rep with
+                          | None -> None
+                          | Some (np, na) -> schedule pool max_workers np na)
+                     | None, [] ->
+                       match local_check nid with
+                       | Local_fail -> None
+                       | Local_retry -> schedule pool max_workers (rank_ids (Cons (Box.make (nid, rest)))) active
+                       | Local_done inv ->
+                         let next_pending = mark_stale_and_enqueue active rest inv in
+                         schedule pool max_workers next_pending active)
+              | None, [] ->
+                (match pending_ids with [] -> Some [] | Cons _ -> None)
+              | None, Cons _ ->
+                match wait_one pool max_workers pending_ids active with
+                | None -> None
+                | Some (done_r, rep, rest_active) ->
+                  match apply_reply pending_ids rest_active done_r rep with
+                  | None -> None
+                  | Some (np, na) -> schedule pool max_workers np na
+            in
+            let serial pending_ids =
+              let loop rem =
+                match rem with
+                | [] -> finish ()
+                | _ ->
+                  match pick_ready rem with
+                  | None -> None
+                  | Some nid ->
+                    let rest = L.filter (fun x -> Core.Bool.not (Int.equal x nid)) rem in
+                    match try_cached nid with
+                    | Cache_cycle -> None
+                    | Cache_hit inv ->
+                      (match dynamic_cycle.* with
+                       | true -> None
+                       | false -> loop (mark_stale_and_enqueue [] rest inv))
+                    | Cache_upgraded ->
+                      (match dynamic_cycle.* with
+                       | true -> None
+                       | false -> loop (rank_ids (Cons (Box.make (nid, rest)))))
+                    | Cache_miss ->
+                      match local_check nid with
+                      | Local_fail -> None
+                      | Local_retry -> loop (rank_ids (Cons (Box.make (nid, rest))))
+                      | Local_done inv -> loop (mark_stale_and_enqueue [] rest inv)
+              in
+              loop pending_ids
+            in
+            let drain_prefix pending_ids =
+              let ready_list = L.filter ready pending_ids in
+              match ready_list with
+              | [nid] ->
+                (match Int.le (width_capped 2 (L.map make_sched_entry pending_ids)) 1 with
+                 | true -> Some (pending_ids, true)
+                 | false ->
+                   let rest = L.filter (fun x -> Core.Bool.not (Int.equal x nid)) pending_ids in
+                   match local_check nid with
+                   | Local_fail -> None
+                   | Local_retry -> drain_prefix (rank_ids (Cons (Box.make (nid, rest))))
+                   | Local_done _ ->
+                     peel_cached ();
+                     (match dynamic_cycle.* with
+                      | true -> None
+                      | false -> drain_prefix (rank_ids (uncompleted_ids ()))))
+              | _ -> Some (pending_ids, false)
+            in
+            let ranked = rank_ids (uncompleted_ids ()) in
+            match drain_prefix ranked with
+            | None -> None
+            | Some (tail, true) -> serial tail
+            | Some ([], false) -> finish ()
+            | Some (remaining, false) ->
+              let w = width_capped max_workers_cap (L.map make_sched_entry remaining) in
+              match Int.le w 1 with
+              | true -> serial remaining
+              | false ->
+                match Pool.with_pool w (fun pool -> schedule pool w remaining []) with
+                | None -> None
+                | Some tail -> serial tail)

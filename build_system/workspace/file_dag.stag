@@ -1,0 +1,1029 @@
+module L = Core.List
+module M = Core.Map
+module H = Core.Hashtbl
+module S = Core.String
+module B = Core.Bitset
+module Graph = Core.Graph
+
+type node_kind = Iface_scc | Impl_scc
+
+type unit_info = {
+  unit_id : int;
+  target_idx : int;
+  target_name : string;
+  namespace : list[string];
+  unit_ : Project.Target.Unit.t;
+  impl_digest : string;
+  api_digest : option[string];
+  from_overlay : bool;
+  cacheable : bool;
+}
+
+type node_unit = {
+  unit_id : int;
+  unit_ : Project.Target.Unit.t;
+  prechecked_iface_node : option[int];
+}
+
+type node = {
+  id : int;
+  target_idx : int;
+  target_name : string;
+  namespace : list[string];
+  flags : Cache_key.Flags.t;
+  kind : node_kind;
+  units : list[node_unit];
+  direct_deps : ptr[list[int]];
+  trans_deps : ptr[B.t];
+  has_functor_app : bool;
+  has_splice_or_macro : bool;
+  cacheable : bool;
+  from_overlay : ptr[bool];
+}
+
+type target_info = {
+  target_idx : int;
+  name : string;
+  namespace : list[string];
+  flags : Cache_key.Flags.t;
+  dep_targets : list[int];
+  unit_ids : list[int];
+  canonical_unit_order : list[int];
+  multi_unit_sccs : list[list[int]];
+  cacheable : bool;
+}
+
+type t = {
+  targets : array[target_info];
+  units : array[unit_info];
+  scans : array[Session.Order.unit_scan];
+  nodes : array[node];
+  iface_node_of_unit : array[option[int]];
+  impl_node_of_unit : array[int];
+  unit_by_path : M.t[list[string], int, gc];
+}
+
+type target_input = {
+  name : string;
+  namespace : list[string];
+  flags : Cache_key.Flags.t;
+  dep_targets : list[int];
+  units : list[Project.Target.Unit.t];
+  cacheable : bool;
+}
+
+type scan_store = {
+  tool_id : string;
+  digest : string -> string;
+  read : string -> option[string];
+  write : string -> string -> unit;
+}
+
+let dedup_sorted_ints xs =
+  let sorted = L.sort Int.compare xs in
+  let loop prev acc rest =
+    match rest with
+    | [] -> L.rev acc
+    | Cons *(x, tail) ->
+      match prev with
+      | Some p ->
+        (match Int.equal p x with
+         | true -> loop prev acc tail
+         | false -> loop (Some x) (Cons (Box.make (x, acc))) tail)
+      | None -> loop (Some x) (Cons (Box.make (x, acc))) tail
+  in
+  loop None [] sorted
+
+let insert_sorted_int xs x =
+  let rec_ins rest =
+    match rest with
+    | [] -> [x]
+    | Cons *(y, tail) ->
+      match Int.compare x y with
+      | 0 -> rest
+      | n ->
+        match Int.lt n 0 with
+        | true -> Cons (Box.make (x, rest))
+        | false -> Cons (Box.make (y, rec_ins tail))
+  in
+  rec_ins xs
+
+let bool_code b = match b with false -> 0 | true -> 1
+
+let compare_dep_key a b =
+  match (a, b) with
+  | (ai, ak), (bi, bk) ->
+    match Int.compare (bool_code ai) (bool_code bi) with
+    | 0 -> S.compare ak bk
+    | n -> n
+
+let max_redirect_hops = 8
+
+let find_body_by_path path bodies =
+  L.find_exn (fun b -> L.equal S.equal (Typed.Body.path b) path) bodies
+
+let node_paths (n : node) =
+  L.map (fun (nu : node_unit) -> L.append n.namespace [nu.unit_.name]) n.units
+
+let unit_impl_closure_of
+    (units : array[unit_info])
+    (scans : array[Session.Order.unit_scan])
+    (dep_units_of_target : array[list[int]])
+    (start_unit : int) =
+  let count = Array.length units in
+  let visited = B.create count in
+  let acc = Ptr.make [] in
+  let visit u =
+    match B.mem visited u with
+    | true -> ()
+    | false ->
+      B.add visited u;
+      acc.* <- Cons (Box.make (u, acc.*));
+      let sc = scans.[u] in
+      L.iter visit sc.impl_refs;
+      L.iter visit sc.iface_refs;
+      match (sc.impl_has_splice_or_macro, sc.iface_has_splice_or_macro) with
+      | false, false -> ()
+      | _ -> L.iter visit dep_units_of_target.[units.[u].target_idx]
+  in
+  visit start_unit;
+  dedup_sorted_ints acc.*
+
+let build (targets_in : list[target_input]) (units : array[unit_info]) (scans : array[Session.Order.unit_scan]) =
+  let t_arr = Array.of_list targets_in in
+  let num_targets = Array.length t_arr in
+  let num_units = Array.length units in
+  let target_unit_lists = Array.init num_targets (fun _ -> Ptr.make []) in
+  let collect_units i =
+    match Int.lt i num_units with
+    | false -> ()
+    | true ->
+      let tid = units.[i].target_idx in
+      target_unit_lists.[tid].* <- Cons (Box.make (i, target_unit_lists.[tid].*));
+      collect_units (Int.add i 1)
+  in
+  collect_units 0;
+  let target_units = Array.init num_targets (fun tid -> L.rev target_unit_lists.[tid].*) in
+  let dep_units_of_target =
+    Array.init num_targets (fun tid ->
+      L.concat_map (fun dep_tid -> target_units.[dep_tid]) t_arr.[tid].dep_targets)
+  in
+  (* Precompute transitive impl closures lazily for splice targets *)
+  let closure_cache : H.t[int, list[int]] = H.create 16 in
+  let impl_closure v =
+    H.find_or_add closure_cache v (fun _ ->
+      unit_impl_closure_of units scans dep_units_of_target v)
+  in
+  (* Unified {V_iface(u)=2*u, V_impl(u)=2*u+1} SCC condensation.
+     If any SCC mixes an Iface vertex and an Impl vertex, collapse that unit's
+     Iface into its Impl and re-run Tarjan (converges in <= 2 passes). *)
+  (* Units without .stagi, or whose .stagi contains [%%generated] blocks
+     (which must be validated against the inferred .stag signature), are
+     checked as a single Impl_scc rather than split. *)
+  let collapsed =
+    Array.init num_units (fun u ->
+      match units.[u].unit_.interface_file with
+      | None -> true
+      | Some _ -> scans.[u].iface_has_generated)
+  in
+  let is_split u = Core.Bool.not collapsed.[u] in
+  let pub_vertex u =
+    match is_split u with
+    | true -> Int.mul u 2
+    | false -> Int.add (Int.mul u 2) 1
+  in
+  let iter_vertex_edges v emit =
+    let u = Int.div v 2 in
+    let sc = scans.[u] in
+    let dep_ws = dep_units_of_target.[units.[u].target_idx] in
+    let emit_pub w =
+      match Int.equal w u with
+      | true -> ()
+      | false -> emit (pub_vertex w)
+    in
+    let emit_splice w =
+      match Int.equal w u with
+      | true -> ()
+      | false ->
+        L.iter
+          (fun z ->
+             match Int.equal z u with
+             | true -> ()
+             | false -> emit (Int.add (Int.mul z 2) 1))
+          (impl_closure w)
+    in
+    match Int.equal (Int.band v 1) 0 with
+    | true ->
+      L.iter emit_pub sc.iface_refs;
+      L.iter emit_splice sc.iface_splice_refs;
+      (match sc.iface_has_splice_or_macro with
+       | true -> L.iter (fun w -> emit (pub_vertex w)) dep_ws
+       | false -> ())
+    | false ->
+      match is_split u with
+      | true ->
+        (* Impl depends on its own pre-checked Iface *)
+        emit (Int.mul u 2);
+        L.iter emit_pub sc.impl_refs;
+        L.iter emit_splice sc.impl_splice_refs;
+        (match sc.impl_has_splice_or_macro with
+         | true -> L.iter (fun w -> emit (pub_vertex w)) dep_ws
+         | false -> ())
+      | false ->
+        (* Unsealed or collapsed: single V_impl combines iface + impl edges *)
+        L.iter emit_pub sc.iface_refs;
+        L.iter emit_pub sc.impl_refs;
+        L.iter emit_splice sc.iface_splice_refs;
+        L.iter emit_splice sc.impl_splice_refs;
+        match (sc.iface_has_splice_or_macro, sc.impl_has_splice_or_macro) with
+        | false, false -> ()
+        | _ -> L.iter (fun w -> emit (pub_vertex w)) dep_ws
+  in
+  let condense (_ : unit) =
+    let g : Graph.t[int] = Graph.create () in
+    let add_vertices u =
+      match Int.lt u num_units with
+      | false -> ()
+      | true ->
+        (match is_split u with
+         | true -> Graph.add_vertex g (Int.mul u 2)
+         | false -> ());
+        Graph.add_vertex g (Int.add (Int.mul u 2) 1);
+        add_vertices (Int.add u 1)
+    in
+    add_vertices 0;
+    let add_edges u =
+      match Int.lt u num_units with
+      | false -> ()
+      | true ->
+        let v_iface = Int.mul u 2 in
+        let v_impl = Int.add v_iface 1 in
+        (match is_split u with
+         | true -> iter_vertex_edges v_iface (fun dst -> Graph.add_edge g v_iface dst)
+         | false -> ());
+        iter_vertex_edges v_impl (fun dst -> Graph.add_edge g v_impl dst);
+        add_edges (Int.add u 1)
+    in
+    add_edges 0;
+    let sccs = L.rev (Graph.strongly_connected_components g) in
+    let changed = Ptr.make false in
+    L.iter
+      (fun comp ->
+         let has_even = L.exists (fun v -> Int.equal (Int.band v 1) 0) comp in
+         let has_odd = L.exists (fun v -> Int.equal (Int.band v 1) 1) comp in
+         match (has_even, has_odd) with
+         | true, true ->
+           L.iter
+             (fun v ->
+                match Int.equal (Int.band v 1) 0 with
+                | true ->
+                  let u = Int.div v 2 in
+                  collapsed.[u] <- true;
+                  changed.* <- true
+                | false -> ())
+             comp
+         | _ -> ())
+      sccs;
+    match changed.* with
+    | true -> condense ()
+    | false -> sccs
+  in
+  let sccs = condense () in
+  let num_nodes = L.length sccs in
+  let vertex_to_node : H.t[int, int] = H.create (Int.mul num_units 2) in
+  let iface_node_of_unit : array[option[int]] = Array.init num_units (fun _ -> None) in
+  let impl_node_of_unit : array[int] = Array.init num_units (fun _ -> -1) in
+  let scc_arr = Array.of_list sccs in
+  let register_scc nid =
+    match Int.lt nid num_nodes with
+    | false -> ()
+    | true ->
+      let comp = L.sort Int.compare scc_arr.[nid] in
+      scc_arr.[nid] <- comp;
+      L.iter
+        (fun v ->
+           H.set vertex_to_node v nid;
+           let u = Int.div v 2 in
+           match Int.equal (Int.band v 1) 0 with
+           | true -> iface_node_of_unit.[u] <- Some nid
+           | false -> impl_node_of_unit.[u] <- nid)
+        comp;
+      register_scc (Int.add nid 1)
+  in
+  register_scc 0;
+  (* Compute raw edges per vertex using the same edge generator as condense *)
+  let raw_deps_of_node nid =
+    let comp = scc_arr.[nid] in
+    let seen = Ptr.make M.empty in
+    let add_v target_v =
+      let dep_nid = H.find_exn vertex_to_node target_v in
+      match Int.equal dep_nid nid with
+      | true -> ()
+      | false -> seen.* <- M.add Int.compare seen.* dep_nid ()
+    in
+    L.iter (fun v -> iter_vertex_edges v add_v) comp;
+    L.map (fun pair -> match pair with k, _ -> k) (M.to_list seen.*)
+  in
+  let node_trans = Array.init num_nodes (fun _ -> B.create num_nodes) in
+  let node_cacheable = Array.init num_nodes (fun _ -> true) in
+  let node_overlay = Array.init num_nodes (fun _ -> false) in
+  let nodes =
+    Array.init num_nodes (fun nid ->
+      let comp = scc_arr.[nid] in
+      let first_v = L.hd_exn comp in
+      let kind =
+        match Int.equal (Int.band first_v 1) 0 with
+        | true -> Iface_scc
+        | false -> Impl_scc
+      in
+      let first_u = units.[Int.div first_v 2] in
+      let tid = first_u.target_idx in
+      let t_in = t_arr.[tid] in
+      let unit_ids = L.map (fun v -> Int.div v 2) comp in
+      let node_units =
+        L.map
+          (fun u ->
+             let prechecked =
+               match kind with
+               | Iface_scc -> None
+               | Impl_scc -> iface_node_of_unit.[u]
+             in
+             {
+               unit_id = u;
+               unit_ = units.[u].unit_;
+               prechecked_iface_node = prechecked;
+             })
+          unit_ids
+      in
+      let ddeps = raw_deps_of_node nid in
+      let td =
+        L.fold_left
+          (fun acc d ->
+             let merged = B.union acc node_trans.[d] in
+             B.add merged d;
+             merged)
+          (B.create num_nodes)
+          ddeps
+      in
+      node_trans.[nid] <- td;
+      let has_functor =
+        match kind with
+        | Iface_scc -> L.exists (fun u -> scans.[u].iface_has_functor_app) unit_ids
+        | Impl_scc ->
+          L.exists
+            (fun u ->
+               match scans.[u].impl_has_functor_app with
+               | true -> true
+               | false ->
+                 match is_split u with
+                 | true -> false
+                 | false -> scans.[u].iface_has_functor_app)
+            unit_ids
+      in
+      let has_splice =
+        match kind with
+        | Iface_scc -> L.exists (fun u -> scans.[u].iface_has_splice_or_macro) unit_ids
+        | Impl_scc ->
+          L.exists
+            (fun u ->
+               match scans.[u].impl_has_splice_or_macro with
+               | true -> true
+               | false ->
+                 match is_split u with
+                 | true -> false
+                 | false -> scans.[u].iface_has_splice_or_macro)
+            unit_ids
+      in
+      let own_cacheable =
+        match t_in.cacheable with
+        | false -> false
+        | true -> L.for_all (fun u -> units.[u].cacheable) unit_ids
+      in
+      let cacheable =
+        match own_cacheable with
+        | false -> false
+        | true -> L.for_all (fun d -> node_cacheable.[d]) ddeps
+      in
+      node_cacheable.[nid] <- cacheable;
+      let own_overlay = L.exists (fun u -> units.[u].from_overlay) unit_ids in
+      let from_overlay =
+        match own_overlay with
+        | true -> true
+        | false -> L.exists (fun d -> node_overlay.[d]) ddeps
+      in
+      node_overlay.[nid] <- from_overlay;
+      {
+        id = nid;
+        target_idx = tid;
+        target_name = t_in.name;
+        namespace = t_in.namespace;
+        flags = t_in.flags;
+        kind = kind;
+        units = node_units;
+        direct_deps = Ptr.make ddeps;
+        trans_deps = Ptr.make td;
+        has_functor_app = has_functor;
+        has_splice_or_macro = has_splice;
+        cacheable = cacheable;
+        from_overlay = Ptr.make from_overlay;
+      })
+  in
+  (* Compute canonical_unit_order and split multi_unit_sccs per target.
+     Merge and sort deduplicated sibling refs so Graph.add_edge order
+     matches Session.Order.sources identically. *)
+  let targets =
+    Array.init num_targets (fun tid ->
+      let t_in = t_arr.[tid] in
+      let uids = target_units.[tid] in
+      let member = B.create num_units in
+      L.iter (fun u -> B.add member u) uids;
+      let tg : Graph.t[int] = Graph.create () in
+      L.iter (fun u -> Graph.add_vertex tg u) uids;
+      L.iter
+        (fun u ->
+           let sc = scans.[u] in
+           let add_sib v =
+             match (Int.equal v u, B.mem member v) with
+             | false, true -> Graph.add_edge tg u v
+             | _ -> ()
+           in
+           L.iter add_sib (dedup_sorted_ints (L.append sc.iface_refs sc.impl_refs)))
+        uids;
+      let tsccs =
+        L.map (L.sort Int.compare) (L.rev (Graph.strongly_connected_components tg))
+      in
+      let canonical = L.concat tsccs in
+      let is_split_multi scc =
+        match scc with
+        | [] | [_] -> false
+        | Cons *(first, rest) ->
+          let first_node = impl_node_of_unit.[first] in
+          L.exists (fun u -> Core.Bool.not (Int.equal impl_node_of_unit.[u] first_node)) rest
+      in
+      let multi = L.filter is_split_multi tsccs in
+      {
+        target_idx = tid;
+        name = t_in.name;
+        namespace = t_in.namespace;
+        flags = t_in.flags;
+        dep_targets = t_in.dep_targets;
+        unit_ids = uids;
+        canonical_unit_order = canonical;
+        multi_unit_sccs = multi;
+        cacheable = t_in.cacheable;
+      })
+  in
+  let cmp_path = L.compare S.compare in
+  let unit_by_path =
+    let loop i acc =
+      match Int.lt i num_units with
+      | false -> acc
+      | true ->
+        let u = units.[i] in
+        let p = L.append u.namespace [u.unit_.name] in
+        loop (Int.add i 1) (M.add cmp_path acc p i)
+    in
+    loop 0 M.empty
+  in
+  {
+    targets = targets;
+    units = units;
+    scans = scans;
+    nodes = nodes;
+    iface_node_of_unit = iface_node_of_unit;
+    impl_node_of_unit = impl_node_of_unit;
+    unit_by_path = unit_by_path;
+  }
+
+let ordered_trans_deps (dag : t) (nid : int) =
+  let n = Array.length dag.nodes in
+  let visited = B.create n in
+  let acc = Ptr.make [] in
+  let visit cur =
+    match B.mem visited cur with
+    | true -> ()
+    | false ->
+      B.add visited cur;
+      L.iter visit dag.nodes.[cur].direct_deps.*;
+      acc.* <- Cons (Box.make (cur, acc.*))
+  in
+  L.iter visit dag.nodes.[nid].direct_deps.*;
+  L.rev acc.*
+
+let checker_imports_of (codec_deps : list[Typed.Body.t]) (own_paths : list[list[string]]) =
+  let cmp = L.compare S.compare in
+  let own_set =
+    L.fold_left (fun acc p -> M.add cmp acc p ()) M.empty own_paths
+  in
+  let impl_set =
+    L.fold_left
+      (fun acc b ->
+         match Typed.Body.kind b with
+         | Typed.Body.Implementation -> M.add cmp acc (Typed.Body.path b) ()
+         | Typed.Body.Interface -> acc)
+      M.empty
+      codec_deps
+  in
+  let seen = Ptr.make M.empty in
+  L.filter
+    (fun b ->
+       let p = Typed.Body.path b in
+       match (M.mem cmp own_set p, M.mem cmp seen.* p) with
+       | true, _ | _, true -> false
+       | false, false ->
+         match Typed.Body.kind b with
+         | Typed.Body.Implementation ->
+           seen.* <- M.add cmp seen.* p ();
+           true
+         | Typed.Body.Interface ->
+           match M.mem cmp impl_set p with
+           | true -> false
+           | false ->
+             seen.* <- M.add cmp seen.* p ();
+             true)
+    codec_deps
+
+let trans_impl_closure (dag : t) (start_unit : int) =
+  let num_targets = Array.length dag.targets in
+  let dep_units_of_target =
+    Array.init num_targets (fun tid ->
+      L.concat_map (fun dep_tid -> dag.targets.[dep_tid].unit_ids) dag.targets.[tid].dep_targets)
+  in
+  unit_impl_closure_of dag.units dag.scans dep_units_of_target start_unit
+
+type edge_result = Added | Already_present | Would_cycle
+
+let add_dep_edge (dag : t) (from_node : int) (to_node : int) =
+  match Int.equal from_node to_node with
+  | true -> Already_present
+  | false ->
+    let src = dag.nodes.[from_node] in
+    let dst = dag.nodes.[to_node] in
+    match B.mem src.trans_deps.* to_node with
+    | true -> Already_present
+    | false ->
+      match B.mem dst.trans_deps.* from_node with
+      | true -> Would_cycle
+      | false ->
+        src.direct_deps.* <- insert_sorted_int src.direct_deps.* to_node;
+        let addition = B.copy dst.trans_deps.* in
+        B.add addition to_node;
+        src.trans_deps.* <- B.union src.trans_deps.* addition;
+        let dst_ov = dst.from_overlay.* in
+        (match dst_ov with
+         | true -> src.from_overlay.* <- true
+         | false -> ());
+        let num_nodes = Array.length dag.nodes in
+        let propagate i =
+          match Int.lt i num_nodes with
+          | false -> ()
+          | true ->
+            let cur = dag.nodes.[i] in
+            (match B.mem cur.trans_deps.* from_node with
+             | true ->
+               cur.trans_deps.* <- B.union cur.trans_deps.* addition;
+               (match dst_ov with
+                | true -> cur.from_overlay.* <- true
+                | false -> ())
+             | false -> ());
+            propagate (Int.add i 1)
+        in
+        propagate 0;
+        Added
+
+type upgrade_result = Upgrade_added | Upgrade_none | Upgrade_cycle
+
+let apply_owner_upgrades (dag : t) (nid : int) (owners : list[list[string]]) =
+  let added = Ptr.make false in
+  let cycled = Ptr.make false in
+  let cmp_path = L.compare S.compare in
+  L.iter
+    (fun owner ->
+       match M.find cmp_path dag.unit_by_path owner with
+       | None -> ()
+       | Some d_unit ->
+         let closure = trans_impl_closure dag d_unit in
+         L.iter
+           (fun w ->
+              let target_nid = dag.impl_node_of_unit.[w] in
+              match add_dep_edge dag nid target_nid with
+              | Added -> added.* <- true
+              | Would_cycle -> cycled.* <- true
+              | Already_present -> ())
+           closure)
+    owners;
+  match (cycled.*, added.*) with
+  | true, _ -> Upgrade_cycle
+  | false, true -> Upgrade_added
+  | false, false -> Upgrade_none
+
+type publish_effect = {
+  invalidated : list[int];
+  cyclic_targets : list[int];
+}
+
+let apply_publish_hooks (dag : t) (nid : int) (bodies : list[Typed.Body.t]) (needs_invalidation : int -> bool) =
+  let num_nodes = Array.length dag.nodes in
+  let invalidated = Ptr.make [] in
+  let cyclic_targets = Ptr.make [] in
+  let record_invalid q =
+    match L.mem Int.equal q invalidated.* with
+    | true -> ()
+    | false -> invalidated.* <- Cons (Box.make (q, invalidated.*))
+  in
+  let record_cyclic tid =
+    match L.mem Int.equal tid cyclic_targets.* with
+    | true -> ()
+    | false -> cyclic_targets.* <- Cons (Box.make (tid, cyclic_targets.*))
+  in
+  let invalidate_subgraph root =
+    (match needs_invalidation root with
+     | true -> record_invalid root
+     | false -> ());
+    let loop i =
+      match Int.lt i num_nodes with
+      | false -> ()
+      | true ->
+        (match (B.mem dag.nodes.[i].trans_deps.* root, needs_invalidation i) with
+         | true, true -> record_invalid i
+         | _ -> ());
+        loop (Int.add i 1)
+    in
+    loop 0
+  in
+  let n = dag.nodes.[nid] in
+  (match n.kind with
+   | Iface_scc ->
+     (* Two-stage exports_functor upgrade *)
+     L.iter
+       (fun (nu : node_unit) ->
+          let p = L.append n.namespace [nu.unit_.name] in
+          let body = find_body_by_path p bodies in
+          match Typed.Body.exports_functor body with
+          | false -> ()
+          | true ->
+            let d_impl = dag.impl_node_of_unit.[nu.unit_id] in
+            let scan m =
+              match Int.lt m num_nodes with
+              | false -> ()
+              | true ->
+                let mn = dag.nodes.[m] in
+                let wants_functor =
+                  match mn.has_functor_app with true -> true | false -> mn.has_splice_or_macro
+                in
+                (match (wants_functor, B.mem mn.trans_deps.* nid, B.mem mn.trans_deps.* d_impl) with
+                 | true, true, false ->
+                   (match add_dep_edge dag m d_impl with
+                    | Added -> invalidate_subgraph m
+                    | Would_cycle -> record_cyclic mn.target_idx
+                    | Already_present -> ())
+                 | _ -> ());
+                scan (Int.add m 1)
+            in
+            scan 0)
+       n.units
+   | Impl_scc ->
+     (* Fallback B: compatible = false on Impl(D) *)
+     L.iter
+       (fun (nu : node_unit) ->
+          match nu.prechecked_iface_node with
+          | None -> ()
+          | Some iface_nid ->
+            let p = L.append n.namespace [nu.unit_.name] in
+            let body = find_body_by_path p bodies in
+            match Typed.Body.interface_compatible body with
+            | true -> ()
+            | false ->
+              let scan m =
+                match Int.lt m num_nodes with
+                | false -> ()
+                | true ->
+                  (match (Int.equal m nid, B.mem dag.nodes.[m].trans_deps.* iface_nid, B.mem dag.nodes.[m].trans_deps.* nid) with
+                   | false, true, false ->
+                     (match add_dep_edge dag m nid with
+                      | Added -> invalidate_subgraph m
+                      | Would_cycle -> record_cyclic dag.nodes.[m].target_idx
+                      | Already_present -> ())
+                   | _ -> ());
+                  scan (Int.add m 1)
+              in
+              scan 0)
+       n.units);
+  {invalidated = L.rev invalidated.*; cyclic_targets = L.rev cyclic_targets.*}
+
+let compute_node_key
+    (workspace_root : string)
+    (digest : string -> string)
+    (tool_id : string)
+    (prelude_key : string)
+    (dag : t)
+    (dep_key : int -> string)
+    (nid : int) =
+  let n = dag.nodes.[nid] in
+  let dep_pairs =
+    L.sort
+      compare_dep_key
+      (L.map
+         (fun d ->
+            let is_impl =
+              match dag.nodes.[d].kind with
+              | Iface_scc -> false
+              | Impl_scc -> true
+            in
+            (is_impl, dep_key d))
+         n.direct_deps.*)
+  in
+  match n.kind with
+  | Iface_scc ->
+    let iface_units =
+      L.map
+        (fun (nu : node_unit) ->
+           let ui = dag.units.[nu.unit_id] in
+           match (nu.unit_.interface_file, ui.api_digest) with
+           | Some api_id, Some api_dig ->
+             (nu.unit_.name, Cache_key.normalize_id workspace_root api_id, api_dig)
+           | _ -> raise (Failure "File_dag.compute_node_key: Iface_scc missing interface"))
+        n.units
+    in
+    Cache_key.iface_key digest tool_id prelude_key n.namespace n.flags iface_units dep_pairs
+  | Impl_scc ->
+    let impl_units =
+      L.map
+        (fun (nu : node_unit) ->
+           let ui = dag.units.[nu.unit_id] in
+           let api =
+             match (nu.unit_.interface_file, ui.api_digest) with
+             | Some api_id, Some api_dig ->
+               Some (Cache_key.normalize_id workspace_root api_id, api_dig)
+             | _ -> None
+           in
+           let entry : Cache_key.Unit_entry.t = {
+             name = nu.unit_.name;
+             impl_id = Cache_key.normalize_id workspace_root nu.unit_.implementation;
+             impl_digest = ui.impl_digest;
+             api = api;
+           } in
+           (entry, Core.Option.is_some nu.prechecked_iface_node))
+        n.units
+    in
+    Cache_key.impl_key digest tool_id prelude_key n.namespace n.flags impl_units dep_pairs
+
+let compare_pair_str a b =
+  match (a, b) with
+  | (a1, a2), (b1, b2) ->
+    match S.compare a1 b1 with
+    | 0 -> S.compare a2 b2
+    | n -> n
+
+let scan_plan
+    (workspace_root : string)
+    (store : option[scan_store])
+    (targets_in : list[target_input])
+    (file_digest : Source.File_id.t -> string)
+    (file_overlay : Source.File_id.t -> bool)
+    (parse_impl : Source.File_id.t -> Syntax.Parser.t)
+    (parse_iface : Source.File_id.t -> Syntax.Parser.t) =
+  let t_arr = Array.of_list targets_in in
+  let num_targets = Array.length t_arr in
+  let unit_list = [||] in
+  let by_target_unit = Ptr.make M.empty in
+  let target_units_rev = Array.init num_targets (fun _ -> Ptr.make []) in
+  let register_target tid =
+    match Int.lt tid num_targets with
+    | false -> ()
+    | true ->
+      let t_in = t_arr.[tid] in
+      L.iter
+        (fun (u : Project.Target.Unit.t) ->
+           let uid = Array.length unit_list in
+           let impl_dig = file_digest u.implementation in
+           let api_dig = Core.Option.map file_digest u.interface_file in
+           let ov =
+             match file_overlay u.implementation with
+             | true -> true
+             | false ->
+               match u.interface_file with
+               | None -> false
+               | Some api_id -> file_overlay api_id
+           in
+           let info : unit_info = {
+             unit_id = uid;
+             target_idx = tid;
+             target_name = t_in.name;
+             namespace = t_in.namespace;
+             unit_ = u;
+             impl_digest = impl_dig;
+             api_digest = api_dig;
+             from_overlay = ov;
+             cacheable = t_in.cacheable;
+           } in
+           Array.push unit_list info;
+           by_target_unit.* <- M.add compare_pair_str by_target_unit.* (t_in.name, u.name) uid;
+           target_units_rev.[tid].* <- Cons (Box.make (uid, target_units_rev.[tid].*)))
+        t_in.units;
+      register_target (Int.add tid 1)
+  in
+  register_target 0;
+  let num_units = Array.length unit_list in
+  (* Compute per-target public environment digest and overlay flag *)
+  let target_public_entry tid =
+    let t_in = t_arr.[tid] in
+    let uids = L.rev target_units_rev.[tid].* in
+    let pub_units =
+      L.map
+        (fun uid ->
+           let ui = unit_list.[uid] in
+           match (ui.unit_.interface_file, ui.api_digest) with
+           | Some api_id, Some api_dig ->
+             (ui.unit_.name, Cache_key.normalize_id workspace_root api_id, api_dig)
+           | _ ->
+             (ui.unit_.name, Cache_key.normalize_id workspace_root ui.unit_.implementation, ui.impl_digest))
+        uids
+    in
+    (t_in.name, t_in.namespace, pub_units)
+  in
+  let target_pub_overlay tid =
+    let uids = L.rev target_units_rev.[tid].* in
+    L.exists
+      (fun uid ->
+         let ui = unit_list.[uid] in
+         match ui.unit_.interface_file with
+         | Some api_id -> file_overlay api_id
+         | None -> file_overlay ui.unit_.implementation)
+      uids
+  in
+  let pub_env_digests =
+    Array.init num_targets (fun tid ->
+      match store with
+      | None -> ""
+      | Some s ->
+        let all_tids = Cons (Box.make (tid, t_arr.[tid].dep_targets)) in
+        let entries =
+          L.sort
+            (fun a b ->
+               match (a, b) with
+               | (na, _, _), (nb, _, _) -> S.compare na nb)
+            (L.map target_public_entry all_tids)
+        in
+        Cache_key.public_env_digest s.digest s.tool_id entries)
+  in
+  let pub_env_overlay =
+    Array.init num_targets (fun tid ->
+      let all_tids = Cons (Box.make (tid, t_arr.[tid].dep_targets)) in
+      L.exists target_pub_overlay all_tids)
+  in
+  (* Probe deps-v1 cache per unit *)
+  let resolve_pairs pairs =
+    let loop acc rest =
+      match rest with
+      | [] -> Some (L.rev acc)
+      | Cons *(pair, tail) ->
+        match M.find compare_pair_str by_target_unit.* pair with
+        | None -> None
+        | Some uid -> loop (Cons (Box.make (uid, acc))) tail
+    in
+    loop [] pairs
+  in
+  let cached_ifaces = Ptr.make M.empty in
+  let cached_impls = Ptr.make M.empty in
+  let iface_keys = Array.init num_units (fun _ -> None) in
+  let impl_keys = Array.init num_units (fun _ -> None) in
+  (match store with
+   | None -> ()
+   | Some s ->
+     let probe uid =
+       match Int.lt uid num_units with
+       | false -> ()
+       | true ->
+         let ui = unit_list.[uid] in
+         let tid = ui.target_idx in
+         let t_cacheable = t_arr.[tid].cacheable in
+         let env_dig = pub_env_digests.[tid] in
+         (match (t_cacheable, ui.unit_.interface_file, ui.api_digest) with
+          | true, Some api_id, Some api_dig ->
+            let k =
+              Cache_key.deps_key
+                s.digest s.tool_id ui.namespace ui.unit_.name true
+                (Cache_key.normalize_id workspace_root api_id) api_dig env_dig
+            in
+            iface_keys.[uid] <- Some k;
+            (match s.read k with
+             | None -> ()
+             | Some bytes ->
+               match Cache_key.decode_deps_scan s.digest bytes with
+               | None -> ()
+               | Some cs ->
+                 match (resolve_pairs cs.refs, resolve_pairs cs.splice_refs, resolve_pairs cs.functor_app_refs) with
+                 | Some refs, Some srefs, Some frefs ->
+                   let iscan : Session.Order.iface_scan = {
+                     iface_refs = refs;
+                     iface_splice_refs = srefs;
+                     iface_functor_app_refs = frefs;
+                     iface_has_splice_or_macro = cs.has_splice_or_macro;
+                     iface_has_functor_app = cs.has_functor_app;
+                     iface_has_generated = cs.has_generated;
+                   } in
+                   cached_ifaces.* <- M.add Int.compare cached_ifaces.* uid iscan
+                 | _ -> ())
+          | _ -> ());
+         (match t_cacheable with
+          | false -> ()
+          | true ->
+            let k =
+              Cache_key.deps_key
+                s.digest s.tool_id ui.namespace ui.unit_.name false
+                (Cache_key.normalize_id workspace_root ui.unit_.implementation) ui.impl_digest env_dig
+            in
+            impl_keys.[uid] <- Some k;
+            match s.read k with
+            | None -> ()
+            | Some bytes ->
+              match Cache_key.decode_deps_scan s.digest bytes with
+              | None -> ()
+              | Some cs ->
+                match (resolve_pairs cs.refs, resolve_pairs cs.splice_refs, resolve_pairs cs.functor_app_refs) with
+                | Some refs, Some srefs, Some frefs ->
+                  let mscan : Session.Order.impl_scan = {
+                    impl_refs = refs;
+                    impl_splice_refs = srefs;
+                    impl_functor_app_refs = frefs;
+                    impl_has_splice_or_macro = cs.has_splice_or_macro;
+                    impl_has_functor_app = cs.has_functor_app;
+                  } in
+                  cached_impls.* <- M.add Int.compare cached_impls.* uid mscan
+                | _ -> ());
+         probe (Int.add uid 1)
+     in
+     probe 0);
+  let scan_units =
+    let loop uid acc =
+      match Int.lt uid num_units with
+      | false -> L.rev acc
+      | true ->
+        let ui = unit_list.[uid] in
+        let su : Session.Order.scan_unit = {
+          unit_id = uid;
+          target_id = ui.target_idx;
+          namespace = ui.namespace;
+          visible_targets = t_arr.[ui.target_idx].dep_targets;
+          name = ui.unit_.name;
+          has_interface = Core.Option.is_some ui.unit_.interface_file;
+          get_implementation = (fun _ -> parse_impl ui.unit_.implementation);
+          get_interface = (fun _ -> Core.Option.map parse_iface ui.unit_.interface_file);
+        } in
+        loop (Int.add uid 1) (Cons (Box.make (su, acc)))
+    in
+    loop 0 []
+  in
+  match Session.Order.scan_workspace_attributed cached_ifaces.* cached_impls.* scan_units with
+  | Error ds -> Error ds
+  | Ok scans ->
+    let scan_arr = Array.of_list scans in
+    (* Persist newly computed scan entries (never on overlay or uncacheable targets) *)
+    (match store with
+     | None -> ()
+     | Some s ->
+       let to_pairs ids =
+         L.map (fun id -> (unit_list.[id].target_name, unit_list.[id].unit_.name)) ids
+       in
+       let save uid =
+         match Int.lt uid num_units with
+         | false -> ()
+         | true ->
+           let ui = unit_list.[uid] in
+           let sc = scan_arr.[uid] in
+           let env_ov = pub_env_overlay.[ui.target_idx] in
+           (match (iface_keys.[uid], M.mem Int.compare cached_ifaces.* uid, ui.unit_.interface_file, env_ov) with
+            | Some k, false, Some api_id, false ->
+              (match file_overlay api_id with
+               | true -> ()
+               | false ->
+                 let cs : Cache_key.cached_scan = {
+                   refs = to_pairs sc.iface_refs;
+                   splice_refs = to_pairs sc.iface_splice_refs;
+                   functor_app_refs = to_pairs sc.iface_functor_app_refs;
+                   has_splice_or_macro = sc.iface_has_splice_or_macro;
+                   has_functor_app = sc.iface_has_functor_app;
+                   has_generated = sc.iface_has_generated;
+                 } in
+                 s.write k (Cache_key.encode_deps_scan s.digest cs))
+            | _ -> ());
+           (match (impl_keys.[uid], M.mem Int.compare cached_impls.* uid, env_ov) with
+            | Some k, false, false ->
+              (match file_overlay ui.unit_.implementation with
+               | true -> ()
+               | false ->
+                 let cs : Cache_key.cached_scan = {
+                   refs = to_pairs sc.impl_refs;
+                   splice_refs = to_pairs sc.impl_splice_refs;
+                   functor_app_refs = to_pairs sc.impl_functor_app_refs;
+                   has_splice_or_macro = sc.impl_has_splice_or_macro;
+                   has_functor_app = sc.impl_has_functor_app;
+                   has_generated = false;
+                 } in
+                 s.write k (Cache_key.encode_deps_scan s.digest cs))
+            | _ -> ());
+           save (Int.add uid 1)
+       in
+       save 0);
+    Ok (build targets_in unit_list scan_arr)
