@@ -194,6 +194,9 @@ let prepare
         layouts = Layout.headers m.layouts api;
       })
   in
+  let expr_scope (final : Scope.t) =
+    Scope.with_modules final (fun m -> {m with reservation = None})
+  in
   let binding header (env : Scope.t) item (b : A.binding) (final : Scope.t) =
     let node id provisional status =
       Binding
@@ -203,7 +206,7 @@ let prepare
           replay = Staging.replay item;
           prototype = false;
           evidence = [];
-          scope = final;
+          scope = expr_scope final;
           provisional = provisional;
           status = status;
         }
@@ -322,8 +325,9 @@ let prepare
           match annot with
           | None -> {S.sharing = sharing; priority = priority; api = api}
           | Some spec ->
+            let spec_scope = Scope.with_modules outer (fun m -> {m with reservation = None}) in
             let required =
-              Template.provider outer name ids evidence spec
+              Template.provider spec_scope name ids evidence spec
             in
             (match priority with
              | S.Ordinary -> ()
@@ -459,16 +463,16 @@ let prepare
                        ((fun _ -> [External (env.modules.origin, binding)]), rev)))
                  rest)
           | D.Bench (name, parameter, body) ->
-            let plan final = [Bench (final, name, d.span, parameter, body)] in
+            let plan final = [Bench (expr_scope final, name, d.span, parameter, body)] in
             loop env (Cons (Box.make (plan, rev))) rest
           | D.Expect_test (name, body) ->
-            let plan final = [Test (final, name, d.span, body)] in
+            let plan final = [Test (expr_scope final, name, d.span, body)] in
             loop env (Cons (Box.make (plan, rev))) rest
           | D.Let b ->
             let plan final = [binding forward env origin b final] in
             loop env (Cons (Box.make (plan, rev))) rest
           | D.Exception c ->
-            (match Type_elaboration.declare_exception env c with
+            (match Type_elaboration.declare_exception env false c with
              | next, _ -> loop next rev rest)
           | D.Type (_, n, _, _) ->
             (let sequential _ =
@@ -518,8 +522,10 @@ let application_body (app : application) real scope body =
 
 type member = {
   scope : Scope.t;
+  first_span : Source.Span.t;
   declarations : list[Syntax.Ast.Declaration.t];
   interface : option[list[Syntax.Ast.Declaration.t]];
+  prechecked_interface : option[Types.Signature.t];
   signature_only : bool;
 }
 
@@ -571,7 +577,24 @@ let check_scc implicit_imports members =
   let headers =
     match members with
     | [_] -> []
-    | _ -> Type_elaboration.group_types (List.map public_source members)
+    | _ ->
+      let prechecked_views =
+        List.filter_map
+          (fun (input : member) ->
+             Core.Option.map (Scope.peer_view input.scope) input.prechecked_interface)
+          members
+      in
+      let unprechecked =
+        List.filter
+          (fun (input : member) -> Core.Option.is_none input.prechecked_interface)
+          members
+      in
+      let elaborated =
+        match unprechecked with
+        | [] -> []
+        | _ -> Type_elaboration.group_types (List.map public_source unprechecked)
+      in
+      List.append prechecked_views elaborated
   in
   let start (input : member) =
     let env = Scope.with_peer_headers input.scope headers in
@@ -583,6 +606,12 @@ let check_scc implicit_imports members =
       headers
     in
     let interface = input.interface in
+    let prechecked = input.prechecked_interface in
+    let has_interface =
+      match (interface, prechecked) with
+      | None, None -> false
+      | _ -> true
+    in
     let declarations = input.declarations in
     let emit origin (b : E.binding) =
       sealed_bindings.* <- Cons (Box.make ((env.file_owner, origin, b), sealed_bindings.*))
@@ -601,25 +630,28 @@ let check_scc implicit_imports members =
     in
     let defer _ check = schedule [] check in
     let nonrec env =
-      match interface with
-      | None -> env
-      | Some _ -> Scope.sealed env
+      match has_interface with
+      | false -> env
+      | true -> Scope.sealed env
     in
     let nonrec env = {env with
       services = {env.services with applications = applications; project = Some (Applications.project defer)};
     } in
     let forward = Forward_values.create () in
-    let implementation = match interface with None -> tree | Some _ -> None in
+    let implementation = match has_interface with false -> tree | true -> None in
     let signature ds =
       Template.signature_with_headers env tree (Syntax.Traversal.interface_items ds)
     in
     let required =
       (* Only peers need a contract before implementation inference. For a
          singleton, let the implementation establish applicative identities
-         and validate generated blocks before elaborating its interface. *)
-      match (input.signature_only, interface, env.modules.scc_peers) with
-      | true, _, _ -> Some (signature declarations)
-      | false, Some ds, Cons _ -> Some (signature ds)
+         and validate generated blocks before elaborating its interface.
+         When a pre-checked interface is supplied, use it directly without
+         re-elaborating the .stagi AST. *)
+      match (input.signature_only, prechecked, interface, env.modules.scc_peers) with
+      | true, _, _, _ -> Some (signature declarations)
+      | false, Some spec, _, _ -> Some spec
+      | false, None, Some ds, Cons _ -> Some (signature ds)
       | _ -> None
     in
     let header =
@@ -668,15 +700,32 @@ let check_scc implicit_imports members =
           Seal.check env (emit env.modules.origin) schedule api spec ds
         in
         let public =
-          match (interface, required) with
-          | Some ds, Some spec -> seal spec ds
+          match (prechecked, interface, required) with
+          | Some spec, Some ds, _ ->
+            Seal.check_prechecked env (emit env.modules.origin) input.first_span schedule api spec ds
+          | Some spec, None, _ ->
+            Seal.check_prechecked env (emit env.modules.origin) input.first_span schedule api spec []
+          | None, Some ds, Some spec -> seal spec ds
           | _ -> api
         in
         let finish resolve =
           let checked =
-            match interface with
-            | None -> public
-            | Some ds ->
+            match (prechecked, interface) with
+            | None, None -> public
+            | Some _, None ->
+              let scope = Scope.with_peers env peers.* in
+              Exception_views.check scope.modules.imports scope.modules.parents public;
+              public
+            | Some _, Some ds ->
+              let load _ =
+                let keep x = x in
+                Signature_map.apply keep keep resolve api
+              in
+              let scope = Scope.with_peers env peers.* in
+              Generated.check scope load expanded ds;
+              Exception_views.check scope.modules.imports scope.modules.parents public;
+              public
+            | None, Some ds ->
               let load _ =
                 let keep x = x in
                 Signature_map.apply keep keep resolve api
@@ -747,11 +796,64 @@ let check_scc implicit_imports members =
   in
   let prepared = List.map force reserved in
   peers.* <- List.map (fun item -> match item with _, view, _, _ -> view) prepared;
-  (match first.scope.modules.scc_peers with
-   | [] -> ()
-   | others ->
+  let has_prechecked =
+    List.exists (fun (m : member) -> Core.Option.is_some m.prechecked_interface) members
+  in
+  (match (first.scope.modules.scc_peers, has_prechecked) with
+   | [], false -> ()
+   | others, false ->
      Recursive_types.check_sealed first.scope.modules.layouts
-       (Cons (Box.make (first.scope.file_owner, others))));
+       (Cons (Box.make (first.scope.file_owner, others)))
+   | others, true ->
+     let local_owners = Cons (Box.make (first.scope.file_owner, others)) in
+     let is_local owner = List.mem (List.equal String.equal) owner local_owners in
+     let mentions_local (root : S.t) =
+       let found = Ptr.make false in
+       let check_ty ty =
+         match found.* with
+         | true -> ()
+         | false ->
+           Types.Ty.iter
+             (fun node ->
+                match (found.*, Types.Ty.view node) with
+                | false, Types.Ty.Named (id, _) ->
+                  (match is_local id.owner with true -> found.* <- true | false -> ())
+                | _ -> ())
+             ty
+       in
+       let check_decl (d : S.declaration) =
+         match d.definition with
+         | S.Abstract | S.Unsized -> ()
+         | S.Alias rhs -> check_ty rhs
+         | S.Record fs -> List.iter (fun (f : S.field) -> check_ty f.field_ty) fs
+         | S.Variant cs ->
+           List.iter (fun (c : S.constructor) -> List.iter check_ty (S.argument_types c)) cs
+       in
+       let visit (api : S.t) =
+         match found.* with
+         | true -> ()
+         | false ->
+           List.iter check_decl api.declarations;
+           List.iter
+             (fun pair ->
+                match pair with
+                | _, {S.sharing = S.View; api = child} -> visit child
+                | _ -> ())
+             api.modules
+       in
+       visit root;
+       found.*
+     in
+     let relevant_imports =
+       List.filter_map
+         (fun (imp : Imports.t) ->
+            match mentions_local imp.api with
+            | true -> Some imp.path
+            | false -> None)
+         first.scope.modules.imports
+     in
+     Recursive_types.check_sealed first.scope.modules.layouts
+       (List.append local_owners relevant_imports));
   let rebase (scope : Scope.t) =
     match scope.modules.scc_peers with
     | [] -> scope

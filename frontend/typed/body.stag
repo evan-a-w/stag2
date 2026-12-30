@@ -1,5 +1,5 @@
 module Ty = Types.Ty
-
+module S = Types.Signature
 module List = Core.List
 
 type file_types = Core.Map.t[Names.Binder.t, Source.Span.t * Names.Binder.t, gc]
@@ -28,12 +28,33 @@ type functor_definition = {
    name. It participates in execution without defining a source identity. *)
 type origin = Definition of Names.Binder.scope | Coercion of Names.Binder.scope
 
+type kind = Implementation | Interface
+
+type mismatch =
+  | Value_binder of list[string] * string
+  | Value_access of list[string] * string
+  | Value_frame of list[string] * string
+  | Constructor_tag of list[string] * string * string
+  | Exception_tag of list[string] * string
+  | Missing_declaration of list[string] * string
+  | Missing_module of list[string] * string
+
+type compatibility = {
+  compatible : bool;
+  exports_functor : bool;
+  mismatches : list[mismatch];
+}
+
 type functors = {
   definitions : list[functor_definition];
   instances : list[Types.Signature.t];
 }
 
 type t = {
+  kind : kind;
+  next_slot : int;
+  interface_identity : option[Ty.identity];
+  interface_compatibility : option[compatibility];
   layouts : Types.Signature.layout_table;
   prelude : option[box[t]];
   libraries : list[t];
@@ -51,6 +72,10 @@ type t = {
 }
 
 let create
+    kind
+    next_slot
+    interface_identity
+    interface_compatibility
     public_root
     layouts
     prelude
@@ -64,6 +89,10 @@ let create
     exports
     functors
     declaration_modes = {
+  kind = kind;
+  next_slot = next_slot;
+  interface_identity = interface_identity;
+  interface_compatibility = interface_compatibility;
   public_root = public_root;
   layouts = layouts;
   prelude = prelude;
@@ -79,6 +108,157 @@ let create
   benchmarks = benchmarks;
   exports = exports;
 }
+
+let kind t = t.kind
+let next_slot t = t.next_slot
+let interface_identity t = t.interface_identity
+let interface_compatibility t = t.interface_compatibility
+let interface_compatible t =
+  match t.interface_compatibility with
+  | Some c -> c.compatible
+  | None -> false
+
+let signature_exports_functor (root : S.t) =
+  let seen = Ptr.make Core.Map.empty in
+  let visit (api : S.t) =
+    match Core.Map.mem S.compare seen.* api.identity with
+    | true -> false
+    | false ->
+      seen.* <- Core.Map.add S.compare seen.* api.identity ();
+      match Core.Option.is_some api.arrow with
+      | true -> true
+      | false ->
+        List.exists
+          (fun pair -> match pair with _, child -> visit child.S.api)
+          api.modules
+  in
+  visit root
+
+let exports_functor t = signature_exports_functor t.exports
+
+let check_interface_compatibility (iface_api : S.t) (impl_api : S.t) =
+  let mismatches = Ptr.make [] in
+  let add m = mismatches.* <- Cons (Box.make (m, mismatches.*)) in
+  let same_access a b =
+    match (a, b) with
+    | S.Immutable, S.Immutable
+    | S.Mutable, S.Mutable
+    | S.Read_only, S.Read_only
+    | S.Read_only_mut, S.Read_only_mut -> true
+    | _ -> false
+  in
+  let same_opt_binder a b =
+    match (a, b) with
+    | None, None -> true
+    | Some x, Some y -> Names.Binder.equal x y
+    | _ -> false
+  in
+  let same_frame (a : S.sealed_frame) (b : S.sealed_frame) =
+    match Names.Binder.equal a.frame_id b.frame_id with
+    | false -> false
+    | true ->
+      match same_opt_binder a.free b.free with
+      | false -> false
+      | true -> same_opt_binder a.copy b.copy
+  in
+  let check_aligned name_of missing check xs ys =
+    let aligned a b =
+      match (a, b) with
+      | [], [] -> true
+      | Cons *(x, xt), Cons *(y, yt) ->
+        (match String.equal (name_of x) (name_of y) with
+         | true -> aligned xt yt
+         | false -> false)
+      | _ -> false
+    in
+    match aligned xs ys with
+    | true ->
+      let _ = List.iter2 check xs ys in
+      ()
+    | false ->
+      List.iter
+        (fun x ->
+           let key = name_of x in
+           match List.find (fun y -> String.equal (name_of y) key) ys with
+           | None -> missing x
+           | Some y -> check x y)
+        xs
+  in
+  let visit prefix (iface : S.t) (impl : S.t) =
+    let check_value (iv : S.value) (mv : S.value) =
+      (match Names.Binder.equal iv.binder mv.binder with
+       | true -> ()
+       | false -> add (Value_binder (prefix, iv.binder.name)));
+      (match same_access iv.access mv.access with
+       | true -> ()
+       | false -> add (Value_access (prefix, iv.binder.name)));
+      match List.equal same_frame iv.sealed_frames mv.sealed_frames with
+      | true -> ()
+      | false -> add (Value_frame (prefix, iv.binder.name))
+    in
+    check_aligned
+      (fun (v : S.value) -> v.binder.name)
+      (fun (iv : S.value) -> add (Value_binder (prefix, iv.binder.name)))
+      check_value
+      iface.values
+      impl.values;
+    let check_decl (id_decl : S.declaration) (md_decl : S.declaration) =
+      match (id_decl.definition, md_decl.definition) with
+      | S.Variant ics, S.Variant mcs ->
+        check_aligned
+          (fun (c : S.constructor) -> c.tag.name)
+          (fun (ic : S.constructor) -> add (Constructor_tag (prefix, id_decl.id.name, ic.tag.name)))
+          (fun (ic : S.constructor) (mc : S.constructor) ->
+             match Names.Binder.equal ic.tag mc.tag with
+             | true -> ()
+             | false -> add (Constructor_tag (prefix, id_decl.id.name, ic.tag.name)))
+          ics
+          mcs
+      | S.Variant ics, _ ->
+        List.iter
+          (fun (ic : S.constructor) -> add (Constructor_tag (prefix, id_decl.id.name, ic.tag.name)))
+          ics
+      | _ -> ()
+    in
+    check_aligned
+      (fun (d : S.declaration) -> d.id.name)
+      (fun (id_decl : S.declaration) -> add (Missing_declaration (prefix, id_decl.id.name)))
+      check_decl
+      iface.declarations
+      impl.declarations;
+    let check_exn (ie : S.constructor) (me : S.constructor) =
+      match Names.Binder.equal ie.tag me.tag with
+      | true -> ()
+      | false -> add (Exception_tag (prefix, ie.tag.name))
+    in
+    check_aligned
+      (fun (c : S.constructor) -> c.tag.name)
+      (fun (ie : S.constructor) -> add (Exception_tag (prefix, ie.tag.name)))
+      check_exn
+      iface.exceptions
+      impl.exceptions;
+    let check_child ipair mpair =
+      match (ipair, mpair) with
+      | (label, ichild), (_, mchild) ->
+        match (ichild.S.sharing, ichild.S.api.application) with
+        | S.View, _ | S.Alias_of, (S.Projected _ | S.Instance (_, _)) ->
+          visit (List.append prefix [label]) ichild.api mchild.S.api
+        | _ -> ()
+    in
+    check_aligned
+      (fun pair -> match pair with label, _ -> label)
+      (fun pair -> match pair with label, _ -> add (Missing_module (prefix, label)))
+      check_child
+      iface.modules
+      impl.modules
+  in
+  visit [] iface_api impl_api;
+  let ms = List.rev mismatches.* in
+  {
+    compatible = (match ms with [] -> true | Cons _ -> false);
+    exports_functor = signature_exports_functor iface_api;
+    mismatches = ms;
+  }
 
 let identity t = t.identity
 let mode_owner t = t.mode_owner
@@ -254,6 +434,11 @@ let linked_bindings bodies selected =
   in
   reachable bindings true roots
 
+type path_entry = {
+  impl : option[Ty.identity * option[Ty.identity] * bool];
+  iface : option[Ty.identity];
+}
+
 let validate bodies =
   let same_prelude b =
     match (prelude bodies, b.prelude) with
@@ -266,9 +451,39 @@ let validate bodies =
     match remaining with
     | [] -> Some seen
     | Cons *(b, rest) ->
-      match Core.Map.mem compare seen (path b) with
-      | true -> None
-      | false -> build (Core.Map.add compare seen (path b) b.identity) rest
+      let p = path b in
+      let entry =
+        match Core.Map.find compare seen p with
+        | Some e -> e
+        | None -> {impl = None; iface = None}
+      in
+      let next_entry =
+        match b.kind with
+        | Implementation ->
+          let compat = interface_compatible b in
+          (match (entry.impl, entry.iface) with
+           | Some _, _ -> None
+           | None, None -> Some {entry with impl = Some (b.identity, b.interface_identity, compat)}
+           | None, Some iface_id ->
+             match b.interface_identity with
+             | Some id ->
+               (match Ty.same_identity id iface_id with
+                | true -> Some {entry with impl = Some (b.identity, b.interface_identity, compat)}
+                | false -> None)
+             | None -> None)
+        | Interface ->
+          (match (entry.iface, entry.impl) with
+           | Some _, _ -> None
+           | None, None -> Some {entry with iface = Some b.identity}
+           | None, Some (_, Some id, _) ->
+             (match Ty.same_identity id b.identity with
+              | true -> Some {entry with iface = Some b.identity}
+              | false -> None)
+           | None, Some (_, None, _) -> None)
+      in
+      match next_entry with
+      | None -> None
+      | Some updated -> build (Core.Map.add compare seen p updated) rest
   in
   match build Core.Map.empty bodies with
   | None -> false
@@ -276,7 +491,24 @@ let validate bodies =
     let present key =
       match Core.Map.find compare table (Ty.owner key) with
       | None -> false
-      | Some identity -> Ty.same_identity identity key
+      | Some entry ->
+        let matches_impl =
+          match entry.impl with
+          | None -> false
+          | Some (id, iface_opt, compat) ->
+            match Ty.same_identity id key with
+            | true -> true
+            | false ->
+              match (compat, iface_opt) with
+              | true, Some iid -> Ty.same_identity iid key
+              | _ -> false
+        in
+        match matches_impl with
+        | true -> true
+        | false ->
+          match entry.iface with
+          | Some iid -> Ty.same_identity iid key
+          | None -> false
     in
     List.for_all
       (fun b ->
@@ -297,6 +529,10 @@ module Codec = struct
   let scoped_bindings (t : t) = t.bindings
 
   let restore
+      kind
+      next_slot
+      interface_identity
+      interface_compatibility
       public_root
       layouts
       prelude
@@ -310,6 +546,10 @@ module Codec = struct
       exports
       functors
       declaration_modes = {
+    kind = kind;
+    next_slot = next_slot;
+    interface_identity = interface_identity;
+    interface_compatibility = interface_compatibility;
     public_root = public_root;
     layouts = layouts;
     prelude = prelude;

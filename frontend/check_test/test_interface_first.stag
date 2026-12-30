@@ -1,0 +1,625 @@
+module L = Core.List
+module B = Typed.Body
+module Codec = Typed.Codec
+module Checker = Check.Checker
+module Ty = Types.Ty
+module G = Mode.Graph
+module S = Types.Signature
+
+let make_snap name src =
+  Source.Snapshot.create (Source.File_id.create "." name) src
+
+let unwrap result =
+  match result with
+  | Ok v -> v
+  | Error ds ->
+    raise (Failure (Core.String.concat "\n" (L.map Source.Diagnostic.message ds)))
+
+let check_iface name imports src =
+  let snap = make_snap (String.append name ".stagi") src in
+  (snap, unwrap (Checker.check_interface [name] imports (Syntax.Parser.parse_interface snap)))
+
+let check_impl name imports src iface =
+  let snap = make_snap (String.append name ".stag") src in
+  (snap, unwrap (Checker.check_against [name] imports (Syntax.Parser.parse snap) iface))
+
+let check_plain name imports src =
+  let snap = make_snap (String.append name ".stag") src in
+  (snap, unwrap (Checker.check [name] imports (Syntax.Parser.parse snap) None))
+
+let round_trip_with snaps enc_deps dec_deps bodies =
+  let digest _ = Core.String.make 64 '0' in
+  let resolve (fid : Source.File_id.t) =
+    L.assoc String.equal (Source.File_id.path fid) snaps
+  in
+  let bytes = Codec.encode_group digest enc_deps bodies in
+  let env = {
+    Codec.digest = digest;
+    prelude = (fun _ -> Some (Checker.prelude ()));
+    core = Checker.ensure_core_component;
+    deps = dec_deps;
+    snapshots = Checker.snapshot_resolver resolve;
+  } in
+  match Codec.decode_group env (L.map B.path bodies) bytes with
+  | Ok decoded -> decoded
+  | Error msg -> raise (Failure msg)
+
+let round_trip snaps deps bodies = round_trip_with snaps deps deps bodies
+
+let round_trip_one snaps deps body =
+  match round_trip snaps deps [body] with
+  | [one] -> one
+  | _ -> raise (Failure "expected one decoded body")
+
+let round_trip_one_with snaps enc_deps dec_deps body =
+  match round_trip_with snaps enc_deps dec_deps [body] with
+  | [one] -> one
+  | _ -> raise (Failure "expected one decoded body")
+
+let show_mismatch (m : B.mismatch) =
+  match m with
+  | B.Value_binder (path, name) ->
+    String.concat ":" (L.append ["value-binder"] (L.append path [name]))
+  | B.Value_access (path, name) ->
+    String.concat ":" (L.append ["value-access"] (L.append path [name]))
+  | B.Value_frame (path, name) ->
+    String.concat ":" (L.append ["value-frame"] (L.append path [name]))
+  | B.Constructor_tag (path, ty_name, ctor_name) ->
+    String.concat ":" (L.append ["ctor-tag"] (L.append path [ty_name; ctor_name]))
+  | B.Exception_tag (path, name) ->
+    String.concat ":" (L.append ["exn-tag"] (L.append path [name]))
+  | B.Missing_declaration (path, name) ->
+    String.concat ":" (L.append ["missing-decl"] (L.append path [name]))
+  | B.Missing_module (path, name) ->
+    String.concat ":" (L.append ["missing-mod"] (L.append path [name]))
+
+let%expect_test "distinct identities, validation truth table, and codec round-trip decoding bar against foo_iface alone" =
+  let foo_stagi = {|
+    type t
+    type u = int * t
+    type rec_t = {x : int; y : string}
+    type var_t = Empty | Pair of int * string
+    exception Boom of int
+    val answer : int
+    val id : 'a -> 'a
+    val mut counter : int
+    val make_t : int -> t
+    val read_u : u -> int
+    val make_rec : int -> string -> rec_t
+    val bump : unit -> int
+    val fail_with : int -> int
+    val catch_boom : (unit -> int) -> int
+  |} in
+  let foo_stag = {|
+    (* Private declarations before public ones verify zero binder slot collisions. *)
+    type private_t = int
+    type private_v = PrivA | PrivB
+    exception Private_exn
+    let private_helper = 100
+    let mut private_mut = 7
+
+    type t = {inner : int}
+    type u = int * t
+    type rec_t = {x : int; y : string}
+    type var_t = Empty | Pair of int * string
+    exception Boom of int
+    let answer = 42
+    let id x = x
+    let mut counter = 10
+    let make_t n = {inner = Int.add n private_helper}
+    let read_u p = match p with a, b -> Int.add a b.inner
+    let make_rec x y = {x = x; y = y}
+    let bump (_ : unit) =
+      counter <- Int.add counter 1;
+      Int.add counter private_mut
+    let fail_with n = raise (Boom n)
+    let catch_boom f =
+      match f () with
+      | n -> n
+      | exception Boom k -> k
+  |} in
+  let bar_stag = {|
+    let v1 = Foo.answer
+    let v2 = Foo.id 99
+    let v3 = Foo.read_u (1, Foo.make_t 2)
+    let v4 = (Foo.make_rec 3 "hi").x
+    let v5 = match Foo.Pair (4, "ok") with Foo.Empty -> 0 | Foo.Pair (n, _) -> n
+    let v6 = Foo.counter <- Int.add Foo.counter 5; Foo.bump ()
+    let v7 = match Foo.fail_with 11 with n -> n | exception Foo.Boom k -> k
+    let v8 = Foo.catch_boom (fun (_ : unit) -> raise (Foo.Boom 13))
+  |} in
+  (match check_iface "Foo" [] foo_stagi with
+   | foo_stagi_snap, foo_iface ->
+     match check_impl "Foo" [] foo_stag foo_iface with
+     | foo_stag_snap, foo_impl ->
+       match check_plain "Bar" [foo_iface] bar_stag with
+       | bar_stag_snap, bar_impl ->
+        (* Distinct Ty.identity and Mode.Graph.owner between foo_iface and foo_impl *)
+        let same_ty_id = Ty.same_identity (B.identity foo_iface) (B.identity foo_impl) in
+        let same_mode_id = G.same_owner (B.mode_owner foo_iface) (B.mode_owner foo_impl) in
+        let iface_id_matches =
+          match B.interface_identity foo_impl with
+          | Some id -> Ty.same_identity id (B.identity foo_iface)
+          | None -> false
+        in
+        let iface_kind_ok =
+          match (B.kind foo_iface, B.kind foo_impl, B.kind bar_impl) with
+          | B.Interface, B.Implementation, B.Implementation -> true
+          | _ -> false
+        in
+        print_endline (String.append "same_ty_id=" (Core.Bool.to_string same_ty_id));
+        print_endline (String.append "same_mode_id=" (Core.Bool.to_string same_mode_id));
+        print_endline (String.append "iface_id_matches=" (Core.Bool.to_string iface_id_matches));
+        print_endline (String.append "iface_kind_ok=" (Core.Bool.to_string iface_kind_ok));
+        print_endline (String.append "compatible=" (Core.Bool.to_string (B.interface_compatible foo_impl)));
+        print_endline (String.append "exports_functor=" (Core.Bool.to_string (B.exports_functor foo_iface)));
+        (* Validation truth table *)
+        match check_iface "Foo" [] foo_stagi with
+        | _, stale_iface ->
+          match check_impl "Foo" [] foo_stag stale_iface with
+          | _, foo_impl_v2 ->
+            let foo_trad =
+              unwrap (Checker.check ["Foo"] [] (Syntax.Parser.parse foo_stag_snap)
+                        (Some (Syntax.Parser.parse_interface foo_stagi_snap)))
+            in
+            print_endline (String.append "val_iface_bar=" (Core.Bool.to_string (B.validate [foo_iface; bar_impl])));
+            print_endline (String.append "val_impl_bar=" (Core.Bool.to_string (B.validate [foo_impl; bar_impl])));
+            print_endline (String.append "val_iface_impl=" (Core.Bool.to_string (B.validate [foo_iface; foo_impl])));
+            print_endline (String.append "val_all=" (Core.Bool.to_string (B.validate [foo_iface; foo_impl; bar_impl])));
+            print_endline (String.append "val_stale_pair=" (Core.Bool.to_string (B.validate [stale_iface; foo_impl])));
+            print_endline (String.append "val_wrong_impl_bar=" (Core.Bool.to_string (B.validate [foo_impl_v2; bar_impl])));
+            print_endline (String.append "val_trad_bar=" (Core.Bool.to_string (B.validate [foo_trad; bar_impl])));
+            print_endline (String.append "val_dup_impl=" (Core.Bool.to_string (B.validate [foo_impl; foo_impl])));
+            print_endline (String.append "val_dup_iface=" (Core.Bool.to_string (B.validate [foo_iface; foo_iface])));
+            (* Codec round-trip: decode bar against foo_iface ALONE (no foo_impl!) *)
+            let snaps = [
+              ("Foo.stagi", foo_stagi_snap);
+              ("Foo.stag", foo_stag_snap);
+              ("Bar.stag", bar_stag_snap);
+            ] in
+            let foo_iface_rt = round_trip_one snaps [] foo_iface in
+            let bar_impl_rt = round_trip_one_with snaps [foo_iface] [foo_iface_rt] bar_impl in
+            let foo_impl_rt = round_trip_one_with snaps [foo_iface] [foo_iface_rt] foo_impl in
+            print_endline (String.append "rt_compatible=" (Core.Bool.to_string (B.interface_compatible foo_impl_rt)));
+            print_endline (String.append "rt_validate_linked=" (Core.Bool.to_string (B.validate [foo_impl_rt; bar_impl_rt])));
+            (* Check nested modules, variant tags, exception tags, and value binders all match *)
+            let check_no_collisions (body : B.t) =
+              let seen = Ptr.make Core.Map.empty in
+              let visit (b : Typed.Expr.binding) =
+                match b.name with
+                | None -> ()
+                | Some id ->
+                  (match Core.Map.mem Names.Binder.compare seen.* id with
+                   | true -> raise (Failure (String.append "Duplicate binder slot: " id.name))
+                   | false -> seen.* <- Core.Map.add Names.Binder.compare seen.* id ())
+              in
+              L.iter visit (B.bindings body)
+            in
+            check_no_collisions foo_impl;
+            check_no_collisions foo_impl_rt;
+            print_endline "no_binder_collisions=true");
+  [%expect {|
+    same_ty_id=false
+    same_mode_id=false
+    iface_id_matches=true
+    iface_kind_ok=true
+    compatible=true
+    exports_functor=false
+    val_iface_bar=true
+    val_impl_bar=true
+    val_iface_impl=true
+    val_all=true
+    val_stale_pair=false
+    val_wrong_impl_bar=false
+    val_trad_bar=false
+    val_dup_impl=false
+    val_dup_iface=false
+    rt_compatible=true
+    rt_validate_linked=true
+    no_binder_collisions=true
+  |}]
+
+let%expect_test "post-seal compatibility detects mut-to-val downgrade, include re-exports, and exported functors" =
+  let snd pair = match pair with _, x -> x in
+  (* 1. let mut sealed as val -> S.Immutable downgraded to S.Read_only *)
+  let mut_iface = snd (check_iface "MutDown" [] "val x : int") in
+  let mut_impl = snd (check_impl "MutDown" [] "let mut x = 1" mut_iface) in
+  let show_compat label body =
+    match B.interface_compatibility body with
+    | None -> print_endline (String.append label ":none")
+    | Some c ->
+      let ms = String.concat "," (L.map show_mismatch c.mismatches) in
+      print_endline
+        (String.concat ""
+           [label; ":compat="; Core.Bool.to_string c.compatible;
+            ",functor="; Core.Bool.to_string c.exports_functor;
+            ",mismatches=["; ms; "]"])
+  in
+  show_compat "mut_downgrade" mut_impl;
+  (* High #2: incompatible impl must NOT satisfy a consumer depending on mut_iface *)
+  let mut_bar = snd (check_plain "MutBar" [mut_iface] "let y = MutDown.x") in
+  print_endline (String.append "val_incompat_impl_bar=" (Core.Bool.to_string (B.validate [mut_impl; mut_bar])));
+  print_endline (String.append "val_incompat_iface_impl=" (Core.Bool.to_string (B.validate [mut_iface; mut_impl])));
+
+  (* 2. Re-exported exception, val mut, and public variant via module alias sealed to a view *)
+  let base = snd (check_plain "Base" [] {|
+    type v = A | B of int
+    exception E of int
+    let mut m = 5
+    let ok_val = 42
+  |}) in
+  let re_iface = snd (check_iface "Reexp" [base] {|
+    module Nested : sig
+      type v = A | B of int
+      exception E of int
+      val mut m : int
+      val ok_val : int
+    end
+  |}) in
+  let re_impl = snd (check_impl "Reexp" [base] "module Nested = Base" re_iface) in
+  show_compat "alias_reexport" re_impl;
+
+  (* 3. Exported functor flagged in both top-level and deeply nested module *)
+  let func_iface = snd (check_iface "FuncMod" [] {|
+    module type S = sig val x : int end
+    module F (X : S) : sig val y : int end
+    val plain : int
+  |}) in
+  let func_impl = snd (check_impl "FuncMod" [] {|
+    module type S = sig val x : int end
+    module F (X : S) = struct let y = Int.add X.x 1 end
+    let plain = 7
+  |} func_iface) in
+  show_compat "functor_export" func_impl;
+  print_endline (String.append "iface_exports_functor=" (Core.Bool.to_string (B.exports_functor func_iface)));
+  let deep_func_iface = snd (check_iface "DeepFunc" [] {|
+    module type S = sig val x : int end
+    module Outer : sig
+      module Inner : sig
+        module F (X : S) : sig val y : int end
+      end
+    end
+  |}) in
+  let deep_func_impl = snd (check_impl "DeepFunc" [] {|
+    module type S = sig val x : int end
+    module Outer = struct
+      module Inner = struct
+        module F (X : S) = struct let y = X.x end
+      end
+    end
+  |} deep_func_iface) in
+  show_compat "deep_functor_export" deep_func_impl;
+  print_endline (String.append "deep_iface_exports_functor=" (Core.Bool.to_string (B.exports_functor deep_func_iface)));
+  (* Codec preserves mismatch list and functor flag *)
+  let snaps = [
+    ("MutDown.stagi", make_snap "MutDown.stagi" "val x : int");
+    ("MutDown.stag", make_snap "MutDown.stag" "let mut x = 1");
+  ] in
+  let mut_iface_rt = round_trip_one snaps [] mut_iface in
+  let mut_impl_rt = round_trip_one_with snaps [mut_iface] [mut_iface_rt] mut_impl in
+  show_compat "mut_downgrade_rt" mut_impl_rt;
+  [%expect {|
+    mut_downgrade:compat=false,functor=false,mismatches=[value-binder:x,value-access:x]
+    val_incompat_impl_bar=false
+    val_incompat_iface_impl=true
+    alias_reexport:compat=false,functor=false,mismatches=[value-binder:Nested:m,ctor-tag:Nested:v:A,ctor-tag:Nested:v:B,exn-tag:Nested:E]
+    functor_export:compat=true,functor=true,mismatches=[]
+    iface_exports_functor=true
+    deep_functor_export:compat=true,functor=true,mismatches=[]
+    deep_iface_exports_functor=true
+    mut_downgrade_rt:compat=false,functor=false,mismatches=[value-binder:x,value-access:x]
+  |}]
+
+let%expect_test "cross-file mode graphs survive Codec round-trip when bar decodes against foo_iface alone" =
+  let foo_stagi = {|
+    val read_local : ptr[int] @ local -> int
+    val make_portable : int @ portable -> (int -> int) @ portable @@ portable
+    val read_ro : ptr[int] @ read_only -> int
+    val id_mode : ptr[int] @ 'm -> ptr[int] @ exclave('m)
+  |} in
+  let foo_stag = {|
+    let read_local (p : ptr[int] @ local) = p.*
+    let make_portable (n : int @ portable) = fun k -> Int.add n k
+    let read_ro (p : ptr[int] @ read_only) = p.*
+    let id_mode p = p
+  |} in
+  let bar_ok_stag = {|
+    let test_modes (_ : unit) =
+      let mut x = 20 in
+      let a = Foo.read_local &x in
+      let f @ portable = Foo.make_portable 2 in
+      let p = Ptr.make 15 in
+      let b = Foo.read_ro (p : ptr[int] @ read_only) in
+      let q = Foo.id_mode p in
+      Int.add a (Int.add (f 3) (Int.add b q.*))
+  |} in
+  let bar_bad_escape = {|
+    let bad (_ : unit) =
+      let mut x = 1 in
+      let escaped @ global = Foo.id_mode &x in
+      escaped
+  |} in
+  (match check_iface "Foo" [] foo_stagi with
+   | foo_stagi_snap, foo_iface ->
+     let snaps0 = [("Foo.stagi", foo_stagi_snap)] in
+     let foo_iface_rt = round_trip_one snaps0 [] foo_iface in
+     match check_plain "Bar" [foo_iface_rt] bar_ok_stag with
+     | bar_snap, bar_impl ->
+       let snaps = [("Foo.stagi", foo_stagi_snap); ("Bar.stag", bar_snap)] in
+       (* Decode bar against foo_iface_rt ALONE (foo.stag not even checked yet!) *)
+       let bar_impl_rt = round_trip_one snaps [foo_iface_rt] bar_impl in
+       (* Verify invalid mode usage is still rejected against decoded foo_iface_rt *)
+       let bad_snap = make_snap "BadBar.stag" bar_bad_escape in
+       let bad_rejected =
+         match Checker.check ["BadBar"] [foo_iface_rt] (Syntax.Parser.parse bad_snap) None with
+         | Ok _ -> false
+         | Error _ -> true
+       in
+       (* Now check foo.stag independently against foo_iface_rt and validate [foo_impl; bar_impl_rt] *)
+       match check_impl "Foo" [] foo_stag foo_iface_rt with
+       | foo_stag_snap, foo_impl ->
+         let snaps_all = Cons (Box.make (("Foo.stag", foo_stag_snap), snaps)) in
+         let foo_impl_rt = round_trip_one snaps_all [foo_iface_rt] foo_impl in
+         print_endline (String.append "bad_rejected=" (Core.Bool.to_string bad_rejected));
+         print_endline (String.append "compatible=" (Core.Bool.to_string (B.interface_compatible foo_impl_rt)));
+         print_endline (String.append "linked_valid=" (Core.Bool.to_string (B.validate [foo_impl_rt; bar_impl_rt]))));
+  [%expect {|
+    bad_rejected=true
+    compatible=true
+    linked_valid=true
+  |}]
+
+let%expect_test "recursive .stagi SCC checks implementations independently and catches cross-file abstract layout cycles" =
+  let a_stagi = {|
+    type t = Leaf of int | Node of box[B.u]
+    val eval_t : t -> int
+  |} in
+  let b_stagi = {|
+    type u = Wrap of A.t
+    val eval_u : u -> int
+  |} in
+  let a_stag = {|
+    type t = Leaf of int | Node of box[B.u]
+    let eval_t x =
+      match x with
+      | Leaf n -> n
+      | Node u -> Int.add 1 (B.eval_u u.*)
+  |} in
+  let b_stag = {|
+    type u = Wrap of A.t
+    let eval_u x =
+      match x with
+      | Wrap t -> Int.add 10 (A.eval_t t)
+  |} in
+  let a_stagi_snap = make_snap "A.stagi" a_stagi in
+  let b_stagi_snap = make_snap "B.stagi" b_stagi in
+  let a_stag_snap = make_snap "A.stag" a_stag in
+  let b_stag_snap = make_snap "B.stag" b_stag in
+  let scc_ifaces =
+    unwrap
+      (Checker.check_scc []
+         [
+           {
+             Checker.checking = Checker.Signature;
+             owner = ["A"];
+             tree = Syntax.Parser.parse_interface a_stagi_snap;
+             interface_file = None;
+             prechecked_interface = None;
+           };
+           {
+             Checker.checking = Checker.Signature;
+             owner = ["B"];
+             tree = Syntax.Parser.parse_interface b_stagi_snap;
+             interface_file = None;
+             prechecked_interface = None;
+           };
+         ])
+  in
+  let snaps = [
+    ("A.stagi", a_stagi_snap);
+    ("B.stagi", b_stagi_snap);
+    ("A.stag", a_stag_snap);
+    ("B.stag", b_stag_snap);
+  ] in
+  (match round_trip snaps [] scc_ifaces with
+   | [a_iface; b_iface] ->
+     let a_impl = unwrap (Checker.check_against ["A"] [b_iface] (Syntax.Parser.parse a_stag_snap) a_iface) in
+     let b_impl = unwrap (Checker.check_against ["B"] [a_iface] (Syntax.Parser.parse b_stag_snap) b_iface) in
+     let a_impl_rt = round_trip_one snaps [a_iface; b_iface] a_impl in
+     let b_impl_rt = round_trip_one snaps [a_iface; b_iface] b_impl in
+     print_endline (String.append "a_compat=" (Core.Bool.to_string (B.interface_compatible a_impl_rt)));
+     print_endline (String.append "b_compat=" (Core.Bool.to_string (B.interface_compatible b_impl_rt)));
+     print_endline (String.append "scc_valid=" (Core.Bool.to_string (B.validate [a_impl_rt; b_impl_rt])));
+     (* Infinite by-value layout cycle across abstract A.t and record B.u = {x : A.t} *)
+     let ca_stagi = make_snap "CA.stagi" "type t" in
+     let cb_stagi = make_snap "CB.stagi" "type u = {x : CA.t}" in
+     let ca_stag = make_snap "CA.stag" "type t = {y : CB.u}" in
+     (match unwrap
+              (Checker.check_scc []
+                 [
+                   {Checker.checking = Checker.Signature; owner = ["CA"]; tree = Syntax.Parser.parse_interface ca_stagi; interface_file = None; prechecked_interface = None};
+                   {Checker.checking = Checker.Signature; owner = ["CB"]; tree = Syntax.Parser.parse_interface cb_stagi; interface_file = None; prechecked_interface = None};
+                 ]) with
+      | [ca_iface; cb_iface] ->
+        (match Checker.check_against ["CA"] [cb_iface] (Syntax.Parser.parse ca_stag) ca_iface with
+         | Ok _ -> print_endline "cycle_rejected=false"
+         | Error ds ->
+           let codes = String.concat "," (L.map Source.Diagnostic.code ds) in
+           print_endline (String.append "cycle_rejected=" codes))
+      | _ -> raise (Failure "expected two cycle interfaces"));
+     (* Invalid prechecked interface guards *)
+     let bad_kind =
+       match Checker.check_against ["A"] [] (Syntax.Parser.parse a_stag_snap) a_impl with
+       | Ok _ -> "accepted"
+       | Error ds -> String.concat "," (L.map Source.Diagnostic.code ds)
+     in
+     let bad_path =
+       match Checker.check_against ["Other"] [b_iface] (Syntax.Parser.parse a_stag_snap) a_iface with
+       | Ok _ -> "accepted"
+       | Error ds -> String.concat "," (L.map Source.Diagnostic.code ds)
+     in
+     print_endline (String.append "bad_kind=" bad_kind);
+     print_endline (String.append "bad_path=" bad_path)
+   | _ -> raise (Failure "expected two SCC interfaces"));
+  [%expect {|
+    a_compat=true
+    b_compat=true
+    scc_valid=true
+    cycle_rejected=infinite-layout
+    bad_kind=inconsistent-imports
+    bad_path=inconsistent-imports
+  |}]
+
+let%expect_test "local modules inside expressions do not consume File_implementation reservations" =
+  let foo_stagi = {|
+    module Nested : sig
+      type tag = Alpha | Beta of int
+      exception Nested_exn of int
+      val mut count : int
+    end
+    val run_local : int -> int
+  |} in
+  let foo_stag = {|
+    let run_local n =
+      let module Nested = struct
+        type tag = Alpha | Beta of int
+        exception Nested_exn of int
+        let mut count = n
+        let compute x =
+          count <- Int.add count 1;
+          match raise (Nested_exn (Int.add x count)) with
+          | () -> 0
+          | exception Nested_exn k ->
+            match Beta k with
+            | Alpha -> 0
+            | Beta v -> v
+      end in
+      Nested.compute n
+
+    module Nested = struct
+      type tag = Alpha | Beta of int
+      exception Nested_exn of int
+      let mut count = 10
+    end
+  |} in
+  (match check_iface "Foo" [] foo_stagi with
+   | _, foo_iface ->
+     match check_impl "Foo" [] foo_stag foo_iface with
+     | _, foo_impl ->
+       let seen = Ptr.make Core.Map.empty in
+       let check_dup (b : Typed.Expr.binding) =
+         match b.name with
+         | None -> ()
+         | Some id ->
+           (match Core.Map.mem Names.Binder.compare seen.* id with
+            | true -> raise (Failure (String.append "Duplicate binder: " id.name))
+            | false -> seen.* <- Core.Map.add Names.Binder.compare seen.* id ())
+       in
+       L.iter check_dup (B.bindings foo_impl);
+       print_endline (String.append "local_shadow_compat=" (Core.Bool.to_string (B.interface_compatible foo_impl)));
+       print_endline "local_shadow_no_dups=true");
+  [%expect {|
+    local_shadow_compat=true
+    local_shadow_no_dups=true
+  |}]
+
+let%expect_test "validate_linked_layouts rejects symmetric both-abstract mutual cycles and accepts boxed cycles" =
+  let sa_stagi = make_snap "SA.stagi" "type t" in
+  let sb_stagi = make_snap "SB.stagi" "type u" in
+  let sa_cycle = make_snap "SA.stag" "type t = {y : SB.u}" in
+  let sb_cycle = make_snap "SB.stag" "type u = {x : SA.t}" in
+  let sa_boxed = make_snap "SA.stag" "type t = {y : box[SB.u]}" in
+  (match unwrap
+           (Checker.check_scc []
+              [
+                {Checker.checking = Checker.Signature; owner = ["SA"]; tree = Syntax.Parser.parse_interface sa_stagi; interface_file = None; prechecked_interface = None};
+                {Checker.checking = Checker.Signature; owner = ["SB"]; tree = Syntax.Parser.parse_interface sb_stagi; interface_file = None; prechecked_interface = None};
+              ]) with
+   | [sa_iface; sb_iface] ->
+     let sa_bad = unwrap (Checker.check_against ["SA"] [sb_iface] (Syntax.Parser.parse sa_cycle) sa_iface) in
+     let sb_bad = unwrap (Checker.check_against ["SB"] [sa_iface] (Syntax.Parser.parse sb_cycle) sb_iface) in
+     (match Checker.validate_linked_layouts [sa_bad; sb_bad] with
+      | Ok () -> print_endline "sym_cycle=accepted"
+      | Error ds -> print_endline (String.append "sym_cycle=" (String.concat "," (L.map Source.Diagnostic.code ds))));
+     let sa_ok = unwrap (Checker.check_against ["SA"] [sb_iface] (Syntax.Parser.parse sa_boxed) sa_iface) in
+     (match Checker.validate_linked_layouts [sa_ok; sb_bad] with
+      | Ok () -> print_endline "boxed_cycle=ok"
+      | Error ds -> print_endline (String.append "boxed_cycle=" (String.concat "," (L.map Source.Diagnostic.code ds))))
+   | _ -> raise (Failure "expected two abstract interfaces"));
+  [%expect {|
+    sym_cycle=infinite-layout
+    boxed_cycle=ok
+  |}]
+
+let%expect_test "Typed.Codec v22 rejects owner mismatch, self interface_identity, and inconsistent compatibility" =
+  let module Bin = Source.Binary in
+  let module W = Bin.Writer in
+  let digest _ = Core.String.make 64 '0' in
+  let snd pair = match pair with _, x -> x in
+  let foo_iface = snd (check_iface "Foo" [] "val x : int") in
+  let other_iface = snd (check_iface "Other" [] "val x : int") in
+  let env = {
+    Codec.digest = digest;
+    prelude = (fun _ -> Some (Checker.prelude ()));
+    core = Checker.ensure_core_component;
+    deps = [foo_iface; other_iface];
+    snapshots = Checker.snapshot_resolver (fun _ -> None);
+  } in
+  let probe label payload =
+    match Codec.decode_group env [["Foo"]] payload with
+    | Ok _ -> print_endline (String.append label ":accepted")
+    | Error msg -> print_endline (String.concat "" [label; ":"; msg])
+  in
+  (* 1. owner mismatch: Foo body points interface_identity to Other iface (unit 1) *)
+  let owner_mismatch =
+    Bin.encode digest Bin.Group (fun w ->
+      W.uvarint w 2; W.string w "Foo"; W.string w "Other";
+      W.uvarint w 1; W.uvarint w 1; W.uvarint w 0;
+      W.uvarint w 0;
+      W.uvarint w 2;
+      W.u8 w 3; W.uvarint w 0; (* unit 0: Local 0 = Foo *)
+      W.u8 w 4; W.uvarint w 1; W.uvarint w 1; (* unit 1: External Iface Other *)
+      W.uvarint w 0; W.uvarint w 0; W.uvarint w 0;
+      W.uvarint w 1;
+      W.u8 w 0; W.uvarint w 0;
+      W.u8 w 1; W.uvarint w 1; (* interface_identity = Other *)
+      W.u8 w 1; W.bool w true; W.bool w false; W.uvarint w 0)
+  in
+  probe "owner-mismatch" owner_mismatch;
+  (* 2. self interface_identity: Foo body points interface_identity to Local 0 *)
+  let self_id =
+    Bin.encode digest Bin.Group (fun w ->
+      W.uvarint w 1; W.string w "Foo";
+      W.uvarint w 1; W.uvarint w 1; W.uvarint w 0;
+      W.uvarint w 0;
+      W.uvarint w 1; W.u8 w 3; W.uvarint w 0;
+      W.uvarint w 0; W.uvarint w 0; W.uvarint w 0;
+      W.uvarint w 1;
+      W.u8 w 0; W.uvarint w 0;
+      W.u8 w 1; W.uvarint w 0; (* interface_identity = Local 0 *)
+      W.u8 w 1; W.bool w true; W.bool w false; W.uvarint w 0)
+  in
+  probe "self-id" self_id;
+  (* 3. inconsistent compatibility: Foo body points interface_identity to Foo iface (unit 1),
+        but compatible = true with 1 mismatch *)
+  let bad_compat =
+    Bin.encode digest Bin.Group (fun w ->
+      W.uvarint w 2; W.string w "Foo"; W.string w "x";
+      W.uvarint w 1; W.uvarint w 1; W.uvarint w 0;
+      W.uvarint w 0;
+      W.uvarint w 2;
+      W.u8 w 3; W.uvarint w 0; (* unit 0: Local 0 = Foo *)
+      W.u8 w 4; W.uvarint w 1; W.uvarint w 0; (* unit 1: External Iface Foo *)
+      W.uvarint w 0; W.uvarint w 0; W.uvarint w 0;
+      W.uvarint w 1;
+      W.u8 w 0; W.uvarint w 0;
+      W.u8 w 1; W.uvarint w 1; (* interface_identity = Foo iface *)
+      W.u8 w 1; W.bool w true; W.bool w false;
+      W.uvarint w 1; W.u8 w 0; W.uvarint w 0; W.uvarint w 1)
+  in
+  probe "bad-compat" bad_compat;
+  [%expect {|
+    owner-mismatch:interface_identity owner mismatch
+    self-id:interface_identity cannot equal local identity
+    bad-compat:interface_compatibility flag inconsistent with mismatches
+  |}]

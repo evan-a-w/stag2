@@ -75,7 +75,8 @@ end
 type unit_ref =
   | Unit_prelude
   | Unit_core of string
-  | Unit_external of list[string]
+  | Unit_external_impl of list[string]
+  | Unit_external_iface of list[string]
   | Unit_local of int
 
 type snap_ref =
@@ -2045,7 +2046,50 @@ let write_functor_def (e : enc) w (f : Body.functor_definition) =
   W.option w (write_ast_mty e) f.result;
   W.list w (write_ast_decl e) f.body
 
+let write_mismatch (e : enc) w (m : Body.mismatch) =
+  match m with
+  | Body.Value_binder (path, name) ->
+    W.u8 w 0;
+    write_strs e w path;
+    write_str e w name
+  | Body.Value_access (path, name) ->
+    W.u8 w 1;
+    write_strs e w path;
+    write_str e w name
+  | Body.Constructor_tag (path, ty_name, ctor_name) ->
+    W.u8 w 2;
+    write_strs e w path;
+    write_str e w ty_name;
+    write_str e w ctor_name
+  | Body.Exception_tag (path, name) ->
+    W.u8 w 3;
+    write_strs e w path;
+    write_str e w name
+  | Body.Value_frame (path, name) ->
+    W.u8 w 4;
+    write_strs e w path;
+    write_str e w name
+  | Body.Missing_declaration (path, name) ->
+    W.u8 w 5;
+    write_strs e w path;
+    write_str e w name
+  | Body.Missing_module (path, name) ->
+    W.u8 w 6;
+    write_strs e w path;
+    write_str e w name
+
+let write_compatibility (e : enc) w (c : Body.compatibility) =
+  W.bool w c.compatible;
+  W.bool w c.exports_functor;
+  W.list w (write_mismatch e) c.mismatches
+
 let write_body (e : enc) w (body : Body.t) =
+  (match Body.kind body with
+   | Body.Implementation -> W.u8 w 0
+   | Body.Interface -> W.u8 w 1);
+  W.uvarint w (Body.next_slot body);
+  W.option w (fun w id -> W.uvarint w (unit_of_ty_id e id)) (Body.interface_identity body);
+  W.option w (write_compatibility e) (Body.interface_compatibility body);
   W.bool w (Core.Option.is_some (Body.Codec.prelude body));
   let lib_keys = L.map core_key_of_body (Body.Codec.libraries body) in
   write_strs e w lib_keys;
@@ -2081,8 +2125,9 @@ let finish_tables (e : enc) (local_paths : list[list[string]]) (body_bytes : str
          match u with
          | Unit_prelude -> (0, [], 0)
          | Unit_core k -> (1, [intern_string e k], 0)
-         | Unit_external path -> (2, intern_strings e path, 0)
-         | Unit_local i -> (3, [], i))
+         | Unit_external_impl path -> (2, intern_strings e path, 0)
+         | Unit_local i -> (3, [], i)
+         | Unit_external_iface path -> (4, intern_strings e path, 0))
       (Array.to_list e.units)
   in
   (* 1. string_table *)
@@ -2131,6 +2176,9 @@ let finish_tables (e : enc) (local_paths : list[list[string]]) (body_bytes : str
        | 3, _, idx ->
          W.u8 w 3;
          W.uvarint w idx
+       | 4, xs, _ ->
+         W.u8 w 4;
+         W.list w W.uvarint xs
        | _ -> raise (Failure "Typed.Codec: bad unit_table entry"))
     encoded_units;
   (* 5. binder_table *)
@@ -2206,7 +2254,12 @@ let encode_bodies
     Int.add i 1
   in
   let _ = L.fold_left reg_local 0 bodies in
-  L.iter (fun d -> let _ = register_unit e d (Unit_external (Body.path d)) in ()) dep_bodies;
+  let ext_ref (d : Body.t) =
+    match Body.kind d with
+    | Body.Implementation -> Unit_external_impl (Body.path d)
+    | Body.Interface -> Unit_external_iface (Body.path d)
+  in
+  L.iter (fun d -> let _ = register_unit e d (ext_ref d) in ()) dep_bodies;
   L.iter (register_prelude_and_libs e) bodies;
   L.iter (register_prelude_and_libs e) dep_bodies;
   let body_w = W.create () in
@@ -3873,14 +3926,20 @@ let read_tables (env : decode_env) r =
       read_snap_loop (Int.sub n 1)
   in
   read_snap_loop snap_count;
-  (* Build external dep lookup map *)
+  (* Build external dep lookup maps distinguishing Implementation vs Interface *)
   let cmp_path = L.compare String.compare in
-  let dep_map =
+  match
     L.fold_left
-      (fun acc b -> M.add cmp_path acc (Body.path b) b)
-      M.empty
+      (fun pair b ->
+         match pair with
+         | impls, ifaces ->
+           match Body.kind b with
+           | Body.Implementation -> (M.add cmp_path impls (Body.path b) b, ifaces)
+           | Body.Interface -> (impls, M.add cmp_path ifaces (Body.path b) b))
+      (M.empty, M.empty)
       env.deps
-  in
+  with
+  | dep_impl_map, dep_iface_map ->
   (* 4. unit_table *)
   let unit_count = R.nat r in
   (match Int.gt unit_count (R.remaining r) with
@@ -3906,11 +3965,17 @@ let read_tables (env : decode_env) r =
              {ty_identity = Body.identity c; mode_owner = Body.mode_owner c})
         | 2 ->
           let path = str_list r in
-          (match M.find cmp_path dep_map path with
+          (match M.find cmp_path dep_impl_map path with
            | None -> corrupt "missing external dependency body"
            | Some dep ->
              {ty_identity = Body.identity dep; mode_owner = Body.mode_owner dep})
         | 3 -> get_arr local_units (R.nat r) "local unit index out of bounds"
+        | 4 ->
+          let path = str_list r in
+          (match M.find cmp_path dep_iface_map path with
+           | None -> corrupt "missing external interface body"
+           | Some dep ->
+             {ty_identity = Body.identity dep; mode_owner = Body.mode_owner dep})
         | _ -> corrupt "invalid unit_table tag"
       in
       Array.push units info;
@@ -4204,7 +4269,78 @@ let read_tables (env : decode_env) r =
      d_tys = tys;
    })
 
+let read_mismatch (d : dec) r : Body.mismatch =
+  match R.u8 r with
+  | 0 ->
+    let path = read_strs d r in
+    let name = read_str d r in
+    Body.Value_binder (path, name)
+  | 1 ->
+    let path = read_strs d r in
+    let name = read_str d r in
+    Body.Value_access (path, name)
+  | 2 ->
+    let path = read_strs d r in
+    let ty_name = read_str d r in
+    let ctor_name = read_str d r in
+    Body.Constructor_tag (path, ty_name, ctor_name)
+  | 3 ->
+    let path = read_strs d r in
+    let name = read_str d r in
+    Body.Exception_tag (path, name)
+  | 4 ->
+    let path = read_strs d r in
+    let name = read_str d r in
+    Body.Value_frame (path, name)
+  | 5 ->
+    let path = read_strs d r in
+    let name = read_str d r in
+    Body.Missing_declaration (path, name)
+  | 6 ->
+    let path = read_strs d r in
+    let name = read_str d r in
+    Body.Missing_module (path, name)
+  | _ -> corrupt "invalid Body.mismatch tag"
+
+let read_compatibility (d : dec) r : Body.compatibility =
+  let compatible = R.bool r in
+  let exports_functor = R.bool r in
+  let mismatches = R.list r (read_mismatch d) in
+  {Body.compatible = compatible; exports_functor = exports_functor; mismatches = mismatches}
+
 let read_body public_root (env : decode_env) (d : dec) (local_info : unit_info) r : Body.t =
+  let kind =
+    match R.u8 r with
+    | 0 -> Body.Implementation
+    | 1 -> Body.Interface
+    | _ -> corrupt "invalid Body.kind tag"
+  in
+  let next_slot = R.nat r in
+  let interface_identity =
+    R.option
+      r
+      (fun r ->
+         let u = get_arr d.d_units (R.nat r) "interface_identity unit out of bounds" in
+         u.ty_identity)
+  in
+  let interface_compatibility = R.option r (read_compatibility d) in
+  (match (kind, interface_identity, interface_compatibility) with
+   | Body.Interface, Some _, _ | Body.Interface, _, Some _ ->
+     corrupt "interface body cannot have interface_identity or compatibility"
+   | Body.Implementation, Some _, None | Body.Implementation, None, Some _ ->
+     corrupt "asymmetric interface_identity and interface_compatibility"
+   | Body.Implementation, Some iid, Some c ->
+     (match L.equal String.equal (Ty.owner iid) (Ty.owner local_info.ty_identity) with
+      | true -> ()
+      | false -> corrupt "interface_identity owner mismatch");
+     (match Ty.same_identity iid local_info.ty_identity with
+      | true -> corrupt "interface_identity cannot equal local identity"
+      | false -> ());
+     let expected_compat = match c.mismatches with [] -> true | Cons _ -> false in
+     (match Core.Bool.equal c.compatible expected_compat with
+      | true -> ()
+      | false -> corrupt "interface_compatibility flag inconsistent with mismatches")
+   | Body.Implementation, None, None | Body.Interface, None, None -> ());
   let has_prelude = R.bool r in
   let prelude =
     match has_prelude with
@@ -4249,7 +4385,12 @@ let read_body public_root (env : decode_env) (d : dec) (local_info : unit_info) 
   let instances = R.list r (read_signature d) in
   let functors = {Body.definitions = definitions; instances = instances} in
   let declaration_modes = G.Codec.restore_snapshot (read_mode_scheme d r) in
-  let body = Body.Codec.restore public_root
+  let body = Body.Codec.restore
+    kind
+    next_slot
+    interface_identity
+    interface_compatibility
+    public_root
     layouts
     prelude
     libraries

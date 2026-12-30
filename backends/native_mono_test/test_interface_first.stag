@@ -1,0 +1,437 @@
+module L = Core.List
+module Body = Typed.Body
+module Codec = Typed.Codec
+module Checker = Check.Checker
+
+let make_snap name src =
+  Source.Snapshot.create (Source.File_id.create "." name) src
+
+let unwrap result =
+  match result with
+  | Ok v -> v
+  | Error ds ->
+    raise (Failure (Core.String.concat "\n" (L.map Source.Diagnostic.message ds)))
+
+let round_trip snaps deps bodies =
+  let digest _ = Core.String.make 64 '0' in
+  let resolve (fid : Source.File_id.t) =
+    L.assoc String.equal (Source.File_id.path fid) snaps
+  in
+  let bytes = Codec.encode_group digest deps bodies in
+  let env = {
+    Codec.digest = digest;
+    prelude = (fun _ -> Some (Checker.prelude ()));
+    core = Checker.ensure_core_component;
+    deps = deps;
+    snapshots = Checker.snapshot_resolver resolve;
+  } in
+  match Codec.decode_group env (L.map Body.path bodies) bytes with
+  | Ok decoded -> decoded
+  | Error msg -> raise (Failure msg)
+
+let round_trip_one snaps deps body =
+  match round_trip snaps deps [body] with
+  | [one] -> one
+  | _ -> raise (Failure "expected one decoded body")
+
+let exec_output label bodies =
+  (match Body.validate bodies with
+   | true -> ()
+   | false -> raise (Failure (String.append label ": Body.validate failed")));
+  match Executable.Lower.program bodies with
+  | Error msg -> raise (Failure (String.append label (String.append " lower: " msg)))
+  | Ok prog ->
+    let rep = Interpreter.Run.execute prog in
+    match rep.error with
+    | Some msg -> raise (Failure (String.append label (String.append " interp: " msg)))
+    | None -> rep.output
+
+let lower_native label bodies =
+  (match Body.validate bodies with
+   | true -> ()
+   | false -> raise (Failure (String.append label ": Body.validate failed")));
+  let ir = Native_mono.Mono.program bodies in
+  Native_ir.Verify.verify ir;
+  let _ = Sample.emit false ir in
+  let _ = Sample.emit true ir in
+  ir
+
+(* Full-featured interface-first fixture covering:
+   1. Abstract types + transparent aliases
+   2. Public records & public variants (top-level and nested module)
+   3. Exceptions raised in Foo caught in Bar, and raised in Bar caught in Foo
+   4. Immutable values, polymorphic values, closures, and val mut
+   5. Sealed coroutine frames ([_ : Copy], [_ : Free])
+   6. Cross-file mode graphs (@ local, @ portable, @ read_only, mode poly 'm) *)
+let full_fixture (_ : unit) =
+  let foo_stagi = {|
+    type t
+    type u = int * t
+    type rec_t = {x : int; y : string}
+    type var_t = Empty | Item of int | Both of int * string
+    exception Boom of int
+    exception Ping of string
+
+    module Nested : sig
+      type tag = Alpha | Beta of int
+      exception Nested_exn of int
+      val mut n_count : int
+      val bump_n : int -> int
+    end
+
+    val constant : int
+    val id : 'a -> 'a
+    val make_adder : int -> (int -> int)
+    val mut counter : int
+    val inc_counter : int -> int
+    val make_t : int -> t
+    val read_u : u -> int
+    val make_rec : int -> string -> rec_t
+    val inspect_var : var_t -> int
+    val raise_boom : int -> int
+    val catch_ping : (unit -> string) -> string
+    val make_coro : int -> (unit =[int]=> int)[_ : Copy]
+    val make_free_coro : int -> (unit =[int]=> int)[_ : Free]
+    val read_local : ptr[int] @ local -> int
+    val make_portable : int @ portable -> (int -> int) @ portable @@ portable
+    val read_ro : ptr[int] @ read_only -> int
+    val id_mode : ptr[int] @ 'm -> ptr[int] @ exclave('m)
+    val run_shadow_local : int -> int
+  |} in
+  let foo_stag = {|
+    (* Private items before public ones exercise slot-disjointness *)
+    type priv_t = int
+    type priv_v = PA | PB
+    exception Priv_e
+    let priv_offset = 100
+    let mut priv_state = 3
+
+    type t = {payload : int; label : string}
+    type u = int * t
+    type rec_t = {x : int; y : string}
+    type var_t = Empty | Item of int | Both of int * string
+    exception Boom of int
+    exception Ping of string
+
+    module Nested = struct
+      let priv_n = 2
+      type tag = Alpha | Beta of int
+      exception Nested_exn of int
+      let mut n_count = 10
+      let bump_n k =
+        n_count <- Int.add n_count (Int.add k priv_n);
+        n_count
+    end
+
+    let constant = 42
+    let id x = x
+    let make_adder base =
+      let bias = Int.add base priv_state in
+      fun k -> Int.add bias k
+    let mut counter = 5
+    let inc_counter delta =
+      counter <- Int.add counter delta;
+      counter
+    let make_t n = {payload = Int.add n priv_offset; label = "ok"}
+    let read_u pair =
+      match pair with
+      | a, b -> Int.add a b.payload
+    let make_rec x y = {x = x; y = y}
+    let inspect_var v =
+      match v with
+      | Empty -> 0
+      | Item n -> n
+      | Both (n, s) -> Int.add n (String.length s)
+    let raise_boom n = raise (Boom (Int.add n 1))
+    let catch_ping f =
+      match f () with
+      | s -> s
+      | exception Ping msg -> String.append "caught:" msg
+    let make_coro start =
+      fun (_ : unit) =>
+        let _ = yield start in
+        let _ = yield (Int.add start 10) in
+        Int.add start 20
+    let make_free_coro start =
+      fun (_ : unit) =>
+        let _ = yield start in
+        Int.add start 1
+    let read_local (p : ptr[int] @ local) = p.*
+    let make_portable (n : int @ portable) = fun k -> Int.add n k
+    let read_ro (p : ptr[int] @ read_only) = p.*
+    let id_mode p = p
+    let run_shadow_local n =
+      let module Nested = struct
+        type tag = Alpha | Beta of int
+        exception Nested_exn of int
+        let mut n_count = n
+        let step k =
+          n_count <- Int.add n_count k;
+          match raise (Nested_exn n_count) with
+          | () -> 0
+          | exception Nested_exn v ->
+            match Beta v with Alpha -> 0 | Beta out -> out
+      end in
+      Nested.step 4
+  |} in
+  let bar_stag = {|
+    let run_coro (_ : unit) =
+      let mut c = Foo.make_coro 3 in
+      let mut c2 = copy c in
+      let s1 = match resume &c () with Yield n -> n | Return n -> n in
+      let s2 = match resume &c () with Yield n -> n | Return n -> n in
+      let s3 = match resume &c () with Yield n -> n | Return n -> n in
+      let t1 = match resume &c2 () with Yield n -> n | Return n -> n in
+      free c;
+      free c2;
+      Int.add s1 (Int.add s2 (Int.add s3 t1))
+
+    let run_free (_ : unit) =
+      let mut c = Foo.make_free_coro 7 in
+      let s1 = match resume &c () with Yield n -> n | Return n -> n in
+      free c;
+      s1
+
+    let run_modes (_ : unit) =
+      let mut local_v = 11 in
+      let a = Foo.read_local &local_v in
+      let f @ portable = Foo.make_portable 4 in
+      let p = Ptr.make 9 in
+      let b = Foo.read_ro (p : ptr[int] @ read_only) in
+      let q = Foo.id_mode p in
+      Int.add a (Int.add (f 6) (Int.add b q.*))
+
+    let _ =
+      (* 1. Abstract type + transparent alias *)
+      print_int (Foo.read_u (7, Foo.make_t 5)); print_endline "";
+      (* 2. Public records & variants (top-level & nested) *)
+      let r = Foo.make_rec 12 "abc" in
+      print_int r.x; print_endline r.y;
+      print_int (Foo.inspect_var Foo.Empty); print_endline "";
+      print_int (Foo.inspect_var (Foo.Item 19)); print_endline "";
+      print_int (Foo.inspect_var (Foo.Both (20, "hi"))); print_endline "";
+      let nv = Foo.Nested.Beta 33 in
+      (match nv with Foo.Nested.Alpha -> print_int 0 | Foo.Nested.Beta k -> print_int k);
+      print_endline "";
+      (* 3. Exceptions both directions + nested *)
+      let e1 = match Foo.raise_boom 40 with n -> n | exception Foo.Boom k -> k in
+      print_int e1; print_endline "";
+      print_endline (Foo.catch_ping (fun (_ : unit) -> raise (Foo.Ping "hello")));
+      let e2 =
+        match raise (Foo.Nested.Nested_exn 88) with
+        | () -> 0
+        | exception Foo.Nested.Nested_exn k -> k
+      in
+      print_int e2; print_endline "";
+      (* 4. Immutable, polymorphic, closure, val mut *)
+      print_int Foo.constant; print_endline "";
+      print_int (Foo.id 55); print_endline "";
+      print_endline (Foo.id "poly");
+      let add10 = Foo.make_adder 10 in
+      print_int (add10 5); print_endline "";
+      Foo.counter <- Int.add Foo.counter 10;
+      print_int (Foo.inc_counter 7); print_endline "";
+      print_int Foo.counter; print_endline "";
+      Foo.Nested.n_count <- Int.add Foo.Nested.n_count 5;
+      print_int (Foo.Nested.bump_n 3); print_endline "";
+      (* 5. Sealed coroutine frames *)
+      print_int (run_coro ()); print_endline "";
+      print_int (run_free ()); print_endline "";
+      (* 6. Cross-file mode graphs *)
+      print_int (run_modes ()); print_endline "";
+      (* 7. Local module shadowing exported Nested does not steal File_implementation binders *)
+      print_int (Foo.run_shadow_local 10); print_endline ""
+  |} in
+  let foo_stagi_snap = make_snap "Foo.stagi" foo_stagi in
+  let foo_stag_snap = make_snap "Foo.stag" foo_stag in
+  let bar_stag_snap = make_snap "Bar.stag" bar_stag in
+  let snaps = [
+    ("Foo.stagi", foo_stagi_snap);
+    ("Foo.stag", foo_stag_snap);
+    ("Bar.stag", bar_stag_snap);
+  ] in
+  (* Traditional checking baseline *)
+  let foo_trad =
+    unwrap (Checker.check ["Foo"] [] (Syntax.Parser.parse foo_stag_snap)
+              (Some (Syntax.Parser.parse_interface foo_stagi_snap)))
+  in
+  let bar_trad = unwrap (Checker.check ["Bar"] [foo_trad] (Syntax.Parser.parse bar_stag_snap) None) in
+  (* Interface-first checking + Codec round-trip (bar decodes against foo_iface ALONE!) *)
+  let foo_iface = unwrap (Checker.check_interface ["Foo"] [] (Syntax.Parser.parse_interface foo_stagi_snap)) in
+  let foo_iface_rt = round_trip_one snaps [] foo_iface in
+  let bar_impl = unwrap (Checker.check ["Bar"] [foo_iface_rt] (Syntax.Parser.parse bar_stag_snap) None) in
+  let bar_impl_rt = round_trip_one snaps [foo_iface_rt] bar_impl in
+  let foo_impl = unwrap (Checker.check_against ["Foo"] [] (Syntax.Parser.parse foo_stag_snap) foo_iface_rt) in
+  (match Body.interface_compatible foo_impl with
+   | true -> ()
+   | false -> raise (Failure "expected full_fixture foo_impl to be interface_compatible"));
+  let foo_impl_rt = round_trip_one snaps [foo_iface_rt] foo_impl in
+  ([foo_trad; bar_trad], [foo_impl_rt; bar_impl_rt])
+
+(* Mutually recursive .stagi SCC fixture (A.stagi <-> B.stagi) *)
+let scc_fixture (_ : unit) =
+  let a_stagi = {|
+    type t = Leaf of int | Node of box[B.u]
+    type opaque_a
+    val make_a : int -> opaque_a
+    val read_a : opaque_a -> int
+    val eval_t : t -> int
+  |} in
+  let b_stagi = {|
+    type u = Wrap of A.t | Hold of A.opaque_a
+    val eval_u : u -> int
+  |} in
+  let a_stag = {|
+    let priv_a = 100
+    type t = Leaf of int | Node of box[B.u]
+    type opaque_a = {v : int}
+    let make_a n = {v = Int.add n priv_a}
+    let read_a a = a.v
+    let eval_t x =
+      match x with
+      | Leaf n -> n
+      | Node u -> Int.add 1 (B.eval_u u.*)
+  |} in
+  let b_stag = {|
+    let priv_b = 10
+    type u = Wrap of A.t | Hold of A.opaque_a
+    let eval_u x =
+      match x with
+      | Wrap t -> Int.add priv_b (A.eval_t t)
+      | Hold a -> Int.add priv_b (A.read_a a)
+  |} in
+  let main_stag = {|
+    let tree = A.Node (Box.make (B.Wrap (A.Node (Box.make (B.Wrap (A.Leaf 5))))))
+    let held = A.Node (Box.make (B.Hold (A.make_a 7)))
+    let _ =
+      print_int (A.eval_t tree); print_endline "";
+      print_int (A.eval_t held); print_endline ""
+  |} in
+  let a_stagi_snap = make_snap "A.stagi" a_stagi in
+  let b_stagi_snap = make_snap "B.stagi" b_stagi in
+  let a_stag_snap = make_snap "A.stag" a_stag in
+  let b_stag_snap = make_snap "B.stag" b_stag in
+  let main_stag_snap = make_snap "Main.stag" main_stag in
+  let snaps = [
+    ("A.stagi", a_stagi_snap);
+    ("B.stagi", b_stagi_snap);
+    ("A.stag", a_stag_snap);
+    ("B.stag", b_stag_snap);
+    ("Main.stag", main_stag_snap);
+  ] in
+  (* Traditional SCC checking baseline *)
+  let trad_scc =
+    unwrap
+      (Checker.check_scc []
+         [
+           {
+             Checker.checking = Checker.Implementation;
+             owner = ["A"];
+             tree = Syntax.Parser.parse a_stag_snap;
+             interface_file = Some (Syntax.Parser.parse_interface a_stagi_snap);
+             prechecked_interface = None;
+           };
+           {
+             Checker.checking = Checker.Implementation;
+             owner = ["B"];
+             tree = Syntax.Parser.parse b_stag_snap;
+             interface_file = Some (Syntax.Parser.parse_interface b_stagi_snap);
+             prechecked_interface = None;
+           };
+         ])
+  in
+  let main_trad = unwrap (Checker.check ["Main"] trad_scc (Syntax.Parser.parse main_stag_snap) None) in
+  (* Interface-first SCC checking: [A.stagi; B.stagi] -> Codec -> check A.stag, B.stag, Main.stag independently! *)
+  let scc_ifaces =
+    unwrap
+      (Checker.check_scc []
+         [
+           {
+             Checker.checking = Checker.Signature;
+             owner = ["A"];
+             tree = Syntax.Parser.parse_interface a_stagi_snap;
+             interface_file = None;
+             prechecked_interface = None;
+           };
+           {
+             Checker.checking = Checker.Signature;
+             owner = ["B"];
+             tree = Syntax.Parser.parse_interface b_stagi_snap;
+             interface_file = None;
+             prechecked_interface = None;
+           };
+         ])
+  in
+  match round_trip snaps [] scc_ifaces with
+  | [a_iface; b_iface] ->
+    let main_impl = unwrap (Checker.check ["Main"] [a_iface; b_iface] (Syntax.Parser.parse main_stag_snap) None) in
+    let main_impl_rt = round_trip_one snaps [a_iface; b_iface] main_impl in
+    let a_impl = unwrap (Checker.check_against ["A"] [b_iface] (Syntax.Parser.parse a_stag_snap) a_iface) in
+    let b_impl = unwrap (Checker.check_against ["B"] [a_iface] (Syntax.Parser.parse b_stag_snap) b_iface) in
+    (match (Body.interface_compatible a_impl, Body.interface_compatible b_impl) with
+     | true, true -> ()
+     | _ -> raise (Failure "expected SCC impls to be interface_compatible"));
+    let a_impl_rt = round_trip_one snaps [a_iface; b_iface] a_impl in
+    let b_impl_rt = round_trip_one snaps [a_iface; b_iface] b_impl in
+    (L.append trad_scc [main_trad], [a_impl_rt; b_impl_rt; main_impl_rt])
+  | _ -> raise (Failure "expected two SCC interfaces")
+
+let full_native_ir (_ : unit) =
+  match full_fixture () with
+  | _, linked -> lower_native "full-native" linked
+
+let scc_native_ir (_ : unit) =
+  match scc_fixture () with
+  | _, linked -> lower_native "scc-native" linked
+
+let%expect_test "interface-first linked execution matches traditional checking on JS/Interpreter and Native LLVM" =
+  match full_fixture () with
+  | trad, linked ->
+    let expected = exec_output "full-trad" trad in
+    let actual = exec_output "full-linked" linked in
+    (match String.equal expected actual with
+     | true -> ()
+     | false ->
+       raise (Failure (String.concat "\n" ["output mismatch:"; "expected:"; expected; "actual:"; actual])));
+    let _ = lower_native "full-trad-native" trad in
+    let _ = lower_native "full-linked-native" linked in
+    print_endline actual;
+  [%expect {|
+    112
+    12abc
+    0
+    19
+    22
+    33
+    41
+    caught:hello
+    88
+    42
+    55
+    poly
+    18
+    22
+    22
+    20
+    42
+    7
+    39
+    14
+  |}]
+
+let%expect_test "recursive .stagi SCC linked execution matches traditional checking on JS/Interpreter and Native LLVM" =
+  match scc_fixture () with
+  | trad, linked ->
+    let expected = exec_output "scc-trad" trad in
+    let actual = exec_output "scc-linked" linked in
+    (match String.equal expected actual with
+     | true -> ()
+     | false ->
+       raise (Failure (String.concat "\n" ["scc output mismatch:"; "expected:"; expected; "actual:"; actual])));
+    let _ = lower_native "scc-trad-native" trad in
+    let _ = lower_native "scc-linked-native" linked in
+    print_endline actual;
+  [%expect {|
+    27
+    118
+  |}]
