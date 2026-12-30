@@ -1,0 +1,456 @@
+module S = Core.String
+module L = Core.List
+module Target_os = Native_llvm.Target_os
+
+type t = {
+  triple : option[string];
+  sysroot : option[string];
+  cc : option[string];
+  ld : option[string];
+  runtime : option[string];
+  include_dirs : list[string];
+  lib_dirs : list[string];
+  cc_args : list[string];
+}
+
+let empty : t = {
+  triple = None;
+  sysroot = None;
+  cc = None;
+  ld = None;
+  runtime = None;
+  include_dirs = [];
+  lib_dirs = [];
+  cc_args = [];
+}
+
+let is_empty (tc : t) =
+  match tc.triple, tc.sysroot, tc.cc, tc.ld, tc.runtime,
+        tc.include_dirs, tc.lib_dirs, tc.cc_args with
+  | None, None, None, None, None, [], [], [] -> true
+  | _ -> false
+
+(* Repeated arguments accumulate in reverse until the command is complete. *)
+type parser = t
+let empty_parser = empty
+let finish (p : parser) : t = {
+  p with
+  include_dirs = L.rev p.include_dirs;
+  lib_dirs = L.rev p.lib_dirs;
+  cc_args = L.rev p.cc_args;
+}
+
+type step =
+  | Consumed of parser * list[string]
+  | Unmatched
+  | Invalid of string
+
+type flag = Output | Target | Triple | Sysroot | Cc | Ld | Runtime | Include | Lib_dir | Cc_arg
+
+let flags = [
+  ("-o", Output); ("--target", Target); ("--target-triple", Triple);
+  ("--sysroot", Sysroot); ("--cc", Cc); ("--ld", Ld); ("--runtime", Runtime);
+  ("-I", Include); ("--c-include", Include); ("-L", Lib_dir); ("--lib-dir", Lib_dir);
+  ("--cc-arg", Cc_arg)
+]
+
+type argument =
+  | Separate of flag * string
+  | Attached of flag * string * string
+  | Ambiguous of string
+  | Other
+
+let classify word =
+  let find rest =
+    match rest with
+    | [] -> Other
+    | Cons *((name, kind), tail) ->
+      match S.equal name word with
+      | true -> Separate (kind, name)
+      | false ->
+        match S.starts_with name word, kind with
+        | false, _ | _, Output -> find tail
+        | true, _ ->
+          let suffix = S.drop_prefix word (S.length name) in
+          match name, S.starts_with "=" suffix with
+          | ("-I" | "-L"), true -> Ambiguous name
+          | ("-I" | "-L"), false -> Attached (kind, name, suffix)
+          | _, true -> Attached (kind, name, S.drop_prefix suffix 1)
+          | _, false -> find tail
+  in
+  find flags
+
+let takes_value_arg word = match classify word with Separate (_, _) -> true | _ -> false
+
+let step (p : parser) args =
+  let apply kind name value tail =
+    let consume next = Consumed (next, tail) in
+    let once current update =
+      match current with
+      | Some _ -> Invalid (S.concat "" ["Duplicate "; name; " flag"])
+      | None -> consume (update (Some value))
+    in
+    let push xs = Cons (Box.make (value, xs)) in
+    match kind, S.is_empty value with
+    | (Output | Target), _ -> Unmatched
+    | _, true -> Invalid (S.append "Empty value for " name)
+    | Triple, _ -> once p.triple (fun v -> {p with triple = v})
+    | Sysroot, _ -> once p.sysroot (fun v -> {p with sysroot = v})
+    | Cc, _ -> once p.cc (fun v -> {p with cc = v})
+    | Ld, _ -> once p.ld (fun v -> {p with ld = v})
+    | Runtime, _ -> once p.runtime (fun v -> {p with runtime = v})
+    | Include, _ -> consume {p with include_dirs = push p.include_dirs}
+    | Lib_dir, _ -> consume {p with lib_dirs = push p.lib_dirs}
+    | Cc_arg, _ -> consume {p with cc_args = push p.cc_args}
+  in
+  match args with
+  | [] -> Unmatched
+  | Cons *(word, tail) ->
+    match classify word, tail with
+    | Separate ((Output | Target), _), _ -> Unmatched
+    | Separate (_, name), [] -> Invalid (S.append "Missing value for " name)
+    | Separate (kind, name), Cons *(v, rest) -> apply kind name v rest
+    | Attached (kind, name, v), _ -> apply kind name v tail
+    | Ambiguous name, _ -> Invalid (S.concat "" ["Use "; name; " DIR instead of "; name; "=DIR"])
+    | Other, _ -> Unmatched
+
+type compile_target =
+  | Target_js
+  | Target_browser
+  | Target_llvm of Target_os.t
+  | Target_native of Target_os.t
+
+type target_step =
+  | Target_consumed of compile_target * list[string]
+  | Target_unmatched
+  | Target_invalid of string
+
+let parse_target_value allow_browser host_os value =
+  match value with
+  | "js" -> Some Target_js
+  | "browser" -> (match allow_browser with true -> Some Target_browser | false -> None)
+  | "llvm" -> Some (Target_llvm host_os)
+  | "llvm-windows" -> Some (Target_llvm Target_os.Windows)
+  | "llvm-posix" -> Some (Target_llvm Target_os.Unix)
+  | "native" -> Some (Target_native host_os)
+  | "native-windows" -> Some (Target_native Target_os.Windows)
+  | "native-posix" -> Some (Target_native Target_os.Unix)
+  | _ -> None
+
+let step_target allow_browser host_os current args =
+  let apply value tail =
+    match current with
+    | Some _ -> Target_invalid "Duplicate --target flag"
+    | None ->
+      match parse_target_value allow_browser host_os value with
+      | Some t -> Target_consumed (t, tail)
+      | None -> Target_invalid (S.append "Unknown target: " value)
+  in
+  let missing = Target_invalid "Missing value for --target" in
+  match args with
+  | [] -> Target_unmatched
+  | Cons *(word, tail) ->
+    match classify word, tail with
+    | Separate (Target, _), [] | Separate (Target, _), Cons *("", _) | Attached (Target, _, ""), _ -> missing
+    | Separate (Target, _), Cons *(v, rest) -> apply v rest
+    | Attached (Target, _, v), _ -> apply v tail
+    | _ -> Target_unmatched
+
+let non_native_error =
+  "Toolchain flags (--target-triple, --sysroot, --cc, --ld, --runtime, -I/--c-include, -L/--lib-dir, --cc-arg) are only supported with --target=native*"
+
+type triple_family = Windows_triple | Darwin_triple | Other_triple
+
+let classify_triple raw =
+  let family component =
+    let versioned name =
+      match S.equal name component, S.starts_with name component with
+      | true, _ -> true
+      | false, true -> Core.Char.is_digit (S.get component (S.length name))
+      | _ -> false
+    in
+    match L.exists versioned ["windows"; "mingw"; "win32"; "cygwin"] with
+    | true -> Some Windows_triple
+    | false ->
+      match L.exists versioned ["darwin"; "macos"; "macosx"] with
+      | true -> Some Darwin_triple
+      | false ->
+        match L.exists versioned [
+          "linux"; "freebsd"; "netbsd"; "openbsd"; "dragonfly"; "solaris"; "aix";
+          "haiku"; "hurd"; "android"; "ios"; "tvos"; "watchos"; "visionos";
+          "wasi"; "emscripten"; "fuchsia"; "illumos"; "none"
+        ] with
+        | true -> Some Other_triple
+        | false -> None
+  in
+  (* Prefer the canonical arch-vendor-os position. Clang also accepts
+     arch-os-env and OS names displaced into the environment slot. *)
+  let first_os components =
+    match components with
+    | [] -> Other_triple
+    | Cons *(name, rest) ->
+      match family name with Some platform -> platform | None -> first_os rest
+  in
+  match S.split_on_char '-' (S.lowercase raw) with
+  | Cons *(arch, Cons *(vendor, Cons *(os, Cons *(env, _)))) -> (arch, first_os [os; vendor; env])
+  | [arch; vendor; os] -> (arch, first_os [os; vendor])
+  | [arch; os] -> (arch, first_os [os])
+  | _ -> ("", Other_triple)
+
+let is_darwin_triple raw =
+  match classify_triple raw with _, Darwin_triple -> true | _ -> false
+
+let validate_native os (tc : t) =
+  let target_option arg =
+    let name = match S.index arg '=' with None -> arg | Some i -> S.prefix arg i in
+    match name, os with
+    | ("--target" | "-target" | "--sysroot" | "-syslibroot" | "-arch" | "-triple" | "-target-cpu"), _ -> true
+    | ("-m32" | "-m16" | "-mx32"), Target_os.Windows -> true
+    | _ -> S.starts_with "-isysroot" arg
+  in
+  (* Separate -Xclang and -Xlinker operands are already individual cc_args. *)
+  let override arg =
+    match S.starts_with "-Wl," arg with
+    | true -> L.exists target_option (S.split_on_char ',' arg)
+    | false ->
+      match S.index arg '=' with
+      | Some i ->
+        (match S.prefix arg i with
+         | "-Xclang" | "-Xlinker" -> target_option (S.drop_prefix arg (Int.add i 1))
+         | _ -> target_option arg)
+      | None -> target_option arg
+  in
+  let linker_response word =
+    match S.split_on_char '/' word with
+    | Cons *(("@loader_path" | "@executable_path" | "@rpath"), _) -> false
+    | _ -> S.starts_with "@" word
+  in
+  let indirect arg =
+    match arg, S.starts_with "--config=" arg, S.starts_with "-Wl," arg with
+    | "--config", _, _ | _, true, _ -> true
+    | _, _, true -> L.exists linker_response (S.split_on_char ',' arg)
+    | _ -> S.starts_with "@" arg
+  in
+  match L.exists indirect tc.cc_args, L.exists override tc.cc_args, tc.triple with
+  | true, _, _ -> Error "Config and response files are unsupported in --cc-arg. Pass compiler arguments individually"
+  | _, true, _ -> Error "Use --target-triple or --sysroot instead of overriding the target with --cc-arg"
+  | _, false, None -> Ok ()
+  | _, false, Some raw ->
+    match classify_triple raw with arch, platform ->
+    match os, platform with
+    | Target_os.Unix, Windows_triple -> Error "Windows --target-triple requires --target=native-windows"
+    | Target_os.Unix, _ -> Ok ()
+    | Target_os.Windows, Windows_triple ->
+      (match arch with
+       | "x86_64" | "amd64" -> Ok ()
+       | _ -> Error "Windows native codegen currently supports x86_64 / amd64 only")
+    | Target_os.Windows, _ -> Error "--target=native-windows requires a Windows --target-triple"
+
+let validate_for_target target (tc : t) =
+  match target, is_empty tc with
+  | Target_native os, _ -> validate_native os tc
+  | _, true -> Ok ()
+  | _, false -> Error non_native_error
+
+let%expect_test "triple components and forwarded compiler arguments" =
+  let check os raw args =
+    let tc = {empty with triple = Some raw; cc_args = args} in
+    match validate_native os tc with
+    | Ok () -> print_endline "accepted"
+    | Error msg -> print_endline msg
+  in
+  check Target_os.Unix "x86_64-windows-linux-gnu" [];
+  check Target_os.Windows "x86_64-windows-linux-gnu" [];
+  check Target_os.Windows "x86_64-windows-gnu" [];
+  check Target_os.Windows "x86_64-windows-unknown" [];
+  check Target_os.Unix "x86_64-vendor-linux-windows" [];
+  L.iter (check Target_os.Unix "aarch64-apple-darwin23") [
+    ["-Wl,-syslibroot,/other/sdk"]; ["-Xlinker"; "-syslibroot"];
+    ["-Wl,--sysroot=/other/sdk"]; ["-Wl,--sysroot,/other/sdk"];
+    ["-Xlinker"; "--sysroot=/sdk"]; ["-Xclang"; "-triple"];
+    ["-Xclang"; "-triple=arm64-apple-darwin"]; ["-Xclang"; "-target-cpu"];
+    ["-arch"; "arm64"]; ["-arch=arm64"]; ["-isysroot=/sdk"];
+    ["-Wl,-rpath,@loader_path/../lib"]
+  ];
+  [%expect {|
+    accepted
+    --target=native-windows requires a Windows --target-triple
+    accepted
+    accepted
+    accepted
+    Use --target-triple or --sysroot instead of overriding the target with --cc-arg
+    Use --target-triple or --sysroot instead of overriding the target with --cc-arg
+    Use --target-triple or --sysroot instead of overriding the target with --cc-arg
+    Use --target-triple or --sysroot instead of overriding the target with --cc-arg
+    Use --target-triple or --sysroot instead of overriding the target with --cc-arg
+    Use --target-triple or --sysroot instead of overriding the target with --cc-arg
+    Use --target-triple or --sysroot instead of overriding the target with --cc-arg
+    Use --target-triple or --sysroot instead of overriding the target with --cc-arg
+    Use --target-triple or --sysroot instead of overriding the target with --cc-arg
+    Use --target-triple or --sysroot instead of overriding the target with --cc-arg
+    Use --target-triple or --sysroot instead of overriding the target with --cc-arg
+    accepted
+    |}]
+
+let%expect_test "toolchain flag parsing preserves order and both syntax forms" =
+  let parse_all args =
+    let loop p rest_acc words =
+      match words with
+      | [] -> Ok (finish p, L.rev rest_acc)
+      | _ ->
+        match step p words with
+        | Consumed (next_p, tail) -> loop next_p rest_acc tail
+        | Invalid msg -> Error msg
+        | Unmatched ->
+          match words with
+          | [] -> Ok (finish p, L.rev rest_acc)
+          | Cons *(w, tail) -> loop p (Cons (Box.make (w, rest_acc))) tail
+    in
+    loop empty_parser [] args
+  in
+  let show_opt o = match o with None -> "-" | Some s -> s in
+  let show_tc (tc : t) =
+    S.concat " | " [
+      S.append "triple=" (show_opt tc.triple);
+      S.append "sysroot=" (show_opt tc.sysroot);
+      S.append "cc=" (show_opt tc.cc);
+      S.append "ld=" (show_opt tc.ld);
+      S.append "rt=" (show_opt tc.runtime);
+      S.append "I=" (S.concat "," tc.include_dirs);
+      S.append "L=" (S.concat "," tc.lib_dirs);
+      S.append "cc_args=" (S.concat "," tc.cc_args);
+    ]
+  in
+  let check args =
+    match parse_all args with
+    | Ok (tc, rest) ->
+      print_endline (show_tc tc);
+      print_endline (S.append "rest=" (S.concat "," rest))
+    | Error msg -> print_endline (S.append "ERR: " msg)
+  in
+  check [
+    "--target-triple"; "x86_64-w64-windows-gnu";
+    "--sysroot=/opt/sys";
+    "--cc"; "/usr/bin/mingw-clang";
+    "--ld=ld.lld";
+    "--runtime"; "/opt/libstag_rt.a";
+    "-I"; "/inc1"; "-I/inc2"; "--c-include"; "/inc3"; "--c-include=/inc4";
+    "-L"; "/lib1"; "-L/lib2"; "--lib-dir"; "/lib3"; "--lib-dir=/lib4";
+    "--cc-arg"; "-mwindows"; "--cc-arg=-DFOO=1"; "--cc-arg"; "-Wl,--subsystem,console";
+    "main.stag"
+  ];
+  check ["--target-triple=aarch64-linux-gnu"; "--sysroot"; "/sys2"; "--cc=clang-21"; "--ld"; "lld"; "--runtime=/rt.a"];
+  check ["--cc"; "a"; "--cc=b"];
+  check ["--sysroot"];
+  check ["--runtime="];
+  check ["-I"];
+  check ["-L"];
+  check ["--cc-arg"];
+  check ["--c-include="];
+  check ["-I=/dir"];
+  check ["-I="];
+  check ["-L="];
+  check ["-L=/dir"];
+  [%expect {|
+    triple=x86_64-w64-windows-gnu | sysroot=/opt/sys | cc=/usr/bin/mingw-clang | ld=ld.lld | rt=/opt/libstag_rt.a | I=/inc1,/inc2,/inc3,/inc4 | L=/lib1,/lib2,/lib3,/lib4 | cc_args=-mwindows,-DFOO=1,-Wl,--subsystem,console
+    rest=main.stag
+    triple=aarch64-linux-gnu | sysroot=/sys2 | cc=clang-21 | ld=lld | rt=/rt.a | I= | L= | cc_args=
+    rest=
+    ERR: Duplicate --cc flag
+    ERR: Missing value for --sysroot
+    ERR: Empty value for --runtime
+    ERR: Missing value for -I
+    ERR: Missing value for -L
+    ERR: Missing value for --cc-arg
+    ERR: Empty value for --c-include
+    ERR: Use -I DIR instead of -I=DIR
+    ERR: Use -I DIR instead of -I=DIR
+    ERR: Use -L DIR instead of -L=DIR
+    ERR: Use -L DIR instead of -L=DIR
+    |}]
+
+let%expect_test "target parsing and non-native toolchain validation" =
+  let show_target t =
+    match t with
+    | Target_js -> "js"
+    | Target_browser -> "browser"
+    | Target_llvm Target_os.Unix -> "llvm-posix"
+    | Target_llvm Target_os.Windows -> "llvm-windows"
+    | Target_native Target_os.Unix -> "native-posix"
+    | Target_native Target_os.Windows -> "native-windows"
+  in
+  let check_target allow_browser args =
+    match step_target allow_browser Target_os.Unix None args with
+    | Target_consumed (t, rest) ->
+      print_endline (S.concat " " [show_target t; S.append "rest=" (S.concat "," rest)])
+    | Target_unmatched -> print_endline "unmatched"
+    | Target_invalid msg -> print_endline (S.append "ERR: " msg)
+  in
+  check_target false ["--target=native"; "a.stag"];
+  check_target false ["--target=native-windows"];
+  check_target false ["--target"; "native-posix"];
+  check_target false ["--target=llvm"];
+  check_target false ["--target"; "llvm-windows"];
+  check_target false ["--target=llvm-posix"];
+  check_target false ["--target=js"];
+  check_target false ["--target=browser"];
+  check_target true ["--target=browser"];
+  check_target true ["--target"; "unknown"];
+  check_target true ["--target"];
+  check_target true ["--target="];
+  let tc_nonempty = {empty with cc = Some "mingw-clang"} in
+  let show_val target tc =
+    match validate_for_target target tc with
+    | Ok () -> print_endline "ok"
+    | Error msg -> print_endline (S.append "ERR: " msg)
+  in
+  let triple os value = show_val (Target_native os) {empty with triple = Some value} in
+  triple Target_os.Unix "x86_64-w64-mingw32";
+  triple Target_os.Windows "aarch64-linux-gnu";
+  triple Target_os.Windows "aarch64-w64-windows-gnu";
+  triple Target_os.Windows "i686-w64-mingw32";
+  L.iter (fun arg -> show_val (Target_native Target_os.Unix) {empty with cc_args = [arg]})
+    ["--target=windows"; "-target"; "--sysroot=/tmp"];
+  L.iter (fun arg -> show_val (Target_native Target_os.Windows) {empty with cc_args = [arg]})
+    ["-isysroot"; "-m32"; "@args"; "--config=x"; "--config"; "-Wl,@args"];
+  show_val (Target_native Target_os.Unix) {empty with cc_args = [
+    "-Wl,-rpath,@loader_path/../lib"; "-Wl,-install_name,@rpath/libfoo.dylib"; "-Wl,-rpath,@executable_path"
+  ]};
+  show_val (Target_native Target_os.Windows) tc_nonempty;
+  show_val Target_js empty;
+  show_val Target_js tc_nonempty;
+  show_val Target_browser tc_nonempty;
+  show_val (Target_llvm Target_os.Windows) tc_nonempty;
+  [%expect {|
+    native-posix rest=a.stag
+    native-windows rest=
+    native-posix rest=
+    llvm-posix rest=
+    llvm-windows rest=
+    llvm-posix rest=
+    js rest=
+    ERR: Unknown target: browser
+    browser rest=
+    ERR: Unknown target: unknown
+    ERR: Missing value for --target
+    ERR: Missing value for --target
+    ERR: Windows --target-triple requires --target=native-windows
+    ERR: --target=native-windows requires a Windows --target-triple
+    ERR: Windows native codegen currently supports x86_64 / amd64 only
+    ERR: Windows native codegen currently supports x86_64 / amd64 only
+    ERR: Use --target-triple or --sysroot instead of overriding the target with --cc-arg
+    ERR: Use --target-triple or --sysroot instead of overriding the target with --cc-arg
+    ERR: Use --target-triple or --sysroot instead of overriding the target with --cc-arg
+    ERR: Use --target-triple or --sysroot instead of overriding the target with --cc-arg
+    ERR: Use --target-triple or --sysroot instead of overriding the target with --cc-arg
+    ERR: Config and response files are unsupported in --cc-arg. Pass compiler arguments individually
+    ERR: Config and response files are unsupported in --cc-arg. Pass compiler arguments individually
+    ERR: Config and response files are unsupported in --cc-arg. Pass compiler arguments individually
+    ERR: Config and response files are unsupported in --cc-arg. Pass compiler arguments individually
+    ok
+    ok
+    ok
+    ERR: Toolchain flags (--target-triple, --sysroot, --cc, --ld, --runtime, -I/--c-include, -L/--lib-dir, --cc-arg) are only supported with --target=native*
+    ERR: Toolchain flags (--target-triple, --sysroot, --cc, --ld, --runtime, -I/--c-include, -L/--lib-dir, --cc-arg) are only supported with --target=native*
+    ERR: Toolchain flags (--target-triple, --sysroot, --cc, --ld, --runtime, -I/--c-include, -L/--lib-dir, --cc-arg) are only supported with --target=native*
+    |}]

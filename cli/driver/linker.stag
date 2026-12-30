@@ -4,6 +4,7 @@ module P = Host.Platform
 module Path = Host.Path
 module Io = Host.Io
 module B = Core.Buffer
+module W = Source.Binary.Writer
 module Target_os = Native_llvm.Target_os
 
 let concat lists = L.concat_map (fun x -> x) lists
@@ -13,25 +14,26 @@ let empty_unit = "typedef int stag_empty;\n"
 let is_windows_target target =
   match target with Target_os.Windows -> true | Target_os.Unix -> false
 
-let is_darwin_target target =
-  match target, P.os () with Target_os.Unix, P.Darwin -> true | _ -> false
+let host_os_to_target host_os =
+  match host_os with
+  | P.Windows -> Target_os.Windows
+  | P.Linux | P.Darwin -> Target_os.Unix
 
-let runtime_args_for target =
+let is_cross_for_host host_os target (tc : Toolchain.t) =
+  match Native_inputs.target_os_equal target (host_os_to_target host_os), tc.triple, tc.sysroot with
+  | true, None, None -> false
+  | _ -> true
+
+let is_darwin_for_host host_os target (tc : Toolchain.t) =
   match target with
-  | Target_os.Windows -> [Host.Assets.runtime_a (); "-lshell32"; "-Wl,--stack,67108864"]
-  | Target_os.Unix -> [Host.Assets.runtime_a (); "-pthread"; "-lm"]
+  | Target_os.Windows -> false
+  | Target_os.Unix ->
+    match tc.triple with
+    | Some triple -> Toolchain.is_darwin_triple triple
+    | None ->
+      match host_os with P.Darwin -> true | P.Linux | P.Windows -> false
 
-let runtime_args (_ : unit) = runtime_args_for (Native_inputs.host_target_os ())
-let library name = S.append "-l" name
-let rpath path = ["-Xlinker"; "-rpath"; "-Xlinker"; path]
-
-let dirs (_ : unit) =
-  let absolute path =
-    match path with "" -> None | _ -> Some (Path.canonical path)
-  in
-  let sep = match P.os () with P.Windows -> ';' | P.Linux | P.Darwin -> ':' in
-  let runtime_dir = Path.canonical (Path.dirname (Host.Assets.runtime_a ())) in
-  let paths = Cons (Box.make (runtime_dir, L.filter_map absolute (S.split_on_char sep (Io.getenv "LIBRARY_PATH" "")))) in
+let dedup_paths paths =
   let seen = Ptr.make [] in
   let first path =
     match L.exists (S.equal path) seen.* with
@@ -40,30 +42,197 @@ let dirs (_ : unit) =
   in
   L.filter first paths
 
-let flags_for target =
-  match target with
-  | Target_os.Windows -> L.concat_map (fun path -> ["-L"; path]) (dirs ())
+let split_path_list host_os raw =
+  let sep = match host_os with P.Windows -> ';' | P.Linux | P.Darwin -> ':' in
+  let keep path = match S.is_empty path with true -> None | false -> Some (Path.canonical path) in
+  L.filter_map keep (S.split_on_char sep raw)
+
+type resolved = {
+  target : Target_os.t;
+  is_cross : bool;
+  is_darwin : bool;
+  cc : string;
+  triple : option[string];
+  sysroot : option[string];
+  ld : option[string];
+  runtime_a : string;
+  include_dirs : list[string];
+  lib_dirs : list[string];
+  cc_args : list[string];
+}
+
+type resolve_env = {
+  host_os : P.os;
+  env_opt : string -> option[string];
+  target_runtime_a : string -> option[string];
+  host_runtime_a : unit -> string;
+  host_clang : unit -> string;
+  host_ld : unit -> option[string];
+  host_include_dir : unit -> option[string];
+}
+
+let live_env : resolve_env = {
+  host_os = P.os ();
+  env_opt = Io.env_opt;
+  target_runtime_a = Host.Assets.target_runtime_a;
+  host_runtime_a = Host.Assets.runtime_a;
+  host_clang = Host.Assets.clang;
+  host_ld = Host.Assets.ld;
+  host_include_dir = (fun _ -> match Io.attempt Host.Assets.include_dir with Ok path -> Some path | Error _ -> None);
+}
+
+let resolve_toolchain_with (env : resolve_env) target (tc : Toolchain.t) : resolved =
+  let host_target = host_os_to_target env.host_os in
+  let cross_os = Core.Bool.not (Native_inputs.target_os_equal target host_target) in
+  let cross = is_cross_for_host env.host_os target tc in
+  let darwin = is_darwin_for_host env.host_os target tc in
+  let os_name = match target with Target_os.Windows -> "windows" | Target_os.Unix -> "posix" in
+  let env_prefix = match target with Target_os.Windows -> "STAG2_WINDOWS_" | Target_os.Unix -> "STAG2_POSIX_" in
+  let target_env suffix = env.env_opt (S.append env_prefix suffix) in
+  let runtime_a =
+    match tc.runtime with
+    | Some path -> path
+    | None ->
+      match target_env "RUNTIME_A" with
+      | Some path -> path
+      | None ->
+        match cross, cross_os with
+        | true, false ->
+          raise (Sys_error (S.concat "" ["Cross-compilation requires --runtime <PATH> or "; env_prefix; "RUNTIME_A for the target architecture"]))
+        | true, true ->
+          (match env.target_runtime_a os_name with
+           | Some path -> path
+           | None ->
+             raise (Sys_error (S.concat "" [
+               "Cannot locate "; os_name; " runtime archive (libstag_rt.a) for cross-compilation. ";
+               "Pass --runtime <PATH>, set "; env_prefix; "RUNTIME_A, or install runtime/"; os_name; "/libstag_rt.a under STAG2_LIBDIR"
+             ])))
+        | false, _ ->
+          match env.env_opt "STAG2_RUNTIME_A" with
+          | Some path -> path
+          | None ->
+            match env.target_runtime_a os_name with
+            | Some path -> path
+            | None -> env.host_runtime_a ()
+  in
+  let cc =
+    match tc.cc with
+    | Some path -> path
+    | None ->
+      match target_env "CLANG" with
+      | Some path -> path
+      | None ->
+        match cross_os with
+        | true ->
+          (match tc.triple with
+           | Some _ -> env.host_clang ()
+           | None ->
+             raise (Sys_error (S.concat "" [
+               "No C compiler configured for cross-compiling to "; os_name; ". ";
+               "Pass --cc <PATH> or --target-triple <TRIPLE>, or set "; env_prefix; "CLANG"
+             ])))
+        | false -> env.host_clang ()
+  in
+  let ld =
+    match tc.ld with
+    | Some path -> Some path
+    | None ->
+      match target_env "LD" with
+      | Some path -> Some path
+      | None ->
+        match cross with
+        | true -> None
+        | false -> env.host_ld ()
+  in
+  let env_includes =
+    match target_env "INCLUDE_PATH" with
+    | Some raw -> split_path_list env.host_os raw
+    | None -> []
+  in
+  let user_includes = L.map Path.canonical tc.include_dirs in
+  let host_includes =
+    match env.host_include_dir () with
+    | Some dir -> [Path.canonical dir]
+    | None -> []
+  in
+  let include_dirs = dedup_paths (concat [user_includes; env_includes; host_includes]) in
+  let env_libs =
+    match target_env "LIBRARY_PATH" with
+    | Some raw -> split_path_list env.host_os raw
+    | None -> []
+  in
+  let user_libs = L.map Path.canonical tc.lib_dirs in
+  let runtime_dir = Path.canonical (Path.dirname runtime_a) in
+  let host_libs =
+    match cross with
+    | true -> []
+    | false ->
+      match env.env_opt "LIBRARY_PATH" with
+      | Some raw -> split_path_list env.host_os raw
+      | None -> []
+  in
+  let lib_dirs = dedup_paths (concat [user_libs; env_libs; [runtime_dir]; host_libs]) in
+  {
+    target = target;
+    is_cross = cross;
+    is_darwin = darwin;
+    cc = cc;
+    triple = tc.triple;
+    sysroot = tc.sysroot;
+    ld = ld;
+    runtime_a = runtime_a;
+    include_dirs = include_dirs;
+    lib_dirs = lib_dirs;
+    cc_args = tc.cc_args;
+  }
+
+let resolve_toolchain target tc = resolve_toolchain_with live_env target tc
+
+let driver_args (r : resolved) =
+  concat [
+    (match r.triple with Some t -> [S.append "--target=" t] | None -> []);
+    (match r.sysroot with Some s -> [S.append "--sysroot=" s] | None -> []);
+    r.cc_args;
+  ]
+
+let include_flags_resolved (r : resolved) =
+  L.concat_map (fun path -> ["-I"; path]) r.include_dirs
+
+let runtime_args_resolved (r : resolved) =
+  match r.target with
+  | Target_os.Windows -> [r.runtime_a; "-lshell32"; "-Wl,--stack,67108864"]
+  | Target_os.Unix -> [r.runtime_a; "-pthread"; "-lm"]
+
+let library name = S.append "-l" name
+let rpath path = ["-Xlinker"; "-rpath"; "-Xlinker"; path]
+
+let flags_resolved (r : resolved) =
+  match r.target with
+  | Target_os.Windows -> L.concat_map (fun path -> ["-L"; path]) r.lib_dirs
   | Target_os.Unix ->
     let search path = L.append ["-L"; path] (rpath path) in
-    L.append (L.concat_map search (dirs ()))
-      (match P.os () with P.Darwin -> [] | _ -> ["-Wl,--disable-new-dtags"])
+    L.append (L.concat_map search r.lib_dirs)
+      (match r.is_darwin with true -> [] | false -> ["-Wl,--disable-new-dtags"])
 
-let flags (_ : unit) = flags_for (Native_inputs.host_target_os ())
-
-let compile dir args input =
+let compile_raw (r : resolved) dir args input =
+  let cc = r.cc in
   let path = Path.join dir in
   let source = path "stdin" in
   let output = path "stdout" in
   let errors = path "stderr" in
   write_file source input;
-  let clang = Host.Assets.clang () in
-  let argv = Array.of_list (Cons (Box.make (clang, args))) in
+  let argv = Array.of_list (Cons (Box.make (cc, args))) in
   let file name = P.Stdio.File name in
-  match Io.require (P.spawn argv 0 (file source) (file output) (file errors)) with
+  match Host.Process_batch.spawn_env_delta argv 0 (Io.compiler_env_delta r.is_cross) (file source) (file output) (file errors) with
   | P.Exited 0 -> read_file output
   | P.Signaled n ->
-    raise (Sys_error (S.concat "" [clang; " terminated by signal "; Int.to_string n; ": "; read_file errors]))
-  | _ -> raise (Sys_error (S.concat ": " [clang; read_file errors]))
+    raise (Sys_error (S.concat "" [cc; " terminated by signal "; Int.to_string n; ": "; read_file errors]))
+  | _ -> raise (Sys_error (S.concat ": " [cc; read_file errors]))
+
+let compile_resolved (r : resolved) dir args input =
+  compile_raw r dir (L.append (driver_args r) args) input
+
+let clang_version_of r dir = compile_raw r dir ["--version"] ""
 
 let darwin_inputs data =
   let size = S.length data in
@@ -186,8 +355,21 @@ let make_inputs data =
   loop (S.split_on_char '\n' rule)
 
 type ld_config = {flags : list[string]; thin_lto : bool}
-let cached_ld_unix = Ptr.make None
-let cached_ld_windows = Ptr.make None
+
+let write_compile_identity w (r : resolved) =
+  W.string w (Native_inputs.target_os_tag r.target);
+  W.bool w r.is_cross;
+  W.bool w r.is_darwin;
+  W.string w r.cc;
+  W.option w W.string r.triple;
+  W.option w W.string r.sysroot;
+  W.list w W.string r.include_dirs;
+  W.list w W.string r.cc_args
+
+let write_link_identity w (r : resolved) =
+  write_compile_identity w r;
+  W.option w W.string r.ld;
+  W.list w W.string r.lib_dirs
 
 let is_lld_name raw =
   let lower = S.lowercase raw in
@@ -196,103 +378,93 @@ let is_lld_name raw =
     | true -> S.drop_suffix lower 4
     | false -> lower
   in
-  match S.equal name "lld", S.equal name "ld.lld",
-        S.starts_with "ld.lld-" name, S.starts_with "lld-" name with
-  | true, _, _, _ | _, true, _, _ | _, _, true, _ | _, _, _, true -> true
-  | _ -> false
+  let matches base =
+    match S.equal base name with
+    | true -> true
+    | false -> S.starts_with (S.append base "-") name
+  in
+  L.exists matches ["ld.lld"; "ld64.lld"; "lld"; "lld-link"]
 
-let probe_lld target =
+let probe_lld_resolved (r : resolved) =
   match Io.attempt (fun _ ->
     Io.with_dir "stag-ld-" (fun dir ->
       let name =
-        match target, P.os () with
+        match r.target, P.os () with
         | Target_os.Windows, _ | _, P.Windows -> "probe.exe"
         | _ -> "probe"
       in
       let out = Path.join dir name in
-      let _ = compile dir [quiet; "-fuse-ld=lld"; "-x"; "c"; "-"; "-o"; out]
+      let _ = compile_resolved r dir (L.append (flags_resolved r) [quiet; "-fuse-ld=lld"; "-x"; "c"; "-"; "-o"; out])
         "int main(void) { return 0; }\n" in
       ())) with
   | Ok () -> {flags = ["-fuse-ld=lld"]; thin_lto = true}
   | Error _ -> {flags = []; thin_lto = false}
 
-let ld_config_for target =
-  let slot = match target with Target_os.Windows -> cached_ld_windows | Target_os.Unix -> cached_ld_unix in
-  match slot.* with
-  | Some cfg -> cfg
-  | None ->
-    let cfg =
-      match is_darwin_target target with
+let ld_cache_key (r : resolved) =
+  let w = W.create () in
+  write_link_identity w r;
+  W.finish w
+
+let cached_ld : Core.Hashtbl.t[string, ld_config] = Core.Hashtbl.create 8
+
+let ld_config_resolved (r : resolved) =
+  Core.Hashtbl.find_or_add cached_ld (ld_cache_key r) (fun _ ->
+    match r.ld with
+    | Some path ->
+      let prefix =
+        match path with
+        | "lld" | "bfd" | "gold" | "mold" -> "-fuse-ld="
+        | _ -> "--ld-path="
+      in
+      {flags = [S.append prefix path]; thin_lto = is_lld_name (Path.basename path)}
+    | None ->
+      match r.is_darwin with
       | true -> {flags = []; thin_lto = true}
-      | false ->
-        match Host.Assets.ld () with
-        | Some path ->
-          (match S.contains path '/', S.contains path '\\' with
-           | true, _ | _, true ->
-             {flags = [S.append "--ld-path=" path]; thin_lto = is_lld_name (Path.basename path)}
-           | false, false ->
-             {flags = [S.append "-fuse-ld=" path]; thin_lto = is_lld_name path})
-        | None -> probe_lld target
-    in
-    slot.* <- Some cfg;
-    cfg
+      | false -> probe_lld_resolved r)
 
-let ld_flags_for target = (ld_config_for target).flags
-let supports_thin_lto_for target = (ld_config_for target).thin_lto
-let ld_flags (_ : unit) = ld_flags_for (Native_inputs.host_target_os ())
-let supports_thin_lto (_ : unit) = supports_thin_lto_for (Native_inputs.host_target_os ())
+let ld_flags_resolved (r : resolved) = (ld_config_resolved r).flags
+let supports_thin_lto_resolved (r : resolved) = (ld_config_resolved r).thin_lto
+let supports_thin_lto_with target tc = supports_thin_lto_resolved (resolve_toolchain target tc)
 
-let shared_args_for target =
+let shared_args_resolved (r : resolved) =
   let no_as_needed =
-    match target, P.os () with
-    | Target_os.Windows, _ | Target_os.Unix, P.Darwin -> []
-    | Target_os.Unix, _ -> ["-Wl,--no-as-needed"]
+    match r.target, r.is_darwin with
+    | Target_os.Windows, _ | Target_os.Unix, true -> []
+    | Target_os.Unix, false -> ["-Wl,--no-as-needed"]
   in
-  concat [[quiet; "-shared"; "-x"; "c"; "-"]; ld_flags_for target; flags_for target; no_as_needed]
+  concat [[quiet; "-shared"; "-x"; "c"; "-"]; ld_flags_resolved r; flags_resolved r; no_as_needed]
 
-let shared_args (_ : unit) = shared_args_for (Native_inputs.host_target_os ())
+let clang_dirs_cache_key (r : resolved) =
+  let w = W.create () in
+  write_compile_identity w r;
+  W.finish w
 
-let cached_clang_lib_dirs = Ptr.make None
+let cached_clang_lib_dirs : Core.Hashtbl.t[string, list[string]] = Core.Hashtbl.create 8
 
-let clang_lib_dirs dir =
-  match cached_clang_lib_dirs.* with
-  | Some ds -> ds
-  | None ->
-    let ds =
-      match Io.attempt (fun _ -> compile dir ["-print-search-dirs"] "") with
-      | Error _ -> []
-      | Ok output ->
-        let sep = match P.os () with P.Windows -> ';' | P.Linux | P.Darwin -> ':' in
-        let extract line =
-          let trimmed = S.strip line in
-          match S.starts_with "libraries: =" trimmed with
-          | true -> Some (S.drop_prefix trimmed 12)
-          | false -> None
-        in
-        match L.filter_map extract (S.split_on_char '\n' output) with
-        | Cons *(raw, _) ->
-          L.filter_map
-            (fun entry ->
-               let p = S.strip entry in
-               match S.is_empty p with true -> None | false -> Some (Path.canonical p))
-            (S.split_on_char sep raw)
-        | [] -> []
-    in
-    cached_clang_lib_dirs.* <- Some ds;
-    ds
+let clang_lib_dirs_resolved (r : resolved) dir =
+  Core.Hashtbl.find_or_add cached_clang_lib_dirs (clang_dirs_cache_key r) (fun _ ->
+    match Io.attempt (fun _ -> compile_resolved r dir ["-print-search-dirs"] "") with
+    | Error _ -> []
+    | Ok output ->
+      let sep = match P.os () with P.Windows -> ';' | P.Linux | P.Darwin -> ':' in
+      let extract line =
+        let trimmed = S.strip line in
+        match S.starts_with "libraries: =" trimmed with
+        | true -> Some (S.drop_prefix trimmed 12)
+        | false -> None
+      in
+      match L.filter_map extract (S.split_on_char '\n' output) with
+      | Cons *(raw, _) ->
+        L.filter_map
+          (fun entry ->
+             let p = S.strip entry in
+             match S.is_empty p with true -> None | false -> Some (Path.canonical p))
+          (S.split_on_char sep raw)
+      | [] -> [])
 
-let resolve_windows dir names =
+let resolve_windows_resolved (r : resolved) dir names =
   let suffixes = [".dll.a"; ".a"; ".lib"; ".dll"] in
-  let search_dirs =
-    let combined = L.append (dirs ()) (clang_lib_dirs dir) in
-    let seen = Ptr.make [] in
-    L.filter
-      (fun d ->
-         match L.exists (S.equal d) seen.* with
-         | true -> false
-         | false -> seen.* <- Cons (Box.make (d, seen.*)); true)
-      combined
-  in
+  let search_dirs = dedup_paths (L.append r.lib_dirs (clang_lib_dirs_resolved r dir)) in
   let candidates_for name =
     let stem = S.append "lib" name in
     L.append (L.map (S.append stem) suffixes) (L.map (S.append name) suffixes)
@@ -320,7 +492,7 @@ let resolve_windows dir names =
       match cs with
       | [] -> None
       | Cons *(c, more) ->
-        match Io.attempt (fun _ -> S.strip (compile dir [S.append "-print-file-name=" c] "")) with
+        match Io.attempt (fun _ -> S.strip (compile_resolved r dir [S.append "-print-file-name=" c] "")) with
         | Ok path ->
           (match S.equal path c, Io.is_file path with
            | false, true -> Some (Path.canonical path)
@@ -338,31 +510,31 @@ let resolve_windows dir names =
       | Some p -> (name, Some p)
       | None ->
         let probe_out = Path.join dir "link-probe.exe" in
-        let args = concat [[quiet; "-x"; "c"; "-"]; ld_flags_for Target_os.Windows;
-                           flags_for Target_os.Windows; [library name; "-o"; probe_out]] in
-        let _ = compile dir args "int main(void) { return 0; }\n" in
+        let args = concat [[quiet; "-x"; "c"; "-"]; ld_flags_resolved r;
+                           flags_resolved r; [library name; "-o"; probe_out]] in
+        let _ = compile_resolved r dir args "int main(void) { return 0; }\n" in
         (name, None)
   in
   (L.map locate names, [])
 
-let resolve_for target dir names =
+let resolve_resolved (r : resolved) dir names =
   match names with
   | [] -> ([], [])
   | _ ->
-    match is_windows_target target with
-    | true -> resolve_windows dir names
+    match is_windows_target r.target with
+    | true -> resolve_windows_resolved r dir names
     | false ->
       let dep = Path.join dir "link.d" in
-      let darwin = is_darwin_target target in
+      let darwin = r.is_darwin in
       let option = match darwin with true -> "-dependency_info" | false -> "--dependency-file" in
       let probe_out =
         match P.os () with
         | P.Windows -> Path.join dir "link-probe.out"
         | _ -> "/dev/null"
       in
-      let args = concat [shared_args_for target; ["-Xlinker"; option; "-Xlinker"; dep];
+      let args = concat [shared_args_resolved r; ["-Xlinker"; option; "-Xlinker"; dep];
                          L.map library names; ["-o"; probe_out]] in
-      let _ = compile dir args empty_unit in
+      let _ = compile_resolved r dir args empty_unit in
       let data = read_file dep in
       let files = match darwin with true -> darwin_inputs data | false -> make_inputs data in
       let suffixes = match darwin with true -> [".a"; ".dylib"; ".tbd"] | false -> [".a"; ".so"] in
@@ -382,8 +554,8 @@ let resolve_for target dir names =
         in
         (name, find files)
       in
-      let resolved = L.map locate names in
-      let seen = Ptr.make (dirs ()) in
+      let resolved_libs = L.map locate names in
+      let seen = Ptr.make r.lib_dirs in
       let runtime pair =
         match pair with
         | _, None -> []
@@ -393,9 +565,7 @@ let resolve_for target dir names =
           | true -> []
           | false -> seen.* <- Cons (Box.make (path, seen.*)); rpath path
       in
-      (resolved, L.concat_map runtime resolved)
-
-let resolve dir names = resolve_for (Native_inputs.host_target_os ()) dir names
+      (resolved_libs, L.concat_map runtime resolved_libs)
 
 let%expect_test "dependency records include opcode zero and escaped make paths" =
   let show parse data =
@@ -422,4 +592,119 @@ let%expect_test "dependency records include opcode zero and escaped make paths" 
     C:/mingw/lib/libm.a
     C:/sdk/bar.lib
     \\server\share\libbar.a
+    |}]
+
+let%expect_test "strict cross-isolation and toolchain resolution" =
+  let lookup pairs key =
+    let rec_find xs =
+      match xs with
+      | [] -> None
+      | Cons *((k, v), rest) ->
+        match S.equal k key with true -> Some v | false -> rec_find rest
+    in
+    rec_find pairs
+  in
+  let mk_env host_os vars target_rt : resolve_env = {
+    host_os = host_os;
+    env_opt = lookup vars;
+    target_runtime_a = target_rt;
+    host_runtime_a = (fun _ -> "/host/rt/libstag_rt.a");
+    host_clang = (fun _ -> "/host/bin/clang");
+    host_ld = (fun _ -> Some "/host/bin/ld.lld");
+    host_include_dir = (fun _ -> Some "/host/stag/include");
+  } in
+  let show_opt o = match o with None -> "-" | Some s -> s in
+  let show_bool b = match b with true -> "true" | false -> "false" in
+  let show_res env target tc =
+    match resolve_toolchain_with env target tc with
+    | exception Sys_error msg -> print_endline (S.append "ERR: " msg)
+    | r ->
+      print_endline (S.concat " | " [
+        S.append "cross=" (show_bool r.is_cross);
+        S.append "darwin=" (show_bool r.is_darwin);
+        S.append "cc=" r.cc;
+        S.append "ld=" (show_opt r.ld);
+        S.append "rt=" r.runtime_a;
+        S.append "I=" (S.concat "," r.include_dirs);
+        S.append "L=" (S.concat "," r.lib_dirs);
+        S.append "drv=" (S.concat "," (driver_args r));
+      ])
+  in
+  let host_vars = [
+    ("STAG2_RUNTIME_A", "/host/nix/libstag_rt.a");
+    ("LIBRARY_PATH", "/host/nix/lib");
+  ] in
+  let none_rt (_ : string) = None in
+  (* 1. Linux -> Windows without Windows runtime must NOT use host STAG2_RUNTIME_A *)
+  show_res (mk_env P.Linux host_vars none_rt) Target_os.Windows Toolchain.empty;
+  (* 2. Linux -> Windows with Windows runtime but no cross CC/triple *)
+  show_res (mk_env P.Linux (Cons (Box.make (("STAG2_WINDOWS_RUNTIME_A", "/win/rt/libstag_rt.a"), host_vars))) none_rt)
+    Target_os.Windows Toolchain.empty;
+  (* 3. Linux -> Windows with STAG2_WINDOWS_* env + CLI -I/-L: zero host LD / LIBRARY_PATH leakage *)
+  let win_vars = concat [
+    [
+      ("STAG2_WINDOWS_CLANG", "/mingw/bin/x86_64-w64-mingw32-clang");
+      ("STAG2_WINDOWS_RUNTIME_A", "/win/rt/libstag_rt.a");
+      ("STAG2_WINDOWS_INCLUDE_PATH", "/win/env_inc1:/win/env_inc2");
+      ("STAG2_WINDOWS_LIBRARY_PATH", "/win/env_lib1:/win/env_lib2");
+    ];
+    host_vars;
+  ] in
+  let win_tc = {Toolchain.empty with include_dirs = ["/user/inc"]; lib_dirs = ["/user/lib"]; cc_args = ["-DFOO=1"]} in
+  show_res (mk_env P.Linux win_vars none_rt) Target_os.Windows win_tc;
+  (* 4. Linux -> Windows with --target-triple + target_runtime_a asset *)
+  let asset_rt name = match S.equal name "windows" with true -> Some "/stag-assets/runtime/windows/libstag_rt.a" | false -> None in
+  show_res (mk_env P.Linux host_vars asset_rt) Target_os.Windows
+    {Toolchain.empty with triple = Some "x86_64-w64-windows-gnu"};
+  (* 5. Darwin host -> Linux triple must NOT be treated as Darwin *)
+  let darwin_to_linux = resolve_toolchain_with (mk_env P.Darwin host_vars none_rt) Target_os.Unix
+    {Toolchain.empty with triple = Some "x86_64-linux-gnu"; runtime = Some "/cross/rt.a"} in
+  print_endline (S.concat " | " [
+    S.append "darwin_to_linux.darwin=" (show_bool darwin_to_linux.is_darwin);
+    S.append "has_dtags=" (show_bool (L.exists (S.equal "-Wl,--disable-new-dtags") (flags_resolved darwin_to_linux)));
+  ]);
+  (* 6. Darwin host -> Darwin triple IS Darwin *)
+  let darwin_to_darwin = resolve_toolchain_with (mk_env P.Darwin host_vars none_rt) Target_os.Unix
+    {Toolchain.empty with triple = Some "aarch64-apple-darwin"; runtime = Some "/cross/rt.a"} in
+  print_endline (S.concat " | " [
+    S.append "darwin_to_darwin.darwin=" (show_bool darwin_to_darwin.is_darwin);
+    S.append "has_dtags=" (show_bool (L.exists (S.equal "-Wl,--disable-new-dtags") (flags_resolved darwin_to_darwin)));
+  ]);
+  (* 7. Linux host -> Unix non-cross inherits host STAG2_RUNTIME_A, STAG2_LD, LIBRARY_PATH *)
+  show_res (mk_env P.Linux host_vars none_rt) Target_os.Unix Toolchain.empty;
+  (* 8. Linux host -> Unix with --sysroot is cross: drops host STAG2_LD and LIBRARY_PATH *)
+  show_res (mk_env P.Linux host_vars none_rt) Target_os.Unix {Toolchain.empty with sysroot = Some "/cross/sysroot"};
+  let arm = {Toolchain.empty with triple = Some "aarch64-linux-gnu"} in
+  let linux = mk_env P.Linux host_vars (fun _ -> Some "/runtime/posix/libstag_rt.a") in
+  show_res linux Target_os.Unix arm;
+  show_res linux Target_os.Unix {arm with runtime = Some "/arm/rt.a"};
+  let show_ld name =
+    let r = resolve_toolchain_with linux Target_os.Unix {Toolchain.empty with ld = Some name} in
+    L.iter (fun flag -> print_endline (S.concat " " [flag; show_bool (supports_thin_lto_resolved r)])) (ld_flags_resolved r)
+  in
+  L.iter show_ld ["lld"; "ld.lld"; "ld.lld-21"; "ld.lld.exe"; "ld64.lld"; "/opt/llvm/bin/ld64.lld"; "ld64.lld-21"; "lld-link.exe"; "bfd"];
+  L.iter (fun raw -> print_endline (show_bool (is_darwin_for_host P.Linux Target_os.Unix
+    {Toolchain.empty with triple = Some raw}))) ["arm64-apple-macosx14.0"; "x86_64-darwin-linux-gnu"];
+  [%expect {|
+    ERR: Cannot locate windows runtime archive (libstag_rt.a) for cross-compilation. Pass --runtime <PATH>, set STAG2_WINDOWS_RUNTIME_A, or install runtime/windows/libstag_rt.a under STAG2_LIBDIR
+    ERR: No C compiler configured for cross-compiling to windows. Pass --cc <PATH> or --target-triple <TRIPLE>, or set STAG2_WINDOWS_CLANG
+    cross=true | darwin=false | cc=/mingw/bin/x86_64-w64-mingw32-clang | ld=- | rt=/win/rt/libstag_rt.a | I=/user/inc,/win/env_inc1,/win/env_inc2,/host/stag/include | L=/user/lib,/win/env_lib1,/win/env_lib2,/win/rt | drv=-DFOO=1
+    cross=true | darwin=false | cc=/host/bin/clang | ld=- | rt=/stag-assets/runtime/windows/libstag_rt.a | I=/host/stag/include | L=/stag-assets/runtime/windows | drv=--target=x86_64-w64-windows-gnu
+    darwin_to_linux.darwin=false | has_dtags=true
+    darwin_to_darwin.darwin=true | has_dtags=false
+    cross=false | darwin=false | cc=/host/bin/clang | ld=/host/bin/ld.lld | rt=/host/nix/libstag_rt.a | I=/host/stag/include | L=/host/nix,/host/nix/lib | drv=
+    ERR: Cross-compilation requires --runtime <PATH> or STAG2_POSIX_RUNTIME_A for the target architecture
+    ERR: Cross-compilation requires --runtime <PATH> or STAG2_POSIX_RUNTIME_A for the target architecture
+    cross=true | darwin=false | cc=/host/bin/clang | ld=- | rt=/arm/rt.a | I=/host/stag/include | L=/arm | drv=--target=aarch64-linux-gnu
+    -fuse-ld=lld true
+    --ld-path=ld.lld true
+    --ld-path=ld.lld-21 true
+    --ld-path=ld.lld.exe true
+    --ld-path=ld64.lld true
+    --ld-path=/opt/llvm/bin/ld64.lld true
+    --ld-path=ld64.lld-21 true
+    --ld-path=lld-link.exe true
+    -fuse-ld=bfd false
+    true
+    false
     |}]

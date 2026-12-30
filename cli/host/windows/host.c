@@ -1736,8 +1736,11 @@ static DWORD build_child_env_w(Str overrides, wchar_t **block_out) {
     size_t klen = 0;
     err = cursor_field_wide(&c, &k, &klen);
     if (!err) {
-      if (!c.left) err = ERROR_INVALID_PARAMETER;
-      else err = cursor_field_wide(&c, &v, NULL);
+      /* UINT32_MAX denotes deletion. Zero remains an empty value. */
+      if (c.left >= 4 && !memcmp(c.p, "\xff\xff\xff\xff", 4)) {
+        c.p += 4;
+        c.left -= 4;
+      } else err = cursor_field_wide(&c, &v, NULL);
     }
     if (!err && (klen == 0 || wcschr(k, L'='))) err = ERROR_INVALID_PARAMETER;
     if (err) { free(k); free(v); break; }
@@ -1773,13 +1776,16 @@ static DWORD build_child_env_w(Str overrides, wchar_t **block_out) {
 
   for (size_t i = 0; !err && i < ov_count; ++i) {
     size_t klen = wcslen(keys[i]);
-    size_t vlen = wcslen(vals[i]);
-    wchar_t *entry = malloc((klen + 1 + vlen + 1) * sizeof(wchar_t));
-    if (!entry) { err = ERROR_NOT_ENOUGH_MEMORY; break; }
-    wmemcpy(entry, keys[i], klen);
-    entry[klen] = L'=';
-    wmemcpy(entry + klen + 1, vals[i], vlen + 1);
-    int replaced = 0;
+    wchar_t *entry = NULL;
+    if (vals[i]) {
+      size_t vlen = wcslen(vals[i]);
+      entry = malloc((klen + 1 + vlen + 1) * sizeof(wchar_t));
+      if (!entry) { err = ERROR_NOT_ENOUGH_MEMORY; break; }
+      wmemcpy(entry, keys[i], klen);
+      entry[klen] = L'=';
+      wmemcpy(entry + klen + 1, vals[i], vlen + 1);
+    }
+    int replaced = entry == NULL;
     for (size_t j = 0; j < count; ) {
       const wchar_t *cur = entries[j];
       const wchar_t *eq = wcschr(cur[0] == L'=' ? cur + 1 : cur, L'=');
@@ -1815,9 +1821,9 @@ static DWORD build_child_env_w(Str overrides, wchar_t **block_out) {
   }
 
   if (!err) {
-    size_t total = 1; /* trailing extra NUL */
+    size_t total = count ? 1 : 2; /* double NUL even when empty */
     for (size_t i = 0; i < count; ++i) total += wcslen(entries[i]) + 1;
-    wchar_t *block = malloc(total * sizeof(wchar_t));
+    wchar_t *block = calloc(total, sizeof(wchar_t));
     if (!block) {
       err = ERROR_NOT_ENOUGH_MEMORY;
     } else {

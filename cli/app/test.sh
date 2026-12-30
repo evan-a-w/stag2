@@ -83,6 +83,28 @@ STAG
 "${driver[@]}" run nested.stag > actual
 grep -qx 42 actual
 
+# Use the host ABI with an explicit sysroot to exercise the cross spawn path.
+if [[ -n ${STAG2_RUNTIME_A:-} && $(uname -s) == Linux ]]; then
+  cat > probe-cc <<'SH'
+#!/usr/bin/env bash
+set -eu
+for key in LIBRARY_PATH C_INCLUDE_PATH CPATH NIX_CFLAGS_COMPILE NIX_LDFLAGS; do
+  if [[ -v $key ]]; then echo "cross compiler inherited $key" >&2; exit 1; fi
+done
+test "$NIX_CFLAGS_COMPILE_test_target" = preserved
+touch "$PROBE_RAN"
+exec clang "$@"
+SH
+  chmod +x probe-cc
+  LIBRARY_PATH=/poison/lib C_INCLUDE_PATH=/poison/include CPATH=/poison/cpath \
+    NIX_CFLAGS_COMPILE=-I/poison NIX_LDFLAGS=-L/poison NIX_CFLAGS_COMPILE_test_target=preserved \
+    PROBE_RAN="$PWD/probed" "${driver[@]}" compile --target=native --sysroot=/ \
+      --runtime "$STAG2_RUNTIME_A" --cc "$PWD/probe-cc" -O0 -o isolated "${sources[@]}"
+  test -f probed
+  ./isolated "${args[@]}" > actual
+  cmp expected actual
+fi
+
 if [[ -n ${STAG2_JIT:-} ]]; then
   for level in -O0 -O1 -O2 -O3; do
     "${driver[@]}" compile --target=native "$level" -o native "${sources[@]}"
@@ -94,6 +116,10 @@ if [[ -n ${STAG2_JIT:-} ]]; then
 fi
 "${driver[@]}" compile --target=llvm -o out.ll "${sources[@]}"
 test -s out.ll
+"${driver[@]}" compile --target llvm-windows -o out.win.ll "${sources[@]}"
+test -s out.win.ll
+"${driver[@]}" compile --target=llvm-posix -o out.posix.ll "${sources[@]}"
+test -s out.posix.ll
 
 cat > exitcode.stag <<'STAG'
 let _ : unit = print_endline "exiting"; exit 7
@@ -133,7 +159,7 @@ else
   echo 'Native --vm and --background-jit CLI execution passed'
 fi
 
-for flags in 'compile --target=llvm -O2 -o bad' 'check --unknown' 'parse --jit' '-O2 run --jit' 'run -o -O4' 'run --jit -O4' 'run -O0' 'run --vm -O2' 'run --vm --jit' 'run --vm --background-jit' 'run --jit --background-jit' 'run --background-jit -O4' 'check -O2' 'compile --target=js -O1 -o bad' 'run --jit -O1 -O2'; do
+for flags in 'compile --target=llvm -O2 -o bad' 'compile --target=js --cc clang -o bad' 'compile --target=llvm-windows --runtime /tmp/rt.a -o bad' 'compile --target=llvm --lib-dir /tmp -o bad' 'compile --target=js -I/tmp -o bad' 'check --unknown' 'parse --jit' '-O2 run --jit' 'run -o -O4' 'run --jit -O4' 'run -O0' 'run --vm -O2' 'run --vm --jit' 'run --vm --background-jit' 'run --jit --background-jit' 'run --background-jit -O4' 'check -O2' 'compile --target=js -O1 -o bad' 'run --jit -O1 -O2'; do
   status=0
   "${driver[@]}" $flags "${sources[@]}" 2>err || status=$?
   test "$status" = 2

@@ -898,8 +898,11 @@ static int build_child_env(Str overrides, char ***envp_out, size_t *count_out) {
     char *k = NULL, *v = NULL;
     err = field(&c, &k);
     if (!err) {
-      if (!c.left) err = EINVAL;
-      else err = field(&c, &v);
+      /* UINT32_MAX denotes deletion. Zero remains an empty value. */
+      if (c.left >= 4 && !memcmp(c.p, "\xff\xff\xff\xff", 4)) {
+        c.p += 4;
+        c.left -= 4;
+      } else err = field(&c, &v);
     }
     if (!err && (!k[0] || strchr(k, '='))) err = EINVAL;
     if (err) { free(k); free(v); break; }
@@ -923,13 +926,16 @@ static int build_child_env(Str overrides, char ***envp_out, size_t *count_out) {
     }
     for (size_t i = 0; !err && i < ov_count; ++i) {
       size_t klen = strlen(keys[i]);
-      size_t vlen = strlen(vals[i]);
-      char *entry = malloc(klen + 1 + vlen + 1);
-      if (!entry) { err = ENOMEM; break; }
-      memcpy(entry, keys[i], klen);
-      entry[klen] = '=';
-      memcpy(entry + klen + 1, vals[i], vlen + 1);
-      int replaced = 0;
+      char *entry = NULL;
+      if (vals[i]) {
+        size_t vlen = strlen(vals[i]);
+        entry = malloc(klen + 1 + vlen + 1);
+        if (!entry) { err = ENOMEM; break; }
+        memcpy(entry, keys[i], klen);
+        entry[klen] = '=';
+        memcpy(entry + klen + 1, vals[i], vlen + 1);
+      }
+      int replaced = entry == NULL;
       for (size_t j = 0; j < len; ) {
         if (strncmp(out[j], keys[i], klen) == 0 && out[j][klen] == '=') {
           if (!replaced) {
