@@ -18,6 +18,10 @@ for input in backends/native_mono_test/cases/*.stag.in; do
   sources+=("$input" "$work/$name.plain.ll" "$work/$name.optimised.ll")
 done
 bootstrap/node "$work/gen.mjs" --cycle "$work/cycle.ir" "$work/mutual.ir" "${sources[@]}"
+bootstrap/node "$work/gen.mjs" --iface-first-full "$work/iface_first_full.ll"
+bootstrap/node "$work/gen.mjs" --iface-first-scc "$work/iface_first_scc.ll"
+printf '112\n12abc\n0\n19\n22\n33\n41\ncaught:hello\n88\n42\n55\npoly\n18\n22\n22\n20\n42\n7\n39\n14\n' > "$work/iface_first_full.expected"
+printf '27\n118\n' > "$work/iface_first_scc.expected"
 runs=0
 for opt in -O0 -O2; do
   for cycle in "$work"/*.ir; do

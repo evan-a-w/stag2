@@ -41,6 +41,7 @@ type source = {
   owner : list[string];
   tree : Syntax.Parser.t;
   interface_file : option[Syntax.Parser.t];
+  prechecked_interface : option[Typed.Body.t];
 }
 
 (* A projected functor result has fresh binders owned by the caller.
@@ -72,7 +73,20 @@ let run_group observe parent unavailable evaluator (prelude : option[box[Typed.B
   in
   let seen = List.fold_left register Core.Map.empty paths in
   let _ = List.fold_left (fun acc body -> register acc (Typed.Body.path body)) seen imports in
-  (match Typed.Body.validate imports with
+  let validate_prechecked (item : source) =
+    match item.prechecked_interface with
+    | None -> None
+    | Some iface_body ->
+      (match (item.checking, Typed.Body.kind iface_body, List.equal String.equal (Typed.Body.path iface_body) item.owner) with
+       | Implementation, Typed.Body.Interface, true -> Some iface_body
+       | _ ->
+         Solver.fail
+           item.tree.first_span
+           "inconsistent-imports"
+           "Invalid pre-checked interface")
+  in
+  let prechecked_bodies = List.filter_map validate_prechecked inputs in
+  (match Typed.Body.validate (List.append prechecked_bodies imports) with
    | true -> ()
    | false ->
      Solver.fail
@@ -146,12 +160,29 @@ let run_group observe parent unavailable evaluator (prelude : option[box[Typed.B
       | Some api ->
         Scope.with_modules scope (fun m -> {m with parents = Cons (Box.make (api, m.parents))})
   in
-  let member (item : source) = {
-    Groups.scope = Scope.for_file scope item.owner paths;
-    declarations = item.tree.declarations;
-    interface = Core.Option.map (fun (api : Syntax.Parser.t) -> api.declarations) item.interface_file;
-    signature_only = (match item.checking with Signature -> true | Implementation -> false);
-  } in
+  let member (item : source) =
+    let base_scope = Scope.for_file scope item.owner paths in
+    match
+      (match item.prechecked_interface with
+       | None -> (base_scope, None)
+       | Some iface_body ->
+         let loaded = Imports.load scope.services.solver iface_body in
+         Scope.reserve_slots base_scope (Typed.Body.next_slot iface_body);
+         let with_iface_layouts =
+           Scope.with_layouts base_scope (Layout.expose_interface base_scope.modules.layouts loaded.api)
+         in
+         (with_iface_layouts, Some loaded.api))
+    with
+    | file_scope, prechecked_api ->
+      {
+        Groups.scope = file_scope;
+        first_span = item.tree.first_span;
+        declarations = item.tree.declarations;
+        interface = Core.Option.map (fun (api : Syntax.Parser.t) -> api.declarations) item.interface_file;
+        prechecked_interface = prechecked_api;
+        signature_only = (match item.checking with Signature -> true | Implementation -> false);
+      }
+  in
   let solver = scope.services.solver in
   let observations = Core.Option.map (fun _ -> [||]) observe in
   Solver.observe solver observations;
@@ -183,7 +214,8 @@ let run_group observe parent unavailable evaluator (prelude : option[box[Typed.B
   let modes = Imports.freeze_group solver (List.map roots results) in
   let publish i pair =
     match pair with
-    | item, ((exports, bindings, tests, benchmarks, functors), snapshot) ->
+    | (item_source, item), ((exports, bindings, tests, benchmarks, functors), snapshot) ->
+      let src : source = item_source in
       let entry : Groups.member = item in
       let path = entry.scope.file_owner in
       let identity =
@@ -194,23 +226,52 @@ let run_group observe parent unavailable evaluator (prelude : option[box[Typed.B
       let mode_owner =
         match i with 0 -> Solver.mode_owner solver | _ -> Mode.Graph.fresh_owner ()
       in
-      (match public_root with
-       | Some [] ->
-         let foundation = Scope.with_modules entry.scope (fun m -> {m with globals = exports}) in
-         Syntax_value.record_reflection_layouts foundation source.first_span
-       | _ -> ());
-      let body = Typed.Body.create public_root
-        (Layout.snapshot scope.modules.layouts)
-        prelude
-        (List.map Prelude.body libraries)
-        identity mode_owner imports bindings tests benchmarks exports functors snapshot
+      let kind =
+        match src.checking with
+        | Implementation -> Typed.Body.Implementation
+        | Signature -> Typed.Body.Interface
       in
-      Typed.Body.with_warnings body (warnings entry)
+      let next_slot = entry.scope.modules.next.* in
+      match
+        (match src.prechecked_interface with
+         | None -> (None, None)
+         | Some iface_body ->
+           let compat =
+             Typed.Body.check_interface_compatibility
+               (Typed.Body.exports iface_body)
+               exports
+           in
+           (Some (Typed.Body.identity iface_body), Some compat))
+      with
+      | interface_identity, interface_compatibility ->
+        (match public_root with
+         | Some [] ->
+           let foundation = Scope.with_modules entry.scope (fun m -> {m with globals = exports}) in
+           Syntax_value.record_reflection_layouts foundation source.first_span
+         | _ -> ());
+        let body = Typed.Body.create
+          kind
+          next_slot
+          interface_identity
+          interface_compatibility
+          public_root
+          (Layout.snapshot scope.modules.layouts)
+          prelude
+          (List.map Prelude.body libraries)
+          identity mode_owner imports bindings tests benchmarks exports functors snapshot
+        in
+        Typed.Body.with_warnings body (warnings entry)
   in
-  List.mapi publish (List.zip_exn members (List.zip_exn results modes))
+  List.mapi publish (List.zip_exn (List.zip_exn inputs members) (List.zip_exn results modes))
 
 let run checking unavailable evaluator prelude public_root libraries owner imports source interface =
-  let input = {checking = checking; owner = owner; tree = source; interface_file = interface} in
+  let input = {
+    checking = checking;
+    owner = owner;
+    tree = source;
+    interface_file = interface;
+    prechecked_interface = None;
+  } in
   List.hd_exn (run_group None [] unavailable evaluator prelude public_root libraries imports [input])
 
 let check_foundation (_ : unit) =
@@ -311,14 +372,20 @@ let check_inputs observe parent unavailable evaluator imports (inputs : list[sou
   | Cons _ -> Error problems
   | [] ->
     let declarations = List.concat_map (fun (tree : Syntax.Parser.t) -> tree.declarations) trees in
+    let prechecked = List.filter_map (fun (item : source) -> item.prechecked_interface) inputs in
     match
       (let p = prelude_box () in
-       let libraries = Prelude.select (core_hooks ()) check_core_unit imports declarations in
+       let libraries = Prelude.select (core_hooks ()) check_core_unit (List.append prechecked imports) declarations in
        run_group observe parent unavailable evaluator (Some p) None libraries imports inputs)
     with
     | bodies -> Ok bodies
     | exception Solver.Reported diagnostics -> Error diagnostics
     | exception Solver.Failed diagnostic -> Error [diagnostic]
+
+let check_scc imports inputs =
+  match inputs with
+  | [] -> Ok []
+  | _ -> check_inputs None [] [] None imports inputs
 
 let check_scc_with unavailable evaluator imports inputs =
   check_scc_observing None unavailable evaluator imports inputs
@@ -328,22 +395,62 @@ let check_scc_observing observe unavailable evaluator imports inputs =
   | [] -> Ok []
   | _ -> check_inputs observe [] unavailable (Some evaluator) imports inputs
 
-let check_using checking unavailable evaluator owner imports source interface =
-  let item = {checking = checking; owner = owner; tree = source; interface_file = interface} in
+let check_using checking unavailable evaluator owner imports source interface prechecked =
+  let item = {
+    checking = checking;
+    owner = owner;
+    tree = source;
+    interface_file = interface;
+    prechecked_interface = prechecked;
+  } in
   let%apply.Macros.Bind.ok results = check_inputs None [] unavailable evaluator imports [item] in
   Ok (List.hd_exn results)
 
 let check_expression evaluator imports parent tree =
   (* An expression's synthetic owner cannot shadow a source module. *)
-  let item = {checking = Implementation; owner = [""]; tree = tree; interface_file = None} in
+  let item = {
+    checking = Implementation;
+    owner = [""];
+    tree = tree;
+    interface_file = None;
+    prechecked_interface = None;
+  } in
   let%apply.Macros.Bind.ok results = check_inputs None parent [] (Some evaluator) imports [item] in
   Ok (List.hd_exn results)
 
 let check owner imports source interface =
-  check_using Implementation [] None owner imports source interface
+  check_using Implementation [] None owner imports source interface None
+
+let check_interface owner imports source =
+  check_using Signature [] None owner imports source None None
+
+let check_against owner imports source prechecked =
+  check_using Implementation [] None owner imports source None (Some prechecked)
+
+let check_against_with evaluator owner imports source prechecked =
+  check_using Implementation [] (Some evaluator) owner imports source None (Some prechecked)
+
+let validate_linked_layouts bodies =
+  let span =
+    match List.find_map (fun b -> (Typed.Body.exports b).sealed_at) bodies with
+    | Some s -> s
+    | None ->
+      let binding_span b =
+        match Typed.Body.bindings b with
+        | Cons *(first, _) -> Some first.binding_span
+        | [] -> None
+      in
+      match List.find_map binding_span bodies with
+      | Some s -> s
+      | None -> Source.Span.create (Prelude.foundation_snapshot ()) 0 0
+  in
+  match Recursive_types.check_merged_layouts span bodies with
+  | () -> Ok ()
+  | exception Solver.Reported diagnostics -> Error diagnostics
+  | exception Solver.Failed diagnostic -> Error [diagnostic]
 
 let check_with evaluator owner imports source interface =
-  check_using Implementation [] (Some evaluator) owner imports source interface
+  check_using Implementation [] (Some evaluator) owner imports source interface None
 
 let inspect checking unavailable evaluator owner imports source interface =
-  check_using checking unavailable (Some evaluator) owner imports source interface
+  check_using checking unavailable (Some evaluator) owner imports source interface None
