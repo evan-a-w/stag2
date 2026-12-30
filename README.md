@@ -43,6 +43,24 @@ At `-O1`..`-O3` (including default `-O2` builds for `compile --target=native` an
 
 For development, `nix develop` supplies Git, Make, Node.js 24, Clang 21, wrapped `ld.lld` on Linux (`STAG2_LD`), and the JIT worker. Run `make` in that shell to build into `_build/`. Outside Nix, set `STAG2_JIT`, `STAG2_CLANG`, or `STAG2_LD` if those tools aren't on PATH.
 
+### Cross-compilation
+
+Both `stag2 compile` and `stag-build compile` accept explicit OS targets (`--target=native-windows`, `--target=native-posix`, `--target=llvm-windows`, `--target=llvm-posix`, or two-argument `--target <VALUE>`) together with native toolchain overrides:
+
+- `--target-triple <TRIPLE>` / `--sysroot <DIR>` / `--cc <PATH>` / `--ld <PATH|NAME>` / `--runtime <PATH>`
+- `-I <DIR>` / `--c-include <DIR>` (repeatable), `-L <DIR>` / `--lib-dir <DIR>` (repeatable), `--cc-arg <ARG>` (repeatable)
+
+Target-specific environment defaults use `STAG2_WINDOWS_*` or `STAG2_POSIX_*` (`CLANG`, `LD`, `RUNTIME_A`, `INCLUDE_PATH`, `LIBRARY_PATH`). Cross builds exclude host runtime, linker and compiler search paths. For a same-OS cross build with `--target-triple` or `--sysroot`, specify `--runtime` or the target-specific `RUNTIME_A` variable.
+
+On `x86_64-linux`, build the local tools first. The MinGW/UCRT shell supplies the Windows x64 toolchain and runtime. If you installed the packaged tools, substitute `stag2` and `stag-build` for the two local executables.
+
+```sh
+nix develop -c make
+nix develop .#windows-cross
+./_build/stag2 compile --target=native-windows -o hello.exe hello.stag
+./_build/stag2_build compile --target=native-windows -o app.exe demo
+```
+
 ## Running the compiler
 
 From the repository root, run `make` in `nix develop`. The build needs GNU Make 4.3 or later, Node.js 24, Clang and LLVM 21 (including `llvm-config`, `llvm-link` and `llvm-ar`). Make checks the Node host adapter and pinned submodules. The seed builds the native project driver, which then builds the compiler without Node. Both builds use `-O2`.

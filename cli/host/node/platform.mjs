@@ -594,7 +594,15 @@ function handleSpawnAsync(cmd) {
       const opts = { stdio, detached: process.platform !== 'win32' };
       if (cmd.env && cmd.env.length > 0) {
         const childEnv = Object.assign(Object.create(null), process.env);
-        for (const [k, v] of cmd.env) childEnv[k] = v;
+        for (const [k, v] of cmd.env) {
+          if (process.platform === 'win32') {
+            for (const key of Object.keys(childEnv)) {
+              if (key.toUpperCase() === k.toUpperCase()) delete childEnv[key];
+            }
+          }
+          if (v === null) delete childEnv[k];
+          else childEnv[k] = v;
+        }
         opts.env = childEnv;
       }
       child = spawn(cmd.argv[0], cmd.argv.slice(1), opts);
@@ -954,12 +962,21 @@ export function spawn_async(args, input, output, error) {
 }
 
 export function spawn_async_env(args, envList, input, output, error) {
+  return spawnWithOverrides(args, envList, input, output, error, v => v)
+}
+
+export function spawn_async_env_delta(args, envList, input, output, error) {
+  return spawnWithOverrides(args, envList, input, output, error, v => v.$tag === 'None' ? null : v._0)
+}
+
+function spawnWithOverrides(args, envList, input, output, error, value) {
   return attempt(() => {
     const env = []
     for (const pair of fromList(envList)) {
-      const [k, v] = pair
-      if (!k || k.includes('\0') || k.includes('=') || v.includes('\0')) throw Error('EINVAL')
-      env.push([decode(k), decode(v)])
+      const [k, raw] = pair
+      const v = value(raw)
+      if (!k || k.includes('\0') || k.includes('=') || v?.includes('\0')) throw Error('EINVAL')
+      env.push([decode(k), v === null ? null : decode(v)])
     }
     const res = spawnAsyncWithEnv(args, env.length > 0 ? env : null, input, output, error)
     if (res.$tag === 'Error') throw Error(res._0)

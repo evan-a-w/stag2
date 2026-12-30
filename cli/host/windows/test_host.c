@@ -153,6 +153,14 @@ static void test_basics_and_env(void) {
     c.left -= 4 + n;
   }
   assert(found);
+  /* Delete a differently cased key in the child only. */
+  const uint8_t delta[] = "\x12\0\0\0stag_win_host_test\xff\xff\xff\xff";
+  wchar_t *block = NULL;
+  assert(!build_child_env_w(stag_str_new(delta, sizeof delta - 1), &block));
+  for (const wchar_t *p = block; *p; p += wcslen(p) + 1)
+    assert(_wcsnicmp(p, L"STAG_WIN_HOST_TEST=", 19) != 0);
+  free(block);
+  assert(!host_env(string_u8("STAG_WIN_HOST_TEST"), &out));
   SetEnvironmentVariableW(L"STAG_WIN_HOST_TEST", NULL);
 }
 

@@ -71,6 +71,35 @@
             install -Dm755 "build/libstag_orc.${orcExt}" "$out/lib/stag2/runtime/libstag_orc.${orcExt}"
           '';
         };
+      windowsRuntimeFor = pkgs:
+        let
+          mingwCc = pkgs.pkgsCross.mingw-ucrt-x86_64.llvmPackages_21.stdenv.cc;
+          llvm = pkgs.llvmPackages_21;
+        in pkgs.stdenvNoCC.mkDerivation {
+          name = "stag-runtime-windows";
+          src = pkgs.lib.fileset.toSource {
+            root = ./backends/native;
+            fileset = pkgs.lib.fileset.unions [
+              ./backends/native/include
+              ./backends/native/runtime
+              ./backends/native/jit/host.c
+              ./backends/native/jit/host.h
+            ];
+          };
+          nativeBuildInputs = [ mingwCc llvm.llvm ];
+          dontConfigure = true;
+          dontFixup = true;
+          buildPhase = ''
+            STAG_TARGET=x86_64-w64-windows-gnu \
+            STAG_CC="${mingwCc}/bin/x86_64-w64-mingw32-clang" \
+            STAG_AR="${llvm.llvm}/bin/llvm-ar" \
+            STAG_LLVM_LINK="${llvm.llvm}/bin/llvm-link" \
+              bash runtime/build.sh build
+          '';
+          installPhase = ''
+            install -Dm644 build/libstag_rt.a "$out/lib/stag2/runtime/windows/libstag_rt.a"
+          '';
+        };
       eachSystem = nixpkgs.lib.genAttrs [
         "aarch64-darwin" "x86_64-darwin"
         "aarch64-linux" "x86_64-linux"
@@ -82,17 +111,38 @@
           runtime = "${runtimeFor pkgs}/lib/stag2/runtime";
           llvm = pkgs.llvmPackages_21;
           isLinux = pkgs.stdenv.hostPlatform.isLinux;
-        in {
-          default = pkgs.mkShellNoCC ({
-            packages = [ pkgs.git pkgs.gnumake pkgs.nodejs_24 llvm.clang llvm.llvm llvm.llvm.dev ]
-              ++ pkgs.lib.optionals isLinux [ llvm.bintools ];
+          defaultPackages = [ pkgs.git pkgs.gnumake pkgs.nodejs_24 llvm.clang llvm.llvm llvm.llvm.dev ]
+            ++ pkgs.lib.optionals isLinux [ llvm.bintools ];
+          defaultEnv = {
             STAG2_RUNTIME_A = "${runtime}/libstag_rt.a";
             STAG2_RUNTIME_BC = "${runtime}/stag_rt.bc";
             STAG2_JIT = "${workerFor pkgs}/bin/stag-jit";
           } // pkgs.lib.optionalAttrs isLinux {
             STAG2_LD = "${llvm.bintools}/bin/ld.lld";
-          });
-        });
+          };
+        in {
+          default = pkgs.mkShellNoCC ({ packages = defaultPackages; } // defaultEnv);
+        } // pkgs.lib.optionalAttrs (system == "x86_64-linux") (
+          let
+            mingwCc = pkgs.pkgsCross.mingw-ucrt-x86_64.llvmPackages_21.stdenv.cc;
+            windowsRuntime = windowsRuntimeFor pkgs;
+          in {
+            windows-cross = pkgs.mkShellNoCC ({
+              packages = defaultPackages;
+              # Expose MinGW clang and unwrapped lld on PATH without adding
+              # mingwCc to packages, whose cc-wrapper setup-hook would set
+              # NIX_CC_WRAPPER_TARGET_HOST_x86_64_w64_mingw32=1 and leak host
+              # Linux NIX_CFLAGS_COMPILE / NIX_LDFLAGS (-rpath, ELF -L) into
+              # Windows cross-compiles.
+              shellHook = ''
+                export PATH="$PATH:${mingwCc}/bin:${llvm.lld}/bin"
+              '';
+              STAG2_WINDOWS_CLANG = "${mingwCc}/bin/x86_64-w64-mingw32-clang";
+              STAG2_WINDOWS_LD = "${llvm.lld}/bin/ld.lld";
+              STAG2_WINDOWS_RUNTIME_A = "${windowsRuntime}/lib/stag2/runtime/windows/libstag_rt.a";
+            } // defaultEnv);
+          }
+        ));
 
       checks = eachSystem (system:
         let pkgs = packagesFor system;
@@ -157,6 +207,8 @@
 
             meta.mainProgram = "stag2";
           };
+        } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          stag-runtime-windows = windowsRuntimeFor pkgs;
         });
     };
 }
