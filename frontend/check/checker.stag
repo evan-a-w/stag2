@@ -48,15 +48,17 @@ type source = {
    Its executable code still comes from the functor, not the argument. *)
 module B = Names.Binder
 
-let unavailable_value paths (id : B.t) =
-  let hidden owner = List.mem (List.equal String.equal) owner paths in
-  match id.scope with
-  | B.Projection (Cons *(B.Module callee, _)) -> unavailable_value paths (B.value callee)
-  | B.Projection (Cons *(B.File owner, _)) -> hidden owner
-  | B.Member (_, original) -> unavailable_value paths (B.value original)
-  | _ -> hidden id.owner
+type check_error =
+  | Missing_impl of list[string] * list[Source.Diagnostic.t]
+  | Diagnostics of list[Source.Diagnostic.t]
 
-let run_group observe parent unavailable evaluator (prelude : option[box[Typed.Body.t]]) public_root libraries imports (inputs : list[source]) =
+let unavailable_owner paths (id : B.t) =
+  let owner = B.source_owner id in
+  match List.mem (List.equal String.equal) owner paths with
+  | true -> Some owner
+  | false -> None
+
+let run_group observe allow_abstract_functors parent unavailable evaluator (prelude : option[box[Typed.Body.t]]) public_root libraries imports (inputs : list[source]) =
   let first = List.hd_exn inputs in
   let source = first.tree in
   let owner = first.owner in
@@ -105,11 +107,11 @@ let run_group observe parent unavailable evaluator (prelude : option[box[Typed.B
     fun (id : Names.Binder.t) ->
       match (lookup id, span) with
       | None, Some at_ ->
-        (match unavailable_value unavailable id with
-         | true ->
-           Solver.fail at_ "interface-only"
+        (match unavailable_owner unavailable id with
+         | Some owner ->
+           Solver.fail_missing_impl owner at_ "interface-only"
              "A compile-time dependency needs an implementation, but only its interface was checked"
-         | false -> None)
+         | None -> None)
       | result, _ -> result
   in
   let in_prelude = Core.Option.is_some public_root in
@@ -134,6 +136,8 @@ let run_group observe parent unavailable evaluator (prelude : option[box[Typed.B
     options = {empty_scope.options with
       library_paths = library_paths;
       in_prelude = in_prelude;
+      allow_abstract_functors = allow_abstract_functors;
+      unavailable_owners = unavailable;
     };
     resolution = {empty_scope.resolution with completed = environment};
   } in
@@ -164,22 +168,25 @@ let run_group observe parent unavailable evaluator (prelude : option[box[Typed.B
     let base_scope = Scope.for_file scope item.owner paths in
     match
       (match item.prechecked_interface with
-       | None -> (base_scope, None)
+       | None -> (base_scope, None, [])
        | Some iface_body ->
          let loaded = Imports.load scope.services.solver iface_body in
          Scope.reserve_slots base_scope (Typed.Body.next_slot iface_body);
          let with_iface_layouts =
-           Scope.with_layouts base_scope (Layout.expose_interface base_scope.modules.layouts loaded.api)
+           let base_layouts = Layout.expose_interface base_scope.modules.layouts loaded.api in
+           let full_layouts = List.fold_left Layout.expose_interface base_layouts loaded.functors.instances in
+           Scope.with_layouts base_scope full_layouts
          in
-         (with_iface_layouts, Some loaded.api))
+         (with_iface_layouts, Some loaded.api, loaded.functors.instances))
     with
-    | file_scope, prechecked_api ->
+    | file_scope, prechecked_api, prechecked_insts ->
       {
         Groups.scope = file_scope;
         first_span = item.tree.first_span;
         declarations = item.tree.declarations;
         interface = Core.Option.map (fun (api : Syntax.Parser.t) -> api.declarations) item.interface_file;
         prechecked_interface = prechecked_api;
+        prechecked_instances = prechecked_insts;
         signature_only = (match item.checking with Signature -> true | Implementation -> false);
       }
   in
@@ -195,17 +202,32 @@ let run_group observe parent unavailable evaluator (prelude : option[box[Typed.B
        List.iter (fun item -> emit (freeze item)) (Array.to_list items)
      | _ -> ()
   in
+  let prechecked_warnings (item : source) =
+    match item.prechecked_interface with
+    | None -> []
+    | Some iface_body -> Typed.Body.warnings iface_body
+  in
   let reject original diagnostics =
     emit_observations ();
-    match List.concat_map warnings members with
-    | [] -> raise original
-    | items -> raise (Solver.Reported (List.append diagnostics items))
+    let prior = List.concat_map prechecked_warnings inputs in
+    let current = List.concat_map warnings members in
+    match (prior, current) with
+    | [], [] -> raise original
+    | _ ->
+      let with_current = List.append diagnostics current in
+      raise (Solver.Reported (Source.Diagnostic.with_prior_warnings prior with_current))
   in
   let results =
     match Groups.check_scc implicit_imports members with
     | checked -> checked
     | exception Solver.Failed d -> reject (Solver.Failed d) [d]
     | exception Solver.Reported ds -> reject (Solver.Reported ds) ds
+    | exception Solver.Missing_impl (missing_owner, ds) ->
+      emit_observations ();
+      let prior = List.concat_map prechecked_warnings inputs in
+      let current = List.concat_map warnings members in
+      let all = Source.Diagnostic.with_prior_warnings prior (List.append ds current) in
+      raise (Solver.Missing_impl (missing_owner, all))
   in
   emit_observations ();
   let roots result =
@@ -260,7 +282,7 @@ let run_group observe parent unavailable evaluator (prelude : option[box[Typed.B
           (List.map Prelude.body libraries)
           identity mode_owner imports bindings tests benchmarks exports functors snapshot
         in
-        Typed.Body.with_warnings body (warnings entry)
+        Typed.Body.with_warnings body (List.append (prechecked_warnings src) (warnings entry))
   in
   List.mapi publish (List.zip_exn (List.zip_exn inputs members) (List.zip_exn results modes))
 
@@ -272,7 +294,7 @@ let run checking unavailable evaluator prelude public_root libraries owner impor
     interface_file = interface;
     prechecked_interface = None;
   } in
-  List.hd_exn (run_group None [] unavailable evaluator prelude public_root libraries imports [input])
+  List.hd_exn (run_group None true [] unavailable evaluator prelude public_root libraries imports [input])
 
 let check_foundation (_ : unit) =
   let tree = Prelude.parsed () in
@@ -326,6 +348,17 @@ let prelude_box (_ : unit) =
 
 let prelude (_ : unit) = (prelude_box ()).*
 
+let warm_prelude (_ : unit) =
+  let p = prelude_box () in
+  match prelude_store_cell.* with
+  | None -> ()
+  | Some (store, pkey) ->
+    let key = tier0_key store pkey "stag2-tier0-prelude-v1" "<prelude>" in
+    match store.read key with
+    | Some _ -> ()
+    | None ->
+      store.write key (Typed.Codec.encode_prelude_unit store.digest [] p.*)
+
 let core_hooks (_ : unit) : Prelude.tier0_hooks =
   match prelude_store_cell.* with
   | None -> {Prelude.load = (fun _ -> None); save = (fun _ _ _ -> ())}
@@ -360,7 +393,7 @@ let check_core_unit path prefix dependencies tree =
 let ensure_core_component key =
   Prelude.ensure_component (core_hooks ()) check_core_unit key
 
-let check_inputs observe parent unavailable evaluator imports (inputs : list[source]) =
+let check_inputs_detailed observe allow_abstract_functors parent unavailable evaluator imports (inputs : list[source]) =
   let collect (item : source) =
     match item.interface_file with
     | None -> [item.tree]
@@ -369,18 +402,29 @@ let check_inputs observe parent unavailable evaluator imports (inputs : list[sou
   let trees = List.concat_map collect inputs in
   let problems = List.concat_map (fun (tree : Syntax.Parser.t) -> tree.diagnostics) trees in
   match problems with
-  | Cons _ -> Error problems
+  | Cons _ -> Error (Diagnostics problems)
   | [] ->
     let declarations = List.concat_map (fun (tree : Syntax.Parser.t) -> tree.declarations) trees in
     let prechecked = List.filter_map (fun (item : source) -> item.prechecked_interface) inputs in
     match
       (let p = prelude_box () in
        let libraries = Prelude.select (core_hooks ()) check_core_unit (List.append prechecked imports) declarations in
-       run_group observe parent unavailable evaluator (Some p) None libraries imports inputs)
+       run_group observe allow_abstract_functors parent unavailable evaluator (Some p) None libraries imports inputs)
     with
     | bodies -> Ok bodies
-    | exception Solver.Reported diagnostics -> Error diagnostics
-    | exception Solver.Failed diagnostic -> Error [diagnostic]
+    | exception Solver.Missing_impl (owner, ds) -> Error (Missing_impl (owner, ds))
+    | exception Solver.Reported diagnostics -> Error (Diagnostics diagnostics)
+    | exception Solver.Failed diagnostic -> Error (Diagnostics [diagnostic])
+
+let check_inputs observe parent unavailable evaluator imports (inputs : list[source]) =
+  match check_inputs_detailed observe true parent unavailable evaluator imports inputs with
+  | Ok bodies -> Ok bodies
+  | Error (Missing_impl (_, ds)) | Error (Diagnostics ds) -> Error ds
+
+let check_scc_detailed allow_abstract_functors unavailable evaluator imports inputs =
+  match inputs with
+  | [] -> Ok []
+  | _ -> check_inputs_detailed None allow_abstract_functors [] unavailable (Some evaluator) imports inputs
 
 let check_scc imports inputs =
   match inputs with

@@ -3,6 +3,7 @@ module L = Core.List
 module S = Core.String
 module Bin = Source.Binary
 module W = Bin.Writer
+module R = Bin.Reader
 module T = Project.Target
 module P = Project.Plan
 
@@ -99,9 +100,220 @@ let resolve_id workspace_root (id : Source.File_id.t) =
   | true -> Source.File_id.create workspace_root (Source.File_id.path id)
   | false -> id
 
+let tier_path cache_root tier key =
+  let prefix =
+    match Int.ge (String.length key) 2 with
+    | true -> String.sub key 0 2
+    | false -> "00"
+  in
+  S.concat "/" [cache_root; "v1"; tier; prefix; S.append key ".s2bc"]
+
 let write_file_id w (id : Source.File_id.t) =
   W.string w (Source.File_id.root id);
   W.string w (Source.File_id.path id)
+
+let write_flags w (flags : Flags.t) =
+  W.u8 w (Flags.kind_code flags.kind);
+  W.bool w flags.compiled_only;
+  W.bool w flags.runtime_codegen;
+  W.bool w flags.compile_time_c_calls;
+  (* library_interface: explicit 0x00 Absent *)
+  W.u8 w 0
+
+let write_dep_key w pair =
+  match pair with
+  | is_impl, key ->
+    W.bool w is_impl;
+    W.string w key
+
+let iface_key
+    (digest : string -> string)
+    (tool_id : string)
+    (prelude_key : string)
+    (namespace : list[string])
+    (flags : Flags.t)
+    (units : list[string * Source.File_id.t * string])
+    (dep_keys : list[bool * string]) =
+  let w = W.create () in
+  W.string w "stag2-tier1-iface-v1";
+  W.u32le w Bin.format_version;
+  W.string w tool_id;
+  W.string w prelude_key;
+  W.list w W.string namespace;
+  write_flags w flags;
+  W.list
+    w
+    (fun w triple ->
+       match triple with
+       | name, api_id, api_digest ->
+         W.string w name;
+         write_file_id w api_id;
+         W.string w api_digest)
+    units;
+  W.list w write_dep_key dep_keys;
+  digest (W.finish w)
+
+let impl_key
+    (digest : string -> string)
+    (tool_id : string)
+    (prelude_key : string)
+    (namespace : list[string])
+    (flags : Flags.t)
+    (units : list[Unit_entry.t * bool])
+    (dep_keys : list[bool * string]) =
+  let w = W.create () in
+  W.string w "stag2-tier1-impl-v1";
+  W.u32le w Bin.format_version;
+  W.string w tool_id;
+  W.string w prelude_key;
+  W.list w W.string namespace;
+  write_flags w flags;
+  W.list
+    w
+    (fun w pair ->
+       match pair with
+       | u_raw, has_prechecked ->
+         let u : Unit_entry.t = u_raw in
+         W.string w u.name;
+         W.bool w has_prechecked;
+         write_file_id w u.impl_id;
+         W.string w u.impl_digest;
+         match u.api with
+         | None -> W.u8 w 0
+         | Some (api_id, api_digest) ->
+           W.u8 w 1;
+           write_file_id w api_id;
+           W.string w api_digest)
+    units;
+  W.list w write_dep_key dep_keys;
+  digest (W.finish w)
+
+let public_env_digest
+    (digest : string -> string)
+    (tool_id : string)
+    (targets : list[string * list[string] * list[string * Source.File_id.t * string]]) =
+  let w = W.create () in
+  W.string w "stag2-tier1-pubenv-v1";
+  W.u32le w Bin.format_version;
+  W.string w tool_id;
+  W.list
+    w
+    (fun w triple ->
+       match triple with
+       | tname, ns, units ->
+         W.string w tname;
+         W.list w W.string ns;
+         W.list
+           w
+           (fun w entry ->
+              match entry with
+              | uname, fid, fdig ->
+                W.string w uname;
+                write_file_id w fid;
+                W.string w fdig)
+           units)
+    targets;
+  digest (W.finish w)
+
+let deps_key
+    (digest : string -> string)
+    (tool_id : string)
+    (namespace : list[string])
+    (unit_name : string)
+    (is_iface : bool)
+    (file_id : Source.File_id.t)
+    (file_digest : string)
+    (pub_env_digest : string) =
+  let w = W.create () in
+  W.string w "stag2-tier1-deps-v1";
+  W.u32le w Bin.format_version;
+  W.string w tool_id;
+  W.list w W.string namespace;
+  W.string w unit_name;
+  W.bool w is_iface;
+  write_file_id w file_id;
+  W.string w file_digest;
+  W.string w pub_env_digest;
+  digest (W.finish w)
+
+let redirect_tag = "stag2-upgrade-redirect-v1"
+
+let encode_redirect digest owners =
+  Bin.encode digest Bin.Artefact (fun w ->
+    W.string w redirect_tag;
+    W.list w (fun w path -> W.list w W.string path) owners)
+
+let decode_redirect digest bytes =
+  match
+    Bin.decode digest Bin.Artefact
+      (fun r ->
+         let tag = R.string r in
+         match String.equal tag redirect_tag with
+         | false -> Bin.corrupt "not a redirect"
+         | true -> R.list r (fun r -> R.list r R.string))
+      bytes
+  with
+  | Ok owners -> Some owners
+  | Error _ -> None
+
+type cached_scan = {
+  refs : list[string * string];
+  splice_refs : list[string * string];
+  functor_app_refs : list[string * string];
+  has_splice_or_macro : bool;
+  has_functor_app : bool;
+  has_generated : bool;
+}
+
+let deps_scan_tag = "stag2-deps-scan-v2"
+
+let encode_deps_scan digest (scan : cached_scan) =
+  let write_pair w pair =
+    match pair with
+    | tname, uname ->
+      W.string w tname;
+      W.string w uname
+  in
+  Bin.encode digest Bin.Artefact (fun w ->
+    W.string w deps_scan_tag;
+    W.list w write_pair scan.refs;
+    W.list w write_pair scan.splice_refs;
+    W.list w write_pair scan.functor_app_refs;
+    W.bool w scan.has_splice_or_macro;
+    W.bool w scan.has_functor_app;
+    W.bool w scan.has_generated)
+
+let decode_deps_scan digest bytes =
+  let read_pair r =
+    let tname = R.string r in
+    let uname = R.string r in
+    (tname, uname)
+  in
+  match
+    Bin.decode digest Bin.Artefact
+      (fun r ->
+         let tag = R.string r in
+         match String.equal tag deps_scan_tag with
+         | false -> Bin.corrupt "not a deps scan"
+         | true ->
+           let refs = R.list r read_pair in
+           let splice_refs = R.list r read_pair in
+           let functor_app_refs = R.list r read_pair in
+           let has_splice_or_macro = R.bool r in
+           let has_functor_app = R.bool r in
+           let has_generated = R.bool r in
+           {
+             refs = refs;
+             splice_refs = splice_refs;
+             functor_app_refs = functor_app_refs;
+             has_splice_or_macro = has_splice_or_macro;
+             has_functor_app = has_functor_app;
+             has_generated = has_generated;
+           })
+      bytes
+  with
+  | Ok scan -> Some scan
+  | Error _ -> None
 
 let group_key
     (digest : string -> string)

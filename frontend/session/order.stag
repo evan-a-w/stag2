@@ -185,3 +185,346 @@ let sort_with_imports namespace imports inputs =
 
 let sort_in namespace inputs = sort_with_imports namespace [] inputs
 let sort inputs = sort_in [] inputs
+
+type scan_unit = {
+  unit_id : int;
+  target_id : int;
+  namespace : list[string];
+  visible_targets : list[int];
+  name : string;
+  has_interface : bool;
+  get_implementation : unit -> Syntax.Parser.t;
+  get_interface : unit -> option[Syntax.Parser.t];
+}
+
+type unit_scan = {
+  unit_id : int;
+  iface_refs : list[int];
+  impl_refs : list[int];
+  iface_splice_refs : list[int];
+  impl_splice_refs : list[int];
+  iface_functor_app_refs : list[int];
+  impl_functor_app_refs : list[int];
+  iface_has_splice_or_macro : bool;
+  impl_has_splice_or_macro : bool;
+  iface_has_functor_app : bool;
+  impl_has_functor_app : bool;
+  iface_has_generated : bool;
+}
+
+type iface_scan = {
+  iface_refs : list[int];
+  iface_splice_refs : list[int];
+  iface_functor_app_refs : list[int];
+  iface_has_splice_or_macro : bool;
+  iface_has_functor_app : bool;
+  iface_has_generated : bool;
+}
+
+type impl_scan = {
+  impl_refs : list[int];
+  impl_splice_refs : list[int];
+  impl_functor_app_refs : list[int];
+  impl_has_splice_or_macro : bool;
+  impl_has_functor_app : bool;
+}
+
+type scan_target = Scan_current | Scan_unit of scan_unit
+
+let keys_of_int_map m = L.map (fun pair -> match pair with k, _ -> k) (M.to_list m)
+
+let scan_workspace_attributed cached_ifaces cached_impls (inputs : list[scan_unit]) =
+  let parsed_impl : Core.Hashtbl.t[int, Syntax.Parser.t] = Core.Hashtbl.create 32 in
+  let parsed_iface : Core.Hashtbl.t[int, option[Syntax.Parser.t]] = Core.Hashtbl.create 32 in
+  let get_impl (u : scan_unit) =
+    Core.Hashtbl.find_or_add parsed_impl u.unit_id (fun _ -> u.get_implementation ())
+  in
+  let get_iface (u : scan_unit) =
+    Core.Hashtbl.find_or_add parsed_iface u.unit_id (fun _ -> u.get_interface ())
+  in
+  let public_tree (u : scan_unit) =
+    match u.has_interface with
+    | false -> get_impl u
+    | true ->
+      match get_iface u with
+      | Some api -> api
+      | None -> get_impl u
+  in
+  let errors = [||] in
+  let target_modules = Ptr.make M.empty in
+  let target_namespace = Ptr.make M.empty in
+  L.iter
+    (fun (u : scan_unit) ->
+       let mods =
+         match M.find Int.compare target_modules.* u.target_id with
+         | Some m -> m
+         | None -> M.empty
+       in
+       target_namespace.* <- M.add Int.compare target_namespace.* u.target_id u.namespace;
+       match Input.valid_path (L.append u.namespace [u.name]), M.mem String.compare mods u.name with
+       | false, _ ->
+         let tree = public_tree u in
+         Array.push errors (u.target_id, Source.Diagnostic.error "invalid-module-name"
+           (Source.Origin.direct tree.first_span) "A module name cannot be empty")
+       | true, false ->
+         let next = M.add String.compare mods u.name u in
+         target_modules.* <- M.add Int.compare target_modules.* u.target_id next
+       | true, true ->
+         let tree = public_tree u in
+         Array.push errors
+           (u.target_id,
+            Source.Diagnostic.error
+              "duplicate-module"
+              (Source.Origin.direct tree.first_span)
+              (String.append "Duplicate module " u.name)))
+    inputs;
+  let lookup_in tid names =
+    match M.find Int.compare target_namespace.* tid, M.find Int.compare target_modules.* tid with
+    | Some ns, Some mods ->
+      (match L.rev names with
+       | Cons *(name, rest) ->
+         (match L.equal String.equal (L.rev rest) ns with
+          | true -> M.find String.compare mods name
+          | false -> None)
+       | [] -> None)
+    | _ -> None
+  in
+  let lookup_for (u : scan_unit) names =
+    match lookup_in u.target_id names with
+    | Some dep -> Some (Scan_unit dep)
+    | None ->
+      match L.find_map (fun dep_tid -> lookup_in dep_tid names) u.visible_targets with
+      | Some dep -> Some (Scan_unit dep)
+      | None -> None
+  in
+  let table = Traversal.namespaces () in
+  let discover previous last seen =
+    let cycle = Ptr.make None in
+    let public_cache = Ptr.make M.empty in
+    let public_scan_data = Ptr.make M.empty in
+    let rec_collect span (u : scan_unit) =
+      match M.find Int.compare public_cache.* u.unit_id with
+      | Some (Some vis) -> vis
+      | Some None ->
+        cycle.* <- span;
+        (match M.find Int.compare previous u.unit_id with
+         | Some (Some vis) -> vis
+         | _ -> Traversal.empty)
+      | None ->
+        public_cache.* <- M.add Int.compare public_cache.* u.unit_id None;
+        let owner = L.append u.namespace [u.name] in
+        let lookup = lookup_for u in
+        let refs = Ptr.make M.empty in
+        let splice_refs = Ptr.make M.empty in
+        let functor_refs = Ptr.make M.empty in
+        let has_splice = Ptr.make false in
+        let has_functor = Ptr.make false in
+        let on_reference quad =
+          match quad with
+          | root, demand, ctx, p ->
+            match Check.Module_lookup.find_prefix owner Scan_current p lookup with
+            | None -> Traversal.empty
+            | Some (Scan_current, suffix) -> Traversal.descend root suffix
+            | Some (Scan_unit dep, suffix) ->
+              refs.* <- M.add Int.compare refs.* dep.unit_id ();
+              (match (ctx.Traversal.in_splice, Int.equal ctx.Traversal.quote_depth 0) with
+               | true, true -> splice_refs.* <- M.add Int.compare splice_refs.* dep.unit_id ()
+               | _ -> ());
+              (match (ctx.Traversal.in_functor_callee, Int.equal ctx.Traversal.quote_depth 0) with
+               | true, true -> functor_refs.* <- M.add Int.compare functor_refs.* dep.unit_id ()
+               | _ -> ());
+              match demand with
+              | Traversal.Dependency -> Traversal.empty
+              | Traversal.Namespace ->
+                Traversal.descend (rec_collect (Some (u.target_id, p.span)) dep) suffix
+        in
+        let hooks : Traversal.hooks = {
+          on_reference = on_reference;
+          on_splice_or_macro = (fun _ -> has_splice.* <- true);
+          on_functor_app = (fun _ -> has_functor.* <- true);
+        } in
+        let tree = public_tree u in
+        let has_gen =
+          match u.has_interface with
+          | true -> Traversal.has_generated tree.declarations
+          | false -> false
+        in
+        let visible =
+          match last with
+          | None -> Traversal.collect_detailed hooks tree.declarations
+          | Some _ ->
+            Traversal.collect_namespaces_detailed table (Int.to_string u.unit_id) hooks tree.declarations
+        in
+        public_cache.* <- M.add Int.compare public_cache.* u.unit_id (Some visible);
+        public_scan_data.* <- M.add Int.compare public_scan_data.* u.unit_id
+          (refs.*, splice_refs.*, functor_refs.*, has_splice.*, has_functor.*, has_gen);
+        visible
+    in
+    let scan_one (u : scan_unit) =
+      match u.has_interface with
+      | false ->
+        (match M.find Int.compare cached_impls u.unit_id with
+         | Some cached ->
+           {
+             unit_id = u.unit_id;
+             iface_refs = [];
+             impl_refs = cached.impl_refs;
+             iface_splice_refs = [];
+             impl_splice_refs = cached.impl_splice_refs;
+             iface_functor_app_refs = [];
+             impl_functor_app_refs = cached.impl_functor_app_refs;
+             iface_has_splice_or_macro = false;
+             impl_has_splice_or_macro = cached.impl_has_splice_or_macro;
+             iface_has_functor_app = false;
+             impl_has_functor_app = cached.impl_has_functor_app;
+             iface_has_generated = false;
+           }
+         | None ->
+           let _ = rec_collect None u in
+           match M.find Int.compare public_scan_data.* u.unit_id with
+           | None ->
+             {
+               unit_id = u.unit_id;
+               iface_refs = [];
+               impl_refs = [];
+               iface_splice_refs = [];
+               impl_splice_refs = [];
+               iface_functor_app_refs = [];
+               impl_functor_app_refs = [];
+               iface_has_splice_or_macro = false;
+               impl_has_splice_or_macro = false;
+               iface_has_functor_app = false;
+               impl_has_functor_app = false;
+               iface_has_generated = false;
+             }
+           | Some (pub_refs, pub_splice, pub_functor, pub_has_splice, pub_has_functor, _) ->
+             {
+               unit_id = u.unit_id;
+               iface_refs = [];
+               impl_refs = keys_of_int_map pub_refs;
+               iface_splice_refs = [];
+               impl_splice_refs = keys_of_int_map pub_splice;
+               iface_functor_app_refs = [];
+               impl_functor_app_refs = keys_of_int_map pub_functor;
+               iface_has_splice_or_macro = false;
+               impl_has_splice_or_macro = pub_has_splice;
+               iface_has_functor_app = false;
+               impl_has_functor_app = pub_has_functor;
+               iface_has_generated = false;
+             })
+      | true ->
+        let iface_res =
+          match M.find Int.compare cached_ifaces u.unit_id with
+          | Some cached -> cached
+          | None ->
+            let _ = rec_collect None u in
+            match M.find Int.compare public_scan_data.* u.unit_id with
+            | None ->
+              {
+                iface_refs = [];
+                iface_splice_refs = [];
+                iface_functor_app_refs = [];
+                iface_has_splice_or_macro = false;
+                iface_has_functor_app = false;
+                iface_has_generated = false;
+              }
+            | Some (pub_refs, pub_splice, pub_functor, pub_has_splice, pub_has_functor, pub_has_gen) ->
+              {
+                iface_refs = keys_of_int_map pub_refs;
+                iface_splice_refs = keys_of_int_map pub_splice;
+                iface_functor_app_refs = keys_of_int_map pub_functor;
+                iface_has_splice_or_macro = pub_has_splice;
+                iface_has_functor_app = pub_has_functor;
+                iface_has_generated = pub_has_gen;
+              }
+        in
+        let impl_res =
+          match M.find Int.compare cached_impls u.unit_id with
+          | Some cached -> cached
+          | None ->
+            let owner = L.append u.namespace [u.name] in
+            let lookup = lookup_for u in
+            let refs = Ptr.make M.empty in
+            let splice_refs = Ptr.make M.empty in
+            let functor_refs = Ptr.make M.empty in
+            let has_splice = Ptr.make false in
+            let has_functor = Ptr.make false in
+            let on_reference quad =
+              match quad with
+              | root, demand, ctx, p ->
+                match Check.Module_lookup.find_prefix owner Scan_current p lookup with
+                | None -> Traversal.empty
+                | Some (Scan_current, suffix) -> Traversal.descend root suffix
+                | Some (Scan_unit dep, suffix) ->
+                  refs.* <- M.add Int.compare refs.* dep.unit_id ();
+                  (match (ctx.Traversal.in_splice, Int.equal ctx.Traversal.quote_depth 0) with
+                   | true, true -> splice_refs.* <- M.add Int.compare splice_refs.* dep.unit_id ()
+                   | _ -> ());
+                  (match (ctx.Traversal.in_functor_callee, Int.equal ctx.Traversal.quote_depth 0) with
+                   | true, true -> functor_refs.* <- M.add Int.compare functor_refs.* dep.unit_id ()
+                   | _ -> ());
+                  match demand with
+                  | Traversal.Dependency -> Traversal.empty
+                  | Traversal.Namespace ->
+                    Traversal.descend (rec_collect (Some (u.target_id, p.span)) dep) suffix
+            in
+            let hooks : Traversal.hooks = {
+              on_reference = on_reference;
+              on_splice_or_macro = (fun _ -> has_splice.* <- true);
+              on_functor_app = (fun _ -> has_functor.* <- true);
+            } in
+            let impl_tree = get_impl u in
+            let _ = Traversal.collect_detailed hooks impl_tree.declarations in
+            {
+              impl_refs = keys_of_int_map refs.*;
+              impl_splice_refs = keys_of_int_map splice_refs.*;
+              impl_functor_app_refs = keys_of_int_map functor_refs.*;
+              impl_has_splice_or_macro = has_splice.*;
+              impl_has_functor_app = has_functor.*;
+            }
+        in
+        {
+          unit_id = u.unit_id;
+          iface_refs = iface_res.iface_refs;
+          impl_refs = impl_res.impl_refs;
+          iface_splice_refs = iface_res.iface_splice_refs;
+          impl_splice_refs = impl_res.impl_splice_refs;
+          iface_functor_app_refs = iface_res.iface_functor_app_refs;
+          impl_functor_app_refs = impl_res.impl_functor_app_refs;
+          iface_has_splice_or_macro = iface_res.iface_has_splice_or_macro;
+          impl_has_splice_or_macro = impl_res.impl_has_splice_or_macro;
+          iface_has_functor_app = iface_res.iface_has_functor_app;
+          impl_has_functor_app = impl_res.impl_has_functor_app;
+          iface_has_generated = iface_res.iface_has_generated;
+        }
+    in
+    let scans = L.map scan_one inputs in
+    match cycle.* with
+    | None -> scans
+    | Some (cycle_tid, span) ->
+      let state = Traversal.snapshot table in
+      let compare = Traversal.compare_snapshots in
+      match last with
+      | Some prior ->
+        (match (compare prior state, M.mem compare seen state) with
+         | 0, _ -> scans
+         | _, false -> discover public_cache.* (Some state) (M.add compare seen state ())
+         | _, true ->
+           Array.push errors
+             (cycle_tid,
+              Source.Diagnostic.error "namespace-cycle" (Source.Origin.direct span)
+                "Recursive includes do not determine a stable namespace");
+           [])
+      | None -> discover public_cache.* (Some state) (M.add compare seen state ())
+  in
+  let scans = match Array.length errors with 0 -> discover M.empty None M.empty | _ -> [] in
+  match Array.length errors with
+  | 0 -> Ok scans
+  | _ -> Error (Array.to_list errors)
+
+let scan_workspace_cached cached_ifaces cached_impls inputs =
+  match scan_workspace_attributed cached_ifaces cached_impls inputs with
+  | Ok scans -> Ok scans
+  | Error attributed -> Error (L.map (fun pair -> match pair with _, d -> d) attributed)
+
+let scan_workspace inputs = scan_workspace_cached M.empty M.empty inputs
