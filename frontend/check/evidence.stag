@@ -269,39 +269,524 @@ let check_escape t ty (bubbled : list[Pending_implicits.obligation[Scope.t]]) =
     in
     L.iter check_ob bubbled
 
-let abstract t ty =
-  let replace id _ = L.assoc B.equal id t.substitutions in
-  let s = t.scope.services.solver in
-  let private_id id =
-    match L.assoc B.equal id t.substitutions with
-    | None -> false
-    | Some _ -> true
+type lift_state = {
+  in_progress_decls : ptr[list[B.t]];
+  in_progress_frames : ptr[list[B.t]];
+  in_progress_dicts : ptr[list[B.t]];
+  lifted_batch : ptr[list[S.declaration]];
+}
+
+let make_lift_state (_ : unit) = {
+  in_progress_decls = Ptr.make [];
+  in_progress_frames = Ptr.make [];
+  in_progress_dicts = Ptr.make [];
+  lifted_batch = Ptr.make [];
+}
+
+let missing_witnesses (info : Layout.lifted) count =
+  let already = Int.sub count info.base_arity in
+  match Int.lt already 0 with
+  | true -> info.witnesses
+  | false -> L.drop already info.witnesses
+
+type witness_item =
+  | Witness_ty of T.t
+  | Witness_def of S.definition
+  | Witness_decl of B.t
+  | Witness_frame of B.t
+  | Witness_dict of B.t
+
+let collect_witnesses_with s layouts substitutions init_decls init_frames init_dicts starts =
+  let found = Ptr.make Core.Map.empty in
+  let visited_decls = Ptr.make init_decls in
+  let visited_frames = Ptr.make init_frames in
+  let visited_dicts = Ptr.make init_dicts in
+  let note_witness w =
+    match L.assoc B.equal w substitutions with
+    | None -> ()
+    | Some _ -> found.* <- Core.Map.add B.compare found.* w ()
   in
-  Boundary.parameter t.outer t.span private_id;
-  Solver.reveal s replace (Solver.apply s ty)
+  let note_missing (info : Layout.lifted) count =
+    L.iter note_witness (missing_witnesses info count)
+  in
+  let visit item =
+    match item with
+    | Witness_ty ty ->
+      T.iter
+        (fun node ->
+           match T.view node with
+           | T.Named (id, args) ->
+             (match args with
+              | [] -> note_witness id
+              | _ -> ());
+             (match Layout.lifted_declaration layouts id with
+              | None -> ()
+              | Some info -> note_missing info (L.length args));
+             visit (Witness_decl id)
+           | T.Sealed_frame sf ->
+             (match Layout.lifted_frame layouts sf.id with
+              | None -> ()
+              | Some info -> note_missing info (L.length sf.witness_args));
+             visit (Witness_frame sf.id)
+           | T.Evidence (id, args) ->
+             (match Layout.lifted_dictionary layouts id with
+              | None -> ()
+              | Some info -> note_missing info (L.length args));
+             visit (Witness_dict id)
+           | _ -> ())
+        (Solver.apply s ty)
+    | Witness_def def ->
+      (match def with
+       | S.Abstract | S.Unsized -> ()
+       | S.Alias body -> visit (Witness_ty body)
+       | S.Record fields ->
+         L.iter (fun (f : S.field) -> visit (Witness_ty f.field_ty)) fields
+       | S.Variant cs ->
+         L.iter
+           (fun (c : S.constructor) ->
+              L.iter (fun t -> visit (Witness_ty t)) (S.argument_types c))
+           cs)
+    | Witness_decl id ->
+      (match Core.Map.mem B.compare visited_decls.* id with
+       | true -> ()
+       | false ->
+         visited_decls.* <- Core.Map.add B.compare visited_decls.* id ();
+         match Layout.lookup_declaration layouts id with
+         | None -> ()
+         | Some d ->
+           visit (Witness_def d.definition);
+           match d.written with
+           | None -> ()
+           | Some w -> visit (Witness_def w))
+    | Witness_frame id ->
+      (match Core.Map.mem B.compare visited_frames.* id with
+       | true -> ()
+       | false ->
+         visited_frames.* <- Core.Map.add B.compare visited_frames.* id ();
+         match Layout.lookup_frame layouts id with
+         | None -> ()
+         | Some w -> visit (Witness_ty w.witness_body))
+    | Witness_dict id ->
+      (match Core.Map.mem B.compare visited_dicts.* id with
+       | true -> ()
+       | false ->
+         visited_dicts.* <- Core.Map.add B.compare visited_dicts.* id ();
+         match Layout.lookup_dictionary layouts id with
+         | None -> ()
+         | Some dict ->
+           L.iter
+             (fun (m : S.dictionary_member) -> visit (Witness_ty m.member_ty))
+             dict.members)
+  in
+  L.iter visit starts;
+  L.map (fun pair -> match pair with id, _ -> id) (Core.Map.to_list found.*)
+
+let collect_decl_witnesses s layouts substitutions (d : S.declaration) =
+  let init_decls = Core.Map.add B.compare Core.Map.empty d.id () in
+  let starts =
+    match d.written with
+    | None -> [Witness_def d.definition]
+    | Some w -> [Witness_def d.definition; Witness_def w]
+  in
+  collect_witnesses_with
+    s
+    layouts
+    substitutions
+    init_decls
+    Core.Map.empty
+    Core.Map.empty
+    starts
+
+let collect_frame_witnesses s layouts substitutions (w : S.frame_witness) =
+  let init_frames = Core.Map.add B.compare Core.Map.empty w.witness_id () in
+  collect_witnesses_with
+    s
+    layouts
+    substitutions
+    Core.Map.empty
+    init_frames
+    Core.Map.empty
+    [Witness_ty w.witness_body]
+
+let collect_dict_witnesses s layouts substitutions id (dict : S.dictionary_layout) =
+  let init_dicts = Core.Map.add B.compare Core.Map.empty id () in
+  let starts =
+    L.map (fun (m : S.dictionary_member) -> Witness_ty m.member_ty) dict.members
+  in
+  let found =
+    collect_witnesses_with
+      s
+      layouts
+      substitutions
+      Core.Map.empty
+      Core.Map.empty
+      init_dicts
+      starts
+  in
+  L.filter (fun w -> Core.Bool.not (L.mem B.equal w dict.associated)) found
+
+(* Keep snapshot declarations, frame witnesses, and dictionary layouts
+   arity-consistent with already-lifted nominal declarations, sealed frames,
+   and evidence contracts by supplying their closed witness binders into the
+   lifted representation maps without mutating live typechecking tables. *)
+let sync_lifted_refs (state : lift_state) s layouts =
+  match (state.in_progress_decls.*, state.in_progress_frames.*, state.in_progress_dicts.*) with
+  | [], [], [] ->
+    let named id args =
+      match Layout.lifted_declaration layouts id with
+      | None -> None
+      | Some info ->
+        match missing_witnesses info (L.length args) with
+        | [] -> None
+        | missing ->
+          let extra = L.map (fun w -> Solver.make s (T.Named (w, []))) missing in
+          Some (Solver.make s (T.Named (id, L.append args extra)))
+    in
+    let sealed (sf : T.sealed_frame) _ =
+      match Layout.lifted_frame layouts sf.id with
+      | None -> None
+      | Some info ->
+        match missing_witnesses info (L.length sf.witness_args) with
+        | [] -> None
+        | missing ->
+          let extra = L.map (fun w -> Solver.make s (T.Named (w, []))) missing in
+          Some (Solver.make s (T.Sealed_frame {sf with witness_args = L.append sf.witness_args extra}))
+    in
+    let evidence id args =
+      match Layout.lifted_dictionary layouts id with
+      | None -> None
+      | Some info ->
+        match missing_witnesses info (L.length args) with
+        | [] -> None
+        | missing ->
+          let extra = L.map (fun w -> Solver.make s (T.Named (w, []))) missing in
+          Some (Solver.make s (T.Evidence (id, L.append args extra)))
+    in
+    let rewrite = Solver.rewriter s named sealed evidence in
+    let snap = Layout.snapshot layouts in
+    let update_decl pair =
+      match pair with
+      | _, decl ->
+        let nonrec decl : S.declaration = decl in
+        let changed = Ptr.make false in
+        let map_ty ty =
+          let next_ty = rewrite (Solver.apply s ty) in
+          match T.same_node ty next_ty with
+          | true -> ty
+          | false ->
+            changed.* <- true;
+            next_ty
+        in
+        let next_def = S.map_definition map_ty decl.definition in
+        let next_written = Core.Option.map (S.map_definition map_ty) decl.written in
+        match changed.* with
+        | true ->
+          Layout.record_lifted_repr layouts {decl with definition = next_def; written = next_written}
+        | false -> ()
+    in
+    let update_frame pair =
+      match pair with
+      | _, w ->
+        let nonrec w : S.frame_witness = w in
+        let next_body = rewrite (Solver.apply s w.witness_body) in
+        match T.same_node w.witness_body next_body with
+        | true -> ()
+        | false ->
+          Layout.record_lifted_frame_repr layouts {w with witness_body = next_body}
+    in
+    let update_dict pair =
+      match pair with
+      | dict_id, dict ->
+        let nonrec dict : S.dictionary_layout = dict in
+        let changed = Ptr.make false in
+        let member (m : S.dictionary_member) =
+          let next_ty = rewrite (Solver.apply s m.member_ty) in
+          match T.same_node m.member_ty next_ty with
+          | true -> m
+          | false ->
+            changed.* <- true;
+            {m with member_ty = next_ty}
+        in
+        let members = L.map member dict.members in
+        match changed.* with
+        | true ->
+          Layout.record_lifted_dict_repr layouts dict_id {dict with members = members}
+        | false -> ()
+    in
+    L.iter update_decl (Core.Map.to_list snap.layout_declarations);
+    L.iter update_frame (Core.Map.to_list snap.layout_frames);
+    L.iter update_dict (Core.Map.to_list snap.layout_dictionaries)
+  | _ -> ()
+
+(* Abstract witness binders locally per expression while keeping live
+   typechecking tables untouched and every snapshot declaration, sealed frame
+   witness, and dictionary layout closed:
+   - Aliases mentioning witnesses are expanded locally.
+   - Nominal records/variants, sealed frame witnesses, and local evidence
+     dictionaries mentioning witnesses are lifted once into [Layout]'s lifted
+     representation maps with fresh formal parameters / associated witnesses. *)
+let make_rewriter (state : lift_state) s layouts substitutions =
+  let ensure_lifted_decl id =
+    match L.mem B.equal id state.in_progress_decls.* with
+    | true -> ()
+    | false ->
+      match Layout.lookup_declaration layouts id with
+      | None -> ()
+      | Some d ->
+        match d.definition with
+        | S.Abstract | S.Unsized | S.Alias _ -> ()
+        | S.Record _ | S.Variant _ ->
+          match
+            match Layout.lifted_declaration layouts id with
+            | None -> (L.length d.parameters, [])
+            | Some info -> (info.base_arity, info.witnesses)
+          with
+          | base_arity, old_ws ->
+          let extra_ws =
+            L.filter
+              (fun w -> Core.Bool.not (L.mem B.equal w old_ws))
+              (collect_decl_witnesses s layouts substitutions d)
+          in
+          match extra_ws with
+          | [] -> ()
+          | _ ->
+            let extra_ps = L.map (fun _ -> Solver.fresh_id s) extra_ws in
+            let body_subst =
+              L.map2_exn (fun w p -> (w, Solver.make s (T.Var p))) extra_ws extra_ps
+            in
+            let new_info = {
+              Layout.base_arity = base_arity;
+              witnesses = L.append old_ws extra_ws;
+            } in
+            Layout.record_lifted_declaration layouts id new_info;
+            state.in_progress_decls.* <- Cons (Box.make (id, state.in_progress_decls.*));
+            let new_params = L.append d.parameters extra_ps in
+            let new_param_names =
+              match Int.equal (L.length d.parameter_names) (L.length d.parameters) with
+              | true ->
+                L.append d.parameter_names (L.map (fun (w : B.t) -> w.name) extra_ws)
+              | false -> d.parameter_names
+            in
+            let prelim = {d with
+              parameters = new_params;
+              parameter_names = new_param_names;
+              by_value = L.append d.by_value (L.map (fun _ -> true) extra_ps);
+              has_pointers = true;
+            } in
+            Layout.record_lifted_repr layouts prelim;
+            let map_body = make_rewriter state s layouts body_subst in
+            let rewritten = {prelim with
+              definition = S.map_definition map_body d.definition;
+              written = Core.Option.map (S.map_definition map_body) d.written;
+            } in
+            Layout.record_lifted_repr layouts rewritten;
+            state.lifted_batch.* <- Cons (Box.make (rewritten, state.lifted_batch.*));
+            state.in_progress_decls.* <-
+              L.filter (fun cur -> Core.Bool.not (B.equal cur id)) state.in_progress_decls.*;
+            match state.in_progress_decls.* with
+            | [] ->
+              let batch = state.lifted_batch.* in
+              state.lifted_batch.* <- [];
+              Layout.refine_lifted layouts batch;
+              sync_lifted_refs state s layouts
+            | Cons _ -> ()
+  in
+  let ensure_lifted_frame id =
+    match L.mem B.equal id state.in_progress_frames.* with
+    | true -> ()
+    | false ->
+      match Layout.lookup_frame layouts id with
+      | None -> ()
+      | Some w ->
+        match
+          match Layout.lifted_frame layouts id with
+          | None -> (0, [])
+          | Some info -> (info.base_arity, info.witnesses)
+        with
+        | base_arity, old_ws ->
+        let extra_ws =
+          L.filter
+            (fun wid -> Core.Bool.not (L.mem B.equal wid old_ws))
+            (collect_frame_witnesses s layouts substitutions w)
+        in
+        match extra_ws with
+        | [] -> ()
+        | _ ->
+          let extra_ps = L.map (fun _ -> Solver.fresh_id s) extra_ws in
+          let body_subst =
+            L.map2_exn (fun wid p -> (wid, Solver.make s (T.Var p))) extra_ws extra_ps
+          in
+          let new_info = {
+            Layout.base_arity = base_arity;
+            witnesses = L.append old_ws extra_ws;
+          } in
+          Layout.record_lifted_frame layouts id new_info;
+          state.in_progress_frames.* <- Cons (Box.make (id, state.in_progress_frames.*));
+          let map_body = make_rewriter state s layouts body_subst in
+          let rewritten = {w with
+            witness_params = L.append w.witness_params extra_ps;
+            witness_body = map_body w.witness_body;
+          } in
+          Layout.record_lifted_frame_repr layouts rewritten;
+          state.in_progress_frames.* <-
+            L.filter (fun cur -> Core.Bool.not (B.equal cur id)) state.in_progress_frames.*;
+          sync_lifted_refs state s layouts
+  in
+  let ensure_lifted_dict id =
+    match L.mem B.equal id state.in_progress_dicts.* with
+    | true -> ()
+    | false ->
+      match Layout.lookup_dictionary layouts id with
+      | None -> ()
+      | Some dict ->
+        match
+          match Layout.lifted_dictionary layouts id with
+          | None -> (L.length dict.associated, [])
+          | Some info -> (info.base_arity, info.witnesses)
+        with
+        | base_arity, old_ws ->
+        let extra_ws =
+          L.filter
+            (fun wid -> Core.Bool.not (L.mem B.equal wid old_ws))
+            (collect_dict_witnesses s layouts substitutions id dict)
+        in
+        match extra_ws with
+        | [] -> ()
+        | _ ->
+          (* Dictionary members bind their witnesses via [associated] rather
+             than [T.Var]s, so keep witness references as closed [T.Named]
+             nodes while expanding aliases and lifting nested nominals/frames. *)
+          let body_subst =
+            L.map (fun wid -> (wid, Solver.make s (T.Named (wid, [])))) extra_ws
+          in
+          let new_info = {
+            Layout.base_arity = base_arity;
+            witnesses = L.append old_ws extra_ws;
+          } in
+          Layout.record_lifted_dictionary layouts id new_info;
+          state.in_progress_dicts.* <- Cons (Box.make (id, state.in_progress_dicts.*));
+          let map_body = make_rewriter state s layouts body_subst in
+          let member (m : S.dictionary_member) =
+            {m with member_ty = map_body m.member_ty}
+          in
+          let rewritten = {
+            S.associated = L.append dict.associated extra_ws;
+            members = L.map member dict.members;
+          } in
+          Layout.record_lifted_dict_repr layouts id rewritten;
+          state.in_progress_dicts.* <-
+            L.filter (fun cur -> Core.Bool.not (B.equal cur id)) state.in_progress_dicts.*;
+          sync_lifted_refs state s layouts
+  in
+  let supply_witnesses (info : Layout.lifted) args =
+    match missing_witnesses info (L.length args) with
+    | [] -> None
+    | missing ->
+      let resolve_w w =
+        match L.assoc B.equal w substitutions with
+        | Some v -> v
+        | None -> Solver.make s (T.Named (w, []))
+      in
+      Some (L.append args (L.map resolve_w missing))
+  in
+  let build_rewriter seen =
+    let named id args =
+      match (args, L.assoc B.equal id substitutions) with
+      | [], Some replacement -> Some replacement
+      | _ ->
+        match Layout.lookup_declaration layouts id with
+        | None -> None
+        | Some d ->
+          match d.definition with
+          | S.Alias body ->
+            (match L.mem B.equal id seen with
+             | true -> None
+             | false ->
+               match collect_decl_witnesses s layouts substitutions d with
+               | [] -> None
+               | _ ->
+                 let expanded =
+                   match Int.equal (L.length d.parameters) (L.length args) with
+                   | true -> Solver.specialise_type s d args body
+                   | false -> body
+                 in
+                 Some (build_rewriter (Cons (Box.make (id, seen))) (Solver.apply s expanded)))
+          | S.Record _ | S.Variant _ ->
+            ensure_lifted_decl id;
+            (match Layout.lifted_declaration layouts id with
+             | None -> None
+             | Some info ->
+               match supply_witnesses info args with
+               | None -> None
+               | Some next_args -> Some (Solver.make s (T.Named (id, next_args))))
+          | S.Abstract | S.Unsized -> None
+    in
+    let sealed (sf : T.sealed_frame) _ =
+      ensure_lifted_frame sf.id;
+      match Layout.lifted_frame layouts sf.id with
+      | None -> None
+      | Some info ->
+        match supply_witnesses info sf.witness_args with
+        | None -> None
+        | Some next_witness_args ->
+          Some (Solver.make s (T.Sealed_frame {sf with witness_args = next_witness_args}))
+    in
+    let evidence id args =
+      ensure_lifted_dict id;
+      match Layout.lifted_dictionary layouts id with
+      | None -> None
+      | Some info ->
+        match supply_witnesses info args with
+        | None -> None
+        | Some next_args -> Some (Solver.make s (T.Evidence (id, next_args)))
+    in
+    Solver.rewriter s named sealed evidence
+  in
+  let base = build_rewriter [] in
+  fun ty -> base (Solver.apply s ty)
+
+let make_abstractor params =
+  let substitutions = L.concat_map (fun p -> p.substitutions) params in
+  match (params, substitutions) with
+  | [], _ | _, [] -> None
+  | Cons *(first, _), _ ->
+    let s = first.scope.services.solver in
+    let layouts = first.scope.modules.layouts in
+    Some (s, make_rewriter (make_lift_state ()) s layouts substitutions)
+
+let abstract_all params ty =
+  let check_param (t : t) =
+    match t.substitutions with
+    | [] -> ()
+    | _ ->
+      let private_id id =
+        match L.assoc B.equal id t.substitutions with
+        | None -> false
+        | Some _ -> true
+      in
+      Boundary.parameter t.outer t.span private_id
+  in
+  L.iter check_param params;
+  match make_abstractor params with
+  | None -> ty
+  | Some (_, map_ty) -> map_ty ty
+
+let abstract t ty = abstract_all [t] ty
 
 type abstract_frame =
   | Abstract_let of E.t * E.binding
   | Abstract_seq of E.t * E.t
 
-(* Rewrite the parameter's private abstract types to their abstracted
+(* Rewrite the parameters' private abstract types to their abstracted
    variables inside the function body (including unpacked dictionary
    bindings), so inlining a local suspending function never leaks an
    abstract parameter type into an enclosing coroutine frame. *)
-let abstract_expr t (root : E.t) =
-  match t.substitutions with
-  | [] -> root
-  | _ ->
-    let s = t.scope.services.solver in
-    let replace id _ = L.assoc B.equal id t.substitutions in
-    let map_ty ty = Solver.reveal s replace (Solver.apply s ty) in
-    Layout.rewrite_types
-      t.scope.modules.layouts
-      (L.map (fun pair -> match pair with id, _ -> id) t.substitutions)
-      map_ty;
+let abstract_expr_all params (root : E.t) =
+  match make_abstractor params with
+  | None -> root
+  | Some (s, map_ty) ->
     let map_scheme (sc : Types.Scheme.t) =
-      let refreshed = Solver.refresh s sc in
-      {refreshed with body = Solver.reveal s replace refreshed.body}
+      Solver.project s map_ty (Solver.refresh s sc)
     in
     let map_pat (p : Typed.Pattern.t) =
       let desc =
@@ -429,6 +914,8 @@ let abstract_expr t (root : E.t) =
     in
     visit root
 
+let abstract_expr t (root : E.t) = abstract_expr_all [t] root
+
 (* A recursive call chooses fresh witnesses for the module parameters.
    All other unknowns and arrow modes stay shared throughout the group.
    Recheck the entire call once inference has exposed any occurrences
@@ -533,7 +1020,7 @@ let forward params solver span desc ty mode =
      | lifted, instance ->
        let fn = Flow.reference solver span (E.D.Var (id, instance)) lifted mode in
        let call = L.fold_left apply fn arguments in
-       L.fold_left (fun expr p -> abstract_expr p expr) call params)
+       abstract_expr_all params call)
   | _ -> raise (Failure "Expected a provider method")
 
 let provide params (b : E.binding) =
@@ -561,7 +1048,7 @@ let provide params (b : E.binding) =
         L.append first.outer.lexical.module_locals
           (L.append first.outer.lexical.locals (first.outer.resolution.pending ()))
       in
-      let nonrec value = L.fold_left (fun expr p -> abstract_expr p expr) value params in
+      let nonrec value = abstract_expr_all params value in
       let scheme = Solver.generalise_at solver weak value.mode value.ty in
       (match b.name with Some id -> Solver.remember_recursive solver id scheme | None -> ());
       {b with value = value; scheme = scheme}
