@@ -30,7 +30,7 @@ type t = {
   propagating : ptr[bool];
   occurrences : array[occurrence];
   clauses : array[C.clause];
-  clause_set : H.t[C.clause, int];
+  buckets : ptr[array[int]];
   visited_gen : array[int];
   included_gen : array[int];
   boundary_gen : array[int];
@@ -48,7 +48,6 @@ type freeze_node =
 let unlimited (_ : unit) = ()
 
 let create (_ : unit) =
-  let clause_set : H.t[C.clause, int] = H.create {C.Clause_hash} 16 in
   let imports : H.t[int, list[C.node * C.node]] = H.create 16 in
   {
     key = C.fresh_owner ();
@@ -56,7 +55,7 @@ let create (_ : unit) =
     propagating = Ptr.make false;
     occurrences = [||];
     clauses = [||];
-    clause_set = clause_set;
+    buckets = Ptr.make (Array.make 16 (Int.neg 1));
     visited_gen = [||];
     included_gen = [||];
     boundary_gen = [||];
@@ -200,6 +199,11 @@ let touched_since g s limit =
   | true -> false
   | false -> Core.Bool.not (Int.lt g.occurrences.[cursor].index limit)
 
+type installation = New of C.clause * int | Upgrade of int * C.clause
+
+let clause_of item =
+  match item with New (c, _) | Upgrade (_, c) -> c
+
 (* Reverse unary implications make upper queries constant time. Mark
    paths through conjunctions for an exact probe instead: a conjunction
    does not imply separate upper bounds on its inputs.
@@ -289,7 +293,7 @@ let index_caps g clauses changed =
       propagate c;
       loop ()
   in
-  List.iter schedule clauses;
+  List.iter (fun item -> schedule (clause_of item)) clauses;
   let revisit slot =
     iter_occurrences g g.states.[slot].premises (fun i -> schedule g.clauses.[i])
   in
@@ -299,7 +303,7 @@ let index_caps g clauses changed =
 (* Relocation can identify formerly distinct premises. Keep the strongest
    threshold per slot, in last-occurrence order. Avoid allocating a table
    for ordinary edges and binary meets. *)
-let canonical g (c : C.clause) =
+let canonical (c : C.clause) =
   let stronger (a : C.fact) (b : C.fact) =
     match A.le a.point b.point with true -> b | false -> a
   in
@@ -313,7 +317,6 @@ let canonical g (c : C.clause) =
     let table : H.t[int, int] = H.create 8 in
     let facts : array[C.fact] = [||] in
     let add (f : C.fact) =
-      require_owned g f.node;
       let slot = C.slot f.node in
       match H.find table slot with
       | Some i -> facts.[i] <- stronger f facts.[i]
@@ -326,10 +329,62 @@ let canonical g (c : C.clause) =
     | true -> c
     | false -> {c with needs = List.rev (Array.to_list facts)}
 
+(* Only committed slots enter this table. Reasons are outside clause
+   identity, so upgrading a location never changes a probe chain. *)
+let vacant = Int.neg 1
+
+let clause_bucket buckets hash = Int.band hash (Int.sub (Array.length buckets) 1)
+
+let find_clause g c hash =
+  let buckets = g.buckets.* in
+  let probe pos =
+    let i = buckets.[pos] in
+    match Int.equal i vacant with
+    | true -> None
+    | false ->
+      match C.Clause_hash.equal g.clauses.[i] c with
+      | true -> Some i
+      | false -> probe (clause_bucket buckets (Core.Int.succ pos))
+  in
+  probe (clause_bucket buckets hash)
+
+let insert_slot buckets hash index =
+  let probe pos =
+    match Int.equal buckets.[pos] vacant with
+    | true -> buckets.[pos] <- index
+    | false -> probe (clause_bucket buckets (Core.Int.succ pos))
+  in
+  probe (clause_bucket buckets hash)
+
+let publish g c hash =
+  let index = Array.length g.clauses in
+  let size = Array.length g.buckets.* in
+  (match Int.lt (Int.mul index 2) size with
+   | true -> ()
+   | false ->
+     let larger = Array.make (Int.mul size 2) vacant in
+     let copy i =
+       match Int.lt i index with
+       | false -> ()
+       | true ->
+         insert_slot larger (C.Clause_hash.hash g.clauses.[i]) i;
+         copy (Core.Int.succ i)
+     in
+     copy 0;
+     g.buckets.* <- larger);
+  Array.push g.clauses c;
+  insert_slot g.buckets.* hash index
+
 let filter_clauses g clauses =
-  let live (c : C.clause) =
+  (* Canonicalisation and clause identity use graph-local slots. Validate
+     even facts that simplification or deduplication would discard. *)
+  let validate (f : C.fact) = require_owned g f.node in
+  let keep (raw : C.clause) =
+    (match raw.gives with None -> () | Some f -> validate f);
+    List.iter validate raw.needs;
+    let c = canonical raw in
     match C.is_tautology c with
-    | true -> false
+    | true -> None
     | false ->
       let dead =
         match c.gives with
@@ -343,53 +398,88 @@ let filter_clauses g clauses =
               c.needs
       in
       match dead with
-      | true -> false
+      | true -> None
       | false ->
-        match H.find g.clause_set c with
-        | None -> true
+        let hash = C.Clause_hash.hash c in
+        match find_clause g c hash with
+        | None -> Some (New (c, hash))
         | Some idx ->
           match (g.clauses.[idx].why.span, c.why.span) with
-          | None, Some _ -> true
-          | _ -> false
-  in
-  let keep c =
-    let normal = canonical g c in
-    match live normal with true -> Some normal | false -> None
+          | None, Some _ -> Some (Upgrade (idx, c))
+          | _ -> None
   in
   let kept = List.filter_map keep clauses in
   match kept with
   | [] | [_] -> kept
   | Cons *(_, Cons *(_, Cons *(_, Cons *(_, Cons *(_, _))))) ->
-    let out : array[C.clause] = [||] in
+    let out : array[installation] = [||] in
     let seen : H.t[C.clause, int] = H.create {C.Clause_hash} (List.length kept) in
-    let put (c : C.clause) =
+    let put item =
+      let c = clause_of item in
       match H.find seen c with
       | None ->
         H.set seen c (Array.length out);
-        Array.push out c
+        Array.push out item
       | Some i ->
-        match (out.[i].why.span, c.why.span) with
-        | None, Some _ -> out.[i] <- c
+        match ((clause_of out.[i]).why.span, c.why.span) with
+        | None, Some _ -> out.[i] <- item
         | _ -> ()
     in
     List.iter put kept;
     Array.to_list out
   | _ ->
-    let put_small acc (c : C.clause) =
+    let put_small acc item =
+      let c = clause_of item in
       let go xs =
         match xs with
-        | [] -> [c]
+        | [] -> [item]
         | Cons *(x, rest) ->
-          match C.Clause_hash.equal x c with
+          match C.Clause_hash.equal (clause_of x) c with
           | false -> Cons (Box.make (x, go rest))
           | true ->
-            match (x.why.span, c.why.span) with
-            | None, Some _ -> Cons (Box.make (c, rest))
+            match ((clause_of x).why.span, c.why.span) with
+            | None, Some _ -> Cons (Box.make (item, rest))
             | _ -> xs
       in
       go acc
     in
     List.fold_left put_small [] kept
+
+let link_clause g spend watch index (c : C.clause) =
+  let link premise (f : C.fact) =
+    let s = state g f.node in
+    watch f.node s;
+    let cursor = Array.length g.occurrences in
+    let previous = match premise with true -> s.premises | false -> s.conclusions in
+    Array.push g.occurrences {index = index; previous = previous};
+    replace g f.node
+      (match premise with
+       | true -> {s with premises = cursor}
+       | false -> {s with conclusions = cursor})
+  in
+  (match c.gives with None -> () | Some f -> link false f);
+  List.iter (fun f -> spend (); link true f) c.needs;
+  spend ()
+
+let dormant g item =
+  match item with
+  | Upgrade (_, _) -> false
+  | New (c, _) ->
+    List.exists
+      (fun (f : C.fact) -> Core.Bool.not (A.le f.point (lower g f.node)))
+      c.needs
+
+let commit_dormant g active =
+  let install item =
+    match item with
+    | Upgrade (_, _) -> raise (Failure "Unexpected diagnostic upgrade")
+    | New (c, hash) ->
+      link_clause g unlimited (fun _ _ -> ()) (Array.length g.clauses) c;
+      publish g c hash
+  in
+  List.iter install active;
+  index_caps g active [];
+  Ok ()
 
 let transaction spend g commit active observe =
   let trail = Ptr.make [] in
@@ -426,32 +516,18 @@ let transaction spend g commit active observe =
     in
     truncate ()
   in
-  let install (c : C.clause) =
-    (* Filtering only retains existing keys for a located upgrade. *)
-    let existing =
-      match c.why.span with None -> None | Some _ -> H.find g.clause_set c
-    in
-    match existing with
-    | None ->
+  let watch n s =
+    match Int.lt (Core.Int.max s.premises s.conclusions) checkpoint with
+    | true -> save (Undo.Watch (C.slot n, s))
+    | false -> ()
+  in
+  let install item =
+    match item with
+    | New (c, _) ->
       let index = Int.add first (Array.length added) in
       Array.push added c;
-      let link premise (f : C.fact) =
-        let s = state g f.node in
-        (match Int.lt (Core.Int.max s.premises s.conclusions) checkpoint with
-         | true -> save (Undo.Watch (C.slot f.node, s))
-         | false -> ());
-        let cursor = Array.length g.occurrences in
-        let previous = match premise with true -> s.premises | false -> s.conclusions in
-        Array.push g.occurrences {index = index; previous = previous};
-        replace g f.node
-          (match premise with
-           | true -> {s with premises = cursor}
-           | false -> {s with conclusions = cursor})
-      in
-      (match c.gives with None -> () | Some f -> link false f);
-      List.iter (fun f -> spend (); link true f) c.needs;
-      spend ()
-    | Some i ->
+      link_clause g spend watch index c
+    | Upgrade (i, c) ->
       save (Undo.Upgrade (i, g.clauses.[i]));
       g.clauses.[i] <- c
   in
@@ -554,21 +630,12 @@ let transaction spend g commit active observe =
          out.* <- Some map);
   (match (commit, result) with
    | true, Ok () ->
-     let publish c =
-       H.set g.clause_set c (Array.length g.clauses);
-       Array.push g.clauses c
+     let commit_item item =
+       match item with
+       | New (c, hash) -> publish g c hash
+       | Upgrade (_, _) -> ()
      in
-     Array.iter publish added;
-     (* Hashtbl.set retains an existing equivalent key. Replace it too,
-        so the table doesn't keep the old unlocated clause alive. *)
-     let refresh_key change =
-       match change with
-       | Undo.Upgrade (i, old) ->
-         H.remove g.clause_set old;
-         H.set g.clause_set g.clauses.[i] i
-       | _ -> ()
-     in
-     List.iter refresh_key trail.*;
+     List.iter commit_item active;
      let raised change =
        match change with Undo.Bound (slot, _) -> Some slot | _ -> None
      in
@@ -579,30 +646,38 @@ let transaction spend g commit active observe =
   result
 
 (* Both observation destinations start with the unmodified answer. *)
-let apply_filtered spend g commit clauses observe =
+let apply_filtered meter g commit clauses observe =
   match filter_clauses g clauses with
   | [] -> Ok ()
-  | active -> transaction spend g commit active observe
+  | active ->
+    match (meter, commit, observe) with
+    | None, true, No_observe ->
+      (match List.for_all (dormant g) active with
+       | true -> commit_dormant g active
+       | false -> transaction unlimited g commit active observe)
+    | _ ->
+      let spend = match meter with None -> unlimited | Some f -> f in
+      transaction spend g commit active observe
 
 exception Reentrant_propagation
 
 (* A staged index is meaningful only within the owning transaction. *)
-let propagate spend g commit clauses observe =
+let propagate meter g commit clauses observe =
   match g.propagating.* with
   | true -> raise Reentrant_propagation
   | false ->
     g.propagating.* <- true;
-    match apply_filtered spend g commit clauses observe with
+    match apply_filtered meter g commit clauses observe with
     | result -> g.propagating.* <- false; result
     | exception exn -> g.propagating.* <- false; raise exn
 
-let add_clauses g clauses = propagate unlimited g true clauses No_observe
-let add_clauses_metered spend g clauses = propagate spend g true clauses No_observe
-let probe_clauses g clauses = propagate unlimited g false clauses No_observe
+let add_clauses g clauses = propagate None g true clauses No_observe
+let add_clauses_metered spend g clauses = propagate (Some spend) g true clauses No_observe
+let probe_clauses g clauses = propagate None g false clauses No_observe
 
 let probe_changes spend g clauses =
   let overrides = Ptr.make None in
-  match propagate spend g false clauses (Observe_changes overrides) with
+  match propagate (Some spend) g false clauses (Observe_changes overrides) with
   | Ok () -> Ok overrides.*
   | Error e -> Error e
 
@@ -615,7 +690,7 @@ let lower_assuming g facts n =
   in
   let _ =
     propagate
-      unlimited
+      None
       g
       false
       (List.filter_map assume facts)
