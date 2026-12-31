@@ -44,6 +44,108 @@ printf 'let _ = print_endline (Int.to_string (Math.Ops.add 40 2))\n' > bin/main.
 printf '(test (name checks) (libraries math))\n' > test/stag
 printf 'let n = Math.Ops.add 1 2\n' > test/check.stag
 
+(
+  export STAG_CACHE=1 STAG_CORE_BUNDLE=1 STAG2_CORE_BUNDLE="$PWD/bundle"
+  status=0
+  run_build export-core --offline >out 2>err || status=$?
+  test "$status" = 2
+  grep -Fq 'usage:' err
+  run_build --offline export-core bundle
+  run_build export-core second
+  diff -r bundle second
+  printf 'let _ = print_endline (Core.Int.to_string (Core.List.length [1; 2]))\n' > bin/main.stag
+  check_bundle() {
+    export STAG_CACHE_DIR="$PWD/cache-$1"
+    run_build compile -j "${3:-1}" --target=js -o actual.mjs demo
+    cmp reference.mjs actual.mjs
+    if [[ $2 == hit ]]; then
+      test ! -d "$STAG_CACHE_DIR/v1/t0"
+    else
+      test -d "$STAG_CACHE_DIR/v1/t0"
+    fi
+  }
+  STAG_CACHE=0 STAG_CORE_BUNDLE=0 run_build compile -j 1 --target=js -o reference.mjs demo
+  chmod -R a-w bundle
+  trap 'chmod -R u+w bundle' EXIT
+  check_bundle valid hit
+  STAG_CACHE=1 check_bundle parallel hit 2
+  STAG_CACHE=0 check_bundle ephemeral hit 2
+
+  cli="$(dirname "$compiler")/stag2"
+  standalone=("$cli")
+  if [[ $compiler == *.mjs ]]; then
+    cli="$cli.mjs"
+    standalone=("$host" "$cli")
+  fi
+  if [[ -f $cli ]]; then
+    STAG_CORE_BUNDLE=0 "${standalone[@]}" check bin/main.stag
+    "${standalone[@]}" check bin/main.stag
+  fi
+
+  # On Linux, observe actual opens by the parent and worker processes.
+  # STAG_CACHE_DIR alone can't tell us anything about ephemeral stores.
+  if [[ $compiler != *.mjs ]] && command -v strace >/dev/null && strace -o /dev/null true 2>/dev/null; then
+    for side in left right; do
+      echo 'let n = Core.List.length [1; 2]' >"bin/$side.stag"
+    done
+    STAG_CACHE=0 strace -f -s 0 -yy -e trace=openat,renameat -o trace "$compiler" compile -j 2 --target=js -o parallel.mjs demo
+    awk -v dir="$STAG2_CORE_BUNDLE/" '
+      index($0, dir) && /\.s2bc/ && /O_RDONLY/ { readers[$1] = 1 }
+      /\/t0(\/|>)/ && /O_(WRONLY|RDWR|CREAT)|renameat\(/ { writes++ }
+      END { exit (length(readers) < 2 || writes > 0) }
+    ' trace
+    rm bin/left.stag bin/right.stag
+  fi
+  STAG_CORE_BUNDLE=0 check_bundle disabled miss
+  diff -r bundle second
+  chmod -R u+w bundle
+  printf bad > bundle/manifest
+  check_bundle malformed miss
+  bundle_fixture() {
+    node --input-type=module - "$@" <<'JS'
+import fs from 'node:fs'
+import {createHash} from 'node:crypto'
+const sha = s => createHash('sha256').update(s).digest('hex')
+const [, , mode, key] = process.argv
+const [, header, ...entries] = fs.readFileSync('second/manifest', 'utf8').split('\n')
+const fields = header.split(' ')
+switch (mode) {
+  case 'file': {
+    const entry = entries.find(line => line.split(' ')[0] === key)
+    console.log(sha(entry) + '.s2bc')
+    process.exit(0)
+  }
+  case 'stale': fields[3] = sha('stale'); break
+  case 'schema': fields[0] = 'obsolete'; break
+  case 'format': fields[2] = '0'; break
+  case 'duplicate': entries.push(entries[0]); break
+  case 'trailing': entries.push('junk'); break
+  case 'traversal': entries.push('../outside ' + sha('')); break
+  case 'empty': entries.push(' ' + sha('')); break
+  case 'bad-hash': entries.push('Other ' + sha('').toUpperCase()); break
+  case 'checksum': break
+  default: throw Error(mode)
+}
+const payload = [fields.join(' '), ...entries].join('\n')
+const checksum = mode === 'checksum' ? sha('bad') : sha(payload)
+fs.writeFileSync('bundle/manifest', checksum + '\n' + payload)
+JS
+  }
+  for mode in stale schema format duplicate trailing traversal empty bad-hash checksum; do
+    bundle_fixture "$mode"
+    check_bundle "$mode" miss
+  done
+  cp second/manifest bundle/manifest
+  for key in '<prelude>' Int; do
+    file=$(bundle_fixture file "$key")
+    printf truncated > "bundle/$file"
+    check_bundle "corrupt-$key" miss
+    rm "bundle/$file"
+    check_bundle "missing-$key" miss
+    cp "second/$file" bundle/
+  done
+)
+printf 'let _ = print_endline (Int.to_string (Math.Ops.add 40 2))\n' > bin/main.stag
 cd bin
 run_build build
 printf '42\n' > expected
@@ -1095,6 +1197,7 @@ printf 'let%%expect_test "ok" = print_int Greet.V.value; [%%expect "42"]\n' > "$
 
 (
   cd "$cache_proj/proj"
+  export STAG_CORE_BUNDLE=0 # Exercise writable Tier 0 population below.
   # 1. Baseline with STAG_CACHE=0
   STAG_CACHE=0 run_build compile --target=js -o "$cache_proj/nocache-a.mjs" app
   STAG_CACHE=0 run_build compile --target=js -o "$cache_proj/proj/sub/nocache-b.mjs" app

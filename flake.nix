@@ -193,6 +193,7 @@
               ln -s "${runtimeFor pkgs}/lib/stag2/runtime" "$out/lib/stag2/runtime"
               cp build_system/build_app/{js_test_coord,js_test_worker}.mjs \
                 "$out/lib/stag2/build_system/build_app/"
+              cp -R _build/core "$out/lib/stag2/core"
               for tool in stag2 stag2_build; do
                 install -m755 "_build/$tool" "$out/lib/stag2/bin/$tool"
                 makeWrapper "$out/lib/stag2/bin/$tool" "$out/bin/$tool" \

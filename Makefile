@@ -1,7 +1,10 @@
 # Let the Stag project driver track source and dependency changes.
-.PHONY: all stag2 stag2_build js vm interop orc prepare clean
+.PHONY: all core stag2 stag2_build js vm interop orc prepare clean
 
-all: stag2 stag2_build
+all: stag2 stag2_build core
+core: _build/core/manifest
+_build/core/manifest: _build/stag2_build
+	$< export-core $(@D)
 stag2: _build/stag2
 stag2_build: _build/stag2_build
 js: _build/stag2.mjs _build/stag2_build.mjs
@@ -80,4 +83,5 @@ $(interop_archive): $(interop_dir)/build.sh $(interop_dir)/stag_interop.c $(inte
 	bash $(interop_dir)/build.sh $(@D)
 
 clean:
+	rm -rf _build/core
 	rm -f _build/stag2 _build/stag2_build _build/stag2.mjs _build/stag2_build.mjs $(worker) $(archive) $(bitcode) $(vm_archive) $(interop_archive) $(orc_lib)

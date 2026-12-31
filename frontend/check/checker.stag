@@ -305,42 +305,75 @@ let check_foundation (_ : unit) =
     | body -> body
     | exception Solver.Failed d -> raise (Failure (Source.Diagnostic.message d))
 
+let bundle : ptr[option[(string -> string) * (string -> option[string])]] = Ptr.make None
+
+(* Replace the entire in-memory generation together with its backing store.
+   A component must never retain a reference to a previous foundation. *)
+let set_core_bundle source =
+  Prelude.clear_units ();
+  prelude_cell.* <- None;
+  bundle.* <- source
+
+let load_unit kind name foundation core validate =
+  let decode digest bytes =
+    let env = {
+      Typed.Codec.digest = digest;
+      prelude = foundation;
+      core = core;
+      deps = [];
+      snapshots = snapshot_resolver (fun _ -> None);
+    } in
+    match Typed.Codec.decode_prelude_unit env bytes with
+    | Ok (names, body) -> validate names body
+    | Error _ -> None
+  in
+  let local =
+    match prelude_store_cell.* with
+    | None -> None
+    | Some (store, pkey) ->
+      match store.read (tier0_key store pkey kind name) with
+      | None -> None
+      | Some bytes -> decode store.digest bytes
+  in
+  match local with
+  | Some hit -> Some hit
+  | None ->
+    match bundle.* with
+    | None -> None
+    | Some (digest, read) ->
+      match read name with
+      | None -> None
+      | Some bytes -> decode digest bytes
+
+let save_unit kind name names body =
+  match prelude_store_cell.* with
+  | None -> ()
+  | Some (store, pkey) ->
+    store.write (tier0_key store pkey kind name)
+      (Typed.Codec.encode_prelude_unit store.digest names body)
+
+let foundation_kind = "stag2-tier0-prelude-v1"
+let core_kind = "stag2-tier0-core-v1"
+
+let load_foundation (_ : unit) =
+  let validate names b =
+    match (names, Typed.Body.path b, Typed.Body.Codec.prelude b) with
+    | [], [], None -> Some b
+    | _ -> None
+  in
+  load_unit foundation_kind "<prelude>" (fun _ -> None) (fun _ -> None) validate
+
 let prelude_box (_ : unit) =
   match prelude_cell.* with
   | Some p -> p
   | None ->
     let body =
-      match prelude_store_cell.* with
-      | None -> check_foundation ()
-      | Some (store, pkey) ->
-        let key = tier0_key store pkey "stag2-tier0-prelude-v1" "<prelude>" in
-        let loaded =
-          match store.read key with
-          | None -> None
-          | Some bytes ->
-            let env = {
-              Typed.Codec.digest = store.digest;
-              prelude = (fun (_ : unit) -> None);
-              core = (fun _ -> None);
-              deps = [];
-              snapshots = snapshot_resolver (fun _ -> None);
-            } in
-            match Typed.Codec.decode_prelude_unit env bytes with
-            | Ok ([], b) ->
-              (match
-                 (List.equal String.equal (Typed.Body.path b) [],
-                  Core.Option.is_none (Typed.Body.Codec.prelude b))
-               with
-               | true, true -> Some b
-               | _ -> None)
-            | _ -> None
-        in
-        match loaded with
-        | Some b -> b
-        | None ->
-          let b = check_foundation () in
-          store.write key (Typed.Codec.encode_prelude_unit store.digest [] b);
-          b
+      match load_foundation () with
+      | Some b -> b
+      | None ->
+        let b = check_foundation () in
+        save_unit foundation_kind "<prelude>" [] b;
+        b
     in
     let boxed = Box.make body in
     prelude_cell.* <- Some boxed;
@@ -348,47 +381,34 @@ let prelude_box (_ : unit) =
 
 let prelude (_ : unit) = (prelude_box ()).*
 
+(* A new batch may install a fresh ephemeral store after the foundation
+   is already in memory. Publish only if neither worker source has it. *)
 let warm_prelude (_ : unit) =
-  let p = prelude_box () in
-  match prelude_store_cell.* with
-  | None -> ()
-  | Some (store, pkey) ->
-    let key = tier0_key store pkey "stag2-tier0-prelude-v1" "<prelude>" in
-    match store.read key with
-    | Some _ -> ()
-    | None ->
-      store.write key (Typed.Codec.encode_prelude_unit store.digest [] p.*)
+  match prelude_cell.*, prelude_store_cell.* with
+  | Some p, Some _ ->
+    (match load_foundation () with
+     | Some _ -> ()
+     | None -> save_unit foundation_kind "<prelude>" [] p.*)
+  | _ ->
+    let _ = prelude_box () in
+    ()
 
 let core_hooks (_ : unit) : Prelude.tier0_hooks =
-  match prelude_store_cell.* with
-  | None -> {Prelude.load = (fun _ -> None); save = (fun _ _ _ -> ())}
-  | Some (store, pkey) ->
-    let load key =
-      let cache_key = tier0_key store pkey "stag2-tier0-core-v1" key in
-      match store.read cache_key with
-      | None -> None
-      | Some bytes ->
-        let env = {
-          Typed.Codec.digest = store.digest;
-          prelude = (fun (_ : unit) -> Some (prelude ()));
-          core = ensure_core_component;
-          deps = [];
-          snapshots = snapshot_resolver (fun _ -> None);
-        } in
-        match Typed.Codec.decode_prelude_unit env bytes with
-        | Ok pair -> Some pair
-        | Error _ -> None
-    in
-    let save key names body =
-      let cache_key = tier0_key store pkey "stag2-tier0-core-v1" key in
-      store.write
-        cache_key
-        (Typed.Codec.encode_prelude_unit store.digest names body)
-    in
-    {Prelude.load = load; save = save}
+  let load key =
+    load_unit core_kind key (fun _ -> Some (prelude ())) ensure_core_component
+      (Prelude.cached_unit key)
+  in
+  {Prelude.load = load; save = (fun key names body -> save_unit core_kind key names body)}
 
 let check_core_unit path prefix dependencies tree =
   run Implementation [] None (Some (prelude_box ())) (Some prefix) dependencies path [] tree None
+
+let export_core digest emit =
+  let encode key names body =
+    emit key (Typed.Codec.encode_prelude_unit digest names body)
+  in
+  encode "<prelude>" [] (prelude ());
+  Prelude.export_all check_core_unit encode
 
 let ensure_core_component key =
   Prelude.ensure_component (core_hooks ()) check_core_unit key
