@@ -349,7 +349,32 @@ split_binaries=(split-2)
 if [[ $(uname) = Linux || $(uname) = Darwin ]] ||
     printf 'int main(void) { return 0; }\n' |
       "${STAG2_CLANG:-clang}" -x c - -flto=thin -flto-jobs=2 -o thin-probe 2>/dev/null; then
-  driver "$@" compile --target=native -O2 --codegen-units 2 --lto=thin -j 2 -o split-thin inline_app
+  (
+    if ! "$packaged"; then
+      export REAL_CLANG="${STAG2_CLANG:-clang}" LLVM_MODES="$PWD/modes"
+      export STAG2_CLANG="$PWD/record-modes" STAG_CACHE=0
+      cat > record-modes <<'EOF'
+#!/bin/sh
+mode=native
+for arg do
+  case "$arg" in -flto*) mode="$arg";; esac
+done
+for arg do
+  case "$arg" in
+    */startup.ll|*/linked.bc|*/unit-*.ll) echo "${arg##*/} $mode" >> "$LLVM_MODES" ;;
+  esac
+done
+exec "$REAL_CLANG" "$@"
+EOF
+      chmod +x record-modes
+    fi
+    driver "$@" compile --target=native -O2 --codegen-units 2 --lto=thin -j 2 -o split-thin inline_app
+    if ! "$packaged"; then
+      grep -Fxq 'startup.ll native' modes
+      grep -Fxq 'linked.bc -flto=thin' modes
+      grep -Fxq 'unit-1.ll -flto=thin' modes
+    fi
+  )
   test "$(./split-thin)" = 889
   split_binaries+=(split-thin)
   driver "$@" compile --target=native -O2 --codegen-units auto --lto thin -j 2 -o split-auto-thin inline_app
@@ -471,7 +496,8 @@ EOF
     STAG_CACHE=0 check_split auto-2 multi "$@" compile --target=native -O0 -j 2 -o auto-2 split_app
     cmp auto-1 auto-2
     for jobs in 1 2; do
-      STAG_CACHE=0 check_split "fixed-$jobs" 2 "$@" compile --target=native -O0 --codegen-units 2 -j "$jobs" -o "fixed-$jobs" split_app
+      # Two code buckets plus the standalone startup object.
+      STAG_CACHE=0 check_split "fixed-$jobs" 3 "$@" compile --target=native -O0 --codegen-units 2 -j "$jobs" -o "fixed-$jobs" split_app
     done
     cmp fixed-1 fixed-2
   )
