@@ -418,6 +418,50 @@ STAG
   test ! -e "$STAG_CACHE_DIR"
   STAG_CACHE=1 run_build compile --target=js -j 2 -o cached.mjs diamond
   cmp cached.mjs diamond-1.mjs
+  # A fresh parallel diamond includes a prechecked interface. The serial
+  # path must reproduce the same key from decoded groups and missing sidecars.
+  (
+    export STAG_CACHE=1 STAG_CACHE_DIR="$PWD/native-cache"
+    compile_diamond() {
+      run_build compile --target=llvm -j "$1" -o "$2.ll" diamond
+    }
+    compile_diamond 4 original
+    ln native-cache/v1/t3-code/*/*.s2bc original-code
+    mkdir saved
+    entries=(native-cache/v1/t1-sem/*/*.s2bc)
+    test "${#entries[@]}" -eq 7
+    for entry in "${entries[@]}"; do ln "$entry" "saved/${entry##*/}"; done
+    echo '(* comment *)' >>app/main.stag
+    compile_diamond 1 shifted
+    cmp original.ll shifted.ll
+    for entry in "${entries[@]}"; do test "$entry" -ef "saved/${entry##*/}"; done
+    current=(native-cache/v1/t1-sem/*/*.s2bc)
+    test "${#current[@]}" -eq 8
+    mv native-cache/v1/t1-sem saved-sidecars
+    echo >>app/main.stag
+    compile_diamond 1 fallback
+    cmp original.ll fallback.ll
+    rebuilt=(native-cache/v1/t1-sem/*/*.s2bc)
+    test "${#rebuilt[@]}" -eq 7
+    # Only dependencies have the same Tier 1 key across the app edits.
+    dependency=
+    for entry in "${rebuilt[@]}"; do
+      if test -f "saved/${entry##*/}"; then
+        dependency=$entry
+        break
+      fi
+    done
+    test -n "$dependency"
+    cp "$dependency" intact
+    printf truncated >"$dependency"
+    echo >>app/main.stag
+    compile_diamond 4 repaired
+    cmp original.ll repaired.ll
+    cmp intact "$dependency"
+    codes=(native-cache/v1/t3-code/*/*.s2bc)
+    test "${#codes[@]}" -eq 1
+    test "${codes[0]}" -ef original-code
+  )
   echo 'let n = Int.add 1 Bridge.Result.n' >east/result.stag
   STAG_CACHE=1 run_build compile --target=js -j 2 -o edited.mjs diamond
   test "$(node edited.mjs)" = 43
@@ -855,6 +899,83 @@ STAG
     cmp cold.err compile.err
     check_warm t3 compile --target="$target" -o "out.$target" located
   done
+
+  # Only the exact-source entry changes when diagnostic locations shift.
+  (
+    mkdir semantic
+    cp stag main.stag semantic/
+    cd semantic
+    touch stag-project
+    export STAG_CACHE_DIR="$PWD/cache-semantic"
+    cp main.stag source
+    native() {
+      run_build compile --target=native -O0 --codegen-units=2 -o "$1" located 2>"$1.err"
+    }
+    native prime
+    ln cache-semantic/v1/t3-code/*/*.s2bc code
+    { echo '(* shifted *)'; cat source; } >main.stag
+    native shifted
+    cmp prime shifted
+    grep -Eq 'main\.stag:9:39: macro-warning: check value$' shifted.err
+    grep -Eq 'main\.stag:9:31: note: binding here$' shifted.err
+    entries=(cache-semantic/v1/t3-code/*/*.s2bc)
+    test "${#entries[@]}" -eq 1
+    test "${entries[0]}" -ef code
+    entries=(cache-semantic/v1/t3/*/*.s2bc)
+    test "${#entries[@]}" -eq 2
+    cp shifted.err cold.err
+    check_warm t3 compile --target=native -O0 --codegen-units=2 -o warm located
+    cmp shifted warm
+    sed 's/total = 42/total = 43/' source >main.stag
+    native literal
+    test "$(./literal)" = 43
+
+    # Swap checksum-valid, equally partitioned entries. New source offsets
+    # force semantic lookups, and both entries must be repaired in place.
+    entries=(cache-semantic/v1/t3-code/*/*.s2bc)
+    test "${#entries[@]}" -eq 2
+    if test "${entries[0]}" -ef code; then
+      original=${entries[0]} changed=${entries[1]}
+    else
+      original=${entries[1]} changed=${entries[0]}
+    fi
+    mv "$original" swap
+    mv "$changed" "$original"
+    mv swap "$changed"
+    echo >>main.stag
+    native repaired_literal
+    cmp literal repaired_literal
+    { echo; cat source; } >main.stag
+    native repaired_prime
+    cmp prime repaired_prime
+    cmp code "$original"
+    printf 'truncated' >"$original"
+    echo >>main.stag
+    native recovered
+    cmp prime recovered
+    cmp code "$original"
+
+    sed 's/Stag.Located.syntax tree/Stag.Expr.int 44/' source >main.stag
+    native expanded
+    test "$(./expanded)" = 44
+    mv main.stag moved.stag
+    native moved
+    entries=(cache-semantic/v1/t3-code/*/*.s2bc)
+    test "${#entries[@]}" -eq 4
+    mv moved.stag main.stag
+    echo 'external unused : int -> int = "example_a"' >>main.stag
+    native first
+    sed 's/example_a/example_b/' main.stag >second.stag.tmp
+    mv second.stag.tmp main.stag
+    native second
+    entries=(cache-semantic/v1/t3-code/*/*.s2bc)
+    test "${#entries[@]}" -eq 6
+    echo 'external bad : int -> int = "malloc"' >>main.stag
+    echo 'let invoke_bad = print_int (bad 42)' >>main.stag
+    reject conflicting-c-symbol compile --target=native -O0 --codegen-units=2 -o bad located
+    grep -Eq 'main\.stag:12:[0-9]+: conflicting-c-symbol:' err
+  )
+  rm -r semantic
 
   mkdir lib tests
   sed '$d' main.stag >lib/values.stag

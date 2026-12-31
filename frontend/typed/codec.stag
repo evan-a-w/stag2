@@ -78,6 +78,7 @@ type unit_ref =
   | Unit_external_impl of list[string]
   | Unit_external_iface of list[string]
   | Unit_local of int
+  | Anonymous_mode_owner
 
 type snap_ref =
   | Snap_prelude
@@ -101,7 +102,15 @@ type binder_entry = {
   b_name : int;
 }
 
+(* Runtime identities are lookup keys only. Each projection interns just the
+   owners it actually references, in structural traversal order. *)
+type semantic_context = {
+  type_refs : H.t[int, unit_ref];
+  mode_refs : H.t[int, unit_ref];
+}
+
 type enc = {
+  semantic : option[semantic_context];
   workspace_root : string;
   strings : array[string];
   string_map : H.t[string, int];
@@ -118,7 +127,8 @@ type enc = {
   ty_map : H.t[int * int, int];
 }
 
-let create_enc workspace_root = {
+let create_enc workspace_root semantic = {
+  semantic = semantic;
   workspace_root = workspace_root;
   strings = [||];
   string_map = H.create 256;
@@ -159,12 +169,9 @@ let intern_snap (e : enc) (snap : Source.Snapshot.t) =
       | true, true -> Snap_prelude
       | true, false -> Snap_core (intern_string e path)
       | false, _ ->
-        let encoded_root =
-          match String.equal e.workspace_root "", String.equal root e.workspace_root with
-          | false, true -> ""
-          | _ -> root
-        in
-        Snap_workspace (intern_string e encoded_root, intern_string e path, Source.Snapshot.length snap)
+        let relative = Source.File_id.relative_to e.workspace_root fid in
+        let length = match e.semantic with Some _ -> 0 | None -> Source.Snapshot.length snap in
+        Snap_workspace (intern_string e (Source.File_id.root relative), intern_string e path, length)
     in
     let idx = Array.length e.snaps in
     Array.push e.snaps entry;
@@ -203,23 +210,32 @@ let register_prelude_and_libs (e : enc) (body : Body.t) =
   in
   L.iter visit_lib (Body.Codec.libraries body)
 
+let intern_owner (e : enc) table key reference =
+  let idx = Array.length e.units in
+  Array.push e.units reference;
+  H.set table key idx;
+  idx
+
 let unit_of_ty_id (e : enc) (id : Ty.identity) =
-  match H.find e.ty_id_to_unit (Ty.Codec.identity_key id) with
-  | Some idx -> idx
-  | None ->
-    raise
-      (Failure
-         (String.concat
-            ""
-            [
-              "Typed.Codec: unregistered Ty.identity ";
-              String.concat "." (Ty.owner id);
-            ]))
+  let key = Ty.Codec.identity_key id in
+  match H.find e.ty_id_to_unit key, e.semantic with
+  | Some idx, _ -> idx
+  | None, Some context ->
+    intern_owner e e.ty_id_to_unit key (H.find_exn context.type_refs key)
+  | None, None ->
+    raise (Failure (String.append "Typed.Codec: unregistered Ty.identity " (String.concat "." (Ty.owner id))))
 
 let unit_of_mode_owner (e : enc) (o : G.owner) =
-  match H.find e.mode_owner_to_unit (G.Codec.owner_key o) with
-  | Some idx -> idx
-  | None -> raise (Failure "Typed.Codec: unregistered Mode.Graph.owner")
+  let key = G.Codec.owner_key o in
+  match H.find e.mode_owner_to_unit key, e.semantic with
+  | Some idx, _ -> idx
+  | None, None -> raise (Failure "Typed.Codec: unregistered Mode.Graph.owner")
+  | None, Some context ->
+    let reference = match H.find context.mode_refs key with
+      | Some owner -> owner
+      | None -> Anonymous_mode_owner
+    in
+    intern_owner e e.mode_owner_to_unit key reference
 
 (* Encoding tags *)
 let axis_to_u8 (a : A.t) =
@@ -410,7 +426,7 @@ let intern_ty (e : enc) (ty : Ty.t) =
   | None ->
     let w = W.create () in
     W.uvarint w u;
-    W.uvarint w index;
+    (match e.semantic with Some _ -> () | None -> W.uvarint w index);
     (match Ty.view ty with
      | Ty.Scalar k ->
        W.u8 w 31;
@@ -672,8 +688,11 @@ let write_ty (e : enc) w t = W.uvarint w (intern_ty e t)
 
 let write_span (e : enc) w (span : Source.Span.t) =
   W.uvarint w (intern_snap e (Source.Span.snapshot span));
-  W.uvarint w (Source.Span.start span);
-  W.uvarint w (Source.Span.stop span)
+  match e.semantic with
+  | Some _ -> ()
+  | None ->
+    W.uvarint w (Source.Span.start span);
+    W.uvarint w (Source.Span.stop span)
 
 let write_name (e : enc) w (n : SName.t) =
   write_str e w n.text;
@@ -2083,6 +2102,19 @@ let write_compatibility (e : enc) w (c : Body.compatibility) =
   W.bool w c.exports_functor;
   W.list w (write_mismatch e) c.mismatches
 
+let write_declarations (e : enc) w (body : Body.t) =
+  write_layout_table e w (Body.Codec.layouts body);
+  W.list
+    w
+    (fun w pair ->
+       match pair with
+       | origin, b ->
+         (match origin with
+          | Body.Definition sc -> W.bool w false; write_binder_scope e w sc
+          | Body.Coercion sc -> W.bool w true; write_binder_scope e w sc);
+         write_tbinding e w b)
+    (Body.Codec.scoped_bindings body)
+
 let write_body (e : enc) w (body : Body.t) =
   (match Body.kind body with
    | Body.Implementation -> W.u8 w 0
@@ -2095,17 +2127,7 @@ let write_body (e : enc) w (body : Body.t) =
   write_strs e w lib_keys;
   let dep_units = L.map (unit_of_ty_id e) (Body.Codec.dependencies body) in
   W.list w W.uvarint dep_units;
-  write_layout_table e w (Body.Codec.layouts body);
-  W.list
-    w
-    (fun w pair ->
-       match pair with
-       | origin, b ->
-         (match origin with
-          | Body.Definition sc -> W.bool w false; write_binder_scope e w sc
-          | Body.Coercion sc -> W.bool w true; write_binder_scope e w sc);
-         write_tbinding e w b)
-    (Body.Codec.scoped_bindings body);
+  write_declarations e w body;
   W.list w (write_expect_test e) (Body.tests body);
   W.list w (write_benchmark e) (Body.benchmarks body);
   W.list w (Source.Diagnostic.write_warning (write_span e)) (Body.warnings body);
@@ -2127,6 +2149,7 @@ let finish_tables (e : enc) (local_paths : list[list[string]]) (body_bytes : str
          | Unit_core k -> (1, [intern_string e k], 0)
          | Unit_external_impl path -> (2, intern_strings e path, 0)
          | Unit_local i -> (3, [], i)
+         | Anonymous_mode_owner -> (5, [], 0)
          | Unit_external_iface path -> (4, intern_strings e path, 0))
       (Array.to_list e.units)
   in
@@ -2179,6 +2202,7 @@ let finish_tables (e : enc) (local_paths : list[list[string]]) (body_bytes : str
        | 4, xs, _ ->
          W.u8 w 4;
          W.list w W.uvarint xs
+       | 5, _, _ -> W.u8 w 5
        | _ -> raise (Failure "Typed.Codec: bad unit_table entry"))
     encoded_units;
   (* 5. binder_table *)
@@ -2241,6 +2265,59 @@ let finish_tables (e : enc) (local_paths : list[list[string]]) (body_bytes : str
   (* 8. body payload *)
   W.raw w body_bytes
 
+let external_ref body =
+  match Body.kind body with
+  | Body.Implementation -> Unit_external_impl (Body.path body)
+  | Body.Interface -> Unit_external_iface (Body.path body)
+
+let semantic_context bodies =
+  let context = {type_refs = H.create 64; mode_refs = H.create 64} in
+  let register body =
+    let reference = external_ref body in
+    H.set context.type_refs (Ty.Codec.identity_key (Body.identity body)) reference;
+    H.set context.mode_refs (G.Codec.owner_key (Body.mode_owner body)) reference;
+    match Body.interface_identity body with
+    | None -> ()
+    | Some id ->
+      H.set context.type_refs (Ty.Codec.identity_key id) (Unit_external_iface (Ty.owner id))
+  in
+  L.iter register (Body.with_libraries bodies);
+  context
+
+let write_identity w body =
+  W.list w W.string (Body.path body);
+  W.bool w (match Body.kind body with Body.Implementation -> true | Body.Interface -> false)
+
+let semantic_unit workspace_root digest context body =
+  let e = create_enc workspace_root (Some context) in
+  let payload = W.create () in
+  write_identity payload body;
+  W.option payload (fun w id -> W.uvarint w (unit_of_ty_id e id)) (Body.interface_identity body);
+  write_declarations e payload body;
+  let w = W.create () in
+  finish_tables e [] (W.finish payload) w;
+  digest (W.finish w)
+
+(* Keep the link order independent of SCC grouping and worker completion order.
+   Cached values are associated with these exact checked identities only. *)
+let semantic_program workspace_root digest context cached bodies =
+  let index = H.create 64 in
+  L.iter (fun pair -> match pair with body, hash ->
+    H.set index (Ty.Codec.identity_key (Body.identity body)) hash) cached;
+  let write w body =
+    write_identity w body;
+    match H.find index (Ty.Codec.identity_key (Body.identity body)) with
+    | Some hash -> W.string w hash
+    | None -> W.string w (semantic_unit workspace_root digest context body)
+  in
+  let w = W.create () in
+  W.uvarint w (L.length bodies);
+  W.list w write (Body.with_libraries bodies);
+  digest (W.finish w)
+
+let semantic_digest workspace_root digest bodies =
+  semantic_program workspace_root digest (semantic_context bodies) [] bodies
+
 let encode_bodies
     (workspace_root : string)
     (digest : string -> string)
@@ -2248,18 +2325,13 @@ let encode_bodies
     (extra_names : option[list[string]])
     (dep_bodies : list[Body.t])
     (bodies : list[Body.t]) =
-  let e = create_enc workspace_root in
+  let e = create_enc workspace_root None in
   let reg_local i body =
     let _ = register_unit e body (Unit_local i) in
     Int.add i 1
   in
   let _ = L.fold_left reg_local 0 bodies in
-  let ext_ref (d : Body.t) =
-    match Body.kind d with
-    | Body.Implementation -> Unit_external_impl (Body.path d)
-    | Body.Interface -> Unit_external_iface (Body.path d)
-  in
-  L.iter (fun d -> let _ = register_unit e d (ext_ref d) in ()) dep_bodies;
+  L.iter (fun d -> let _ = register_unit e d (external_ref d) in ()) dep_bodies;
   L.iter (register_prelude_and_libs e) bodies;
   L.iter (register_prelude_and_libs e) dep_bodies;
   let body_w = W.create () in

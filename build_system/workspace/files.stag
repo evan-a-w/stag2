@@ -194,6 +194,7 @@ module Node_cache = struct
     key : Node_key.t;
     bodies : list[Typed.Body.t];
     tier1_key : string;
+    payload_digest : option[string];
     snapshots : M.t[Source.File_id.t, Source.Snapshot.t, gc];
     dep_ids : list[int];
     dependents : ptr[list[int]];
@@ -236,6 +237,7 @@ module Node_cache = struct
       (key : Node_key.t)
       (bodies : list[Typed.Body.t])
       (tier1_key : string)
+      (payload_digest : option[string])
       (snapshots : M.t[Source.File_id.t, Source.Snapshot.t, gc])
       (dep_entries : list[entry]) =
     match H.find t.by_key key with
@@ -251,6 +253,7 @@ module Node_cache = struct
         key = key;
         bodies = bodies;
         tier1_key = tier1_key;
+        payload_digest = payload_digest;
         snapshots = snapshots;
         dep_ids = dep_ids;
         dependents = Ptr.make [];
@@ -320,10 +323,10 @@ module Node_cache = struct
     in
     step ()
 
-  let unpin_all (t : t) (entries : list[entry]) =
+  let unpin_all (t : t) (entries : list[entry * bool]) =
     let now = tick t in
     L.iter
-      (fun (e : entry) ->
+      (fun pair -> match pair with e, _ ->
          e.last_used.* <- now;
          let next = Int.sub e.pins.* 1 in
          e.pins.* <- next;
@@ -453,7 +456,7 @@ type t = {
 type subscription['a] = {
   owner : t;
   observer : ptr[option[I.Observer.t['a]]];
-  pinned : ptr[list[Node_cache.entry]];
+  pinned : ptr[list[Node_cache.entry * bool]];
 }
 
 let bump (counter : Shared.t[int]) =
@@ -1065,7 +1068,7 @@ let make_target_inputs (plan : Project.Plan.t) (targets : list[Project.Target.t]
   build 0 []
 
 type probe_result =
-  | Probe_hit of list[Typed.Body.t]
+  | Probe_hit of list[Typed.Body.t] * string
   | Probe_redirect of list[list[string]]
   | Probe_miss
 
@@ -1345,7 +1348,7 @@ let execute_file_dag
                         with
                         | Ok bodies ->
                           bump ctx.cache_hits_count;
-                          Probe_hit bodies
+                          Probe_hit (bodies, Source.Binary.payload_digest Source.Binary.Group bytes)
                         | Error _ ->
                           bump ctx.cache_invalid_count;
                           Probe_miss)
@@ -1408,7 +1411,7 @@ let execute_file_dag
                  in
                  match check_res with
                  | Ok bodies ->
-                   (match (ctx.store, n.cacheable, n.from_overlay.*) with
+                   let payload_digest = match (ctx.store, n.cacheable, n.from_overlay.*) with
                     | Some store, true, false ->
                       let encoded =
                         Session.Compiler.encode_unit_group_for ctx.workspace_root store.digest codec_deps bodies
@@ -1420,9 +1423,11 @@ let execute_file_dag
                           | true -> ()
                           | false ->
                             store.write init_k (Cache_key.encode_redirect store.digest redirect_owners.[nid]))
-                       | None -> ())
-                    | _ -> ());
-                   let e = Node_cache.insert t.nodes mkey bodies t1_key all_snaps dep_entries in
+                       | None -> ());
+                      Some (Source.Binary.payload_digest Source.Binary.Group encoded)
+                    | _ -> None
+                   in
+                   let e = Node_cache.insert t.nodes mkey bodies t1_key payload_digest all_snaps dep_entries in
                    completed.[nid] <- Some e;
                    on_publish nid e
                  | Error (Session.Compiler.Missing_impl (owner, ds)) ->
@@ -1443,8 +1448,8 @@ let execute_file_dag
                    mark_target_failed n.target_idx (Origin (Diagnostics (Source.Diagnostic.with_prior_warnings prior ds)))
                in
                match probe_store () with
-               | Probe_hit bodies ->
-                 let e = Node_cache.insert t.nodes mkey bodies t1_key all_snaps dep_entries in
+               | Probe_hit (bodies, hash) ->
+                 let e = Node_cache.insert t.nodes mkey bodies t1_key (Some hash) all_snaps dep_entries in
                  completed.[nid] <- Some e;
                  on_publish nid e
                | Probe_redirect owners ->
@@ -1558,14 +1563,20 @@ let execute_file_dag
   in
   finalize_target 0;
   (* Collect pinned entries and per-target results *)
-  let seen_entries : H.t[int, Node_cache.entry] = H.create 32 in
+  let seen_entries : H.t[int, Node_cache.entry * bool] = H.create 32 in
   let collect_pins i =
     match Int.lt i num_nodes with
     | false -> ()
     | true ->
       (match completed.[i] with
        | None -> ()
-       | Some e -> H.set seen_entries e.id e);
+       | Some e ->
+         (* Overlay status belongs to the current execution, even on a memory hit. *)
+         let overlay = match H.find seen_entries e.id with
+           | Some (_, true) -> true
+           | _ -> dag.nodes.[i].from_overlay.*
+         in
+         H.set seen_entries e.id (e, overlay));
       collect_pins (Int.add i 1)
   in
   collect_pins 0;
@@ -1812,7 +1823,7 @@ let project_node (t : t) (plan : Project.Plan.t) (collect_all : bool) =
            collect_failures 0 []
          | Ok (new_pins, dag_results) ->
            (* Pin new entries before unpinning old ones so shared entries stay live *)
-           L.iter (Node_cache.pin ws.nodes) new_pins;
+           L.iter (fun pair -> match pair with e, _ -> Node_cache.pin ws.nodes e) new_pins;
            let old_pins = pins_cell.* in
            pins_cell.* <- new_pins;
            (match old_pins with
@@ -1973,6 +1984,12 @@ let observe (s : subscription['a]) =
     match s.owner.pending.* with
     | true -> Pending
     | false -> Current (s.owner.revision.*, I.Observer.value_exn o)
+
+let iter_disk_groups (s : subscription['a]) visit =
+  L.iter (fun (pair : Node_cache.entry * bool) -> match pair with entry, overlay ->
+    match overlay, entry.payload_digest with
+    | false, Some hash -> visit entry.tier1_key hash entry.bodies
+    | _ -> ()) s.pinned.*
 
 let close (s : subscription['a]) =
   match s.observer.* with
