@@ -54,13 +54,14 @@ type request = {
   tier0_dir : string;
   tier0_tool_id : string;
   task_reply_limit : int;
+  project_semantics : bool;
   imports : list[import_desc];
   target : target_node;
 }
 include .~(W.derive (type request))
 
 type reply =
-  | Reply_ok of string
+  | Reply_ok of string * list[string]
   | Reply_missing_impl of list[string]
   | Reply_need_inline
   | Reply_oversized
@@ -225,11 +226,19 @@ let check_worker (r : request) =
     | Error (C.Diagnostics _) -> Reply_failed
     | Ok bodies ->
       let bytes = C.encode_unit_group_for r.workspace digest codec_deps bodies in
-      match Int.gt (String.length bytes) r.task_reply_limit with
+      let hashes = match r.project_semantics with
+        | false -> []
+        | true ->
+          let context = Typed.Codec.semantic_context (L.append bodies codec_deps) in
+          L.map (Typed.Codec.semantic_unit r.workspace digest context) bodies
+      in
+      let size = L.fold_left (fun n hash -> Int.add n (Workers.string_bytes hash))
+        (Workers.string_bytes bytes) hashes in
+      match Int.gt (Int.add size 16) r.task_reply_limit with
       | true -> Reply_oversized
       | false ->
         H.set decoded t.artifact_id bodies;
-        Reply_ok bytes
+        Reply_ok (bytes, hashes)
 
 let task = Pool.task "Session.Compiler.check_file_node" check_worker
 
@@ -323,6 +332,8 @@ let dispatch_target max_workers active_entries pending =
 (* ===================== BATCH COORDINATOR ===================== *)
 
 type completed = {
+  payload_digest : option[string];
+  hashes : list[string];
   artifact_id : int;
   tier1_key : string;
   artifact_path : string;
@@ -350,7 +361,8 @@ type local_outcome =
   | Local_retry
   | Local_fail
 
-let run
+let run_with
+    (publish : option[string -> string -> list[Typed.Body.t] -> list[string] -> unit])
     (jobs : int)
     (workspace : string)
     (cache_root_opt : option[string])
@@ -366,6 +378,11 @@ let run
   | true -> None
   | false ->
     let store_enabled = Core.Bool.not (S.equal store.tool_id "") in
+    let publish_group (n : Dag.node) (item : completed) =
+      match publish, n.from_overlay.*, S.is_empty item.tier1_key, item.payload_digest with
+      | Some record, false, false, Some hash -> record item.tier1_key hash item.bodies item.hashes
+      | _ -> ()
+    in
     let completed : array[option[completed]] = Array.init num_nodes (fun _ -> None) in
     let next_artifact_id = Ptr.make 1 in
     let mint_artifact_id (_ : unit) =
@@ -522,6 +539,13 @@ let run
           (tinfo.name, C.group_of_bodies bodies)
         in
         let groups = Array.to_list (Array.init num_targets assemble_target) in
+        (match publish with
+         | None -> ()
+         | Some _ ->
+           L.iter (fun (n : Dag.node) ->
+             match completed.[n.id] with
+             | Some item -> publish_group n item
+             | None -> ()) (Array.to_list dag.nodes));
         Some (C.assemble_project groups)
     in
     (* Ensure parent has snapshots for all own files of node [nid] *)
@@ -571,6 +595,8 @@ let run
                  tier1_key = key;
                  artifact_path = path;
                  codec_dep_artifacts = dep_art_ids;
+                 payload_digest = Some (Source.Binary.payload_digest Source.Binary.Group bytes);
+                 hashes = [];
                  bodies = bodies;
                };
                let inv = on_publish_hooks nid bodies in
@@ -640,13 +666,15 @@ let run
       | Ok bodies ->
         let key = compute_key nid in
         let art_id = mint_artifact_id () in
-        let path = write_art n art_id key codec_deps bodies in
+        match write_art n art_id key codec_deps bodies with path, payload_digest ->
         write_redirect_if_needed nid key;
         completed.[nid] <- Some {
           artifact_id = art_id;
           tier1_key = key;
           artifact_path = path;
           codec_dep_artifacts = dep_art_ids;
+          payload_digest = payload_digest;
+          hashes = [];
           bodies = bodies;
         };
         let inv = on_publish_hooks nid bodies in
@@ -723,8 +751,8 @@ let run
                | true, Some root, true ->
                  let bytes = C.encode_unit_group_for workspace digest codec_deps bodies in
                  store.write key bytes;
-                 Key.tier_path root "t1" key
-               | _ -> ""
+                 (Key.tier_path root "t1" key, Some (Source.Binary.payload_digest Source.Binary.Group bytes))
+               | _ -> ("", None)
              in
              let rec_serial (_ : unit) =
                let rem = uncompleted_ids () in
@@ -785,7 +813,7 @@ let run
                 path
               | _ -> ""
             in
-            let publish_bytes nid art_id key codec_deps dep_art_ids bytes =
+            let publish_bytes nid art_id key codec_deps dep_art_ids bytes hashes =
               let n = dag.nodes.[nid] in
               ensure_own_snapshots nid;
               match C.decode_unit_group digest resolve_p codec_deps (Dag.node_paths n) bytes with
@@ -798,6 +826,8 @@ let run
                   tier1_key = key;
                   artifact_path = path;
                   codec_dep_artifacts = dep_art_ids;
+                  payload_digest = Some (Source.Binary.payload_digest Source.Binary.Group bytes);
+                  hashes = hashes;
                   bodies = bodies;
                 };
                 on_publish_hooks nid bodies
@@ -808,8 +838,8 @@ let run
                    match (store_enabled, n.cacheable, cache_root_opt, tmp_dir_opt) with
                    | true, true, Some _, _ | _, _, _, Some _ ->
                      let bytes = C.encode_unit_group_for workspace digest codec_deps bodies in
-                     write_artifact n art_id key bytes
-                   | _ -> "")
+                     (write_artifact n art_id key bytes, Some (Source.Binary.payload_digest Source.Binary.Group bytes))
+                   | _ -> ("", None))
                 nid
             in
             let make_request nid art_id task_reply_limit =
@@ -867,6 +897,10 @@ let run
                 tier0_dir = tier0_dir;
                 tier0_tool_id = tier0_tool_id;
                 task_reply_limit = task_reply_limit;
+                project_semantics =
+                  (match publish, store_enabled, n.cacheable, n.from_overlay.*, n.kind with
+                   | Some _, true, true, false, Dag.Impl_scc -> true
+                   | _ -> false);
                 imports = imports;
                 target = {
                   artifact_id = art_id;
@@ -971,12 +1005,12 @@ let run
                   let nid = done_r.nid in
                   match rep with
                   | Reply_failed -> None
-                  | Reply_ok bytes ->
+                  | Reply_ok (bytes, hashes) ->
                     let key = compute_key nid in
                     let ordered_deps = Dag.ordered_trans_deps dag nid in
                     let dep_art_ids = L.map (fun d -> (Core.Option.value_exn completed.[d]).artifact_id) ordered_deps in
                     let codec_deps = L.concat_map (fun d -> (Core.Option.value_exn completed.[d]).bodies) ordered_deps in
-                    let inv = publish_bytes nid done_r.artifact_id key codec_deps dep_art_ids bytes in
+                    let inv = publish_bytes nid done_r.artifact_id key codec_deps dep_art_ids bytes hashes in
                     (match dynamic_cycle.* with
                      | true -> None
                      | false ->
@@ -1130,3 +1164,5 @@ let run
                 match Pool.with_pool w (fun pool -> schedule pool w remaining []) with
                 | None -> None
                 | Some tail -> serial tail)
+
+let run jobs = run_with None jobs

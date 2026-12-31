@@ -265,6 +265,113 @@ let write_js (t : t) host pkey urls js =
   | false -> ()
   | true -> write_tier t "t3" (js_key t host pkey urls) (write_artefact_bytes t 0 js)
 
+(* A Tier 1 key identifies an ordered SCC. Keep the small digest vector
+   separate so a missing or damaged sidecar never invalidates checked code. *)
+let semantic_digest (t : t) groups bodies =
+  let digest = Host.Platform.digest in
+  let owners = L.concat_map (fun entry -> match entry with _, _, group, _ -> group) groups in
+  let context = Typed.Codec.semantic_context (L.append bodies owners) in
+  let compute = Typed.Codec.semantic_unit t.root digest context in
+  let collect entry =
+    match entry with
+    | _, _, [], _ -> []
+    | tier1, payload_digest, group, worker ->
+      match Typed.Body.kind (L.hd_exn group) with
+      | Typed.Body.Interface -> []
+      | Typed.Body.Implementation ->
+        let key = derived_key t "stag2-tier1-semantic-v2" [tier1] in
+        let decode r =
+          let stored_key = R.string r in
+          let stored_digest = R.string r in
+          let hex c = match c with
+            | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9'
+            | 'a' | 'b' | 'c' | 'd' | 'e' | 'f' -> true
+            | _ -> false
+          in
+          let read_hash r =
+            let hash = R.string r in
+            match Int.equal (S.length hash) 64, S.for_all hex hash with
+            | true, true -> hash
+            | _ -> Bin.corrupt "invalid semantic digest"
+          in
+          match S.equal stored_key key, S.equal stored_digest payload_digest with
+          | true, true ->
+            let hashes = R.list r read_hash in
+            (match Int.equal (L.length hashes) (L.length group) with
+             | true -> hashes
+             | false -> Bin.corrupt "semantic group size mismatch")
+          | _ -> Bin.corrupt "semantic group key or payload mismatch"
+        in
+        let load (_ : unit) =
+          match read_tier t "t1-sem" key with
+          | None -> None
+          | Some bytes ->
+            match Bin.decode digest Bin.Artefact decode bytes with
+            | Error _ -> None
+            | Ok hashes -> Some hashes
+        in
+        let save hashes =
+          write_tier t "t1-sem" key (Bin.encode digest Bin.Artefact (fun w ->
+            W.string w key;
+            W.string w payload_digest;
+            W.list w W.string hashes));
+          hashes
+        in
+        let hashes = match worker with
+          | Cons _ -> save worker
+          | [] ->
+            match load () with
+            | Some hashes -> hashes
+            | None -> save (L.map compute group)
+        in
+        L.map2_exn (fun body hash -> (body, hash)) group hashes
+  in
+  Typed.Codec.semantic_program t.root digest context (L.concat_map collect groups) bodies
+
+(* Called after dependency and foreign validation. The exact-source entry
+   owns diagnostics. This entry contains only code and its split capacity. *)
+let reuse_llvm (t : t) groups policy_key policy bodies compile =
+  let module Jobs = Driver.Function_jobs in
+  match t.is_enabled with
+  | false -> compile ()
+  | true ->
+    let digest = semantic_digest t groups bodies in
+    let key = derived_key t "stag2-tier3-semantic-llvm-v3" [policy_key digest] in
+    let decode r =
+      (match S.equal (R.string r) key with
+       | true -> ()
+       | false -> Bin.corrupt "semantic LLVM cache key mismatch");
+      let capacity = R.nat r in
+      let units = R.list r R.string in
+      let count = Jobs.unit_count_for policy capacity in
+      let valid = match count, units with
+        | 1, [_] -> true
+        | 1, _ -> false
+        | _ -> Jobs.valid_split count units
+      in
+      match Int.gt capacity 0, valid with
+      | true, true -> {Jobs.capacity = capacity; units = units}
+      | _ -> Bin.corrupt "invalid semantic LLVM units"
+    in
+    let hit = match read_tier t "t3-code" key with
+      | None -> None
+      | Some bytes ->
+        match Bin.decode Host.Platform.digest Bin.Artefact decode bytes with
+        | Error _ -> None
+        | Ok code -> Some code
+    in
+    match hit with
+    | Some code -> code
+    | None ->
+      let code : Jobs.compiled = compile () in
+      let encode w =
+        W.string w key;
+        W.uvarint w code.capacity;
+        W.list w W.string code.units
+      in
+      write_tier t "t3-code" key (Bin.encode Host.Platform.digest Bin.Artefact encode);
+      code
+
 let llvm_key t pkey = derived_key t "stag2-tier3-llvm-v3" [pkey]
 
 let read_llvm_single (t : t) pkey =
